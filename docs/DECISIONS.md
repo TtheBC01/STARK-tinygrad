@@ -17,4 +17,10 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-13. Test proof parameters are named `insecure_test_pcs_config` and `insecure_weaker_test_pcs_config`.
 - 2026-12-13. Until milestone 2 the `setup`, `prove` and `verify` subcommands exit with status 2, so that "not implemented" cannot be read as accepted (0) or rejected (1).
 - 2026-12-13. The verifier takes the preprocessed root, the table heights and the proof parameters from the commitment, and mixes the public input and output into the transcript before any challenge is drawn. Both probes do this; the real verifier must.
+- 2026-12-13. Milestone 1: the tinygrad implementation computes in int32 and rescales with `>>`. The numpy reference computes in int64 and rescales with `floor_divide`, so the two do not share a mistake.
+- 2026-12-13. Milestone 1: every function refuses an input of the wrong type instead of casting it.
+- 2026-12-13. Milestone 1: the accumulator bound is enforced in `LinearParams.__post_init__`, so it holds for every layer that exists, not only for exported ones.
+- 2026-12-13. Milestone 1, **needs owner confirmation**: four points the spec's prose left open were fixed by the reference. Tables are indexed `T[x + 128]`; tables built from a real function round half up; `B_q` is the bit length of `Q` plus one; hints are as defined in `rescale_hints_ref` and `saturate_hints_ref`. These are clarifications, not changes to a stated rule, but the working rules require asking before the spec changes.
+- 2026-12-13. Milestone 1: elementwise add and the prover hints are implemented in the reference now, ahead of the milestones that use them, because the spec defines them and milestone 2 needs the hints.
+- 2026-12-13. Milestone 1: differential tests run on every tinygrad backend that works on the machine, found at collection time. On the development machine that is `NV` and `PYTHON`.
 - 2026-12-13. Go on the randomized matmul check: Stwo 2.3.0 hosts challenge-dependent witness columns next to LogUp in one component. The fallback pin to a `proving` repository commit is not needed.

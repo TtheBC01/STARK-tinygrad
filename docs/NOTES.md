@@ -136,13 +136,68 @@ Read from its `main` branch on Dec 13, 2026: `docs/statement.md` and `prover/src
 
 It wires tensors between components by comparing random-evaluation claims, not by per-element LogUp. Where a consumer reads a whole tensor in a fixed order, one running-sum column per side and one equality replace a lookup per element and its multiplicity. DESIGN.md wires everything with LogUp, which is more general (it handles the arbitrary index maps of convolution padding). Decide at milestone 3 whether dense layers should use claims instead.
 
-## tinygrad
+## Milestone 1: tinygrad integer semantics at the pin
 
-- **Run:** the pinned release installs under Python 3.14 and a trivial tensor expression evaluates. `tests/test_environment.py` checks the installed commit, because the version string alone does not identify it.
-- Nothing about integer semantics has been run yet. Every tinygrad statement in DESIGN.md is still a reading of master. Milestone 1 settles them.
+All **run** against tinygrad v0.14.0 (commit `6f87158d`), on the `NV` backend and on the `PYTHON` emulator. `tests/test_tinygrad_semantics.py` holds the ones `quant.py` depends on.
+
+| Behaviour | Result at the pin |
+| --- | --- |
+| int8 × int8 | Stays int8 and wraps: 100 × 100 gave 16 |
+| `dot` of two int8 vectors | Computed in int8: gave −8 where the true value was 32504 |
+| `.sum()` of an int8 tensor | Widens to int32, but only after any multiply has already wrapped |
+| int8 tensor + Python constant 256 | The constant wraps to 0; the tensor is unchanged |
+| `>>` on signed int32 | Allowed, arithmetic, floors. Checked down to −2^29 |
+| `//` on int32 | Floors |
+| `.div(rounding_mode="trunc")` | Truncates toward zero |
+| `Tensor.idiv` | Does not exist |
+| `clip(-128, 127)` then cast to int8 | Exact |
+| Cast of an out-of-range int32 to int8 | Wraps (200 becomes −56). Always clip first |
+| `table[x + 128]` with int8 `x` | Wrong values, no error |
+| `table[x.cast(int32) + 128]` | Correct |
+| int32 matmul after casting both operands | Exact at the int8 extremes |
+| `.realize()` then a later `.numpy()` | The buffer stays readable |
+
+Every rule DESIGN.md took from reading master holds at the pin. Nothing had to change.
+
+### Backends on the development machine
+
+- **Working:** `NV` (tinygrad's own NVIDIA driver interface, and the default) and `PYTHON`.
+- **`CPU` does not work:** it shells out to `clang`, which is not installed. `DEV=CPU:LLVM` also needs clang. `CC=gcc` fails too; the backend passes clang-style flags such as `--target`, and the exact cause was not looked into. Installing clang would add a third backend to every differential test; that needs `sudo` and is the owner's call.
+- `CUDA` and `CL` fail to initialise. `nvidia-smi` reports a driver and library version mismatch, which is probably why; `NV` is unaffected because it does not use those libraries.
+- Tests discover working backends at collection time (`tests/conftest.py`). Set `STARK_TINYGRAD_DEVICES=NV,PYTHON` to choose explicitly; a named backend that does not work is then an error.
+- tinygrad caches compiled kernels under `~/.cache/tinygrad`.
+
+### What milestone 1 built
+
+- `python/stark_tinygrad/quant.py`: the numpy reference (functions ending `_ref`, int64 inside, normative), the tinygrad implementation (int32 inside), the accumulator bound, activation table builders, and the prover hints for rescale and saturate.
+- `tests/test_quant.py` compares three implementations: a scalar oracle in plain Python integers that is the spec written out literally, the numpy reference, and tinygrad on each backend.
+- The exit test is `test_mlp_matches_reference_at_every_intermediate`: a 784-128-64-10 MLP with ReLU and tanh tables, compared at the accumulator, the rescaled value, the saturated value and the output of every layer. The test asserts its data saturates in both directions and hits a negative exact half, so those branches are known to be exercised.
+- `test_linear_matches_reference_at_the_bound` runs a 20,000-wide layer of ±128 weights with the largest bias the bound allows, on worst-case inputs, so accumulators above 2^27 are compared.
+
+### Checking that the tests bite
+
+As at milestone 0, all tests passed first time, so `quant.py` was broken on purpose, one rule at a time, and the suite rerun. All 25 changes were caught:
+
+- tinygrad side: multiplying in int8, dropping the bias, dropping the rounding offset, truncating division, rounding half away from zero, a clip bound off by one, no clip, an int8 table index, an off-by-one table index, adding in int8, skipping the activation.
+- Reference side: truncating division, no rounding offset, a wrong clip bound, no table offset, dropping the bias. These are caught by the scalar oracle, not by tinygrad agreeing with a wrong reference.
+- Bound: |x| taken as 127, bias ignored, limit 31, q width one bit short, floor in place of ceiling.
+- Hints, the table rounding rule, and the int8 type check.
+
+The script is not in the repository, for the same reason as before.
+
+### Where the reference made the prose precise
+
+DESIGN.md says the reference is normative. Writing it forced four choices the prose had left open. None changes a rule that was already stated; the prose now matches.
+
+- Tables are indexed `T[x + 128]`.
+- A table built from a real function rounds half up: `floor(v + 0.5)`, the same rule as the rescale.
+- `B_q` is the bit length of `Q` plus one.
+- The bound is checked when a layer's parameters are constructed, not only at export. A layer that fails cannot be run.
 
 ## Not verified
 
 - Whether the verifier-only build compiles on stable Rust.
+- tinygrad's `CPU` backend, and any GPU backend other than `NV`.
+- The exporter's index-tensor technique and tinygrad's private pooling helper. Those are milestone 4.
 - Proof sizes and prover times. The probe tables are too small to mean anything.
 - Any security level. The test parameters are named `insecure_test_pcs_config` and give about 13 bits by Stwo's own conjectured accounting.

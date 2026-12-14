@@ -1,6 +1,6 @@
 # stark-tinygrad: Provable Inference for tinygrad (Project Concept)
 
-Dec 7, 2026 · @Todd · revised Dec 13, 2026 after a review against current library source, and again after milestone 0
+Dec 7, 2026 · @Todd · revised Dec 13, 2026 after a review against current library source, and again after milestones 0 and 1
 
 ## Summary
 
@@ -129,7 +129,7 @@ stark-tinygrad/
 
 The tinygrad pin was confirmed by the project owner on Dec 13, 2026, in preference to a recent master commit. Two things follow:
 
-- Every tinygrad fact in this document was read at master, which is about 1,650 commits ahead of the release and has renamed several operations. Treat each one as unconfirmed until it has been run against the pinned release.
+- Every tinygrad fact in this document was first read at master, which is about 1,650 commits ahead of the release and has renamed several operations. The integer semantics have since been run against the pinned release. Treat the rest as unconfirmed until they have been.
 - A checkout of current master is not a reference for the pin. Read and probe the pinned release itself, installed into the project's own environment.
 
 Do not track moving branches. Stwo's development has moved to a second repository whose unpublished 2.4.0 is incompatible with 2.3.0; see [Maintenance and versions](#maintenance-and-versions). Milestone 0 found that 2.3.0 has every capability the design needs, so the fallback of pinning a commit of that repository is not required.
@@ -427,7 +427,7 @@ This is the exact integer semantics that both the tinygrad run and the constrain
 | --- | --- | --- |
 | Weights and activations | Signed 8-bit integer in \[−128, 127\] | Symmetric quantization: the zero point is always 0 |
 | Scale of a tensor | A non-negative integer f, its number of fractional bits | Real value = integer × 2^(−f) |
-| Bias | Signed 32-bit integer | Stored at scale f\_w + f\_x, so it adds directly to the accumulator |
+| Bias | Signed 32-bit integer | Stored at scale f\_w + f\_x, so it adds directly to the accumulator. Its magnitude counts against the accumulator bound. |
 | Accumulator | Signed 32-bit integer | Must satisfy the bound below, which keeps it well inside int32 |
 
 ### Operations
@@ -446,19 +446,20 @@ q = \left\lfloor \frac{acc + 2^{s-1}}{2^{s}} \right\rfloor, \qquad y = \min(\max
 
 The floor is toward negative infinity, which is Python's `//` and an arithmetic right shift, not C's truncating division. The effect is round-half-up.
 
-**Activation.** y = T\[x\], where T is a 256-entry table indexed by x in \[−128, 127\] and stored in the model description. For ReLU, T\[x\] = max(x, 0). For other functions the table is computed once at export in float64 and then saturated. The stored table values are normative, not the formula, so floating-point differences between machines cannot affect a proof.
+**Activation.** y = T\[x + 128\], where T is a 256-entry int8 table stored in the model description, so entry 0 is the value for x = −128. For ReLU the entry for x is max(x, 0). For any other function g, with input scale f\_in and output scale f\_out, the entry for x is saturate(⌊g(x · 2^(−f\_in)) · 2^(f\_out) + 0.5⌋), computed once at export in float64. That is round-half-up, the same rule as the rescale. The stored table values are normative, not the formula, so floating-point differences between machines cannot affect a proof.
 
 **Elementwise add.** Both inputs must have the same scale in v0. q = a + b, then saturate.
 
 ### Rules for the tinygrad implementation
 
-These come from reading tinygrad's source and are the traps the milestone 1 differential test exists to catch.
+Each of these was confirmed by running the pinned release at milestone 1, on the NVIDIA backend and on tinygrad's Python emulator. `tests/test_tinygrad_semantics.py` pins the behaviour down, and breaking any rule in `quant.py` makes the differential tests fail.
 
-- **Cast to int32 before every multiply.** int8 × int8 stays int8 in tinygrad, and `dot` and `conv2d` multiply in the input type before the sum widens. Overflow must not be relied on to wrap: the LLVM backend marks it undefined.
-- **Do all arithmetic in int32.** A Python integer constant takes the tensor's type, so adding 256 to an int8 tensor wraps the constant.
-- **Index activation tables with an int32 index.** Compute x + 128 in int32, then index. With an int8 index the negative fix-up appears to wrap.
-- **Rounding.** On current master, `>>` on signed integers is an arithmetic shift and `//` floors, which is what the spec needs. The division operations were renamed after the pinned release, so the differential test, not this sentence, establishes the behaviour at the pin.
-- **Do not use tinygrad's ONNX quantized operators.** They accumulate exactly but rescale in floating point.
+- **Cast to int32 before every multiply.** int8 × int8 stays int8 in tinygrad, and `dot` multiplies in the input type before the sum widens: the dot product of two int8 vectors came out as −8 where the true value was 32504. Overflow must not be relied on to wrap: the LLVM backend marks it undefined.
+- **Do all arithmetic in int32.** A Python integer constant takes the tensor's type, so adding 256 to an int8 tensor wraps the constant and changes nothing.
+- **Index activation tables with an int32 index.** Compute x + 128 in int32, then index. With an int8 index the lookups returned wrong values, with no error.
+- **Rounding.** At the pinned release `>>` on signed int32 is an arithmetic shift and `//` floors, which is what the spec needs. The implementation uses `>>`.
+- **Do not use tinygrad's ONNX quantized operators.** They accumulate exactly but rescale in floating point. (Read on master, not run.)
+- **Refuse, never convert.** Every function checks its input's type and raises on anything that is not exactly int8 (or int32 for an accumulator). A silent cast is how a value outside int8 would enter a statement about int8 values.
 
 ### Accumulator bound
 
@@ -466,11 +467,13 @@ Weights are public and fixed, so the bound uses them instead of a worst case. Fo
 
 - A = 128 · Σ|w\_i| + |b|, which bounds |acc| because every |x\_i| ≤ 128.
 - T = A + 2^(s−1), which bounds |acc + 2^(s−1)|.
-- Q = ⌈T / 2^s⌉, which bounds |q|, and B\_q, the smallest signed bit width that holds ±Q.
+- Q = ⌈T / 2^s⌉, which bounds |q|, and B\_q, the smallest signed bit width that holds ±Q: one more than the bit length of Q.
 
 It refuses to export unless **B\_q + s ≤ 30**. Under that rule both sides of the rescale equation are at most 2^29 in absolute value, so their difference is below p and equality in the field implies equality over the integers.
 
-With worst-case weights (every |w\_i| = 128, no bias) this allows a fan-in of roughly 2^15, about 32,000. Real weights are far from worst case, so the practical limit is higher. A layer that fails the check is refused in v0. The later fix is to split its accumulator into limbs.
+With worst-case weights (every w\_i = −128, no bias) the largest accepted fan-in is just under 2^15; a test finds the exact limit and checks the next size is refused. Real weights are far from worst case, so the practical limit is higher: a layer of 60,000 unit weights is accepted. A layer that fails the check is refused in v0, and the check runs when the layer's parameters are constructed, so no layer that fails it can be run at all. The later fix is to split its accumulator into limbs.
+
+The bound is tight. On the worst-case input the accumulator reaches at least 127 · Σ|w\_i| + |b|, so the bound is loose by at most Σ|w\_i|.
 
 ### Constraints
 
@@ -483,7 +486,9 @@ Signed values are range-checked by adding an offset: v in \[−2^(B−1), 2^(B�
 | Saturate | bits b\_lo, b\_hi; value d | Each bit is 0 or 1; b\_lo · b\_hi = 0; y = (1 − b\_lo − b\_hi) · q + 127 · b\_hi − 128 · b\_lo; d = b\_hi · (q − 128) + b\_lo · (−129 − q); d in \[0, 2^(B\_q)); y + 128 in \[0, 256) |
 | Activation | none beyond x and y | (x, y) is in the activation table |
 
-The saturate gadget has been checked on paper and not by test. With both bits clear, y = q and the lookup on y + 128 forces q into int8 range. With b\_hi set, d = q − 128 must be non-negative, so q ≥ 128. With b\_lo set, d = −129 − q must be non-negative, so q ≤ −129. A negative d is a field element near p and fails the range lookup. Its negative tests must cover all three cases, including a prover that sets a selector bit while q is in range and one that leaves both bits clear while q is out of range.
+The hints are defined in the reference (`rescale_hints_ref`, `saturate_hints_ref`): r = acc + 2^(s−1) − q · 2^s; b\_hi = 1 exactly when q > 127; b\_lo = 1 exactly when q < −128. A test checks that they satisfy every equation in the table above.
+
+The saturate gadget has been checked on paper and by that test on the Python side, and not yet as constraints. With both bits clear, y = q and the lookup on y + 128 forces q into int8 range. With b\_hi set, d = q − 128 must be non-negative, so q ≥ 128. With b\_lo set, d = −129 − q must be non-negative, so q ≤ −129. A negative d is a field element near p and fails the range lookup. Its negative tests must cover all three cases, including a prover that sets a selector bit while q is in range and one that leaves both bits clear while q is out of range.
 
 ## File formats v0
 
@@ -629,7 +634,7 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | # | Milestone | Deliverable | Exit test |
 | --- | --- | --- | --- |
 | 0 (done) | Orientation | Notes on zk-inference-prover's statement and Freivalds gadget; two Stwo tables linked by LogUp, with a preprocessed column and a preprocessed multiplicity; a spike of one challenge-dependent witness column; the capability checklist | The two-table proof verifies; a wrong public value is rejected; a proof with a substituted preprocessed root is rejected; the spike either verifies or is reported as a blocker |
-| 1 | Quantized reference | Integer-only inference in tinygrad for a small MLP, with a written spec of scales, rounding and clamping | Output is bit-identical to an independent pure-numpy implementation of the spec |
+| 1 (done) | Quantized reference | Integer-only inference in tinygrad for a small MLP, with a written spec of scales, rounding and clamping | Output is bit-identical to an independent pure-numpy implementation of the spec |
 | 2 | First gadget | Multiply-accumulate and rescale tables in Rust, fed by a hand-written description and witness for one linear layer | The proof verifies; a witness with one altered value is rejected; a witness with one altered hint is rejected |
 | 3 | Lookups and wiring | The tensor and accumulator relations, the Input table, range and activation tables, saturate, and the public input and output binding | Linear layer plus ReLU verifies. Rejected: any altered witness value or activation output; one altered element of the public input or of the public output; a description with an altered weight or index, checked against the original commitment |
 | 4 | Exporter | Layer functions that record the description and derive wiring from index tensors; a run mode that retains intermediates and computes hints | An MNIST-scale MLP is proved from a Python script with no hand-written files, and the numpy re-evaluation of the exported description matches tinygrad |
@@ -682,6 +687,7 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 ### Open questions
 
 - [ ] Which serde encoding should `proof.bin` use? JSON works and is large.
+- [ ] Should clang be installed so that tinygrad's CPU backend can be tested? Only the NVIDIA backend and the Python emulator work on the development machine.
 - [ ] Should dense layers be wired by random-evaluation claims instead of per-element lookups? Decide at milestone 3.
 - [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
 - [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
@@ -693,6 +699,7 @@ Answered by the review, and recorded here so they are not reopened without cause
 - *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
 - *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.
 - *Does the proof carry its own PCS configuration?* Yes, and Stwo's examples trust it. The verifier compares it with the commitment's before anything else.
+- *Do the tinygrad integer rules hold at the pinned release?* Yes, all of them. Confirmed by test at milestone 1.
 - *Which tinygrad version is pinned?* The v0.14.0 release, not a master commit. Decided by the project owner on Dec 13, 2026.
 - *Where should the exporter hook into tinygrad?* Nowhere. It records this package's own layer calls.
 - *Can intermediate buffers be retained without modifying tinygrad?* Yes, by realizing each layer output and keeping a reference.
@@ -743,7 +750,7 @@ Since then, milestone 0 built and ran Stwo 2.3.0 from crates.io, and read `docs/
 
 Limits of this reading:
 
-- The tinygrad facts were read at master, not at the v0.14.0 pin. The milestone 1 differential test establishes them at the pin.
+- The tinygrad facts were first read at master, not at the v0.14.0 pin. Milestone 1 has since established the integer semantics at the pin by test. The exporter facts (index tensors, the private pooling helper) are still readings of master.
 - Most Stwo facts were first read in `proving`, not at the 2.3.0 tag. Milestone 0 has since established the ones the design depends on at the pin.
 - The Starknet protocol facts come from documentation, not code.
 - DeepProve's figures are second-hand; its paper page could not be fetched.

@@ -58,3 +58,54 @@ def prover_binary() -> Path:
     binary = PROVER_DIR / "target" / "release" / "stark-tinygrad-prover"
     assert binary.exists()
     return binary
+
+
+# ---------------------------------------------------------------------------
+# tinygrad backends
+# ---------------------------------------------------------------------------
+
+# Backends worth testing, fastest first. PYTHON is tinygrad's pure-Python
+# emulator: slow, but always present, so there is always at least one.
+_CANDIDATE_DEVICES = ("CPU", "NV", "CUDA", "CL", "METAL", "WEBGPU", "PYTHON")
+#: Backends on which tests should keep their tensors small.
+SLOW_DEVICES = frozenset({"PYTHON"})
+
+
+def _device_works(name: str) -> bool:
+    import numpy as np
+    from tinygrad import Tensor
+
+    try:
+        probe = Tensor(np.array([-7, 5], dtype=np.int32), device=name)
+        return ((probe >> 1) * 3).tolist() == [-12, 6]
+    except BaseException:  # noqa: BLE001 - backends fail in every way imaginable
+        return False
+
+
+def available_devices() -> list[str]:
+    """tinygrad backends that work on this machine.
+
+    Set STARK_TINYGRAD_DEVICES to a comma-separated list to choose explicitly;
+    a backend named there that does not work is an error, not a skip.
+    """
+    chosen = os.environ.get("STARK_TINYGRAD_DEVICES")
+    if chosen:
+        names = [n.strip().upper() for n in chosen.split(",") if n.strip()]
+        broken = [n for n in names if not _device_works(n)]
+        if broken:
+            raise RuntimeError(f"STARK_TINYGRAD_DEVICES names backends that do not work: {broken}")
+        return names
+    return [n for n in _CANDIDATE_DEVICES if _device_works(n)]
+
+
+_DEVICES: list[str] | None = None
+
+
+def pytest_generate_tests(metafunc):
+    """Runs every test that takes a `device` argument once per working backend."""
+    global _DEVICES
+    if "device" in metafunc.fixturenames:
+        if _DEVICES is None:
+            _DEVICES = available_devices()
+        assert _DEVICES, "no tinygrad backend works on this machine"
+        metafunc.parametrize("device", _DEVICES)
