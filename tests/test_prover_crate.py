@@ -13,13 +13,16 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 30, f"expected at least 30 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 80, f"expected at least 80 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
         "two_tables::tests::proof_for_different_wiring_is_rejected_by_the_root_check",
         "challenge_column::tests::honest_proof_verifies_with_logup_in_the_same_component",
         "challenge_column::tests::column_differing_from_public_vector_cannot_be_proved",
+        "prove::tests::honest_proofs_verify_across_shapes",
+        "prove::tests::altered_quotient_is_refused",
+        "prove::tests::rescale_of_a_different_accumulator_is_caught_by_the_sum_check",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"
 
@@ -38,16 +41,13 @@ def test_rust_code_is_formatted_and_lint_clean(cargo):
     assert clippy.returncode == 0, clippy.stderr[-4000:]
 
 
-def test_cli_subcommands_report_not_implemented(prover_binary):
-    """Until milestone 2 the three entry points exist but do nothing. They must
-    exit with status 2, never 0 (accepted) or 1 (rejected)."""
-    for subcommand in ("setup", "prove", "verify"):
+def test_cli_usage_errors_exit_with_status_2(prover_binary):
+    """A command line the binary does not understand is a usage error, status
+    2, and never a verdict (0 accepted, 1 not accepted)."""
+    for args in ([], ["frobnicate"], ["setup"], ["prove"], ["verify"], ["setup", "a", "b"]):
         result = subprocess.run(
-            [str(prover_binary), subcommand], capture_output=True, text=True, timeout=60
+            [str(prover_binary), *args], capture_output=True, text=True, timeout=60
         )
-        assert result.returncode == 2, (subcommand, result.returncode, result.stderr)
-        assert "not implemented" in result.stderr
-
-    usage = subprocess.run([str(prover_binary)], capture_output=True, text=True, timeout=60)
-    assert usage.returncode == 2
-    assert "usage:" in usage.stderr
+        assert result.returncode == 2, (args, result.returncode, result.stderr)
+        assert "usage:" in result.stderr
+        assert "ACCEPTED" not in result.stdout and "REJECTED" not in result.stdout

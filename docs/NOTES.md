@@ -103,6 +103,44 @@ Two things this turned up:
 
 The script that did this is not in the repository. It edits source by text pattern, which is too brittle to maintain as it stands.
 
+## Milestone 2: one linear layer
+
+### What was built
+
+- `prover/src/npy.rs`: a small reader for `.npy` files. Integers only, element type checked and never converted.
+- `prover/src/model.rs`: loads and validates the description and the witness. It holds the second implementation of the accumulator bound, and a check that wiring arrays describe a dense layer.
+- `prover/src/air.rs`: the multiply-accumulate and rescale tables and the accumulator relation between them.
+- `prover/src/commitment.rs`, `verify.rs`, `prove.rs`, `main.rs`: the commitment, the verifier, setup and proving, and the three subcommands.
+- `python/stark_tinygrad/bridge.py`: writes the files and calls the binary.
+- `tests/test_linear_proof.py`: 44 end-to-end tests. The crate has 80 tests of its own.
+
+No dependency was added.
+
+### Results
+
+- **Run:** layers from 1×1 to 784×16 prove and verify, including tables that exactly fill their power-of-two height and tables that are mostly padding.
+- **Run:** a witness whose accumulator and quotient came from tinygrad, on `NV` and on `PYTHON`, proves and verifies. Its arrays equal the numpy reference's, element for element.
+- **Run:** a 4000-wide layer of −128 weights on an all −128 input, with accumulators above 2^28, proves and verifies.
+- **Run:** the Rust and Python accumulator bounds give the same `q_bits` on random layers and on the hand-worked example.
+- **Run:** one altered accumulator, quotient or remainder makes the prover unable to produce a proof. One altered input value produces a proof the verifier rejects, because the two tables then disagree.
+- **Run:** a proof for a description with an altered weight, bias, shift or wiring order is rejected against the original commitment.
+
+### Things learned
+
+- **The release build must unwind on panic.** `verify` turns a panic in Stwo into a rejection with `catch_unwind`. With `panic = "abort"` that would be a crash, so `Cargo.toml` now pins `panic = "unwind"` for the release profile. The end-to-end test removes a decommitment from a real proof and checks the exit status is 1.
+- **Stwo's `prove` refuses an unsatisfied witness**, so "one altered hint" is tested as "the prover cannot prove it". Tests that need the verifier to do the rejecting use a witness where every table is self-consistent and only the link between tables is wrong.
+- **A prover should not repair its witness.** The rescale table's accumulator, quotient and remainder are copied from the witness files as given. If the prover recomputed them, a wrong hint from Python would be silently fixed and the test would pass for the wrong reason.
+- **Negative field elements.** `util::felt` maps a signed integer to the field with `rem_euclid`. Stwo's own `From<i32>` does the same; the helper exists for `i64` inputs.
+
+### Checking that the tests bite
+
+Twenty-one changes, one at a time, each caught by at least one test:
+
+- Tables: the accumulate constraint removed; the accumulator never restarting; the bias dropped; every row emitting its accumulator; the output index left out of the relation's tuple; the rescale equation removed; the rounding offset dropped; padding rows taking part in the relation.
+- Verifier: the sum check removed; the root taken from the proof; the parameters taken from the proof; panics not caught; the commitment not validated.
+- Model: the dense-wiring check removed; the bound's limit raised to 31; |x| taken as 127; the bias ignored.
+- Files and command line: the element-type check removed; `verify` running without its flag; `prove` skipping the commitment check; `setup` not enforcing the bound.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

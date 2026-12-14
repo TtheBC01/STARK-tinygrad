@@ -36,5 +36,10 @@ serde_json = "1.0"
 [profile.dev]
 opt-level = 1
 
+[profile.release]
+# verify turns a panic inside the proof library into a rejection. That needs
+# unwinding: with panic = "abort" a malformed proof would crash the verifier.
+panic = "unwind"
+
 [profile.test]
 opt-level = 2
