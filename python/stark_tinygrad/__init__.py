@@ -19,7 +19,7 @@
 tinygrad implementation that must match it bit for bit. See docs/DESIGN.md.
 """
 
-from .bridge import Prover, ProverError, prove, setup, verify
+from .bridge import MATMUL_CHECK, MATMUL_ROWS, Prover, ProverError, prove, setup, verify
 from .export import ModelDescription, evaluate_ref, export
 from .quant import (
     DenseLayer,
@@ -51,6 +51,8 @@ __all__ = [
     "relu_table",
     "run",
     "setup",
+    "MATMUL_CHECK",
+    "MATMUL_ROWS",
     "table_from_function",
     "verify",
 ]

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use stark_tinygrad_prover::commitment::{Commitment, PARAMETERS_INSECURE_TEST};
-use stark_tinygrad_prover::model::{relu_table, LinearOp, Model, ModelWitness, PublicIo};
+use stark_tinygrad_prover::model::{relu_table, LinearOp, Matmul, Model, ModelWitness, PublicIo};
 use stark_tinygrad_prover::prove::{build_traces, prove, setup};
 use stark_tinygrad_prover::verify::Proof;
 
@@ -25,19 +25,22 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(name: &str) -> Self {
+    fn new(name: &str, matmul: Matmul) -> Self {
         let weight: Vec<i8> = (0..35).map(|i| ((i * 37) % 251) as u8 as i8).collect();
         let bias = vec![100, -200, 300, -400, 500];
         let op = LinearOp::dense("fc", 7, 5, 4, weight, bias, relu_table()).unwrap();
-        let model = Model::single(op);
+        let model = Model::single(op).with_matmul(matmul);
         let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
         let witness = ModelWitness::honest(&model, &[5, -6, 7, -128, 127, 0, 33]);
         let traces = build_traces(&model, &witness).unwrap();
         let io = witness.public_io();
         let proof = prove(&model, commitment.config, &io, &traces).unwrap();
 
-        let dir =
-            std::env::temp_dir().join(format!("stark-tinygrad-cli-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "stark-tinygrad-cli-{}-{name}-{}",
+            std::process::id(),
+            matmul.name()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("commitment.json"),
@@ -116,31 +119,50 @@ fn run_verify(commitment: &Path, io: &Path, proof: &Path) -> (Option<i32>, Strin
 
 #[test]
 fn an_honest_proof_is_accepted() {
-    let f = Fixture::new("honest");
-    let (status, stdout) = f.verify(&f.proof);
-    assert_eq!(status, Some(0), "{stdout}");
-    assert!(stdout.starts_with("ACCEPTED"), "{stdout}");
-    assert_eq!(f.commitment.tables.len(), 5);
-    assert_eq!(f.io.output.len(), 5);
+    for matmul in Matmul::ALL {
+        let f = Fixture::new("honest", matmul);
+        let (status, stdout) = f.verify(&f.proof);
+        assert_eq!(status, Some(0), "{matmul:?}: {stdout}");
+        assert!(stdout.starts_with("ACCEPTED"), "{matmul:?}: {stdout}");
+        assert_eq!(f.commitment.tables.len(), 5);
+        assert_eq!(f.io.output.len(), 5);
+        assert_eq!(
+            f.proof.matmul_claims.len(),
+            (matmul == Matmul::Check) as usize
+        );
+    }
 }
 
 #[test]
 fn a_proof_that_makes_the_library_panic_is_rejected_not_crashed_on() {
-    let f = Fixture::new("panic");
-    let mut proof = f.proof.clone();
-    proof.stark_proof.0.decommitments.0.pop();
-    let (status, stdout) = f.verify(&proof);
-    // A crash would be status 101, or no status at all if the process aborted.
-    assert_eq!(status, Some(1), "{stdout}");
-    assert!(stdout.starts_with("REJECTED"), "{stdout}");
-    assert!(stdout.contains("panicked"), "{stdout}");
+    for matmul in Matmul::ALL {
+        let f = Fixture::new("panic", matmul);
+        let mut proof = f.proof.clone();
+        proof.stark_proof.0.decommitments.0.pop();
+        let (status, stdout) = f.verify(&proof);
+        // A crash would be status 101, or no status at all if the process aborted.
+        assert_eq!(status, Some(1), "{matmul:?}: {stdout}");
+        assert!(stdout.starts_with("REJECTED"), "{matmul:?}: {stdout}");
+        assert!(stdout.contains("panicked"), "{matmul:?}: {stdout}");
+    }
 }
 
 #[test]
 fn structurally_altered_proofs_are_rejected() {
-    let f = Fixture::new("altered");
     type Edit = fn(&mut Proof);
-    let edits: [(&str, Edit); 6] = [
+    let edits: [(&str, Edit); 8] = [
+        // The number of matmul claims is fixed by the commitment: none for
+        // a layer proved by rows, one for a checked layer.
+        ("matmul claim added", |p| {
+            let extra = p.claimed_sums[0];
+            p.matmul_claims.push(extra);
+        }),
+        ("matmul claims replaced by another list", |p| {
+            p.matmul_claims = match p.matmul_claims.len() {
+                0 => vec![p.claimed_sums[0]],
+                _ => vec![],
+            }
+        }),
         ("commitment removed", |p| {
             p.stark_proof.0.commitments.0.pop();
         }),
@@ -156,11 +178,24 @@ fn structurally_altered_proofs_are_rejected() {
             p.stark_proof.0.queried_values[1][0][0].0 += (1 << 31) - 1
         }),
     ];
-    for (what, edit) in edits {
-        let mut proof = f.proof.clone();
-        edit(&mut proof);
-        let (status, stdout) = f.verify(&proof);
-        assert_eq!(status, Some(1), "{what}: {stdout}");
-        assert!(stdout.starts_with("REJECTED"), "{what}: {stdout}");
+    for matmul in Matmul::ALL {
+        let f = Fixture::new("altered", matmul);
+        for (what, edit) in edits {
+            let mut proof = f.proof.clone();
+            edit(&mut proof);
+            let (status, stdout) = f.verify(&proof);
+            assert_eq!(status, Some(1), "{matmul:?}, {what}: {stdout}");
+            assert!(
+                stdout.starts_with("REJECTED"),
+                "{matmul:?}, {what}: {stdout}"
+            );
+        }
     }
+    // A checked layer's claim, altered: the two tables no longer meet.
+    let f = Fixture::new("claim", Matmul::Check);
+    let mut proof = f.proof.clone();
+    proof.matmul_claims[0] = proof.claimed_sums[0];
+    let (status, stdout) = f.verify(&proof);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.starts_with("REJECTED"), "{stdout}");
 }

@@ -8,6 +8,7 @@
 //! | --- | --- | --- |
 //! | Input | one per input element | takes each public input value from the verifier and re-emits it for the model's tables, as often as the wiring reads it |
 //! | Multiply-accumulate | one per scalar multiply | reads an input element, accumulates `w * x`, and emits each output's final accumulator |
+//! | Matmul check | one per input element | takes the place of multiply-accumulate: reads each input element once and proves a random combination of the layer's products |
 //! | Rescale | one per output element | takes an accumulator, proves the rescale, saturates, applies the activation, and emits the output element |
 //! | Activation | 256 | the layer's activation table |
 //! | Range | 256 | the values 0 to 255 |
@@ -17,6 +18,30 @@
 //! columns the table has, so they are parameters of the table and come from
 //! the commitment's table list.
 //!
+//! # The randomized matmul check
+//!
+//! A layer computes `acc_j = b_j + sum_i W[j][i] * x_i`. With one row per
+//! multiply that is `n_in * n_out` rows. The check proves the same thing
+//! from one row per input element.
+//!
+//! After the main trace is committed, a challenge `r` is drawn from the
+//! extension field. Write `rho_j = r^(n_out - 1 - j)`. Two tables each
+//! commit to a running sum in the interaction trace, and both are compared
+//! with one **claim** that the proof carries:
+//!
+//! * the matmul check table proves `claim = sum_i x_i * (sum_j rho_j * W[j][i])`.
+//!   The weights are preprocessed, one column per output, so the inner sum
+//!   is a fixed combination of the row's columns;
+//! * the rescale table proves `claim = sum_j rho_j * (acc_j - b_j)` over the
+//!   accumulators it commits to.
+//!
+//! Together: `sum_j rho_j * (acc_j - b_j - sum_i W[j][i] * x_i) = 0`. The
+//! accumulators, the inputs and the weights are all fixed before `r` is
+//! drawn, so the left side is a polynomial in `r` of degree below `n_out`
+//! with fixed coefficients. If any accumulator is wrong it is not the zero
+//! polynomial, and a random `r` is a root with probability at most
+//! `(n_out - 1) / |QM31|`.
+//!
 //! Sign convention (Stwo's): reading a tuple is multiplicity `+1`, producing
 //! it `n` times is `-n`. A proof is a statement only if every table's claimed
 //! sum and the verifier's own terms add to zero.
@@ -24,17 +49,66 @@
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use stwo::core::air::Component;
+use stwo::core::channel::Channel;
 use stwo::core::fields::qm31::SecureField;
+use stwo::core::fields::FieldExpOps;
 use stwo::core::pcs::TreeVec;
 use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 use stwo_constraint_framework::{
     relation, EvalAtRow, FrameworkComponent, FrameworkEval, RelationEntry, TraceLocationAllocator,
-    ORIGINAL_TRACE_IDX,
+    INTERACTION_TRACE_IDX, ORIGINAL_TRACE_IDX,
 };
 
+use crate::model::Matmul;
 use crate::util::{felt, m31, pp_id};
 
 relation!(Bus, 3);
+
+/// Everything drawn from the transcript after the main trace is committed.
+/// There is one draw: the lookup challenges and the matmul check's challenge
+/// come from the same point.
+#[derive(Clone)]
+pub struct Challenges {
+    pub relation: Bus,
+    /// `r` of the randomized matmul check, shared by every checked layer.
+    pub matmul: SecureField,
+}
+
+impl Challenges {
+    pub fn draw(channel: &mut impl Channel) -> Self {
+        let relation = Bus::draw(channel);
+        let matmul = channel.draw_secure_felt();
+        Self { relation, matmul }
+    }
+
+    pub fn dummy() -> Self {
+        Self {
+            relation: Bus::dummy(),
+            matmul: SecureField::one(),
+        }
+    }
+}
+
+/// A matmul check claim divided by the height of its table: what each row of
+/// the table gives back.
+pub fn claim_share(claim: SecureField, log_size: u32) -> SecureField {
+    claim * SecureField::from(m31(1 << log_size)).inverse()
+}
+
+/// The coefficient of each output in the matmul check: `rho_j = r^(n_out - 1 - j)`.
+///
+/// The order is the one a Horner recurrence over the outputs produces, which
+/// is how the rescale table accumulates its side.
+pub fn matmul_powers(r: SecureField, n_out: usize) -> Vec<SecureField> {
+    let mut powers = Vec::with_capacity(n_out);
+    let mut power = SecureField::one();
+    for _ in 0..n_out {
+        powers.push(power);
+        power *= r;
+    }
+    powers.reverse();
+    powers
+}
 
 /// The first element of every bus tuple.
 ///
@@ -82,6 +156,14 @@ pub enum TableSpec {
         op: u32,
         log_size: u32,
     },
+    /// The randomized check, in place of `Mac`.
+    MatmulCheck {
+        op: u32,
+        log_size: u32,
+        /// The layer's output count: the table has one preprocessed weight
+        /// column per output.
+        n_out: u32,
+    },
     Rescale {
         op: u32,
         log_size: u32,
@@ -89,6 +171,9 @@ pub enum TableSpec {
         shift: u32,
         /// `B_q`: the signed bit width the quotient is range-checked to.
         q_bits: u32,
+        /// Where the accumulators come from: the multiply table's rows, over
+        /// the bus, or the matmul check's claim.
+        matmul: Matmul,
     },
     Activation {
         op: u32,
@@ -101,7 +186,12 @@ pub const INPUT_PREPROCESSED: [&str; 3] = ["idx", "is_real", "read_count"];
 pub const MAC_PREPROCESSED: [&str; 7] = [
     "w", "init", "keep", "is_last", "out_idx", "in_idx", "is_real",
 ];
+pub const MATMUL_CHECK_PREPROCESSED: [&str; 2] = ["in_idx", "is_real"];
 pub const RESCALE_PREPROCESSED: [&str; 3] = ["out_idx", "is_real", "read_count"];
+/// With the matmul check the rescale table has no bus read to gate, so no
+/// `is_real`; it has the bias and the two selectors of its running sum.
+pub const RESCALE_CHECK_PREPROCESSED: [&str; 5] =
+    ["out_idx", "read_count", "bias", "step", "is_end"];
 pub const ACTIVATION_PREPROCESSED: [&str; 2] = ["x", "y"];
 pub const RANGE_PREPROCESSED: [&str; 1] = ["value"];
 
@@ -110,25 +200,47 @@ impl TableSpec {
         match *self {
             TableSpec::Input { log_size }
             | TableSpec::Mac { log_size, .. }
+            | TableSpec::MatmulCheck { log_size, .. }
             | TableSpec::Rescale { log_size, .. } => log_size,
             TableSpec::Activation { .. } | TableSpec::Range {} => LOG_BYTE_TABLE,
         }
     }
 
-    pub const fn preprocessed_names(&self) -> &'static [&'static str] {
-        match self {
+    /// The operation this table belongs to, if it belongs to one.
+    pub const fn op(&self) -> Option<u32> {
+        match *self {
+            TableSpec::Mac { op, .. }
+            | TableSpec::MatmulCheck { op, .. }
+            | TableSpec::Rescale { op, .. }
+            | TableSpec::Activation { op } => Some(op),
+            TableSpec::Input { .. } | TableSpec::Range {} => None,
+        }
+    }
+
+    pub fn preprocessed_names(&self) -> Vec<String> {
+        let fixed: &[&str] = match self {
             TableSpec::Input { .. } => &INPUT_PREPROCESSED,
             TableSpec::Mac { .. } => &MAC_PREPROCESSED,
-            TableSpec::Rescale { .. } => &RESCALE_PREPROCESSED,
+            TableSpec::MatmulCheck { .. } => &MATMUL_CHECK_PREPROCESSED,
+            TableSpec::Rescale { matmul, .. } => match matmul {
+                Matmul::Rows => &RESCALE_PREPROCESSED,
+                Matmul::Check => &RESCALE_CHECK_PREPROCESSED,
+            },
             TableSpec::Activation { .. } => &ACTIVATION_PREPROCESSED,
             TableSpec::Range {} => &RANGE_PREPROCESSED,
+        };
+        let mut names: Vec<String> = fixed.iter().map(|name| name.to_string()).collect();
+        if let TableSpec::MatmulCheck { n_out, .. } = *self {
+            names.extend((0..n_out).map(weight_column_name));
         }
+        names
     }
 
     fn prefix(&self) -> String {
         match self {
             TableSpec::Input { .. } => "input".into(),
             TableSpec::Mac { op, .. } => format!("op{op}/mac"),
+            TableSpec::MatmulCheck { op, .. } => format!("op{op}/matmul"),
             TableSpec::Rescale { op, .. } => format!("op{op}/rescale"),
             TableSpec::Activation { op } => format!("op{op}/activation"),
             TableSpec::Range {} => "range".into(),
@@ -146,6 +258,23 @@ impl TableSpec {
             .map(|name| self.column_id(name))
             .collect()
     }
+}
+
+/// The matmul check table's column of weights for output `j`.
+pub fn weight_column_name(j: u32) -> String {
+    format!("w{j}")
+}
+
+/// The operations proved with the matmul check, in table order. The proof
+/// carries one claim for each, in this order.
+pub fn checked_ops(tables: &[TableSpec]) -> Vec<u32> {
+    tables
+        .iter()
+        .filter_map(|table| match *table {
+            TableSpec::MatmulCheck { op, .. } => Some(op),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Every preprocessed column of the proof, in tree order: table by table.
@@ -351,16 +480,126 @@ impl FrameworkEval for MacEval {
 }
 
 // ---------------------------------------------------------------------------
+// Matmul check
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct MatmulCheckEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+    /// `rho_j` for each output, from [`matmul_powers`].
+    pub powers: Vec<SecureField>,
+    /// The layer's claim divided by the table height.
+    pub claim_share: SecureField,
+}
+
+impl MatmulCheckEval {
+    pub fn new(spec: TableSpec, challenges: &Challenges, claim: SecureField) -> Self {
+        let TableSpec::MatmulCheck {
+            n_out, log_size, ..
+        } = spec
+        else {
+            unreachable!("a MatmulCheckEval is built from a MatmulCheck spec")
+        };
+        Self {
+            spec,
+            relation: challenges.relation.clone(),
+            powers: matmul_powers(challenges.matmul, n_out as usize),
+            claim_share: claim_share(claim, log_size),
+        }
+    }
+}
+
+impl FrameworkEval for MatmulCheckEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::MatmulCheck { op, n_out, .. } = self.spec else {
+            unreachable!("a MatmulCheckEval is built from a MatmulCheck spec")
+        };
+        let in_idx = eval.get_preprocessed_column(self.spec.column_id("in_idx"));
+        let is_real = eval.get_preprocessed_column(self.spec.column_id("is_real"));
+        let x = eval.next_trace_mask();
+        // The running sum depends on the challenge, so it lives in the
+        // interaction trace. On row 0 the previous row is the last one.
+        let [sum_prev, sum] = eval.next_extension_interaction_mask(INTERACTION_TRACE_IDX, [-1, 0]);
+
+        // u = sum_j rho_j * W[j][this row's input], one coordinate of the
+        // extension field at a time so that every product is in the base
+        // field. The weights are preprocessed and the rho_j are constants the
+        // verifier computes, so u is not a column.
+        let mut u: [E::F; 4] = std::array::from_fn(|_| E::F::zero());
+        for (j, power) in (0..n_out).zip(&self.powers) {
+            let w = eval.get_preprocessed_column(self.spec.column_id(&weight_column_name(j)));
+            for (coordinate, part) in u.iter_mut().zip(power.to_m31_array()) {
+                *coordinate += w.clone() * part;
+            }
+        }
+        let u = E::combine_ef(u);
+
+        // Every row adds x * u and gives back an equal share of the claim.
+        // The rows form a cycle, so the steps add to zero all the way round:
+        // sum_i x_i * u_i = claim. No selector marks a first or last row, and
+        // a padding row, whose weights are all zero, adds nothing.
+        eval.add_constraint(sum - sum_prev - u * x.clone() + self.claim_share);
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        // Read this row's input element, once. Which element is preprocessed.
+        entries.add(E::EF::from(is_real), bus::tensor(op), in_idx, x);
+        eval.finalize_logup();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rescale, saturate and activation
 // ---------------------------------------------------------------------------
+
+/// What the rescale table needs to take its accumulators from a matmul check.
+#[derive(Clone, Copy)]
+pub struct RescaleCheck {
+    /// The matmul challenge `r`.
+    pub challenge: SecureField,
+    /// The layer's claim.
+    pub claim: SecureField,
+}
 
 #[derive(Clone)]
 pub struct RescaleEval {
     pub spec: TableSpec,
     pub relation: Bus,
+    /// Present exactly when the spec says the layer uses the matmul check.
+    pub check: Option<RescaleCheck>,
 }
 
 impl RescaleEval {
+    pub fn new(spec: TableSpec, challenges: &Challenges, claim: Option<SecureField>) -> Self {
+        let TableSpec::Rescale { matmul, .. } = spec else {
+            unreachable!("a RescaleEval is built from a Rescale spec")
+        };
+        let check = match matmul {
+            Matmul::Rows => None,
+            Matmul::Check => Some(RescaleCheck {
+                challenge: challenges.matmul,
+                claim: claim.expect("a checked layer has a claim"),
+            }),
+        };
+        Self {
+            spec,
+            relation: challenges.relation.clone(),
+            check,
+        }
+    }
+
     fn params(&self) -> (u32, u32, u32) {
         let TableSpec::Rescale {
             op, shift, q_bits, ..
@@ -393,7 +632,6 @@ impl FrameworkEval for RescaleEval {
 
         let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
         let out_idx = pre(&mut eval, "out_idx");
-        let is_real = pre(&mut eval, "is_real");
         let read_count = pre(&mut eval, "read_count");
 
         let acc = eval.next_trace_mask();
@@ -446,17 +684,42 @@ impl FrameworkEval for RescaleEval {
             d - b_hi * (q.clone() - constant::<E>(128)) - b_lo * (constant::<E>(-129) - q),
         );
 
+        // Where the accumulator comes from.
+        let acc_read = match &self.check {
+            // The multiply table hands it over the bus.
+            None => Some(pre(&mut eval, "is_real")),
+            // The matmul check: fold the accumulators, less their biases,
+            // into a running sum by Horner's rule, so that the row of the
+            // last output holds sum_j r^(n_out - 1 - j) * (acc_j - b_j), and
+            // compare that with the claim. `step` is 1 on every real row but
+            // the first, which is what starts the sum at row 0 and cuts it
+            // off from the padding.
+            Some(check) => {
+                let bias = pre(&mut eval, "bias");
+                let step = pre(&mut eval, "step");
+                let is_end = pre(&mut eval, "is_end");
+                let [sum_prev, sum] =
+                    eval.next_extension_interaction_mask(INTERACTION_TRACE_IDX, [-1, 0]);
+                eval.add_constraint(
+                    sum.clone() + (bias - acc.clone()) - sum_prev * check.challenge * step,
+                );
+                eval.add_constraint((sum - check.claim) * is_end);
+                None
+            }
+        };
+
         let mut entries = Entries {
             eval: &mut eval,
             relation: &self.relation,
         };
-        // Take the accumulator from the multiply table.
-        entries.add(
-            E::EF::from(is_real),
-            bus::accumulator(op),
-            out_idx.clone(),
-            acc,
-        );
+        if let Some(is_real) = acc_read {
+            entries.add(
+                E::EF::from(is_real),
+                bus::accumulator(op),
+                out_idx.clone(),
+                acc,
+            );
+        }
         entries.range_limbs(&r_limbs, r_plan);
         entries.range_limbs(&q_limbs, q_plan);
         entries.range_limbs(&d_limbs, q_plan);
@@ -543,6 +806,7 @@ impl FrameworkEval for RangeEval {
 pub enum TableComponent {
     Input(FrameworkComponent<InputEval>),
     Mac(FrameworkComponent<MacEval>),
+    MatmulCheck(FrameworkComponent<MatmulCheckEval>),
     Rescale(FrameworkComponent<RescaleEval>),
     Activation(FrameworkComponent<ActivationEval>),
     Range(FrameworkComponent<RangeEval>),
@@ -553,6 +817,7 @@ impl TableComponent {
         match self {
             TableComponent::Input(c) => c,
             TableComponent::Mac(c) => c,
+            TableComponent::MatmulCheck(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Activation(c) => c,
             TableComponent::Range(c) => c,
@@ -566,6 +831,7 @@ impl TableComponent {
         match self {
             TableComponent::Input(c) => c,
             TableComponent::Mac(c) => c,
+            TableComponent::MatmulCheck(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Activation(c) => c,
             TableComponent::Range(c) => c,
@@ -575,19 +841,29 @@ impl TableComponent {
 
 /// Builds one component per table. The order of `tables` fixes the order of
 /// columns inside the main and interaction trees.
+///
+/// `matmul_claims` holds one claim per checked operation, in the order of
+/// [`checked_ops`]. A checked operation's two tables are given the same one.
 pub fn components(
     tables: &[TableSpec],
-    relation: &Bus,
+    challenges: &Challenges,
     claimed_sums: &[SecureField],
+    matmul_claims: &[SecureField],
 ) -> Vec<TableComponent> {
     assert_eq!(tables.len(), claimed_sums.len());
+    let checked = checked_ops(tables);
+    assert_eq!(checked.len(), matmul_claims.len());
+    let claim_of = |op: u32| -> Option<SecureField> {
+        let position = checked.iter().position(|&checked_op| checked_op == op)?;
+        Some(matmul_claims[position])
+    };
     let mut allocator =
         TraceLocationAllocator::new_with_preprocessed_columns(&preprocessed_ids(tables));
     tables
         .iter()
         .zip(claimed_sums)
         .map(|(&spec, &sum)| {
-            let relation = relation.clone();
+            let relation = challenges.relation.clone();
             let a = &mut allocator;
             match spec {
                 TableSpec::Input { .. } => TableComponent::Input(FrameworkComponent::new(
@@ -598,9 +874,17 @@ pub fn components(
                 TableSpec::Mac { .. } => {
                     TableComponent::Mac(FrameworkComponent::new(a, MacEval { spec, relation }, sum))
                 }
-                TableSpec::Rescale { .. } => TableComponent::Rescale(FrameworkComponent::new(
+                TableSpec::MatmulCheck { op, .. } => {
+                    let claim = claim_of(op).expect("a matmul check table is a checked op");
+                    TableComponent::MatmulCheck(FrameworkComponent::new(
+                        a,
+                        MatmulCheckEval::new(spec, challenges, claim),
+                        sum,
+                    ))
+                }
+                TableSpec::Rescale { op, .. } => TableComponent::Rescale(FrameworkComponent::new(
                     a,
-                    RescaleEval { spec, relation },
+                    RescaleEval::new(spec, challenges, claim_of(op)),
                     sum,
                 )),
                 TableSpec::Activation { .. } => TableComponent::Activation(
@@ -620,7 +904,8 @@ pub fn components(
 /// from the table list alone.
 pub fn column_log_sizes(tables: &[TableSpec]) -> TreeVec<Vec<u32>> {
     let zeros = vec![SecureField::zero(); tables.len()];
-    let built = components(tables, &Bus::dummy(), &zeros);
+    let claims = vec![SecureField::zero(); checked_ops(tables).len()];
+    let built = components(tables, &Challenges::dummy(), &zeros, &claims);
     let mut sizes = TreeVec::concat_cols(
         built
             .iter()
@@ -630,9 +915,84 @@ pub fn column_log_sizes(tables: &[TableSpec]) -> TreeVec<Vec<u32>> {
     sizes
 }
 
+/// What a table list commits to, tree by tree: preprocessed, main trace,
+/// interaction trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub columns: [usize; 3],
+    /// The heights of a tree's columns, added up.
+    pub cells: [u64; 3],
+}
+
+pub fn size(tables: &[TableSpec]) -> Size {
+    let sizes = column_log_sizes(tables);
+    Size {
+        columns: std::array::from_fn(|tree| sizes[tree].len()),
+        cells: std::array::from_fn(|tree| sizes[tree].iter().map(|&log| 1u64 << log).sum()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cost of the two ways of proving a layer, counted by hand for 7
+    /// inputs and 9 outputs with shift 7 and a 12-bit quotient.
+    #[test]
+    fn sizes_of_a_layer_proved_each_way() {
+        let tables = |matmul| {
+            vec![
+                TableSpec::Input { log_size: 4 },
+                match matmul {
+                    Matmul::Rows => TableSpec::Mac { op: 0, log_size: 6 },
+                    Matmul::Check => TableSpec::MatmulCheck {
+                        op: 0,
+                        log_size: 4,
+                        n_out: 9,
+                    },
+                },
+                TableSpec::Rescale {
+                    op: 0,
+                    log_size: 4,
+                    shift: 7,
+                    q_bits: 12,
+                    matmul,
+                },
+                TableSpec::Activation { op: 0 },
+                TableSpec::Range {},
+            ]
+        };
+        // Everything but the layer's first table and the rescale table's
+        // accumulator link: the Input table (3 preprocessed, 1 main, one
+        // LogUp column of 4), the rescale table's other columns, the
+        // Activation table and the Range table.
+        let rows = size(&tables(Matmul::Rows));
+        let check = size(&tables(Matmul::Check));
+        // Multiply-accumulate: 7 preprocessed, 2 main, one LogUp column.
+        // Rescale: 3 preprocessed.
+        assert_eq!(rows.columns[0], 3 + 7 + 3 + 2 + 1);
+        // Matmul check: index, real-row flag and 9 weight columns; one main
+        // column; a running sum and one LogUp column. Rescale: 5
+        // preprocessed, and a running sum in place of a bus read.
+        assert_eq!(check.columns[0], 3 + (2 + 9) + 5 + 2 + 1);
+        assert_eq!(rows.columns[1] - check.columns[1], 1);
+        // By rows: 2 * 64 cells in the multiply table's main trace. With
+        // the check: 16.
+        assert_eq!(rows.cells[1] - check.cells[1], 2 * 64 - 16);
+        assert_eq!(
+            rows.cells[0] - check.cells[0],
+            (7 * 64 + 3 * 16) - (11 * 16 + 5 * 16)
+        );
+        // The rescale table has 11 bus entries by rows, which is six LogUp
+        // columns, and 10 with the check, which is five and the running sum:
+        // the same width. The difference is the first table: one LogUp
+        // column over 64 rows, against a LogUp column and a running sum
+        // over 16.
+        assert_eq!(
+            check.cells[2] as i64 - rows.cells[2] as i64,
+            (4 + 4) * 16 - 4 * 64
+        );
+    }
 
     #[test]
     fn limb_plans() {
@@ -685,12 +1045,30 @@ mod tests {
                 log_size: 4,
                 shift: 4,
                 q_bits: 12,
+                matmul: Matmul::Rows,
             },
             TableSpec::Activation { op: 0 },
+            TableSpec::MatmulCheck {
+                op: 1,
+                log_size: 4,
+                n_out: 3,
+            },
+            TableSpec::Rescale {
+                op: 1,
+                log_size: 4,
+                shift: 4,
+                q_bits: 12,
+                matmul: Matmul::Check,
+            },
+            TableSpec::Activation { op: 1 },
             TableSpec::Range {},
         ];
         let json = serde_json::to_string(&tables).unwrap();
-        assert!(json.contains(r#"{"kind":"rescale","op":0,"log_size":4,"shift":4,"q_bits":12}"#));
+        assert!(json.contains(
+            r#"{"kind":"rescale","op":0,"log_size":4,"shift":4,"q_bits":12,"matmul":"rows"}"#
+        ));
+        assert!(json.contains(r#"{"kind":"matmul_check","op":1,"log_size":4,"n_out":3}"#));
+        assert!(json.contains(r#""q_bits":12,"matmul":"check"}"#));
         assert!(json.contains(r#"{"kind":"range"}"#));
         assert_eq!(
             serde_json::from_str::<Vec<TableSpec>>(&json).unwrap(),

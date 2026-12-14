@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m4";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m5";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -112,6 +112,42 @@ impl MacWiring {
     }
 }
 
+/// How a linear layer's products are proved.
+///
+/// This is a choice of the proof system, not a property of the model: it is
+/// not in `model.json`. It is made at setup and recorded in the commitment's
+/// table list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Matmul {
+    /// One table row per scalar multiply, with a running accumulator.
+    #[default]
+    Rows,
+    /// The randomized check: one row per input element, and a random linear
+    /// combination of the outputs compared with the same combination of the
+    /// weights applied to the input.
+    Check,
+}
+
+impl Matmul {
+    pub const ALL: [Matmul; 2] = [Matmul::Rows, Matmul::Check];
+
+    /// What `setup` uses when it is not told.
+    pub const DEFAULT: Matmul = Matmul::Check;
+
+    /// The name used on the command line and in `commitment.json`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Matmul::Rows => "rows",
+            Matmul::Check => "check",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name() == name)
+    }
+}
+
 /// One linear layer: `acc_j = bias_j + sum_i weight[j][i] * x[i]`, then a
 /// rescale by `shift`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +165,8 @@ pub struct LinearOp {
     /// The activation table: entry `x + 128` is the output for input `x`.
     pub table: Vec<i8>,
     pub bound: AccumulatorBound,
+    /// How this layer's products are proved. `Rows` until changed.
+    pub matmul: Matmul,
 }
 
 pub const ACTIVATION_TABLE_SIZE: usize = 256;
@@ -199,7 +237,13 @@ impl LinearOp {
             wiring,
             table,
             bound,
+            matmul: Matmul::Rows,
         })
+    }
+
+    /// The weight that multiplies input `i` in output `j`.
+    pub fn weight_at(&self, j: usize, i: usize) -> i8 {
+        self.weight[j * self.n_in + i]
     }
 
     /// The activation's output for a saturated value.
@@ -385,6 +429,14 @@ impl Model {
         Self { ops: vec![op] }
     }
 
+    /// The same model with every layer's products proved the given way.
+    pub fn with_matmul(mut self, matmul: Matmul) -> Self {
+        for op in &mut self.ops {
+            op.matmul = matmul;
+        }
+        self
+    }
+
     pub fn input_name(&self) -> &str {
         &self.ops[0].input
     }
@@ -402,10 +454,13 @@ impl Model {
     }
 
     /// How often each element of tensor `t` is read. Tensor `t` is the input
-    /// of operation `t`, whose wiring fixes the counts; the last tensor is
-    /// the model's output, read once per element by the verifier.
+    /// of operation `t`. With one row per multiply the operation's wiring
+    /// fixes the counts; the randomized check reads each element once. The
+    /// last tensor is the model's output, read once per element by the
+    /// verifier.
     pub fn read_counts(&self, tensor: usize) -> Vec<u32> {
         match self.ops.get(tensor) {
+            Some(op) if op.matmul == Matmul::Check => vec![1; op.n_in],
             Some(op) => {
                 let mut counts = vec![0u32; op.n_in];
                 for &input in &op.wiring.input_index {

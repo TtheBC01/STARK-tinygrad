@@ -62,3 +62,17 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-14. Milestone 4: `verify` refuses a proof whose last FRI polynomial has a stored size that does not match its coefficient count.
 - 2026-12-14. Milestone 4: the file formats are frozen as schema version 1, arithmetizer `stark-tinygrad-air/m4`. Further changes need the owner's agreement.
 - 2026-12-13. Go on the randomized matmul check: Stwo 2.3.0 hosts challenge-dependent witness columns next to LogUp in one component. The fallback pin to a `proving` repository commit is not needed.
+- 2026-12-14. Milestone 5, **confirmed** by the owner before the change was made: `proof.bin` goes to format version 2 and carries one matmul claim per checked layer. The arithmetizer is `stark-tinygrad-air/m5`. The commitment's table list gains the `matmul_check` table and a `matmul` field on the rescale table. `model.json` and the `.npz` files keep their layout; only the arithmetizer string in `model.json` changes.
+- 2026-12-14. Milestone 5: the matmul check is one-sided. A dense layer has one input vector, so only the outputs are combined with a challenge; the two-sided form is left for convolution.
+- 2026-12-14. Milestone 5: the check table has one row per input element and one preprocessed weight column per output. The combination of the weights is a fixed expression over a row's columns, not a committed column. It is not chunked: a layer with n outputs has n weight columns.
+- 2026-12-14. Milestone 5: the check table and the rescale table are linked by a claim in the proof, not by lookups. The accumulators never leave the rescale table.
+- 2026-12-14. Milestone 5: a tensor is still read over the lookup bus, once per element, by the check table. Random-evaluation claims replace lookups for the accumulators only. This settles the open question from milestone 3.
+- 2026-12-14. Milestone 5: the check table's running sum has no first-row or last-row selector. Every row gives back an equal share of the claim and the steps are constrained all the way round the cycle, as Stwo's own LogUp columns are.
+- 2026-12-14. Milestone 5: the rescale table folds its accumulators by Horner's rule, so output j is weighted by r^(n_out − 1 − j) and no column of powers is committed.
+- 2026-12-14. Milestone 5: one matmul challenge serves every layer. It is drawn at the same point as the lookup challenges, after the main trace is committed.
+- 2026-12-14. Milestone 5: how a layer's products are proved is chosen at setup (`--matmul rows|check`) and recorded in the commitment. It is not in the model description. `prove` reads it back from the commitment.
+- 2026-12-14. Milestone 5: the check is the default. One row per multiply stays available as the baseline and stays under test.
+- 2026-12-14. Milestone 5: the two ways give two commitments to the same model. A proof made under one is not accepted under the other.
+- 2026-12-14. Milestone 5: the order of a layer's multiply rows is not part of a checked layer's commitment. Its table is built from the weights alone.
+- 2026-12-14. Milestone 5: with the check, the rescale table has no real-row flag. It had one only to gate the read of the accumulator.
+- 2026-12-14. Milestone 5: cells and times are measured by `prover/examples/compare_matmul.rs`, a cargo example, not by a fourth entry point of the binary.

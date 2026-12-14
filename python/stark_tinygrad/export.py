@@ -29,7 +29,7 @@ from .quant import DenseLayer, LinearParams, QuantError
 from .trace import record
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m4"
+ARITHMETIZER = "stark-tinygrad-air/m5"
 FIELD = "m31"
 
 WIRING_PARTS = ("weight_index", "input_index", "reset")

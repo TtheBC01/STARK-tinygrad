@@ -94,15 +94,18 @@ class Mlp:
     """A small three-layer model, exported and committed, with one honest
     run written to disk."""
 
-    def __init__(self, prover, tmp_path, *, seed=3, device=None, **shape):
+    def __init__(self, prover, tmp_path, *, seed=3, device=None, matmul="check", **shape):
         shape = shape or SMALL
         self.prover = prover
+        self.matmul = matmul
         self.layers = random_layers(seed, **shape)
         self.model = make_model(self.layers)
         self.x = random_input(seed + 1, shape["widths"][0])
         self.model_dir, self.run_dir = tmp_path / "model", tmp_path / "run"
         self.description = st.export(self.model, input_shape=(len(self.x),), device=device)
-        self.commitment = st.setup(self.description, self.model_dir, prover=prover)
+        self.commitment = st.setup(
+            self.description, self.model_dir, matmul=matmul, prover=prover
+        )
         self.y, self.witness = st.run(self.model, Tensor(self.x, device=device), self.description)
         self.witness.write(self.run_dir, self.description)
         self.io, self.proof = self.run_dir / "io.npz", self.run_dir / "proof.bin"
@@ -120,8 +123,8 @@ class Mlp:
 
 
 @pytest.fixture
-def mlp(prover, tmp_path):
-    return Mlp(prover, tmp_path)
+def mlp(prover, tmp_path, matmul):
+    return Mlp(prover, tmp_path, matmul=matmul)
 
 
 # --------------------------------------------------------------------------
@@ -138,12 +141,14 @@ def load_example():
     return module
 
 
-def test_mnist_scale_mlp_is_proved_from_a_script(prover_binary, tmp_path, monkeypatch):
+def test_mnist_scale_mlp_is_proved_from_a_script(prover_binary, tmp_path, monkeypatch, matmul):
     """The milestone 4 exit test. The example script builds a 784-128-64-10
-    model, and everything the prover reads is produced by the package."""
+    model, and everything the prover reads is produced by the package. Since
+    milestone 5 it is proved both ways."""
     monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
     example = load_example()
-    result = example.main(tmp_path)
+    result = example.main(tmp_path, matmul=matmul)
+    assert result["matmul"] == matmul
 
     assert result["accepted"] is True
     assert result["multiplies"] == 784 * 128 + 128 * 64 + 64 * 10
@@ -167,11 +172,20 @@ def test_mnist_scale_mlp_is_proved_from_a_script(prover_binary, tmp_path, monkey
 
     # The tables are as large as the model says.
     commitment = json.loads(result["commitment"].read_text())
+    # By rows a layer's first table has a row per multiply; with the check
+    # it has a row per input element and a weight column per output.
+    first_table, heights = {
+        "rows": ("mac", [17, 13, 10]),
+        "check": ("matmul_check", [10, 7, 6]),
+    }[matmul]
     assert [t["kind"] for t in commitment["tables"]] == (
-        ["input"] + ["mac", "rescale", "activation"] * 3 + ["range"]
+        ["input"] + [first_table, "rescale", "activation"] * 3 + ["range"]
     )
-    mac_heights = [t["log_size"] for t in commitment["tables"] if t["kind"] == "mac"]
-    assert mac_heights == [17, 13, 10]
+    first_tables = [t for t in commitment["tables"] if t["kind"] == first_table]
+    assert [t["log_size"] for t in first_tables] == heights
+    if matmul == "check":
+        assert [t["n_out"] for t in first_tables] == [128, 64, 10]
+    assert all(t["matmul"] == matmul for t in commitment["tables"] if t["kind"] == "rescale")
     assert commitment["public_input"] == {"name": "t0", "len": 784}
     assert commitment["public_output"] == {"name": "t3", "len": 10}
     assert description.n_in == 784 and description.n_out == 10
@@ -241,7 +255,7 @@ def test_description_round_trips_through_its_files(tmp_path):
         for part in export_mod.WIRING_PARTS:
             assert np.array_equal(a.wiring[part], b.wiring[part])
     written = json.loads((tmp_path / "model.json").read_text())
-    assert written["arithmetizer"] == "stark-tinygrad-air/m4"
+    assert written["arithmetizer"] == "stark-tinygrad-air/m5"
     assert [t["name"] for t in written["tensors"]] == ["t0", "t1", "t2", "t3"]
     assert [t["shape"] for t in written["tensors"]] == [[12], [10], [10], [5]]
 
@@ -406,8 +420,8 @@ def test_run_refuses_a_model_other_than_the_one_exported():
 # --------------------------------------------------------------------------
 
 
-def test_three_layer_model_proves_and_verifies(prover, tmp_path, device):
-    m = Mlp(prover, tmp_path, device=device)
+def test_three_layer_model_proves_and_verifies(prover, tmp_path, device, matmul):
+    m = Mlp(prover, tmp_path, device=device, matmul=matmul)
     proof = st.prove(m.description, m.witness, m.model_dir, m.run_dir, prover=prover)
     assert proof == m.proof and proof.exists()
     assert st.verify(m.commitment, public_input=m.x, public_output=m.y.numpy(), proof=proof, prover=prover)
@@ -422,8 +436,18 @@ def test_three_layer_model_proves_and_verifies(prover, tmp_path, device):
         ((64, 32, 16), (9, 8), ("tanh", "tanh")),
     ],
 )
-def test_models_of_other_shapes_prove_and_verify(prover, tmp_path, widths, shifts, tables):
-    m = Mlp(prover, tmp_path, seed=len(widths), widths=widths, shifts=shifts, tables=tables)
+def test_models_of_other_shapes_prove_and_verify(
+    prover, tmp_path, matmul, widths, shifts, tables
+):
+    m = Mlp(
+        prover,
+        tmp_path,
+        seed=len(widths),
+        matmul=matmul,
+        widths=widths,
+        shifts=shifts,
+        tables=tables,
+    )
     assert m.outcome() == "accepted"
 
 
@@ -523,6 +547,35 @@ def test_setup_refuses_descriptions_that_are_not_a_chain(mlp):
     attempt("undeclared tensor", lambda j: j["tensors"].pop())
     attempt("extra tensor", lambda j: j["tensors"].append({"name": "t9", "shape": [1], "scale": 0}))
     attempt("tensor shape", lambda j: j["tensors"][2].__setitem__("shape", [11]))
+
+
+def test_setup_takes_the_way_products_are_proved(tmp_path, prover):
+    m = Mlp(prover, tmp_path / "a")
+    paths = {
+        matmul: st.setup(m.description, tmp_path / matmul, matmul=matmul, prover=prover)
+        for matmul in (st.MATMUL_ROWS, st.MATMUL_CHECK)
+    }
+    tables = {matmul: json.loads(path.read_text())["tables"] for matmul, path in paths.items()}
+    assert {t["kind"] for t in tables["rows"]} == {"input", "mac", "rescale", "activation", "range"}
+    assert {t["kind"] for t in tables["check"]} == {
+        "input",
+        "matmul_check",
+        "rescale",
+        "activation",
+        "range",
+    }
+    # The check is the default.
+    assert st.setup(m.description, tmp_path / "default", prover=prover).read_bytes() == paths[
+        "check"
+    ].read_bytes()
+    # The choice is not part of the description: model.json is the same.
+    assert (tmp_path / "rows" / "model.json").read_bytes() == (
+        tmp_path / "check" / "model.json"
+    ).read_bytes()
+    with pytest.raises(ValueError, match="matmul must be one of"):
+        st.setup(m.description, tmp_path / "bad", matmul="sideways", prover=prover)
+    # The binary itself treats an unknown choice as a usage error.
+    assert prover.setup(tmp_path / "rows", matmul="sideways").returncode == 2
 
 
 def test_workflow_functions_report_prover_failures(mlp, tmp_path, prover):

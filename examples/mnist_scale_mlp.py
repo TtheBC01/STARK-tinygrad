@@ -7,6 +7,11 @@ model, the witness from running it with tinygrad.
 
     uv run python examples/mnist_scale_mlp.py [work directory]
 
+The same inference is proved twice: with one table row per scalar multiply,
+and with the randomized matmul check, which needs one row per input element.
+Both prove the same statement. `cargo run --release --example compare_matmul`
+in `prover/` measures the two without the file handling in between.
+
 The proof parameters are the insecure test set. This shows that the pipeline
 works and what it costs to run, not that the result is secure.
 """
@@ -60,8 +65,14 @@ def make_model(layers: list[st.DenseLayer]):
     return model
 
 
-def main(workdir: Path, *, seed: int = 0, device: str | None = None) -> dict:
-    """Exports, commits, runs, proves and verifies. Returns what happened."""
+def main(
+    workdir: Path, *, seed: int = 0, device: str | None = None, matmul: str = st.MATMUL_CHECK
+) -> dict:
+    """Exports, commits, runs, proves and verifies. Returns what happened.
+
+    ``matmul`` chooses how the layers' products are proved: ``"check"`` or
+    ``"rows"``.
+    """
     workdir = Path(workdir)
     model_dir, run_dir = workdir / "model", workdir / "run"
     layers = build_layers(seed)
@@ -76,7 +87,7 @@ def main(workdir: Path, *, seed: int = 0, device: str | None = None) -> dict:
 
     # Once per model.
     description = timed("export", lambda: st.export(model, input_shape=(WIDTHS[0],), device=device))
-    commitment = timed("setup", lambda: st.setup(description, model_dir))
+    commitment = timed("setup", lambda: st.setup(description, model_dir, matmul=matmul))
 
     # Per inference.
     rng = np.random.default_rng(seed + 1)
@@ -90,6 +101,7 @@ def main(workdir: Path, *, seed: int = 0, device: str | None = None) -> dict:
         lambda: st.verify(commitment, public_input=x.numpy(), public_output=y.numpy(), proof=proof),
     )
     return {
+        "matmul": matmul,
         "accepted": accepted,
         "description": description,
         "witness": witness,
@@ -107,11 +119,17 @@ def main(workdir: Path, *, seed: int = 0, device: str | None = None) -> dict:
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        result = main(Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tmp))
-        print(f"model: {' -> '.join(map(str, WIDTHS))}, {result['multiplies']:,} multiplies")
-        print(f"output: {result['output'].tolist()}")
-        for step, seconds in result["timings"].items():
-            print(f"  {step:<7}{seconds:8.2f} s")
-        print(f"  proof  {result['proof_bytes']:>8,} bytes (insecure test parameters)")
-        print("ACCEPTED" if result["accepted"] else "REJECTED")
-        sys.exit(0 if result["accepted"] else 1)
+        workdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tmp)
+        results = [main(workdir / matmul, matmul=matmul) for matmul in (st.MATMUL_ROWS, st.MATMUL_CHECK)]
+        first = results[0]
+        print(f"model: {' -> '.join(map(str, WIDTHS))}, {first['multiplies']:,} multiplies")
+        print(f"output: {first['output'].tolist()}")
+        assert all(np.array_equal(r["output"], first["output"]) for r in results)
+        print(f"  {'':<7}" + "".join(f"{r['matmul']:>12}" for r in results))
+        for step in first["timings"]:
+            print(f"  {step:<7}" + "".join(f"{r['timings'][step]:>10.2f} s" for r in results))
+        print(f"  {'proof':<7}" + "".join(f"{r['proof_bytes']:>10,} B" for r in results))
+        print("  (insecure test parameters; the first export includes tinygrad's compile)")
+        accepted = all(r["accepted"] for r in results)
+        print("ACCEPTED" if accepted else "REJECTED")
+        sys.exit(0 if accepted else 1)

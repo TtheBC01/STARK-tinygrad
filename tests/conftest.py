@@ -109,3 +109,10 @@ def pytest_generate_tests(metafunc):
             _DEVICES = available_devices()
         assert _DEVICES, "no tinygrad backend works on this machine"
         metafunc.parametrize("device", _DEVICES)
+
+
+@pytest.fixture(params=["rows", "check"])
+def matmul(request):
+    """Each way of proving a layer's products. A test that takes a model
+    fixture built on this one runs once for each."""
+    return request.param

@@ -6,7 +6,7 @@ use stwo::core::vcs::blake2_hash::Blake2sHash;
 
 use crate::air::TableSpec;
 use crate::model::{
-    ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_RESCALE_BITS, QUANTIZATION,
+    Matmul, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_RESCALE_BITS, QUANTIZATION,
     SCHEMA_VERSION,
 };
 use crate::util::insecure_test_pcs_config;
@@ -118,8 +118,8 @@ pub const MIN_LOG_TABLE_SIZE: u32 = 4;
 /// for each operation in order, then the Range table.
 pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
     let malformed = || {
-        "tables must be: input; then mac, rescale and activation for each operation in order; \
-         then range"
+        "tables must be: input; then mac or matmul_check, rescale and activation for each \
+         operation in order, the rescale naming the same way of proving the products; then range"
             .to_string()
     };
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
@@ -130,16 +130,49 @@ pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
     }
     for (k, chunk) in middle.chunks_exact(3).enumerate() {
         let k = k as u32;
-        let ok = matches!(
-            chunk,
-            [TableSpec::Mac { op: a, .. }, TableSpec::Rescale { op: b, .. }, TableSpec::Activation { op: c }]
-                if *a == k && *b == k && *c == k
-        );
+        // The rescale table must take its accumulators from the table that
+        // is actually there. A list pairing a multiply table with a rescale
+        // that waits for a claim, or the reverse, links nothing.
+        let ok = match *chunk {
+            [TableSpec::Mac { op: a, .. }, TableSpec::Rescale {
+                op: b,
+                matmul: Matmul::Rows,
+                ..
+            }, TableSpec::Activation { op: c }] => a == k && b == k && c == k,
+            [TableSpec::MatmulCheck { op: a, n_out, .. }, TableSpec::Rescale {
+                op: b,
+                log_size,
+                matmul: Matmul::Check,
+                ..
+            }, TableSpec::Activation { op: c }] => {
+                // One weight column per output, and the outputs are the
+                // rescale table's real rows.
+                a == k
+                    && b == k
+                    && c == k
+                    && n_out >= 1
+                    && log_size <= MAX_LOG_TABLE_SIZE
+                    && n_out as u64 <= 1u64 << log_size
+            }
+            _ => false,
+        };
         if !ok {
             return Err(malformed());
         }
     }
     Ok(middle.len() / 3)
+}
+
+/// How each operation's products are proved, read back from a table list.
+pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Matmul>, String> {
+    n_ops(tables)?;
+    Ok(tables
+        .iter()
+        .filter_map(|table| match *table {
+            TableSpec::Rescale { matmul, .. } => Some(matmul),
+            _ => None,
+        })
+        .collect())
 }
 
 /// Checks the shape of the table list and the parameters of every table.
@@ -226,6 +259,7 @@ mod tests {
                     log_size: 4,
                     shift: 3,
                     q_bits: 12,
+                    matmul: Matmul::Rows,
                 },
                 TableSpec::Activation { op: 0 },
                 TableSpec::Range {},
@@ -271,6 +305,7 @@ mod tests {
             log_size: 4,
             shift,
             q_bits,
+            matmul: Matmul::Rows,
         };
     }
 
@@ -329,6 +364,7 @@ mod tests {
                     log_size: 4,
                     shift: 3,
                     q_bits: 12,
+                    matmul: Matmul::Rows,
                 },
                 TableSpec::Activation { op: k },
             ]
@@ -358,7 +394,66 @@ mod tests {
             log_size: 4,
             shift: 20,
             q_bits: 12,
+            matmul: Matmul::Rows,
         };
         assert!(validate_tables(&bad_shift).is_err());
+    }
+    /// A checked layer's two tables must both say so. Either half alone
+    /// would leave the accumulators linked to nothing.
+    #[test]
+    fn a_layers_tables_must_agree_on_how_its_products_are_proved() {
+        let check = TableSpec::MatmulCheck {
+            op: 0,
+            log_size: 4,
+            n_out: 8,
+        };
+        let rescale = |matmul| TableSpec::Rescale {
+            op: 0,
+            log_size: 4,
+            shift: 3,
+            q_bits: 12,
+            matmul,
+        };
+        let with = |first: TableSpec, second: TableSpec| {
+            let mut c = sample();
+            c.tables[1] = first;
+            c.tables[2] = second;
+            c
+        };
+        let mac = sample().tables[1];
+        assert!(matches!(mac, TableSpec::Mac { .. }));
+
+        with(mac, rescale(Matmul::Rows)).validate().unwrap();
+        with(check, rescale(Matmul::Check)).validate().unwrap();
+        assert!(with(mac, rescale(Matmul::Check)).validate().is_err());
+        assert!(with(check, rescale(Matmul::Rows)).validate().is_err());
+
+        assert_eq!(
+            matmul_choices(&with(check, rescale(Matmul::Check)).tables),
+            Ok(vec![Matmul::Check])
+        );
+        assert_eq!(matmul_choices(&sample().tables), Ok(vec![Matmul::Rows]));
+
+        // One weight column per output, and no more outputs than the
+        // rescale table has rows.
+        for (n_out, ok) in [(0, false), (1, true), (16, true), (17, false)] {
+            let check = TableSpec::MatmulCheck {
+                op: 0,
+                log_size: 4,
+                n_out,
+            };
+            assert_eq!(
+                with(check, rescale(Matmul::Check)).validate().is_ok(),
+                ok,
+                "n_out = {n_out}"
+            );
+        }
+        // The check table belongs to the operation in its position.
+        let other_op = TableSpec::MatmulCheck {
+            op: 1,
+            log_size: 4,
+            n_out: 8,
+        };
+        assert!(with(other_op, rescale(Matmul::Check)).validate().is_err());
     }
 }

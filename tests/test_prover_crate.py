@@ -27,6 +27,9 @@ def test_rust_tests_pass(cargo):
         "prove::tests::altered_activation_output_is_rejected",
         "prove::tests::claiming_a_false_output_is_rejected",
         "prove::tests::non_canonical_field_elements_are_refused",
+        "prove::tests::a_false_product_is_rejected",
+        "prove::tests::no_choice_of_claim_or_running_sums_rescues_a_false_product",
+        "prove::tests::a_tampered_matmul_claim_is_rejected",
         "a_proof_that_makes_the_library_panic_is_rejected_not_crashed_on",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"
@@ -49,7 +52,18 @@ def test_rust_code_is_formatted_and_lint_clean(cargo):
 def test_cli_usage_errors_exit_with_status_2(prover_binary):
     """A command line the binary does not understand is a usage error, status
     2, and never a verdict (0 accepted, 1 not accepted)."""
-    for args in ([], ["frobnicate"], ["setup"], ["prove"], ["verify"], ["setup", "a", "b"]):
+    for args in (
+        [],
+        ["frobnicate"],
+        ["setup"],
+        ["prove"],
+        ["verify"],
+        ["setup", "a", "b"],
+        ["setup", "a", "--params", "insecure-test", "--matmul"],
+        ["setup", "a", "--params", "insecure-test", "--matmul", "sideways"],
+        ["prove", "a", "b", "--matmul", "check"],
+        ["verify", "a", "b", "c", "--matmul", "check"],
+    ):
         result = subprocess.run(
             [str(prover_binary), *args], capture_output=True, text=True, timeout=60
         )

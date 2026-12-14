@@ -106,8 +106,9 @@ stark-tinygrad/
   prover/             # Rust crate: tables, constraints, setup / prove / verify CLI
     rust-toolchain.toml
     tests/            # tests that run the built binary
+    examples/         # compare_matmul.rs: the same models proved both ways, measured
   examples/
-    mnist_scale_mlp.py  # a 784-128-64-10 model proved end to end
+    mnist_scale_mlp.py  # a 784-128-64-10 model proved end to end, both ways
   tests/              # differential and negative tests, driven from Python
   docs/
     DESIGN.md         # this document
@@ -283,7 +284,7 @@ The exporter does not read tinygrad's graph. A model is written as calls to this
 
 ### User-facing API
 
-As built at milestone 4:
+As built at milestone 4, with the `matmul` argument of milestone 5:
 
 ```python
 from tinygrad import Tensor
@@ -296,7 +297,7 @@ def model(x):                      # built from st's layer functions
 
 # once per model
 description = st.export(model, input_shape=(784,))
-commitment = st.setup(description, "model/")
+commitment = st.setup(description, "model/")   # matmul="check" (default) or "rows"
 
 # per inference
 x = Tensor(image)
@@ -337,8 +338,8 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 
 | Operation | Constraint | Notes |
 | --- | --- | --- |
-| Multiply-accumulate (linear) | acc\_next = acc + w · x, with a preprocessed flag that resets acc to the bias at the start of each output element | Degree 2. One row per scalar multiply. Used for dense layers through milestone 4. |
-| Randomized matmul check (linear, convolution) | r^T Y = (r^T W) X for a random r | Replaces multiply-accumulate from milestone 5. See below. |
+| Multiply-accumulate (linear) | acc\_next = acc + w · x, with a preprocessed flag that resets acc to the bias at the start of each output element | Degree 2. One row per scalar multiply. The only way through milestone 4; kept since as the baseline. |
+| Randomized matmul check (linear, convolution) | r^T Y = (r^T W) X for a random r | Built for dense layers at milestone 5, and the default since. See below. |
 | Rescale (shift right by s with rounding; v0 uses power-of-two scales, so there is no multiplier) | Prover supplies q and r. Constrain acc + 2^(s−1) = q · 2^s + r, with 0 ≤ r < 2^s | Division is not a field operation, so the prover supplies the result and the constraint multiplies back. |
 | Clamp to int8 | Saturate q to \[−128, 127\] with two selector bits and range lookups; constraints are in the quantization spec |  |
 | Single-input activation (ReLU, SiLU, GELU, sigmoid, tanh) | Lookup of (x, y) into a 256-row table | The table is computed once offline in floating point. Cost is the same for every function. |
@@ -351,7 +352,8 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | --- | --- | --- |
 | Input | element index, real-row flag, read count | value |
 | Multiply-accumulate, one per linear layer | weight; `init` (the bias on an output's first row, else 0); `keep` (0 on an output's first row and on padding, else 1); last flag; output index; input index; real-row flag | input value, acc |
-| Rescale, one per layer output (also holds saturate and activation columns) | output index, real-row flag, read count. The shift and quotient width are table parameters. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value |
+| Matmul check, one per linear layer, in place of multiply-accumulate | input index; real-row flag; one column of weights per output | input value; in the interaction trace, a running sum |
+| Rescale, one per layer output (also holds saturate and activation columns) | output index, real-row flag, read count. The shift and quotient width are table parameters. With the matmul check: output index, read count, bias, and two selectors for the running sum. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value. With the matmul check, a running sum in the interaction trace. |
 | Add, one per elementwise add | both input indices, output index, read count | both input values, b\_lo, b\_hi, d, output value |
 | Activation function | input, output | multiplicity |
 | Range | value | multiplicity |
@@ -425,6 +427,7 @@ Stwo's `verify` checks that the committed columns satisfy the constraints. It do
 | The public input and output are mixed into the transcript before any challenge is drawn | The prover looks at the lookup challenges and then searches for an output whose terms balance |
 | A panic inside the library's verifier is reported as a rejection | A malformed proof crashes the verifier, and a caller that treats "did not fail cleanly" loosely accepts it |
 | Every field element in the proof is in canonical form, below the modulus | Stwo's field type deserializes any 32-bit value and its arithmetic assumes reduced inputs. No accepted proof was found without this check; it is a second guard, not a known hole. |
+| The proof carries exactly one matmul claim for each layer the commitment proves with the matmul check | A proof with too few makes the verifier panic; one with too many carries bytes that mean nothing. The claims themselves need no check by the verifier: each is a constant in the constraints of two tables, and those constraints are what tie the two tables together. |
 | The last FRI polynomial's stored size matches its coefficient count | Stwo stores the size beside the coefficients and never compares them. In a release build a size off by a multiple of 64 changes no verdict, so one proof has several byte strings. Found when a bit-flipped proof was accepted. |
 
 ### Matrix multiplication: two strategies
@@ -444,6 +447,38 @@ Where the saving comes from: for W of size m × k and X with P columns, the base
 How it fits Stwo's three trees: Y is part of the main trace, which is committed before any challenge is drawn. r is derived from the same draw as the LogUp challenges, and the check's columns sit in the interaction trace beside the LogUp columns. No fourth tree and no second challenge round is needed, which matters for the [Starknet option](#verifying-on-starknet). Milestone 0 confirmed this layout works on Stwo 2.3.0 with a smaller instance of the same mechanism (`prover/src/orientation/challenge_column.rs`): powers of a challenge and a running inner product, as extension-field columns in the interaction tree, in one component with a LogUp relation.
 
 Build the baseline first for correctness, then the randomized check, and measure both on the same dense layer. Convolution is built on the randomized check only. Study zk-inference-prover's `prover/src/gadgets/freivalds` before designing the columns.
+
+**As built at milestone 5, for a dense layer.** A layer computes acc\_j = b\_j + Σ\_i W\_ji · x\_i. One challenge r is drawn with the lookup challenges, and output j is weighted by ρ\_j = r^(n\_out − 1 − j). Two tables each prove one side of
+
+```latex
+\sum_j \rho_j \, (acc_j - b_j) \;=\; \sum_i x_i \Big( \sum_j \rho_j W_{ji} \Big)
+```
+
+and both sides are compared with one value the proof carries, the layer's **claim**:
+
+- **The matmul check table** has one row per input element. The weights are preprocessed, one column per output, so the inner sum is a fixed combination of a row's columns with constants the verifier computes. It is not a committed column. The row reads x\_i from the tensor over the bus, once. A running sum in the interaction trace adds x\_i times the inner sum on every row and gives back an equal share of the claim; the steps are constrained all the way round the cycle, so the products add up to the claim. No selector marks a first or last row.
+- **The rescale table** already commits to the accumulators. It folds them, less the preprocessed biases, into a running sum by Horner's rule, and the row of the last output must hold the claim. The accumulators do not cross the bus.
+
+The accumulators, the inputs and the weights are all fixed before r is drawn. If any accumulator is wrong, the difference of the two sides is a nonzero polynomial in r of degree below n\_out, and a random r is a root with probability at most (n\_out − 1)/|QM31|.
+
+What it costs, measured on the development machine with the insecure test parameters (`cargo run --release --example compare_matmul`; best of a few runs):
+
+| Model | Way | Preprocessed cells | Committed cells | Columns | Prove | Verify | Proof |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 784 → 128 | rows | 921,728 | 798,592 | 72 | 149 ms | 0.7 ms | 23,310 B |
+|  | check | 137,600 | 21,888 | 204 | 9 ms | 0.8 ms | 15,964 B |
+| 1024 → 1024 | rows | 7,346,944 | 6,334,976 | 72 | 1,241 ms | 0.9 ms | 29,656 B |
+|  | check | 1,059,584 | 56,832 | 1,100 | 36 ms | 5.9 ms | 48,832 B |
+| 4096 → 256 | rows | 7,353,856 | 6,323,456 | 72 | 1,248 ms | 1.2 ms | 28,974 B |
+|  | check | 1,071,104 | 69,888 | 332 | 35 ms | 1.7 ms | 22,257 B |
+| 784 → 128 → 64 → 10 | rows | 987,504 | 859,248 | 188 | 155 ms | 0.9 ms | 27,863 B |
+|  | check | 148,240 | 29,296 | 402 | 12 ms | 1.3 ms | 23,692 B |
+
+Committed cells are the main and interaction traces together. The numbers are for whole proofs, so they include the rescale, activation and range tables, which are the same both ways.
+
+- **The prover is 13 to 36 times faster**, and the gap grows with the layer.
+- **Committed cells fall to a few per input element.** What remains is about one preprocessed cell per weight, as the prior art found.
+- **The cost moved to the column count.** A layer with n outputs has n weight columns, and every column is opened at every query. With 1024 outputs the proof is larger than by rows and verification is six times slower. Wide layers need the weight columns split over several rows per input, which zk-inference-prover does and this does not yet do.
 
 ## Quantization spec v0
 
@@ -526,7 +561,9 @@ Testing it changed the gadget in three ways from the first proposal:
 
 ## File formats v0
 
-The formats were free to change until milestone 4, which is now complete. From here a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1 and arithmetizer `stark-tinygrad-air/m4`. Each file carries a `schema_version` so the prover can reject a mismatch.
+The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 2 and arithmetizer `stark-tinygrad-air/m5`. Each file carries a `schema_version` so the prover can reject a mismatch.
+
+One change has been agreed since the freeze, at milestone 5: the proof carries one matmul claim per checked layer, which took `proof.bin` from version 1 to 2; the commitment's table list gained the `matmul_check` table and a `matmul` field on the rescale table; and the arithmetizer name moved from `m4` to `m5`. The layout of `model.json` and of the `.npz` files did not change.
 
 **As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
 
@@ -563,11 +600,12 @@ Verify takes only the commitment, the public input and output, and the proof. It
 As built:
 
 ```
-stark-tinygrad-prover setup   <model dir> --params <name>
+stark-tinygrad-prover setup   <model dir> --params <name> [--matmul rows|check]
 stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
 stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 ```
 
+- **How a layer's products are proved is chosen at setup.** `check` is the randomized matmul check and the default; `rows` is one row per multiply. The choice is recorded in the commitment's table list and `prove` reads it from there. It is not in `model.json`: the two choices are two commitments to the same model, and a proof made under one is not accepted under the other.
 - **Proof parameters are chosen by name.** The only set so far is `insecure-test`. A commitment cannot carry parameters as bare numbers.
 - **The statement is `io.npz`, separately from the witness.** `prove` reads both. If they disagree it still runs, and the proof does not verify.
 - **The public values' range check is their element type.** `io.npz` must hold int8 arrays of the committed lengths, under the tensor names the commitment gives.
@@ -698,7 +736,7 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 2 (done) | First gadget | Multiply-accumulate and rescale tables in Rust, fed by a hand-written description and witness for one linear layer | The proof verifies; a witness with one altered value is rejected; a witness with one altered hint is rejected |
 | 3 (done) | Lookups and wiring | The tensor and accumulator relations, the Input table, range and activation tables, saturate, and the public input and output binding | Linear layer plus ReLU verifies. Rejected: any altered witness value or activation output; one altered element of the public input or of the public output; a description with an altered weight or index, checked against the original commitment |
 | 4 (done) | Exporter | Layer functions that record the description and derive wiring from index tensors; a run mode that retains intermediates and computes hints | An MNIST-scale MLP is proved from a Python script with no hand-written files, and the numpy re-evaluation of the exported description matches tinygrad |
-| 5 | Randomized matmul check | The check built with challenge-dependent columns, for a dense layer | Same layer proved both ways; measured cells and prover time for each; a false product is rejected |
+| 5 (done) | Randomized matmul check | The check built with challenge-dependent columns, for a dense layer | Same layer proved both ways; measured cells and prover time for each; a false product is rejected |
 | 6 | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
 | 7 | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
 
@@ -712,8 +750,10 @@ An accepted proof is a statement about an inference: the committed model, on the
 | Each layer's shift and quotient width, and the list and order of tables | The commitment's table list |
 | The public input into the Input table | The verifier puts each (index, value) on the bus; the Input table reads it |
 | A tensor into the multiply rows of the layer that reads it | The bus, with the tensor's id and the element index in the tuple, and a preprocessed read count on the side that emits it |
-| Each accumulator step, acc = acc\_prev + w · x | Constraint |
-| Each output's final accumulator into its rescale row | The bus, with the operation's id and the output index in the tuple |
+| By rows: each accumulator step, acc = acc\_prev + w · x | Constraint |
+| By rows: each output's final accumulator into its rescale row | The bus, with the operation's id and the output index in the tuple |
+| With the matmul check: every accumulator of a layer at once | Two running sums against powers of a challenge, one in the check table over the inputs and weights and one in the rescale table over the accumulators and biases, each compared with the layer's claim. Sound up to (n\_out − 1)/\|QM31\| per layer. |
+| Which way each layer is proved | The commitment's table list |
 | The rescale equation, and r and q in range | Constraint, and range lookups on the limbs |
 | Saturation | Constraints, and the range lookup on d |
 | The saturated value into the layer's output | Lookup in that operation's activation table, which has its own id |
@@ -771,6 +811,7 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] Should the range table have 16-bit entries? Byte limbs cost up to five lookups per range-checked value. A 65,536-row table would cut that to three, at the price of a large table in every proof.
 - [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
 - [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
+- [ ] Should the matmul check's weight columns be split over several rows per input? As built, a layer with n outputs has n columns, and each column is opened at every query. Up to a few hundred outputs the proof is smaller than by rows; at 1024 outputs it is 65% larger and takes six times as long to verify. Splitting needs one more running column and is what zk-inference-prover does.
 - [ ] Should a real MNIST classifier be trained and quantized now? Milestone 4's model has the shape of one and random weights. A real one needs the dataset downloaded and a float-to-int8 quantizer written; neither exists yet.
 - [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
@@ -782,7 +823,7 @@ Answered by the review, and recorded here so they are not reopened without cause
 - *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.
 - *Does the proof carry its own PCS configuration?* Yes, and Stwo's examples trust it. The verifier compares it with the commitment's before anything else.
 - *Can the exporter work without touching tinygrad's internals?* Yes. It records the package's own layer calls, derives wiring by applying each layer's unfold to element indices, and checks the result against tinygrad's values. Confirmed at the pin on both working backends at milestone 4.
-- *Should dense layers be wired by random-evaluation claims instead of per-element lookups?* Not at milestone 3: everything is on one LogUp bus. Revisit at milestone 5, where the randomized matmul check brings the claim machinery in anyway.
+- *Should dense layers be wired by random-evaluation claims instead of per-element lookups?* For the accumulators, yes: since milestone 5 a checked layer's matmul table and rescale table are linked by a claim and nothing else. For tensors, no: a table still reads a tensor over the bus, one lookup per element, which is the mechanism convolution's padding needs anyway.
 - *Which encoding should `proof.bin` use?* postcard, behind a marker and a version byte. Decided by the project owner on Dec 13, 2026.
 - *One `.npy` per array, or `.npz` archives?* `.npz` archives, uncompressed. Decided by the project owner on Dec 13, 2026.
 - *Do the tinygrad integer rules hold at the pinned release?* Yes, all of them. Confirmed by test at milestone 1.

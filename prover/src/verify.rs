@@ -15,7 +15,7 @@ use stwo::core::vcs_lifted::blake2_merkle::{Blake2sMerkleChannel, Blake2sMerkleH
 use stwo::core::verifier::{verify as stwo_verify, VerificationError};
 use stwo_constraint_framework::Relation;
 
-use crate::air::{bus, column_log_sizes, components, Bus, TableSpec};
+use crate::air::{bus, checked_ops, column_log_sizes, components, Bus, Challenges, TableSpec};
 use crate::commitment::{n_ops, Commitment, STATEMENT};
 use crate::model::{PublicIo, ARITHMETIZER, QUANTIZATION};
 use crate::util::{checked_inverse, felt, m31};
@@ -29,6 +29,10 @@ pub const N_COMMITMENTS: usize = 4;
 pub struct Proof {
     /// One claimed LogUp sum per table, in table order.
     pub claimed_sums: Vec<SecureField>,
+    /// One claim per operation proved with the matmul check, in table order:
+    /// the random combination of that layer's products that its matmul check
+    /// table and its rescale table must both arrive at.
+    pub matmul_claims: Vec<SecureField>,
     pub stark_proof: StarkProof<Blake2sMerkleHasher>,
 }
 
@@ -36,7 +40,7 @@ pub struct Proof {
 pub const PROOF_MAGIC: [u8; 4] = *b"STGP";
 /// Bumped whenever the bytes after the header change meaning, which includes
 /// any Stwo upgrade that changes its proof type.
-pub const PROOF_FORMAT_VERSION: u8 = 1;
+pub const PROOF_FORMAT_VERSION: u8 = 2;
 const PROOF_HEADER_LEN: usize = PROOF_MAGIC.len() + 1;
 /// The largest `proof.bin` the decoder will look at.
 pub const MAX_PROOF_BYTES: usize = 1 << 30;
@@ -299,6 +303,7 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
     }
     if proof.stark_proof.commitments.len() != N_COMMITMENTS
         || proof.claimed_sums.len() != commitment.tables.len()
+        || proof.matmul_claims.len() != checked_ops(&commitment.tables).len()
     {
         return Err(VerifyError::MalformedProof);
     }
@@ -324,13 +329,18 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
     mix_statement(channel, tables, io);
     commitment_scheme.commit(proof.stark_proof.commitments[1], &sizes[1], channel);
 
-    let relation = Bus::draw(channel);
+    let challenges = Challenges::draw(channel);
+    let relation = &challenges.relation;
     channel.mix_felts(&proof.claimed_sums);
+    // The matmul claims need no check here. Each one is a constant in the
+    // constraints of two tables, and it is those constraints that tie the
+    // two tables' sums together.
+    channel.mix_felts(&proof.matmul_claims);
 
     // Stwo checks each table's sum. That the sums cancel, together with the
     // verifier's own terms for the public values, is checked here.
     let n_ops = n_ops(tables).map_err(VerifyError::Commitment)? as u32;
-    let public_sum = public_logup_sum(&relation, io, n_ops).ok_or(VerifyError::LogupSumNonZero)?;
+    let public_sum = public_logup_sum(relation, io, n_ops).ok_or(VerifyError::LogupSumNonZero)?;
     let total = proof
         .claimed_sums
         .iter()
@@ -341,7 +351,12 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
 
     commitment_scheme.commit(proof.stark_proof.commitments[2], &sizes[2], channel);
 
-    let built = components(tables, &relation, &proof.claimed_sums);
+    let built = components(
+        tables,
+        &challenges,
+        &proof.claimed_sums,
+        &proof.matmul_claims,
+    );
     let refs: Vec<_> = built.iter().map(|c| c.as_component()).collect();
     stwo_verify(&refs, channel, commitment_scheme, proof.stark_proof).map_err(VerifyError::Stark)
 }

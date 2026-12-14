@@ -2,7 +2,7 @@
 //! between the Python package and the proof system:
 //!
 //! ```text
-//! stark-tinygrad-prover setup   <model dir> --params <name>
+//! stark-tinygrad-prover setup   <model dir> --params <name> [--matmul rows|check]
 //!     writes <model dir>/commitment.json
 //! stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
 //!     reads <run dir>/witness.npz and <run dir>/io.npz, writes <run dir>/proof.bin
@@ -31,12 +31,16 @@ const EXIT_USAGE: u8 = 2;
 
 const USAGE: &str = "\
 usage:
-  stark-tinygrad-prover setup   <model dir> --params <name>
+  stark-tinygrad-prover setup   <model dir> --params <name> [--matmul rows|check]
   stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
   stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 
 proof parameters:
-  insecure-test   for tests only; provides no meaningful security";
+  insecure-test   for tests only; provides no meaningful security
+
+how a layer's products are proved (default: check):
+  check           the randomized matmul check, one row per input element
+  rows            one row per scalar multiply";
 
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
@@ -48,11 +52,13 @@ fn fail(message: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(EXIT_FAILED)
 }
 
-/// Splits arguments into positionals and `--flags`. `--params` takes a value.
+/// Splits arguments into positionals and `--flags`. `--params` and
+/// `--matmul` take a value.
 struct Args {
     positional: Vec<String>,
     flags: Vec<String>,
     params: Option<String>,
+    matmul: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Option<Args> {
@@ -60,11 +66,14 @@ fn parse_args(args: &[String]) -> Option<Args> {
         positional: vec![],
         flags: vec![],
         params: None,
+        matmul: None,
     };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--params" {
             parsed.params = Some(iter.next()?.clone());
+        } else if arg == "--matmul" {
+            parsed.matmul = Some(iter.next()?.clone());
         } else if arg.starts_with("--") {
             parsed.flags.push(arg.clone());
         } else {
@@ -87,7 +96,7 @@ fn read_io(path: &Path, commitment: &Commitment) -> Result<PublicIo, String> {
 
 #[cfg(feature = "prover")]
 fn cmd_setup(args: &Args) -> ExitCode {
-    use stark_tinygrad_prover::model::Model;
+    use stark_tinygrad_prover::model::{Matmul, Model};
     use stark_tinygrad_prover::prove::setup;
 
     let ([model_dir], Some(params), true) = (
@@ -97,9 +106,14 @@ fn cmd_setup(args: &Args) -> ExitCode {
     ) else {
         return usage();
     };
+    let matmul = match args.matmul.as_deref().map(Matmul::from_name) {
+        None => Matmul::DEFAULT,
+        Some(Some(matmul)) => matmul,
+        Some(None) => return usage(),
+    };
     let model_dir = Path::new(model_dir);
     let model = match Model::load(model_dir) {
-        Ok(model) => model,
+        Ok(model) => model.with_matmul(matmul),
         Err(e) => return fail(e),
     };
     let commitment = match setup(&model, params) {
@@ -116,6 +130,7 @@ fn cmd_setup(args: &Args) -> ExitCode {
 
 #[cfg(feature = "prover")]
 fn cmd_prove(args: &Args) -> ExitCode {
+    use stark_tinygrad_prover::commitment::matmul_choices;
     use stark_tinygrad_prover::model::{Model, ModelWitness};
     use stark_tinygrad_prover::prove::{build_traces, prove, setup};
 
@@ -125,12 +140,14 @@ fn cmd_prove(args: &Args) -> ExitCode {
         [flag] if flag == MISMATCH_FLAG => true,
         _ => return usage(),
     };
-    let ([model_dir, run_dir], None) = (args.positional.as_slice(), &args.params) else {
+    let ([model_dir, run_dir], None, None) =
+        (args.positional.as_slice(), &args.params, &args.matmul)
+    else {
         return usage();
     };
     let (model_dir, run_dir) = (Path::new(model_dir), Path::new(run_dir));
 
-    let model = match Model::load(model_dir) {
+    let mut model = match Model::load(model_dir) {
         Ok(model) => model,
         Err(e) => return fail(e),
     };
@@ -140,6 +157,17 @@ fn cmd_prove(args: &Args) -> ExitCode {
     };
     if let Err(e) = commitment.validate() {
         return fail(format!("commitment.json: {e}"));
+    }
+    // How each layer's products are proved was chosen at setup and is read
+    // back from the commitment's table list.
+    match matmul_choices(&commitment.tables) {
+        Ok(choices) if choices.len() == model.ops.len() => {
+            for (op, matmul) in model.ops.iter_mut().zip(choices) {
+                op.matmul = matmul;
+            }
+        }
+        Ok(_) => return fail("commitment.json is for a model with another number of layers"),
+        Err(e) => return fail(format!("commitment.json: {e}")),
     }
     // An honest prover wants to know when its model files no longer match
     // the commitment. The flag exists so tests can produce exactly the proof
@@ -196,9 +224,10 @@ fn cmd_prove(_: &Args) -> ExitCode {
 }
 
 fn cmd_verify(args: &Args) -> ExitCode {
-    let ([commitment_path, io_path, proof_path], None, true) = (
+    let ([commitment_path, io_path, proof_path], None, None, true) = (
         args.positional.as_slice(),
         &args.params,
+        &args.matmul,
         args.flags.is_empty(),
     ) else {
         return usage();

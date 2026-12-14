@@ -78,15 +78,18 @@ class Case:
     """A model directory with its commitment, and a run directory with an
     honest witness and the statement it supports."""
 
-    def __init__(self, prover, tmp_path, *, seed=7, n_in=7, n_out=9, shift=7, table="relu"):
+    def __init__(
+        self, prover, tmp_path, *, seed=7, n_in=7, n_out=9, shift=7, table="relu", matmul=None
+    ):
         rng = np.random.default_rng(seed)
         self.prover = prover
+        self.matmul = matmul
         self.layer = random_layer(rng, n_in, n_out, shift, table)
         self.x = random_input(rng, n_in)
         self.model_dir = tmp_path / "model"
         self.run_dir = tmp_path / "run"
         bridge.write_model(self.model_dir, self.layer)
-        result = prover.setup(self.model_dir)
+        result = prover.setup(self.model_dir, matmul=matmul)
         assert result.returncode == 0, result.stderr
         self.commitment = self.model_dir / "commitment.json"
         self.witness = bridge.dense_witness_ref(self.layer, self.x)
@@ -132,8 +135,8 @@ class Case:
 
 
 @pytest.fixture
-def case(prover, tmp_path):
-    return Case(prover, tmp_path)
+def case(prover, tmp_path, matmul):
+    return Case(prover, tmp_path, matmul=matmul)
 
 
 def bump(index):
@@ -173,19 +176,26 @@ def test_linear_layer_plus_relu_proves_and_verifies(case):
         (784, 16, 9, "relu"),
     ],
 )
-def test_dense_layers_prove_and_verify(prover, tmp_path, n_in, n_out, shift, table):
+def test_dense_layers_prove_and_verify(prover, tmp_path, matmul, n_in, n_out, shift, table):
     c = Case(
-        prover, tmp_path, seed=n_in * 1000 + n_out, n_in=n_in, n_out=n_out, shift=shift, table=table
+        prover,
+        tmp_path,
+        seed=n_in * 1000 + n_out,
+        n_in=n_in,
+        n_out=n_out,
+        shift=shift,
+        table=table,
+        matmul=matmul,
     )
     result = c.prove_and_verify()
     assert result.returncode == ACCEPTED, result.stdout + result.stderr
 
 
-def test_witness_computed_by_tinygrad_proves_and_verifies(prover, tmp_path, device):
+def test_witness_computed_by_tinygrad_proves_and_verifies(prover, tmp_path, device, matmul):
     """The differential test: the witness is tinygrad's own execution of the
     layer, on each working backend."""
     n_in, n_out = (9, 4) if device in SLOW_DEVICES else (200, 12)
-    c = Case(prover, tmp_path, seed=31, n_in=n_in, n_out=n_out, shift=9, table="tanh")
+    c = Case(prover, tmp_path, seed=31, n_in=n_in, n_out=n_out, shift=9, table="tanh", matmul=matmul)
     witness = bridge.dense_witness(c.layer, Tensor(c.x, device=device))
     for part in bridge.TENSOR_PARTS + bridge.HINT_PARTS:
         assert np.array_equal(getattr(witness, part), getattr(c.witness, part)), part
@@ -218,7 +228,7 @@ def test_layer_at_the_accumulator_bound_proves_and_verifies(prover, tmp_path):
 
 def test_setup_is_deterministic_and_describes_the_layer(case):
     first = case.commitment.read_bytes()
-    assert case.prover.setup(case.model_dir).returncode == 0
+    assert case.prover.setup(case.model_dir, matmul=case.matmul).returncode == 0
     assert case.commitment.read_bytes() == first
 
     commitment = json.loads(first)
@@ -229,10 +239,23 @@ def test_setup_is_deterministic_and_describes_the_layer(case):
     assert commitment["public_input"] == {"name": "x", "len": 7}
     assert commitment["public_output"] == {"name": "y", "len": 9}
     bound = case.layer.linear.bound
+    # 7 inputs and 9 outputs: 63 multiplies by rows, 7 rows and 9 weight
+    # columns with the check.
+    first_table = {
+        "rows": {"kind": "mac", "op": 0, "log_size": 6},
+        "check": {"kind": "matmul_check", "op": 0, "log_size": 4, "n_out": 9},
+    }[case.matmul]
     assert commitment["tables"] == [
         {"kind": "input", "log_size": 4},
-        {"kind": "mac", "op": 0, "log_size": 6},
-        {"kind": "rescale", "op": 0, "log_size": 4, "shift": 7, "q_bits": bound.q_bits},
+        first_table,
+        {
+            "kind": "rescale",
+            "op": 0,
+            "log_size": 4,
+            "shift": 7,
+            "q_bits": bound.q_bits,
+            "matmul": case.matmul,
+        },
         {"kind": "activation", "op": 0},
         {"kind": "range"},
     ]
@@ -314,13 +337,24 @@ def layer_on_disk(c):
 ALTERATIONS = [alter_weight, alter_bias, alter_shift, alter_table, alter_wiring]
 
 
+def changes_the_commitment(case, alter):
+    """Whether an alteration is one the commitment can see.
+
+    The order of a layer's multiply rows is part of the tables when there is
+    a row per multiply. The matmul check's table is built from the weights
+    alone, so reordering the rows describes the same committed model."""
+    return not (case.matmul == "check" and alter is alter_wiring)
+
+
 @pytest.mark.parametrize("alter", ALTERATIONS)
 def test_commitment_changes_with_any_part_of_the_description(case, alter):
     before = json.loads(case.commitment.read_text())
     alter(case)
-    assert case.prover.setup(case.model_dir).returncode == 0
+    assert case.prover.setup(case.model_dir, matmul=case.matmul).returncode == 0
     after = json.loads(case.commitment.read_text())
-    if alter is alter_shift:
+    if not changes_the_commitment(case, alter):
+        assert after == before
+    elif alter is alter_shift:
         # The shift is a parameter of the rescale table, not a preprocessed column.
         assert after["tables"] != before["tables"]
     else:
@@ -337,6 +371,12 @@ def test_proof_for_an_altered_description_fails_against_the_original_commitment(
     shutil.rmtree(case.run_dir)
     bridge.write_run(case.run_dir, bridge.dense_witness_ref(layer_on_disk(case), case.x))
 
+    if not changes_the_commitment(case, alter):
+        # Still the committed model: nothing is refused and the proof holds.
+        assert case.prove_and_verify().returncode == ACCEPTED
+        assert case.commitment.read_bytes() == original
+        return
+
     # An honest prover is told its files no longer match.
     refused = case.prove()
     assert refused.returncode == 1 and "do not match commitment.json" in refused.stderr
@@ -352,7 +392,7 @@ def test_proof_for_an_altered_description_fails_against_the_original_commitment(
     assert result.stdout.startswith("REJECTED")
 
     # Sanity: against its own commitment the same proof is accepted.
-    assert case.prover.setup(case.model_dir).returncode == 0
+    assert case.prover.setup(case.model_dir, matmul=case.matmul).returncode == 0
     assert case.verify().returncode == ACCEPTED
 
 
@@ -386,12 +426,63 @@ def test_altered_activation_output_is_not_accepted_even_when_claimed(case):
     altered output as the public output as well, so the statement and the
     trace agree; only the activation table stands in the way."""
     for index in (0, 4, 8):
-        fresh = Case(case.prover, case.model_dir.parent / f"fresh{index}")
+        fresh = Case(case.prover, case.model_dir.parent / f"fresh{index}", matmul=case.matmul)
         fresh.rewrite_witness("y", bump(index))
         altered = load_npz(fresh.run_dir / "witness.npz")["y"]
         assert altered[index] != fresh.witness.y[index]
         fresh.rewrite_io("y", lambda a: a.__setitem__(index, altered[index]))
         assert fresh.outcome() == "rejected by verifier"
+
+
+def test_false_product_with_everything_after_it_consistent_is_not_accepted(case):
+    """The milestone 5 exit test's last clause. One accumulator is 2^shift
+    too large. Its quotient, pre-activation value and output follow, and the
+    false output is claimed as the public output. The rescale row is right
+    for its accumulator, the activation lookup is satisfied, and the
+    statement agrees with the trace. Only the product itself is false."""
+    w = case.witness
+    shift = case.layer.linear.shift
+    # An output that is in range and positive, so ReLU passes it through.
+    j = next(i for i in range(len(w.q)) if 2 <= w.q[i] < 100)
+    assert w.pre[j] == w.q[j] == w.y[j]
+
+    def add(amount):
+        return lambda array: array.__setitem__(j, array[j] + amount)
+
+    case.rewrite_witness("acc", add(1 << shift))
+    for part in ("q", "pre", "y"):
+        case.rewrite_witness(part, add(1))
+    case.rewrite_io("y", add(1))
+    # By rows the accumulator the multiply table computes is not the one the
+    # rescale table reads. With the check the two running sums disagree,
+    # which is a violated constraint.
+    expected = {"rows": "rejected by verifier", "check": "refused by prover"}
+    assert case.outcome() == expected[case.matmul]
+
+
+def test_the_same_layer_is_proved_both_ways(prover, tmp_path):
+    """The milestone 5 exit test: one layer, one input, one output, proved
+    with a row per multiply and with the matmul check."""
+    cases = {m: Case(prover, tmp_path / m, matmul=m) for m in ("rows", "check")}
+    rows, check = cases["rows"], cases["check"]
+    assert np.array_equal(rows.x, check.x) and np.array_equal(rows.witness.y, check.witness.y)
+    for c in cases.values():
+        assert c.prove_and_verify().returncode == ACCEPTED
+    assert rows.io.read_bytes() == check.io.read_bytes()
+
+    # Two commitments to the same model.
+    a, b = (json.loads(c.commitment.read_text()) for c in (rows, check))
+    assert a["preprocessed_root"] != b["preprocessed_root"]
+    assert a["tables"] != b["tables"]
+    for key in ("arithmetizer", "quantization", "statement", "public_input", "public_output", "info"):
+        assert a[key] == b[key], key
+    # A proof made one way is not a proof under the other commitment.
+    assert rows.verify(commitment=check.commitment).returncode == NOT_ACCEPTED
+    assert check.verify(commitment=rows.commitment).returncode == NOT_ACCEPTED
+
+    # Left to itself, setup uses the check.
+    default = Case(prover, tmp_path / "default")
+    assert default.commitment.read_bytes() == check.commitment.read_bytes()
 
 
 def test_quotient_and_remainder_shifted_together_are_not_accepted(case):
@@ -560,7 +651,7 @@ def test_usage_errors_are_not_verdicts(case):
 def test_unreadable_proofs_are_rejected_not_crashed_on(case):
     assert case.prove().returncode == 0
     good = case.proof.read_bytes()
-    assert good[:4] == b"STGP" and good[4] == 1
+    assert good[:4] == b"STGP" and good[4] == 2
     assert case.verify().returncode == ACCEPTED
 
     candidates = {
@@ -569,7 +660,8 @@ def test_unreadable_proofs_are_rejected_not_crashed_on(case):
         "not a proof": b"\x00\x01\x02 this is not a proof",
         "json": b'{"claimed_sums": [], "stark_proof": 5}',
         "wrong marker": b"XXXX" + good[4:],
-        "future version": good[:4] + b"\x02" + good[5:],
+        "future version": good[:4] + b"\x03" + good[5:],
+        "previous version": good[:4] + b"\x01" + good[5:],
         "truncated": good[: len(good) // 2],
         "one byte short": good[:-1],
         "trailing byte": good + b"\x00",

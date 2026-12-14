@@ -56,6 +56,13 @@ from .run import Witness
 
 INSECURE_TEST_PARAMETERS = "insecure-test"
 
+# How a linear layer's products are proved. This is a choice of the proof
+# system, made at setup and recorded in the commitment; it is not part of the
+# model description.
+MATMUL_CHECK = "check"  # the randomized matmul check: one row per input element
+MATMUL_ROWS = "rows"  # one table row per scalar multiply
+MATMUL_CHOICES = (MATMUL_CHECK, MATMUL_ROWS)
+
 #: verify's exit statuses.
 ACCEPTED = 0
 NOT_ACCEPTED = 1
@@ -170,10 +177,19 @@ class Prover:
         )
 
     def setup(
-        self, model_dir: Path, parameters: str = INSECURE_TEST_PARAMETERS
+        self,
+        model_dir: Path,
+        parameters: str = INSECURE_TEST_PARAMETERS,
+        *,
+        matmul: str | None = None,
     ) -> subprocess.CompletedProcess:
-        """Writes ``<model dir>/commitment.json``."""
-        return self._run("setup", str(model_dir), "--params", parameters)
+        """Writes ``<model dir>/commitment.json``.
+
+        ``matmul`` says how each layer's products are proved: ``"check"`` or
+        ``"rows"``. Left out, the prover's default is used.
+        """
+        choice = [] if matmul is None else ["--matmul", matmul]
+        return self._run("setup", str(model_dir), "--params", parameters, *choice)
 
     def prove(
         self, model_dir: Path, run_dir: Path, *, allow_commitment_mismatch: bool = False
@@ -206,13 +222,21 @@ def setup(
     model_dir: Path,
     *,
     parameters: str = INSECURE_TEST_PARAMETERS,
+    matmul: str = MATMUL_CHECK,
     prover: Prover | None = None,
 ) -> Path:
     """Writes the description to ``model_dir``, computes the model commitment
-    and returns the path of ``commitment.json``."""
+    and returns the path of ``commitment.json``.
+
+    ``matmul`` chooses how each layer's products are proved. Both choices
+    prove the same statement; they give different commitments, and a proof
+    made under one is not a proof under the other.
+    """
+    if matmul not in MATMUL_CHOICES:
+        raise ValueError(f"matmul must be one of {MATMUL_CHOICES}, not {matmul!r}")
     model_dir = Path(model_dir)
     description.write(model_dir)
-    result = (prover or Prover()).setup(model_dir, parameters)
+    result = (prover or Prover()).setup(model_dir, parameters, matmul=matmul)
     if result.returncode != 0:
         raise ProverError(f"setup failed: {result.stderr.strip()}")
     return model_dir / "commitment.json"

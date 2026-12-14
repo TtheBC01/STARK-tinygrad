@@ -275,9 +275,103 @@ All were caught on the first pass, apart from the bit-flip finding above, which 
 
 - Two cross-layer confusions have no isolating test: a rescale table taking another layer's accumulator, and a layer reading another tensor's values. Each would need two layers to exchange values consistently, which the data dependencies between layers make circular. The ids that prevent them are tested only by honest proofs verifying.
 
+## Milestone 5: the randomized matmul check
+
+### What was built
+
+- **A second way to prove a dense layer's products**, in `prover/src/air.rs`. The module comment there states the argument; DESIGN.md has it under "Matrix multiplication: two strategies".
+  - *The matmul check table* takes the multiply-accumulate table's place. It has one row per input element, one preprocessed weight column per output, one committed column (the input value) and a running sum in the interaction trace.
+  - *The rescale table* gains a running sum over its own accumulators, less the preprocessed biases, and loses its bus read of the accumulator.
+  - *The proof* carries one claim per checked layer. Both tables are constrained against it.
+- **The choice is made at setup**: `setup --matmul rows|check`, and `st.setup(..., matmul=...)`. It is recorded in the commitment's table list, and `prove` reads it from there. A model may mix the two, layer by layer; the command line applies one choice to every layer.
+- **`prover/examples/compare_matmul.rs`** proves the same models both ways and prints cells, columns, times and proof sizes.
+- **`examples/mnist_scale_mlp.py`** now proves its inference both ways.
+
+### The exit test
+
+"Same layer proved both ways; measured cells and prover time for each; a false product is rejected."
+
+- **Both ways:** `a_layer_proved_both_ways_is_two_commitments_to_one_statement` in Rust and `test_the_same_layer_is_proved_both_ways` in Python. One layer, one input, one output; each proof is accepted under its own commitment and under no other.
+- **Measured:** the table under "Matrix multiplication: two strategies" in DESIGN.md, from `compare_matmul`. `sizes_of_a_layer_proved_each_way` counts the columns and cells of a small layer by hand and compares them with what the tables report.
+- **A false product is rejected:** `a_false_product_is_rejected`, `no_choice_of_claim_or_running_sums_rescues_a_false_product` and `errors_that_cancel_in_a_plain_sum_are_refused` in Rust, and `test_false_product_with_everything_after_it_consistent_is_not_accepted` in Python. In each, the rescale row is right for its accumulator, every lookup balances and the false output is claimed as the public output. Only the product is false.
+
+### Results
+
+Run on the development machine, with the insecure test parameters; best of a few runs. Whole proofs, so the rescale, activation and range tables are included.
+
+| Model | Way | Preprocessed cells | Main cells | Interaction cells | Columns | Setup | Prove | Verify | Proof |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 784 → 128 | rows | 921,728 | 265,088 | 533,504 | 72 | 21 ms | 149 ms | 0.7 ms | 23,310 B |
+|  | check | 137,600 | 3,968 | 17,920 | 204 | 1.6 ms | 9 ms | 0.8 ms | 15,964 B |
+| 1024 → 1024 | rows | 7,346,944 | 2,109,952 | 4,225,024 | 72 | 163 ms | 1,241 ms | 0.9 ms | 29,656 B |
+|  | check | 1,059,584 | 13,824 | 43,008 | 1,100 | 9 ms | 36 ms | 5.9 ms | 48,832 B |
+| 4096 → 256 | rows | 7,353,856 | 2,104,576 | 4,218,880 | 72 | 129 ms | 1,248 ms | 1.2 ms | 28,974 B |
+|  | check | 1,071,104 | 11,520 | 58,368 | 332 | 9 ms | 35 ms | 1.7 ms | 22,257 B |
+| 784 → 128 → 64 → 10 | rows | 987,504 | 284,912 | 574,336 | 188 | 19 ms | 155 ms | 0.9 ms | 27,863 B |
+|  | check | 148,240 | 5,552 | 23,744 | 402 | 1.7 ms | 12 ms | 1.3 ms | 23,692 B |
+
+The Python example, which goes through files and three runs of the binary, took 0.22 s to prove the MNIST-scale model by rows and 0.02 s with the check, in one run.
+
+- **Prover time** falls by a factor of 13 for the MNIST-scale model and about 35 for a million weights.
+- **Committed cells** (main and interaction) fall from about 8 per weight to a few per input element. For 784 → 128 that is 21,888 cells in the whole proof against 798,592.
+- **Preprocessed cells** are about one per weight, times the padding of the input count to a power of two (784 inputs pad to 1,024).
+- **Proof size and verifier time follow the column count.** They are smaller or equal up to a few hundred outputs and larger beyond: at 1,024 outputs the proof is 65% larger and verification takes six times as long. This is at 13 bits of conjectured security; real parameters open more queries, and every query opens every column, so the gap will widen.
+
+### Things learned
+
+- **The mechanism of the milestone 0 probe carries over to the real prover unchanged.** A running sum in the interaction tree, next to LogUp columns, in two different tables that share a constant from the proof, works on Stwo 2.3.0 as published. Within a table the interaction columns are committed in the order the constraints ask for them: the running sum first, then the LogUp columns.
+- **A constraint with a thousand preprocessed columns in it is accepted.** No limit was met at 1,024 outputs. Building a component looks each preprocessed column up by name with a linear search, so setup work there grows with the square of the column count (read in `stwo-constraint-framework`'s `component.rs`, not measured separately).
+- **A false product stops the prover; it does not reach the verifier.** By rows a wrong accumulator unbalances the lookup sum, which only the verifier checks, so a proof is produced and then rejected. With the check it violates a constraint, and Stwo's prover refuses to finish. The tests assert which of the two happens.
+- **The verifier has nothing to check about a claim.** It is a constant in two tables' constraints. The only new verifier check is that the proof carries the right number of them.
+- **The order of a layer's multiply rows stops mattering.** A description with the rows reordered is a different commitment by rows and the same one with the check.
+- **`LinearOp::new` always starts a layer as "by rows".** A test helper that rebuilt a layer through it silently proved the wrong way; the root comparison in the test caught it. Anything that rebuilds a layer must carry the choice over.
+- **The suite passed the first time again**, so the removal checks below are what show the tests bite.
+
+### Checking that the tests bite
+
+Each constraint, lookup and check was removed in turn and the suite rerun, as at every milestone. A lookup is removed from the constraints and from the trace generator together, so that honest proofs still verify. The list is the milestone 4 list, adapted, with the new ones added: 53 in all, and **all 53 were caught on the first pass**.
+
+The new ones, and a test that fails when each is removed:
+
+| Removed or weakened | Caught by |
+| --- | --- |
+| The check table's running-sum constraint | `an_altered_running_sum_is_refused`, `no_choice_of_claim_or_running_sums_rescues_a_false_product` |
+| The check table's read of the tensor | `a_checked_layer_run_on_a_different_input_is_rejected`, and the multi-layer tests that run later layers on another tensor |
+| The challenge, fixed at one so that every output is weighted alike | `errors_that_cancel_in_a_plain_sum_are_refused`, `outputs_swapped_in_the_rescale_table_and_in_the_claim_are_rejected` |
+| The rescale table's running-sum step | `an_altered_running_sum_is_refused`, `no_choice_of_claim_or_running_sums_rescues_a_false_product` |
+| The rescale table's comparison with the claim | `a_false_product_is_rejected` and five others |
+| The verifier's count of matmul claims | `a_tampered_matmul_claim_is_rejected` |
+| Commitment: a multiply table paired with a rescale table that waits for a claim, and the reverse | `a_layers_tables_must_agree_on_how_its_products_are_proved` |
+| Commitment: the bound on the number of weight columns | the same |
+| `prove` taking the way of proving from the commitment | `test_mnist_scale_mlp_is_proved_from_a_script` |
+| `setup` honouring `--matmul`; the Python `setup` passing it on and refusing an unknown name | the same, and `test_setup_takes_the_way_products_are_proved` |
+| The proof's version byte; the last FRI layer's stored size | `undecodable_proof_bytes_are_errors_not_panics`, `fri_last_layer_with_a_wrong_stored_size_is_refused`, and the bit-flip test |
+
+Two more changes break honest proofs and so are caught by nearly every test: a check table whose rows give nothing back of the claim, and a rescale sum that leaves the bias out.
+
+One thing was removed that **no test notices**, as expected: mixing the matmul claims into the transcript, taken out of the prover and the verifier together. It is not a hole. Each claim is fixed by the interaction commitment through the constraints that mention it. The lines stay because every message from the prover belongs in the transcript.
+
+Two tests were added because of this pass's planning, not its results: `errors_that_cancel_in_a_plain_sum_are_refused`, for the case where the challenge does no work, and the matmul claim in `non_canonical_field_elements_are_refused`.
+
+The bit-flip test now runs on a proof of each kind, so the new proof field is covered by it.
+
+The script is not in the repository, as before.
+
+### Not covered
+
+- **That the challenge is drawn after the main trace is committed.** Drawing it earlier would let a prover choose accumulators to fit it. No negative test can show this short of mounting that attack; it rests on reading `prove` and `verify`.
+- **The soundness bound itself**, (n\_out − 1)/|QM31| per layer, is an argument, not something a test measures.
+- **Mixing the claims into the transcript.** Both sides do it. Removing it from both changes no verdict, because the interaction commitment already fixes each claim.
+- **Wide layers.** Nothing splits the weight columns over several rows.
+- **Convolution**, and the two-sided form of the check it needs. That is milestone 6.
+- **Any security level, and any cost at real parameters.** As before.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
+- **The matmul check did not replace multiply-accumulate; it joined it.** DESIGN.md said "replaces from milestone 5". Both are kept, chosen at setup, because the exit test needs both and the baseline is the simpler thing to trust. The check is the default.
+- **The matmul check has no column of powers.** The design and the milestone 0 probe expected one. The check table's combination is a fixed expression over preprocessed columns, and the rescale table uses Horner's rule, so the only committed challenge-dependent columns are two running sums per layer.
+- **The proof carries a value the design did not mention**, the claim that links a checked layer's two tables. This is the one format change since the freeze, agreed by the owner beforehand.
 - **The verifier has one more duty than DESIGN.md listed:** binding the statement to the transcript before challenges are drawn. Added to the design's table.
 - **A verdict must survive a verifier panic.** Not in the design. Added as a milestone 2 requirement.
 - **`run` takes the description**, and `setup` and `prove` take directories, unlike the first API sketch. DESIGN.md now shows the API as built.
