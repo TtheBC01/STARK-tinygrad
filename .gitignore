@@ -1,0 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Rust
+prover/target/
+
+# Proof artifacts written by tests and local runs
+*.proof.bin
+/runs/

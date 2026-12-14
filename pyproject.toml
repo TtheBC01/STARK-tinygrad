@@ -1,0 +1,21 @@
+[project]
+name = "stark-tinygrad"
+version = "0.0.0"
+description = "Provable inference for quantized tinygrad models"
+license = "MIT OR Apache-2.0"
+requires-python = "==3.14.*"
+dependencies = [
+    "numpy==2.5.5",
+    "pytest==9.2.0",
+    # tinygrad v0.14.0, pinned by commit. Confirmed by the project owner on 2026-12-13.
+    "tinygrad @ git+https://github.com/tinygrad/tinygrad@6f87158d77f66a36d5f8bbe915170b24e2acabe8",
+]
+
+[tool.uv]
+# Not built as a wheel yet: tests import the package from python/ directly.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["python"]
+addopts = "-ra"

@@ -1,0 +1,750 @@
+# stark-tinygrad: Provable Inference for tinygrad (Project Concept)
+
+Dec 7, 2026 · @Todd · revised Dec 13, 2026 after a review against current library source, and again after milestone 0
+
+## Summary
+
+stark-tinygrad is a Python package and a Rust prover that together prove a quantized tinygrad model's inference was computed correctly. The Python side provides quantized layer functions that execute on tinygrad, records the model description as they are called, and runs the model to produce the witness. The Rust side turns those two into a STARK proof using StarkWare's Stwo library. tinygrad is an unmodified dependency pinned to an exact commit.
+
+The statement proved is:
+
+> The public model identified by this model commitment, on this input, produces this output.
+
+A verifier checks that statement from the model commitment, the input, the output and a proof, without re-running the model.
+
+### Why tinygrad
+
+- **Witness generation is the model's own execution.** The witness is the set of intermediate tensors. tinygrad computes those on any accelerator it targets, so there is no separate witness program to keep in sync with the constraints.
+- **Everything fits in int32.** The prover's field is 31 bits wide, so every accumulator is bounded below 2^30 at export. That is also the bound that lets the whole forward pass run in int32, which every tinygrad backend supports natively. int64 is missing on WebGPU and is emulated slowly.
+- **Wiring comes from tinygrad's own movement operations.** Applying the same pad, unfold, reshape and permute calls to a tensor of element indices yields the explicit index map the proof needs. No tinygrad internals are parsed.
+
+An earlier draft planned to read the wiring from tinygrad's scheduled graph. That was dropped; the reasons are in [Exporter design](#exporter-design).
+
+### Background
+
+The STARK machinery this builds on (AIR, quotients, FRI, lookups) is explained in the companion primer, [How STARKs Work](https://claude.ai/artifact/KcUZ8kQt2GfJXVyUAPXWqv).
+
+## Scope and non-goals
+
+Version 1 proves inference of quantized integer models with public weights, and nothing else.
+
+| In scope for v1 | Out of scope for v1 |
+| --- | --- |
+| Inference (forward pass only) | Training |
+| Public weights | Private weights |
+| Public input and output | Private inputs, which would require a zero-knowledge configuration that Stwo's core does not provide |
+| Quantized integer models (int8 activations) | Floating-point semantics |
+| Feed-forward layers: linear, convolution, single-input activations | Softmax, layer normalization and attention, deferred to a later milestone |
+| CPU prover built on an existing STARK library | A custom or GPU prover |
+| Models built from this package's quantized layer functions | Arbitrary tinygrad graphs |
+| Verification by a Rust or WASM verifier | Verification on Starknet, which is a later option described below |
+
+Three of these choices carry most of the simplification:
+
+- **Integer-only** makes the computation exact and deterministic, so the statement is well defined. Floating point is non-associative and accelerators reorder reductions, so two honest float runs can differ in the low bits.
+- **Public weights and inputs** remove the need for zero knowledge and for a hidden-weight commitment. The proof only has to be sound and succinct.
+- **An existing prover library** means the project is an arithmetizer and a bridge, not a cryptography implementation.
+
+## Implementation brief
+
+This section is addressed to whoever implements the project, including a coding agent. The first assignment is milestones 0 to 2 only. Stop and report at the end of each milestone before starting the next.
+
+### Start here
+
+1. **Scaffold the repository** to the layout below, with the licence files, pinned dependencies and a single command that runs every test.
+2. **Milestone 0.** In Stwo, prove and verify two tables linked by a LogUp lookup, one of which has a preprocessed column. Then spike one witness column that depends on a mid-proof challenge. Work through the capability checklist below and write what you find to `docs/NOTES.md`.
+3. **Milestone 1.** Implement the quantization spec twice: a pure-numpy reference and a tinygrad version. Test that they agree bit for bit on random inputs. Random weights are fine; model accuracy is irrelevant until milestone 4.
+4. **Milestone 2.** Build the multiply-accumulate and rescale tables in Rust for one linear layer, fed by a description and witness written by a small Python script. Include the negative tests.
+
+The remaining sections of this document are the design reference for those steps. The milestone table further down has the exit test for each.
+
+### Working rules
+
+- **The source is the authority, not this document.** Library and tinygrad facts here were read from source at the commits listed under [Sources read](#sources-read), but nothing was built or run. Read the pinned source before coding against any API. Where they disagree, follow the source and record the discrepancy in `docs/NOTES.md`.
+- **Do not modify tinygrad.** If something cannot be done from outside, stop and report the specific obstacle.
+- **Do not implement cryptography.** Fields, FRI, Merkle trees, hashes and the lookup argument come from the prover library. If a needed feature is missing, stop and report; do not write a substitute.
+- **Every constraint gets a negative test in the same change.**
+- **Never weaken, skip or delete a negative test to make a build pass.** A tampered input that still verifies is a soundness bug, and it is the most important kind of finding in this project.
+- **A range claim is always a lookup.** Never express "this value is below a bound" as an algebraic identity between witness columns. The nearest prior project did, and the identity was a tautology.
+- **Make no security claims.** Tests may use reduced proof parameters for speed. Name that configuration so it is obviously insecure. Production parameters are chosen at milestone 7.
+- **Keep the prover behind three entry points:** setup, prove and verify, each taking and producing files.
+- **Record every decision and deviation** in `docs/DECISIONS.md`, one dated line each.
+- **Stop and ask** before: adding a dependency beyond those listed, changing the quantization spec, changing a file format after milestone 4, or switching prover library or library version.
+
+### Capability checklist for milestone 0
+
+**Milestone 0 is complete and every item below was confirmed by a test against Stwo 2.3.0 as published.** The results, with the test that shows each one, are in `docs/NOTES.md`. The table is kept as the record of what was asked.
+
+| Capability | From reading source | Confirm in milestone 0 by |
+| --- | --- | --- |
+| Several tables of different heights in one proof | Yes. One `FrameworkComponent` per table, each with its own `log_size`; `TraceLocationAllocator` assigns column spans. | The two-table proof |
+| Preprocessed columns committed separately from the witness | Yes, as the first Merkle tree. Exactly one preprocessed tree is assumed. | The two-table proof |
+| LogUp lookups between tables | Yes: `relation!`, `RelationEntry`, `LogupTraceGenerator`, a claimed sum per component. The cross-component sum check is hand-written by the caller. | The two-table proof |
+| A preprocessed column used as a lookup multiplicity | Type-checks (multiplicity is any extension-field expression). No example does it. | Making the table side's multiplicity preprocessed |
+| M31 with an extension field for challenges | Yes: M31 only, QM31 for challenges. | The two-table proof |
+| Proof serialization to and from bytes | Yes: `StarkProof` derives serde. | A round trip through a file |
+| A verifier usable without the prover | Yes: the `prover` feature gates proving. The verifier is `no_std` and builds on stable Rust. | Building verify without the feature |
+| Witness columns that depend on a mid-proof challenge | The API allows it: the caller sequences commit, draw and commit, and `next_interaction_mask` reads columns from the later trees. The only precedent is a hand-written example; none mixes custom challenge columns with LogUp in one component. | The spike. This is the go/no-go for the randomized matmul check. |
+| Toolchain | The prover needs a pinned nightly (`nightly-2026-01-15` on `proving` main). | Checking which nightly the 2.3.0 tag pins |
+
+Three properties of Stwo's `verify` were confirmed by test, and the project's verifier has to compensate for each:
+
+- [x] `verify` does not compare the preprocessed root in the proof against anything.
+- [x] The proof carries its own PCS configuration, and Stwo's examples build the verifier from it.
+- [x] `verify` panics on some malformed proofs instead of returning an error.
+
+### Repository layout
+
+```
+stark-tinygrad/
+  python/stark_tinygrad/
+    quant.py          # quantization spec v0: numpy reference and tinygrad ops
+    export.py         # milestone 4: recorded layer calls -> model description and wiring
+    run.py            # milestone 4: forward pass keeping intermediates, hints
+    bridge.py         # writes files, invokes the prover binary
+  prover/             # Rust crate: tables, constraints, setup / prove / verify CLI
+    rust-toolchain.toml
+  tests/              # differential and negative tests, driven from Python
+  docs/
+    DESIGN.md         # this document
+    NOTES.md          # findings from reading library and tinygrad source
+    DECISIONS.md      # dated decisions and deviations
+  pyproject.toml      # tinygrad pinned to an exact commit
+  LICENSE-APACHE
+  LICENSE-MIT
+```
+
+### Toolchain and pins
+
+| Item | Choice |
+| --- | --- |
+| Prover library | Stwo 2.3.0 from crates.io (`stwo`, `stwo-constraint-framework`), exact versions in `Cargo.toml`, with `Cargo.lock` committed |
+| Field | M31, with QM31 for challenges |
+| Merkle hash | Blake2s |
+| tinygrad | The v0.14.0 release commit, pinned by hash in `pyproject.toml`; record the hash in `docs/NOTES.md` |
+| Python | One minor version, 3.11 or later (tinygrad requires 3.11), stated in `pyproject.toml`; numpy and pytest as the only other dependencies |
+| Rust | The nightly that Stwo 2.3.0 pins, in `prover/rust-toolchain.toml` |
+| Tests | `pytest` drives everything, including building and calling the Rust binary |
+| Licence | Dual MIT or Apache-2.0 |
+
+The tinygrad pin was confirmed by the project owner on Dec 13, 2026, in preference to a recent master commit. Two things follow:
+
+- Every tinygrad fact in this document was read at master, which is about 1,650 commits ahead of the release and has renamed several operations. Treat each one as unconfirmed until it has been run against the pinned release.
+- A checkout of current master is not a reference for the pin. Read and probe the pinned release itself, installed into the project's own environment.
+
+Do not track moving branches. Stwo's development has moved to a second repository whose unpublished 2.4.0 is incompatible with 2.3.0; see [Maintenance and versions](#maintenance-and-versions). Milestone 0 found that 2.3.0 has every capability the design needs, so the fallback of pinning a commit of that repository is not required.
+
+## Prior art
+
+No tinygrad fork or extension that produces STARK or SNARK proofs turned up in a GitHub search on Dec 13, 2026. The idea has been built on other foundations. One project is close enough to study before writing any code.
+
+| Project | What it is | Relation to this project |
+| --- | --- | --- |
+| [zk-inference-prover](https://github.com/sg-ai-safety-hub/zk-inference-prover) (sg-ai-safety-hub) | Proves every position of a prompt plus a 512-token greedy continuation of Llama-3.1-8B-Instruct. Python produces the witness; the prover is a vendored Stwo fork with CUDA ([NitrooZK-stwo](https://github.com/AntChainOpenLabs/NitrooZK-stwo)). Apache-2.0, last commit Oct 2026. | **The primary reference.** Same split and same library family as planned here. Its matmul gadget is a Freivalds check against preprocessed weights. A single-model measurement prototype, not a framework. |
+| [LuminAIR](https://github.com/gizatechxyz/LuminAIR) (Giza) | Per-operator AIR components on Stwo, linked by LogUp. Fixed point at scale 2^12 in M31. | Dormant: no commit since Sep 2025, pinned to a pre-2.0 Stwo. Has no matmul, ReLU or convolution component. Worth reading for its wiring pattern only, and **not as a soundness reference**: see below. |
+| [EZKL](https://github.com/zkonduit/ezkl) | Maps ONNX models to Halo2 circuits. | The established general tool. ONNX-fed and not a STARK. |
+| [DeepProve](https://eprint.iacr.org/2026/1112) (Lagrange) | Sum-check and LogUp-GKR proving of LLM inference (GPT-2, Gemma 3). Source-available, not an open-source licence. | The performance frontier, taking a non-AIR route. |
+| [Jolt Atlas](https://arxiv.org/abs/2602.17452) | Sum-check lookups with HyperKZG. Reports GPT-2 proved in seconds on CPU. Its README says it is not open source. | Same. |
+
+Take care with the LuminAIR address. The real repository is `gizatechxyz/LuminAIR`. A similarly named `gizatechwz/LuminAIR` exists and looks like a typosquat.
+
+### What the prior art teaches
+
+**From zk-inference-prover:**
+
+- The Freivalds check costs about 0.09 committed cells and 1.03 preprocessed cells per weight. Multiplication is not where the cost is.
+- Of roughly 58.5M base cells per position, the Freivalds check is about 1M. Dequantization is 21M and norms and residuals are 21M. **Rescaling and range checks dominate.**
+- Measured on one H100 for 4608 positions: 0.80 to 1.19 seconds per position, 73.7 GiB peak GPU memory, 18.5 GiB of proofs, 119 seconds to verify. The authors put this at a thousand times slower than inference on a prompt-heavy request and thirty times slower on a decode-heavy one.
+- Static int8 weights and activations raised perplexity by 1397%. Dynamic per-token activation scales raised it by 6.96%.
+- At a context of 24,576 its M31 no-wraparound margin is zero bits.
+
+**From LuminAIR:**
+
+- Its wiring is a per-element LogUp relation on (value, tensor id), where the producer carries the consumer count as multiplicity. The element index is not in the tuple, so order within a tensor appears unbound. This project puts the index in the tuple.
+- Its "remainder below divisor" check is `rem + (d − 1 − rem) = d − 1`, which holds for every `rem`. Multiply, add, reciprocal, square root and sum attach no range lookup at all. Remainders and overflow are unconstrained.
+
+### What is left uncovered
+
+zk-inference-prover already covers "Python witness plus Stwo prover for a quantized transformer", for one model. What does not appear to exist is a general front end: any model built from a small set of quantized layers, exported and proved without per-model prover work, with the witness computed on whatever accelerator tinygrad targets.
+
+A later, speculative direction is generating the prover's own heavy kernels (constraint evaluation, NTT, hashing) with tinygrad's code generator. It is not planned for v1.
+
+## Architecture
+
+The system is a Python package on top of tinygrad that exports a model description and a per-run witness, and a fixed Rust prover that consumes both. The prover binary never changes per model; the model is data.
+
+```mermaid
+flowchart TB
+  MODEL(["Quantized model and input"])
+  TG["tinygrad<br/>pinned dependency, unmodified"]
+
+  subgraph PY["Python: stark_tinygrad package"]
+    QUANT["quant.py<br/>quantization spec, quantized layer functions"]
+    EXPORT["export.py<br/>record layer calls, derive wiring"]
+    RUN["run.py<br/>forward pass, keep intermediates, compute hints"]
+  end
+
+  DESC[("Model description<br/>once per model")]
+  WIT[("Witness<br/>once per inference")]
+  IO(["Public input and output"])
+  SETUP["setup (Rust)<br/>build and hash the preprocessed columns"]
+  COMMIT[("Model commitment<br/>published alongside the weights")]
+  PROVE["prove (Rust)<br/>fill tables, link them with LogUp"]
+  PROOF[("Proof")]
+  VERIFY["verify (Rust or WASM)"]
+  RESULT(["Accept or reject"])
+
+  MODEL --> EXPORT
+  MODEL --> RUN
+  QUANT --> EXPORT
+  QUANT --> RUN
+  EXPORT -. runs index tensors .-> TG
+  RUN -. executes on any accelerator .-> TG
+  EXPORT --> DESC
+  RUN --> WIT
+  RUN --> IO
+  DESC --> SETUP
+  SETUP --> COMMIT
+  DESC --> PROVE
+  WIT --> PROVE
+  PROVE --> PROOF
+  COMMIT --> VERIFY
+  PROOF --> VERIFY
+  IO --> VERIFY
+  VERIFY --> RESULT
+```
+
+Solid arrows are data moving between steps; dotted arrows are calls into tinygrad. The three Rust steps all call the STARK library, which is not drawn. stark-tinygrad is a separate package that imports tinygrad at a pinned commit and does not modify it, and the only things crossing from Python to Rust are the model description and the witness.
+
+### Two artifacts with different lifetimes
+
+| Artifact | Produced | Contains |
+| --- | --- | --- |
+| Model description | Once per model and input shape | Operations, tensor shapes, quantization parameters, weights, and the wiring (which indices each operation reads) |
+| Witness | Once per inference | Every intermediate tensor value from one forward pass, plus prover hints |
+
+### The pipeline
+
+| Step | Runs in | When | Produces |
+| --- | --- | --- | --- |
+| 1. Export | Python, on tinygrad | Once per model | Model description file |
+| 2. Setup | Rust | Once per model | Model commitment: the Merkle root of the preprocessed columns, the list of tables with their heights, and the proof parameters |
+| 3. Run | Python, tinygrad on any accelerator | Per input | Output and witness file |
+| 4. Prove | Rust, on the STARK library | Per input | Proof file |
+| 5. Verify | Rust or WASM | Per proof | Accept or reject |
+
+Setup is not a trusted setup. It hashes the public, model-specific columns so that the verifier does not re-read the weights on every proof. The result is the model commitment, which the literature calls a verifying key. It is not a cryptographic key: it holds no secret and nothing is signed. Anyone can recompute it from the public model and check that it matches.
+
+### The model is data, not code
+
+In Stwo a table's constraints are Rust code, parameterized by the table's height and by the identifiers of its preprocessed columns. The prover contains a fixed set of such table types, one per gadget. At run time it instantiates one table per layer from the model description, which determines only how many tables there are, how tall each is and what goes in its preprocessed columns. This is the approach a zkVM takes: the chips are fixed and the program lives in preprocessed columns.
+
+The list of tables and their heights is therefore part of the statement. The verifier takes it from the model commitment and never from the proof.
+
+### Exporter design
+
+The exporter does not read tinygrad's graph. A model is written as calls to this package's quantized layer functions (`linear`, `conv2d`, `add`, `activation`). Each function does three things:
+
+1. Computes its result with tinygrad Tensor operations.
+2. Appends a record of itself (type, tensor names, shapes, shift, table) to the description being built.
+3. For a multiply-accumulate layer, derives the wiring by running the layer's own movement operations on a tensor of element indices.
+
+**Why not walk the scheduled graph.** Reading current tinygrad source showed this is the most fragile option available:
+
+- `Tensor.schedule()`, `ScheduleItem` and ShapeTracker no longer exist on master. The schedule entry point has changed more than once since the August release, and several operations were renamed in the same period.
+- There is no switch to disable kernel fusion. Kernel boundaries follow realized buffers, and bias, rescale and clamp fuse into the convolution kernel.
+- Inside a kernel, movement operations are index arithmetic over loop ranges. Recovering explicit indices means maintaining an evaluator for those expressions.
+- An activation table lookup lowers to a 256-way compare-and-sum, which the exporter would have to recognise and turn back into a lookup.
+
+**Why this is safe.** The proof is a statement about the model description. If the exporter's description disagreed with what tinygrad computed, the honest witness would fail the constraints and no proof would be produced. The exporter can cause a failure to prove; it cannot cause a false statement to verify.
+
+**Wiring from index tensors.** For a convolution, the layer function owns its unfold: pad, pool into windows, reshape and permute. It applies exactly the same calls twice, once to the values and once to an int32 tensor holding each input element's flat index, padded with −1. The second result is the input index of every multiply. It does not call `Tensor.conv2d`, whose internals would then have to match.
+
+- A row whose input index is −1 reads padding. It carries a preprocessed flag that forces its input value to zero and makes no lookup.
+- The pooling helper tinygrad uses for this is private (`_pool`). Pin it and cover it with a test.
+- The exporter checks itself: it gathers values in numpy using the exported wiring, recomputes every accumulator, and compares with what tinygrad produced.
+
+**Keeping intermediates.** Each layer function realizes its output, and the run keeps a reference to it. A realized tensor's buffer stays readable for as long as the tensor is alive. This needs no hook into tinygrad.
+
+### Target user-facing API
+
+A sketch of the intended interface, to be refined:
+
+```python
+from tinygrad import Tensor
+import stark_tinygrad as st
+
+model = load_quantized_model()     # built from st's quantized layer functions
+
+# once per model
+desc = st.export(model, input_shape=(1, 3, 224, 224))
+commitment = st.setup(desc)
+
+# per inference
+x = Tensor(image)
+y, witness = st.run(model, x)      # normal tinygrad run, intermediates recorded
+proof = st.prove(desc, witness)
+
+# anywhere
+assert st.verify(commitment, public_input=x.numpy(), public_output=y.numpy(), proof=proof)
+```
+
+### Division of responsibility
+
+| Python (on tinygrad) | Rust (prover crate) |
+| --- | --- |
+| Record quantized layer calls and emit the model description and wiring | Define the generic tables and their constraints |
+| Run the forward pass while retaining every intermediate buffer | Lay witness values into table rows |
+| Compute hints, such as the quotient and remainder of each rescale | Compute lookup multiplicities and read counts |
+| Own the quantization scheme and its reference semantics | Call the STARK library to commit, prove and verify |
+| Check every static bound and refuse to export on failure | Perform the verifier-side checks the library leaves to the caller |
+
+### The bridge
+
+Start with files and a command-line prover: Python writes the description and witness to disk, and a Rust binary reads them. This is slower than an in-process binding but trivially debuggable. Move to a PyO3 binding that shares numpy buffers once the formats settle.
+
+## Arithmetization design
+
+The proof is a multi-table AIR: one table type per gadget, linked by lookup arguments. Integer arithmetic handles the linear parts exactly, and lookups handle everything that is not arithmetic.
+
+### Representing integers in a field
+
+The field is M31, the integers modulo p = 2^31 − 1. Signed integers map to field elements, with a negative value −v stored as p − v. Field arithmetic then equals integer arithmetic as long as no intermediate value reaches the size of the field.
+
+That condition must be enforced, not assumed, and in a 31-bit field the margin is thin. An int8 × int8 product needs 16 bits, and a sum of n such products needs 16 + log₂ n bits. Every accumulator has a static bound, computed at export from the actual weights and checked against the field size. The exact rule is in the [quantization spec](#accumulator-bound).
+
+### One gadget per layer operation
+
+| Operation | Constraint | Notes |
+| --- | --- | --- |
+| Multiply-accumulate (linear) | acc\_next = acc + w · x, with a preprocessed flag that resets acc to the bias at the start of each output element | Degree 2. One row per scalar multiply. Used for dense layers through milestone 4. |
+| Randomized matmul check (linear, convolution) | r^T Y = (r^T W) X for a random r | Replaces multiply-accumulate from milestone 5. See below. |
+| Rescale (shift right by s with rounding; v0 uses power-of-two scales, so there is no multiplier) | Prover supplies q and r. Constrain acc + 2^(s−1) = q · 2^s + r, with 0 ≤ r < 2^s | Division is not a field operation, so the prover supplies the result and the constraint multiplies back. |
+| Clamp to int8 | Saturate q to \[−128, 127\] with two selector bits and range lookups; constraints are in the quantization spec |  |
+| Single-input activation (ReLU, SiLU, GELU, sigmoid, tanh) | Lookup of (x, y) into a 256-row table | The table is computed once offline in floating point. Cost is the same for every function. |
+| Elementwise add (residual connections) | y = a + b after both are brought to a common scale by the rescale gadget |  |
+| Movement (reshape, permute, pad, expand, stride) | None | Changes only which index reads which, which is wiring. |
+
+### Tables
+
+| Table | Preprocessed columns | Witness columns |
+| --- | --- | --- |
+| Input | element index, read count | value |
+| Multiply-accumulate, one per linear layer | weight, bias, input index, output index, reset flag, last flag, padding flag | input value, acc |
+| Rescale, one per layer output (also holds saturate and activation columns) | output index, read count | acc, q, r, limbs, b\_lo, b\_hi, d, pre-activation value, output value |
+| Add, one per elementwise add | both input indices, output index, read count | both input values, b\_lo, b\_hi, d, output value |
+| Activation function | input, output | multiplicity |
+| Range | value | multiplicity |
+
+The Activation and Range multiplicities are witness columns because they depend on the data. That is safe: the table's values are preprocessed, so the prover can only choose how often each fixed entry is used.
+
+Three choices here differ from the first draft:
+
+- **Weights are preprocessed columns of the table that uses them.** There is no separate weights table and no weight lookup. Which weight a row uses is fixed by the model, so it can be written straight into that row.
+- **There are no separate tensor-value tables.** The row that produces a tensor element is the tensor's entry for that element.
+- **Read counts are preprocessed.** How many times each element is read is fixed by the wiring, so the prover does not get to choose it.
+
+Every table is padded to a power-of-two height. Padding rows have zero flags and zero read counts, and every constraint and lookup must be written so that a padding row contributes nothing. The constraints wrap from the last row to the first, so the first row's reset flag is what isolates it from the padding.
+
+### Wiring
+
+AIR constraints relate only adjacent rows, but a multiply-accumulate row needs one specific activation from elsewhere. Wiring is therefore done with lookups.
+
+**The tensor relation.** Every tuple is (tensor id, element index, value). All three parts are needed:
+
+- Without the tensor id, a read could be satisfied by a different tensor.
+- Without the element index, values could be reordered within a tensor.
+- The tensor id and element index on the producing side are preprocessed. If the prover could choose them, it could list one index twice with two values and show different readers different values.
+
+A producing row (in the Input, Rescale or Add table) puts its tuple into the relation with its preprocessed read count as multiplicity. Each reading row (in a multiply-accumulate or add) takes one tuple out, with its tensor id and input index preprocessed.
+
+**The accumulator relation.** The last multiply-accumulate row of each output element puts (layer id, output index, acc) into a second relation, and the matching Rescale row takes it out. Without this link nothing ties the rescaled value to the accumulated one.
+
+**Public input and output.** The verifier takes part in the tensor relation directly, at a cost linear in the size of the input and output:
+
+- For the input, the verifier adds one producing term per element under a reserved tensor id. The Input table reads each of those once and re-emits the value under the model's input tensor id with its read count.
+- For the output, the verifier adds one reading term per element. The final layer's read counts include that read.
+- The verifier rejects any input or output value outside \[−128, 127\] before doing this.
+
+Most of the design effort is here, not in the arithmetic.
+
+**An alternative to decide at milestone 3.** zk-inference-prover links components by comparing random-evaluation claims instead of per-element lookups: the producer and the consumer each keep a running sum of their values against powers of a challenge, and the verifier checks the two sums are equal. Where a consumer reads a whole tensor in a fixed order, that replaces one lookup per element. LogUp stays necessary where the index map is arbitrary, as with convolution padding. Milestone 0's challenge-column probe is this mechanism.
+
+### The lookup argument
+
+Lookups use LogUp. Each tuple is compressed to one extension-field element with a random α, and the argument checks that the following holds for a random z, where the left sum runs over every tuple taken out and the right sum over every tuple put in, with multiplicities m:
+
+```latex
+\sum_i \frac{1}{z - (a_i + \alpha b_i + \alpha^2 c_i)} = \sum_j \frac{m_j}{z - (t_j + \alpha u_j + \alpha^2 v_j)}
+```
+
+If any tuple taken out was never put in, the left side has a pole the right side lacks, and the equality fails for almost every z. The sums are enforced with running-total columns in the interaction trace. In Stwo each table reports a claimed sum, and the caller checks that all claimed sums, plus the verifier's own terms for the public input and output, add to zero.
+
+Two limits follow from the field:
+
+- Challenges come from QM31, which has about 2^124 elements. The base field is far too small.
+- Multiplicities are counted modulo p. The exporter must check that the number of reads of any one tuple, and the total number of lookups in a relation, stay below 2^31 − 1.
+
+### What the verifier must check itself
+
+Stwo's `verify` checks that the committed columns satisfy the constraints. It does not know what the statement is. The project's verifier adds these checks, each with its own negative test. Milestone 0 implemented the first four and the transcript binding for a toy statement, and confirmed that each is necessary: see `prover/src/orientation/two_tables.rs`.
+
+| Check | What goes wrong without it |
+| --- | --- |
+| The preprocessed root in the proof equals the root in the model commitment | The prover substitutes different weights or wiring |
+| The list of tables, their heights and their preprocessed column identifiers come from the commitment | The prover proves a different, smaller computation |
+| All claimed sums plus the public input and output terms add to zero | The lookups are not actually connected, or the proof is about a different input or output |
+| The proof parameters match the commitment's | The prover chooses weak parameters |
+| Public input and output values are in int8 range | An out-of-range input breaks the accumulator bound |
+| The public input and output are mixed into the transcript before any challenge is drawn | The prover looks at the lookup challenges and then searches for an output whose terms balance |
+| A panic inside the library's verifier is reported as a rejection | A malformed proof crashes the verifier, and a caller that treats "did not fail cleanly" loosely accepts it |
+
+### Matrix multiplication: two strategies
+
+**Baseline: one row per multiply.** Simple and local, but the trace is as long as the model's operation count. It is used for dense layers through milestone 4, where an MNIST-scale MLP needs about 2^19 rows. It is never built for convolution, where the count is output channels × kernel size × output positions.
+
+**Randomized check.** Prove a check of the product, not the product. To verify Y = W · X, commit to Y, derive a random vector r from the transcript, and check:
+
+```latex
+r^{\top} Y = (r^{\top} W) \, X
+```
+
+A false Y passes with probability about 1/|QM31|, because r is drawn from the extension field. Drawn from the base field the error would be 2^−31, which is useless.
+
+Where the saving comes from: for W of size m × k and X with P columns, the baseline costs m · k · P multiplies and the check costs about m · k + k · P + m · P. P is the number of output positions of a convolution, or the batch or sequence length of a linear layer. With a single input vector (P = 1) every weight is still touched once. Even then the cost moves almost entirely into preprocessed cells: zk-inference-prover measures 0.09 committed cells per weight.
+
+How it fits Stwo's three trees: Y is part of the main trace, which is committed before any challenge is drawn. r is derived from the same draw as the LogUp challenges, and the check's columns sit in the interaction trace beside the LogUp columns. No fourth tree and no second challenge round is needed, which matters for the [Starknet option](#verifying-on-starknet). Milestone 0 confirmed this layout works on Stwo 2.3.0 with a smaller instance of the same mechanism (`prover/src/orientation/challenge_column.rs`): powers of a challenge and a running inner product, as extension-field columns in the interaction tree, in one component with a LogUp relation.
+
+Build the baseline first for correctness, then the randomized check, and measure both on the same dense layer. Convolution is built on the randomized check only. Study zk-inference-prover's `prover/src/gadgets/freivalds` before designing the columns.
+
+## Quantization spec v0
+
+This is the exact integer semantics that both the tinygrad run and the constraints implement. The pure-numpy reference in `quant.py` is normative: where prose and reference disagree, fix the prose.
+
+### Values
+
+| Quantity | Type | Meaning |
+| --- | --- | --- |
+| Weights and activations | Signed 8-bit integer in \[−128, 127\] | Symmetric quantization: the zero point is always 0 |
+| Scale of a tensor | A non-negative integer f, its number of fractional bits | Real value = integer × 2^(−f) |
+| Bias | Signed 32-bit integer | Stored at scale f\_w + f\_x, so it adds directly to the accumulator |
+| Accumulator | Signed 32-bit integer | Must satisfy the bound below, which keeps it well inside int32 |
+
+### Operations
+
+**Linear and convolution.** For each output element, with n the number of terms:
+
+```latex
+acc = b + \sum_{i=1}^{n} w_i \, x_i
+```
+
+**Rescale and saturate.** With shift s = f\_w + f\_x − f\_y, and s ≥ 1 required in v0:
+
+```latex
+q = \left\lfloor \frac{acc + 2^{s-1}}{2^{s}} \right\rfloor, \qquad y = \min(\max(q, -128), 127)
+```
+
+The floor is toward negative infinity, which is Python's `//` and an arithmetic right shift, not C's truncating division. The effect is round-half-up.
+
+**Activation.** y = T\[x\], where T is a 256-entry table indexed by x in \[−128, 127\] and stored in the model description. For ReLU, T\[x\] = max(x, 0). For other functions the table is computed once at export in float64 and then saturated. The stored table values are normative, not the formula, so floating-point differences between machines cannot affect a proof.
+
+**Elementwise add.** Both inputs must have the same scale in v0. q = a + b, then saturate.
+
+### Rules for the tinygrad implementation
+
+These come from reading tinygrad's source and are the traps the milestone 1 differential test exists to catch.
+
+- **Cast to int32 before every multiply.** int8 × int8 stays int8 in tinygrad, and `dot` and `conv2d` multiply in the input type before the sum widens. Overflow must not be relied on to wrap: the LLVM backend marks it undefined.
+- **Do all arithmetic in int32.** A Python integer constant takes the tensor's type, so adding 256 to an int8 tensor wraps the constant.
+- **Index activation tables with an int32 index.** Compute x + 128 in int32, then index. With an int8 index the negative fix-up appears to wrap.
+- **Rounding.** On current master, `>>` on signed integers is an arithmetic shift and `//` floors, which is what the spec needs. The division operations were renamed after the pinned release, so the differential test, not this sentence, establishes the behaviour at the pin.
+- **Do not use tinygrad's ONNX quantized operators.** They accumulate exactly but rescale in floating point.
+
+### Accumulator bound
+
+Weights are public and fixed, so the bound uses them instead of a worst case. For every output element the exporter computes:
+
+- A = 128 · Σ|w\_i| + |b|, which bounds |acc| because every |x\_i| ≤ 128.
+- T = A + 2^(s−1), which bounds |acc + 2^(s−1)|.
+- Q = ⌈T / 2^s⌉, which bounds |q|, and B\_q, the smallest signed bit width that holds ±Q.
+
+It refuses to export unless **B\_q + s ≤ 30**. Under that rule both sides of the rescale equation are at most 2^29 in absolute value, so their difference is below p and equality in the field implies equality over the integers.
+
+With worst-case weights (every |w\_i| = 128, no bias) this allows a fan-in of roughly 2^15, about 32,000. Real weights are far from worst case, so the practical limit is higher. A layer that fails the check is refused in v0. The later fix is to split its accumulator into limbs.
+
+### Constraints
+
+Signed values are range-checked by adding an offset: v in \[−2^(B−1), 2^(B−1)) is checked by decomposing v + 2^(B−1) into 8-bit limbs and looking each limb up in a range table. A top limb narrower than 8 bits, say k bits, is checked with two lookups: the limb itself, and the limb times 2^(8−k). The second lookup succeeds only if the limb is below 2^k.
+
+| Gadget | Witness supplied by the prover | Constraints |
+| --- | --- | --- |
+| Multiply-accumulate | x, acc per row | acc starts at b on a reset row; acc\_next = acc + w · x; x tied to its producer by the tensor relation; x forced to 0 on a padding row; the final acc put into the accumulator relation |
+| Rescale | q, r, limbs | acc taken from the accumulator relation; acc + 2^(s−1) = q · 2^s + r; r in \[0, 2^s) by limb lookups; q in B\_q signed bits by limb lookups |
+| Saturate | bits b\_lo, b\_hi; value d | Each bit is 0 or 1; b\_lo · b\_hi = 0; y = (1 − b\_lo − b\_hi) · q + 127 · b\_hi − 128 · b\_lo; d = b\_hi · (q − 128) + b\_lo · (−129 − q); d in \[0, 2^(B\_q)); y + 128 in \[0, 256) |
+| Activation | none beyond x and y | (x, y) is in the activation table |
+
+The saturate gadget has been checked on paper and not by test. With both bits clear, y = q and the lookup on y + 128 forces q into int8 range. With b\_hi set, d = q − 128 must be non-negative, so q ≥ 128. With b\_lo set, d = −129 − q must be non-negative, so q ≤ −129. A negative d is a field element near p and fails the range lookup. Its negative tests must cover all three cases, including a prover that sets a selector bit while q is in range and one that leaves both bits clear while q is out of range.
+
+## File formats v0
+
+The formats are internal and may change freely until milestone 4. Each file carries a `schema_version` so the prover can reject a mismatch.
+
+| File | Format | Written by | Contents |
+| --- | --- | --- | --- |
+| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift), activation tables |
+| `weights.npz` | numpy archive | Python export | int8 weight arrays and int32 bias arrays, keyed by tensor name |
+| `wiring.npz` | numpy archive | Python export | For each multiply-accumulate operation: the weight index, input index (−1 for padding) and reset flag of every row, as explicit integer arrays |
+| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name, plus the hints q, r, b\_lo, b\_hi and d for each rescale |
+| `io.npz` | numpy archive | Python run | The public input and output tensors |
+| `commitment.json` | JSON | Rust setup | The preprocessed root in hex, the list of tables with their heights, the proof parameters, and the field, hash and versions they depend on |
+| `proof.bin` | A serde encoding of the library's proof type. Stwo provides serde derives and no byte format of its own, so the encoding is this project's choice and is still open. | Rust prove | The proof |
+
+Explicit index arrays in `wiring.npz` are large but leave nothing to interpret. Setup derives read counts by counting how often each index appears. A compact symbolic form can replace the arrays once the exporter exists.
+
+The prover is a command-line binary with three subcommands, each taking a directory of the files above:
+
+```
+stark-tinygrad-prover setup   <model dir>              -> commitment.json
+stark-tinygrad-prover prove   <model dir> <run dir>    -> proof.bin
+stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>   -> exit code 0 or 1
+```
+
+Verify takes only the commitment, the public input and output, and the proof. It must not read the weights or the witness. It exits 1 for any proof it does not accept, including one that makes the library panic. Until milestone 2 the subcommands are stubs that exit 2.
+
+## Design decisions
+
+Each decision below has a chosen default for v1 and the main alternative. The defaults favour getting a correct end-to-end proof early over proving speed.
+
+| Decision | Default for v1 | Main alternative | Reason for the default |
+| --- | --- | --- | --- |
+| Prover library | [Stwo](https://github.com/starkware-libs/stwo) 2.3.0 | [Plonky3](https://github.com/Plonky3/Plonky3) | The randomized matmul check needs challenge-dependent witness columns. Stwo's API allows them; Plonky3's multi-table prover does not without a fork. The closest working precedent is on Stwo. Details below. |
+| Field | M31, fixed by the library | Goldilocks, with Plonky3 | int8 accumulators fit natively under the export bound, and the same bound keeps the forward pass in int32. |
+| Quantization | int8 weights and activations, int32 accumulators, power-of-two scales, one fixed rounding rule | Arbitrary fixed-point multipliers per channel | With power-of-two scales the rescale is a pure shift, with no multiplier. |
+| Matrix multiplication | One row per multiply for dense layers, then the randomized check, then convolution on the randomized check | Sum-check based matmul | Simplest path to a correct proof; the randomized check stays inside the AIR model. |
+| Export level | This package's quantized layer functions | Walking tinygrad's graph | Uses only public Tensor methods. The graph route depends on internals that changed within four months. |
+| Model commitment | One preprocessed root, with weight-file hashes published beside it | Separate roots for weights and wiring | Stwo and its downstream verifiers assume a single preprocessed tree. |
+| Python to Rust bridge | Files and a command-line prover | PyO3 binding | Debuggability while formats are still changing. |
+| Hash function | Blake2s | Poseidon252 | Faster on CPU. An algebraic hash only pays off once proofs are verified in Cairo. |
+| Security parameters | At least 100 bits, sized by the proven FRI bound | Conjectured-bound parameters | The strongest form of the conjecture behind the more aggressive parameters was disproved in November 2025. Stwo's own accounting is the conjectured formula, so this project must do its own sizing at milestone 7. |
+
+### Why Stwo
+
+| Question | Stwo | Plonky3 |
+| --- | --- | --- |
+| Custom challenge-dependent witness columns | The caller sequences commit, draw and commit, and can read later trees | Neither prover offers them. In `batch-stark` the post-challenge trace comes only from the built-in LogUp gadget. |
+| Tables of different heights, preprocessed columns, LogUp between tables, serde proofs | Yes | Yes, in `batch-stark` |
+| Preprocessed commitment | One tree; the caller pins the root | One commitment; no ready-made verifying key, so it is assembled by hand |
+| Field | M31 only | Goldilocks is available, but `batch-stark`'s tests never use it |
+| Working precedent for this design | zk-inference-prover | None found |
+| Toolchain | Pinned nightly for the prover; stable, `no_std` verifier | Stable |
+| Route to a chain | A Cairo verifier core exists; nothing is deployed | None found in the repository |
+
+### Maintenance and versions
+
+Both libraries carry risk here, of different kinds.
+
+- **Stwo.** The crates.io release is 2.3.0, from June 2026. At the end of July 2026 development moved from `starkware-libs/stwo` to [`starkware-libs/proving`](https://github.com/starkware-libs/proving), which was active through Dec 3. That repository's version is an unpublished, untagged 2.4.0 whose configuration types and transcript differ from 2.3.0. The S-two book's custom-AIR walkthrough targets a pre-2.0 commit, so the `crates/examples` directory is the current reference.
+- **Plonky3.** The latest stable release is 0.8.0, from September 2026. Releases through 2026 were all breaking. The main branch has had no commit since Oct 26, 0.9.0 has sat at a release candidate since mid-October, and two people account for nearly all recent commits. Its only audit predates the multi-table prover and the lookup crate.
+
+### Verifying on Starknet
+
+Stwo was favoured partly to keep open the option of posting proofs to Starknet. That option is real but distant. As of this review there is no way to verify a custom Stwo AIR on Starknet.
+
+| Component | State |
+| --- | --- |
+| In-protocol proof verification (SNIP-36) | Live on mainnet since April 2026, but only for proofs of known Starknet OS programs |
+| Stwo's Cairo verifier | A Cairo executable, not a contract. Its core is generic over an AIR trait, but assumes three trees and one shared LogUp challenge. The only AIR implemented on main is StarkWare's own. |
+| Herodotus Integrity | Verifies Stone proofs only |
+| A deployed generic Stwo verifier contract | Not found |
+| A third party verifying a custom Stwo AIR on Starknet | Not found. LuminAIR planned one and did not ship it. |
+
+Proof size rules out direct submission in any case: the proposal describes proofs of tens of thousands of field elements against a calldata cap of five thousand. The realistic route has three steps:
+
+1. Implement this project's AIR against the Cairo verifier core's AIR trait.
+2. Prove one run of that verifier as a Cairo program.
+3. Verify that Cairo proof on Starknet. This needs a Stwo proof verifier that contracts can call, which does not exist today.
+
+Three design rules keep the route open at no cost now:
+
+- Use exactly three trees: preprocessed, main, interaction.
+- Keep one preprocessed root.
+- Derive every challenge from the single draw made after the main trace is committed.
+
+### Decisions that are deliberately reversible
+
+- **AIR versus sum-check.** Current zkML systems such as DeepProve and Jolt Atlas use sum-check with lookups, which proves a matrix product without one row per multiply, and they prove 0.1 to 0.5 billion parameter transformers in seconds to minutes on CPU. This project starts with AIR because it is the better-understood path. If cost is still the bottleneck after the randomized check, the model description, quantization scheme and witness pipeline all carry over to a sum-check back end. Stwo contains GKR, sum-check and multilinear code, but it is experimental and the main prover does not call it. Keep the prover behind a narrow interface so this stays cheap.
+- **Prover library.** If milestone 0 shows Stwo cannot host the randomized check, the alternative is Plonky3 with a forked multi-table prover. Everything on the Python side and every file format except the proof carries over.
+
+## Publishing model commitments
+
+Verifiers get the model commitment from the same place they get the weights: it is published as a file in the model's Hugging Face repository. The verifier's trust anchor is then a source they already rely on, and the commitment is checkable by recomputation.
+
+### What the commitment depends on
+
+The root is specific to everything that shapes the preprocessed columns, so a bare root is not enough. One model has many valid commitments.
+
+| Input to the commitment | Changes when |
+| --- | --- |
+| Weights | The model changes |
+| Quantization scheme and rounding rule | The quantization spec changes |
+| Wiring and table heights | The input shape changes |
+| Field, hash function, table layout, proof parameters | Prover configuration changes |
+| Arithmetizer version | Any release that alters how tables are laid out |
+
+### One root, bound to the weights by hash
+
+The first draft split the commitment into weight roots, stable across input shapes, and wiring roots. Stwo commits all preprocessed columns in one tree, and its downstream verifiers assume that. The published file therefore holds one root per configuration, and binds it to the weights by ordinary file hashes.
+
+The cost is that a new input shape needs a new root. The mitigation is that setup is deterministic and cheap, so a verifier can derive the root for any configuration from the published weight hashes. A separate weight root would need a second preprocessed tree. That is deferred until there is a demonstrated need. zk-inference-prover does have two: a weights tree compared with a published manifest, and a "shape tree" of selectors and wiring that the verifier rebuilds itself. It runs on a modified Stwo, so this is a precedent for the idea and not evidence that vanilla 2.3.0 supports it.
+
+### Contents of the published file
+
+| Field | Purpose |
+| --- | --- |
+| For each configuration: input shape, preprocessed root, table list and heights, proof parameters | The commitment itself |
+| SHA-256 of each weights file, and the repository revision | Binds the roots to exact bytes |
+| Quantization scheme identifier and parameters | States which integer semantics the roots assume |
+| Field and hash function | Needed to interpret the roots |
+| Arithmetizer name and version | Identifies the table layout |
+
+### Reproducibility
+
+Setup is deterministic and uses no secret, so the project ships a command that recomputes the roots from a repository and compares them with the published file. This makes trust in the publisher optional. It matters most for commitments published by someone other than the model's author, which carry no endorsement and are credible only because anyone can check them.
+
+### Which models
+
+A proof certifies this project's integer semantics bit for bit, and existing quantized models on Hugging Face use their own conventions for scale, zero point and rounding. There are two paths:
+
+1. **Publish new quantized variants** in this project's scheme, with commitments. This is the path for the early milestones.
+2. **Match an existing quantized format's semantics exactly**, so commitments can be published for models people already run. This is the path that makes the commitments useful, and it may rule out power-of-two scales.
+
+Choose a target format for path 2 before the quantization spec hardens, even though the work comes later.
+
+The v0 scheme will not carry to transformers. zk-inference-prover found that static int8 weights and activations destroy accuracy on an 8-billion-parameter model, and that dynamic per-token activation scales are what make int8 usable there. Any extension toward language models has to revisit the scale rules, not only add operators.
+
+## Milestones
+
+The plan reaches a real end-to-end proof of a small model at milestone 4, before any performance work. Each milestone has an exit test that is either passed or not.
+
+| # | Milestone | Deliverable | Exit test |
+| --- | --- | --- | --- |
+| 0 (done) | Orientation | Notes on zk-inference-prover's statement and Freivalds gadget; two Stwo tables linked by LogUp, with a preprocessed column and a preprocessed multiplicity; a spike of one challenge-dependent witness column; the capability checklist | The two-table proof verifies; a wrong public value is rejected; a proof with a substituted preprocessed root is rejected; the spike either verifies or is reported as a blocker |
+| 1 | Quantized reference | Integer-only inference in tinygrad for a small MLP, with a written spec of scales, rounding and clamping | Output is bit-identical to an independent pure-numpy implementation of the spec |
+| 2 | First gadget | Multiply-accumulate and rescale tables in Rust, fed by a hand-written description and witness for one linear layer | The proof verifies; a witness with one altered value is rejected; a witness with one altered hint is rejected |
+| 3 | Lookups and wiring | The tensor and accumulator relations, the Input table, range and activation tables, saturate, and the public input and output binding | Linear layer plus ReLU verifies. Rejected: any altered witness value or activation output; one altered element of the public input or of the public output; a description with an altered weight or index, checked against the original commitment |
+| 4 | Exporter | Layer functions that record the description and derive wiring from index tensors; a run mode that retains intermediates and computes hints | An MNIST-scale MLP is proved from a Python script with no hand-written files, and the numpy re-evaluation of the exported description matches tinygrad |
+| 5 | Randomized matmul check | The check built with challenge-dependent columns, for a dense layer | Same layer proved both ways; measured cells and prover time for each; a false product is rejected |
+| 6 | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
+| 7 | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
+
+### Deferred until after milestone 7
+
+- Softmax, layer normalization and attention, built from exp lookups, sums, the quotient-and-remainder hint, and a square-root hint.
+- Dynamic activation scales, which transformers need.
+- Limb-decomposed accumulators for layers that fail the fan-in bound.
+- An in-process PyO3 binding.
+- Segmenting long traces and merging proofs by recursion.
+- A Cairo implementation of this AIR for Starknet verification.
+- GPU proving, including the experiment of generating prover kernels with tinygrad.
+- Private inputs, which need zero-knowledge blinding that Stwo's core does not have.
+
+### Testing from day one
+
+The Python run and the Rust constraints must agree bit for bit, so the test harness is part of milestone 2, not an afterthought.
+
+- **Differential tests.** For each gadget, run random small tensors through tinygrad and through the prover, and require the proof to verify.
+- **Negative tests on the witness.** For each gadget, tamper with one witness value and one hint, and require each tampered proof to be rejected.
+- **Negative tests on the statement.** Alter one element of the public input and one of the public output, and require rejection. Alter one weight and one wiring index in the description without re-running setup, and require verification against the original commitment to fail.
+- **Negative tests on the verifier's own checks.** One per row of [What the verifier must check itself](#what-the-verifier-must-check-itself).
+- **Padding tests.** Prove a layer whose tables are not a power of two tall, and a convolution with padding.
+
+A missing constraint lets a false statement be proved and produces no error on honest inputs, so only negative tests find it.
+
+## Risks and open questions
+
+The largest risk is cost: an AIR may be too slow for models of useful size even with the randomized check, and milestones 5 and 7 exist to find that out early.
+
+### Risks
+
+| Risk | Why it matters | Mitigation |
+| --- | --- | --- |
+| Cost | The nearest precedent is thirty to a thousand times slower than inference on a data-centre GPU, and rescaling dominates its cells | Randomized matmul check early; measure at milestone 7; a sum-check back end behind the same interface |
+| Under-constrained gadgets | A missing constraint lets a false statement be proved, with no visible symptom. The nearest prior project has exactly this fault in its range checks. | Negative tests per gadget; range claims only by lookup; keep the gadget set small; outside review before any security claim |
+| Verifier-side checks | The library leaves the root, the table list, the sum check and the parameters to the caller | One negative test per check |
+| Wraparound | The field is 31 bits. A value reaching it silently breaks soundness, and the precedent reports zero bits of margin at long context. | Static bound on every accumulator from the actual weights, checked at export; refuse layers that fail |
+| Index path diverges from value path | The exporter's wiring would not match what tinygrad computed | One unfold function used for both; the numpy re-evaluation check; this can only cause a failure to prove |
+| tinygrad internals change | The package uses one private helper and relies on integer semantics that were renamed recently | Pin a tinygrad commit; the differential test runs on every pin change |
+| Library churn | The published Stwo release lags the development repository, which is already incompatible | Pin exact versions; keep the prover behind a narrow interface |
+| The Starknet option never materializes | It depends on verifier infrastructure StarkWare has not shipped for custom AIRs | Treat it as an option, not a requirement; the three design rules cost nothing |
+| Quantization does not carry to transformers | Static int8 wrecks accuracy on large language models | Decide the path 2 format before the spec hardens |
+| Overlap with zk-inference-prover | It already proves a quantized transformer on the same library family | Build the general front end, which it does not have |
+
+### Open questions
+
+- [ ] Which serde encoding should `proof.bin` use? JSON works and is large.
+- [ ] Should dense layers be wired by random-evaluation claims instead of per-element lookups? Decide at milestone 3.
+- [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
+- [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
+- [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
+- [ ] Is on-chain verification a requirement or an option? If a requirement, the Cairo verifier work moves ahead of milestone 7.
+
+Answered by the review, and recorded here so they are not reopened without cause:
+
+- *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
+- *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.
+- *Does the proof carry its own PCS configuration?* Yes, and Stwo's examples trust it. The verifier compares it with the commitment's before anything else.
+- *Which tinygrad version is pinned?* The v0.14.0 release, not a master commit. Decided by the project owner on Dec 13, 2026.
+- *Where should the exporter hook into tinygrad?* Nowhere. It records this package's own layer calls.
+- *Can intermediate buffers be retained without modifying tinygrad?* Yes, by realizing each layer output and keeping a reference.
+- *Does the library support randomized columns and cross-table lookups in the multi-table prover?* Stwo: lookups yes, challenge-dependent columns by API with no worked example. Plonky3: lookups yes, challenge-dependent columns no.
+
+## References
+
+Prior art:
+
+- [sg-ai-safety-hub/zk-inference-prover](https://github.com/sg-ai-safety-hub/zk-inference-prover)
+- [AntChainOpenLabs/NitrooZK-stwo](https://github.com/AntChainOpenLabs/NitrooZK-stwo)
+- [gizatechxyz/LuminAIR](https://github.com/gizatechxyz/LuminAIR)
+- [Giza x S-two: Powering verifiable ML with LuminAIR](https://starkware.co/blog/giza-x-s-two-powering-verifiable-ml-with-luminair/)
+- [EZKL](https://github.com/zkonduit/ezkl)
+- [DeepProve: Verifiable End-to-End Large Language Model Inference, ePrint 2026/1112](https://eprint.iacr.org/2026/1112)
+- [Jolt Atlas: Verifiable Inference via Lookup Arguments in Zero Knowledge](https://arxiv.org/abs/2602.17452)
+
+Prover libraries:
+
+- [starkware-libs/stwo](https://github.com/starkware-libs/stwo)
+- [starkware-libs/proving](https://github.com/starkware-libs/proving)
+- [starkware-libs/stwo-cairo](https://github.com/starkware-libs/stwo-cairo)
+- [zksecurity/stwo-book](https://github.com/zksecurity/stwo-book)
+- [Introducing S-two 2.0.0 for Developers](https://starkware.co/blog/s-two-2-0-0-prover-for-developers/)
+- [Plonky3](https://github.com/Plonky3/Plonky3)
+
+Background:
+
+- [How STARKs Work: A Primer for the Computationally Minded](https://claude.ai/artifact/KcUZ8kQt2GfJXVyUAPXWqv)
+- [Proximity Gaps: What Happened and How Does It Affect our SNARKs, zkSecurity](https://blog.zksecurity.xyz/posts/proximity-conjecture/)
+
+### Sources read
+
+Read on Dec 13, 2026 from raw repository files. Nothing was cloned, built or run.
+
+| Repository | Reference read |
+| --- | --- |
+| `starkware-libs/stwo` | dev `d5a6afa` (Nov 30, 2026); tag v2.3.0 `3e233e8` |
+| `starkware-libs/proving` | main `d1f0497` (Dec 3, 2026) |
+| `starkware-libs/stwo-cairo` | `stwo_cairo_verifier/` on main |
+| `Plonky3/Plonky3` | main `0d80373` (Oct 26, 2026); tag v0.8.0 `a21e3ed`; branch 0.9.0-rc.2 `fe5e46d` |
+| `Plonky3/Plonky3-recursion` | main `3a69ba6` (Oct 17, 2026) |
+| `tinygrad/tinygrad` | master `840de9f` (Dec 13, 2026); tag v0.14.0 `6f87158d` |
+| `gizatechxyz/LuminAIR` | main, last commit Sep 3, 2025 |
+| `sg-ai-safety-hub/zk-inference-prover` | main, last commit Oct 19, 2026, with its companion results repository |
+
+Since then, milestone 0 built and ran Stwo 2.3.0 from crates.io, and read `docs/statement.md` and `prover/src/gadgets/freivalds/mod.rs` of zk-inference-prover. `docs/NOTES.md` separates what was run from what was only read.
+
+Limits of this reading:
+
+- The tinygrad facts were read at master, not at the v0.14.0 pin. The milestone 1 differential test establishes them at the pin.
+- Most Stwo facts were first read in `proving`, not at the 2.3.0 tag. Milestone 0 has since established the ones the design depends on at the pin.
+- The Starknet protocol facts come from documentation, not code.
+- DeepProve's figures are second-hand; its paper page could not be fetched.
+- The arithmetization, the bound and the gadgets are reasoning from standard techniques and have not been validated by implementation.

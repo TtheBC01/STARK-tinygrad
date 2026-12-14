@@ -1,0 +1,148 @@
+# Notes from reading and running the pinned sources
+
+Findings go here as they are made. Each entry says whether it was **run** (a test in this repository exercises it) or only **read** (seen in source, not exercised).
+
+## Pins
+
+| Item | Pin | Where recorded |
+| --- | --- | --- |
+| Stwo | `stwo` 2.3.0 and `stwo-constraint-framework` 2.3.0 from crates.io | `prover/Cargo.toml`, `prover/Cargo.lock` |
+| Rust | `nightly-2026-01-15`, the toolchain Stwo's own v2.3.0 tag pins | `prover/rust-toolchain.toml` |
+| tinygrad | v0.14.0, commit `6f87158d77f66a36d5f8bbe915170b24e2acabe8` | `pyproject.toml`, `uv.lock` |
+| Python | 3.14 (3.14.4 on the development machine) | `pyproject.toml`, `.python-version` |
+| numpy, pytest | 2.5.5, 9.2.0 | `pyproject.toml`, `uv.lock` |
+
+## Running the tests
+
+One command runs everything, including building the Rust crate and running its tests:
+
+```bash
+uv run pytest
+```
+
+- `uv` manages the Python environment in `.venv`. The system Python has no pip or ensurepip, which is why plain `python -m venv` is not used.
+- rustup was installed without editing the shell profile, so `cargo` may not be on `PATH`. `tests/conftest.py` falls back to `~/.cargo/bin/cargo`. To use cargo by hand, run `export PATH="$HOME/.cargo/bin:$PATH"` first.
+- The Rust tests alone: `cargo test` inside `prover/`.
+
+## Milestone 0: capability checklist
+
+Every item was exercised against Stwo 2.3.0 as published. The tests are in `prover/src/orientation/`.
+
+| Capability | Result | Evidence |
+| --- | --- | --- |
+| Several tables of different heights in one proof | **Run, works.** A 16-row and a 64-row table in one proof. | `two_tables::tests::honest_proof_verifies` |
+| Preprocessed columns committed separately from the witness | **Run, works.** They form tree 0; columns of both heights share it. | `two_tables::tests::prover_root_matches_setup` |
+| LogUp lookups between tables | **Run, works.** | `two_tables::tests::value_not_in_the_input_table_is_caught_by_the_sum_check` |
+| A preprocessed column used as a LogUp multiplicity | **Run, works.** No Stwo example does this. | `two_tables` Input table; removing it breaks 17 tests |
+| M31 with QM31 for challenges | **Run.** | all proofs |
+| Proof serialization to and from bytes | **Run, works through serde.** Stwo has no byte format of its own; see Discrepancies. | `two_tables::tests::proof_round_trips_through_a_file` |
+| A verifier usable without the prover | **Run, works.** The library compiles with the `prover` feature off. | `tests/test_prover_crate.py::test_verifier_builds_without_prover_code` |
+| Witness columns that depend on a mid-proof challenge | **Run, works**, in the same component and the same interaction tree as LogUp. | `challenge_column::tests::*` |
+| Toolchain | **Run.** The prover needs `nightly-2026-01-15`. Whether the verifier-only build compiles on stable was **not tested**: no stable toolchain is installed. | `prover/rust-toolchain.toml` |
+| `verify` does not pin the preprocessed root | **Run, confirmed.** A proof for different wiring is accepted when the root is taken from the proof. | `two_tables::tests::proof_for_different_wiring_is_rejected_by_the_root_check` |
+| The proof carries its own PCS configuration | **Run, confirmed.** `StarkProof` holds a `PcsConfig`, and Stwo's examples build the verifier from it. A proof made with weaker parameters is accepted unless the caller compares. | `two_tables::tests::proof_with_weaker_parameters_is_rejected_by_the_config_check` |
+
+The go/no-go for the randomized matmul check is **go**: nothing in 2.3.0 blocks it, and the fallback to a `proving` repository commit is not needed.
+
+## Milestone 0: what the probes are
+
+- **`two_tables`** is the wiring design in miniature. An Input table takes each public value from the verifier and re-emits it with a preprocessed read count. A taller Reader table reads one input element per row at a preprocessed index, computes `y = x*x + 1`, and emits the output for the verifier to consume. Tuples are `(tensor id, element index, value)`.
+- **`challenge_column`** proves a committed column equals a public vector by random evaluation: after the column is committed, `rho` is drawn, and two extension-field columns in the interaction tree hold `rho^i` and the running sum of `a_i * rho^i`. A LogUp relation sits in the same component. Either mechanism can be switched off so each can be tested alone.
+
+Both are kept as regression tests. If a Stwo upgrade breaks one, an assumption the real tables rely on has changed.
+
+## Facts established about Stwo 2.3.0
+
+All **run** unless marked.
+
+**LogUp**
+
+- Sign convention: an entry with multiplicity `m` adds `m / combine(tuple)` to the component's claimed sum, where `combine(x) = sum_i alpha^i * x_i - z`. Reading is `+1`, producing `n` times is `-n`.
+- Each `relation!` type draws its own `(z, alpha)` from the channel when `draw` is called. Several relations mean several sequential draws from the same transcript point.
+- `LogupTraceGenerator` and the `finalize_logup*` call in `evaluate` must batch identically. `finalize_logup_in_pairs` with two entries is one extension column; `finalize_logup` with one entry is one extension column.
+- Stwo checks each component's LogUp column against that component's claimed sum. It does **not** check that the claimed sums add up. The caller does that, and must include its own terms for public values.
+- A `max_constraint_log_degree_bound` of `log_size + 1` admits constraints of degree 3 in the columns, because the bound is on the quotient. A pair of LogUp fractions with a column as multiplicity fits.
+
+**Layout**
+
+- Column order inside a tree is the order components are created with one `TraceLocationAllocator`, and within a component the order `evaluate` asks for columns. Trace generation has to commit in the same order.
+- Custom interaction columns are read with `next_extension_interaction_mask(INTERACTION_TRACE_IDX, [-1, 0])`. They share tree 2 with LogUp's columns; whichever is requested first comes first.
+- Row offsets are in coset order, and the domain is cyclic: on row 0, offset `-1` is the last row. This gives a "final value" check with only an `is_first` selector.
+- Stored columns are in bit-reversed circle-domain order. `orientation::common::trace::column` converts from row order; every column goes through it.
+- The SIMD backend needs tables of at least 16 rows (`LOG_N_LANES = 4`).
+- The preprocessed root depends on the blowup factor, and not on the query count or proof-of-work bits.
+
+**Prover and verifier behaviour**
+
+- `prove` re-checks the constraints at the out-of-domain point and returns `ProvingError::ConstraintsNotSatisfied` if they fail. This is why several negative tests assert on `prove`. It is a sanity check in the prover, not a substitute for the verifier.
+- Stwo mixes nothing about the statement into the transcript. The caller must mix the public input and output **before** drawing challenges, or a prover could pick an output after seeing them.
+- **Stwo's verifier panics on some malformed proofs.** Removing one decommitment makes `verify` panic in `zip_eq` instead of returning an error (`two_tables::tests::proof_with_a_missing_decommitment_is_never_accepted`). Read, not run: `verify_ex` and `verify_values` also `unwrap` on empty commitment lists. A panic is not an acceptance, but the `verify` subcommand must turn one into exit status 1. This is a requirement on milestone 2.
+- `checked_inverse` exists because the field `inverse` panics on zero, and the verifier computes inverses of values the prover influences.
+
+## Checking that the negative tests bite
+
+All 31 Rust tests passed the first time they compiled, which says nothing about whether the negative tests can fail. So each constraint and each verifier check was removed in turn, and the suite rerun, to see that the test meant to depend on it fails.
+
+| Removed | Tests that then fail |
+| --- | --- |
+| Root comparison in `verify_toy` | the wiring-substitution test |
+| Root comparison, and root taken from the proof | both root tests |
+| PCS configuration comparison | the weaker-parameters test |
+| Cross-table sum check | both sum-check tests |
+| Reader's arithmetic constraint | the arithmetic-witness test |
+| Preprocessed read count (forced to 1) | 17 tests, including the honest proof |
+| Spike: final-sum constraint | the differing-column test |
+| Spike: running-sum step constraint | both forged-sum tests |
+| Spike: power constraint | the forged-powers test |
+| Spike: verifier sum check | the LogUp-alone test |
+
+Two things this turned up:
+
+- One spike test did not isolate the constraint it named: its forgery also broke the final-sum constraint. It was rewritten so that only the power constraint is violated.
+- The preprocessed root is protected twice. The explicit comparison gives a clear error, and feeding the commitment's root (not the proof's) into the Merkle verifier independently makes a substituted tree fail. Removing either alone changes no verdict.
+
+The script that did this is not in the repository. It edits source by text pattern, which is too brittle to maintain as it stands.
+
+## Discrepancies with DESIGN.md
+
+- **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
+- **The verifier has one more duty than DESIGN.md listed:** binding the statement to the transcript before challenges are drawn. Added to the design's table.
+- **A verdict must survive a verifier panic.** Not in the design. Added as a milestone 2 requirement.
+- **A second preprocessed tree is possible on a fork.** zk-inference-prover commits selectors and wiring in a "shape tree" the verifier rebuilds itself, separate from the weights tree it compares with a published manifest. That is the two-root scheme DESIGN.md dropped. It runs on a modified Stwo, and vanilla 2.3.0 treats tree 0 specially, so the single-root decision stands, but the idea has a working precedent.
+
+## Notes on zk-inference-prover
+
+Read from its `main` branch on Dec 13, 2026: `docs/statement.md` and `prover/src/gadgets/freivalds/mod.rs`. Nothing was run.
+
+**How it states what is proved**
+
+- A proof covers one segment: one transformer layer over one block of token positions, or the head over one block. A sequence is a grid of segments, and a separate step checks that adjacent segments' boundary commitments match.
+- The statement document is a table of **edges**, each marked bound, unbound or absent, with a paragraph per edge saying what a dishonest prover could do if it were unbound. Every way of switching an edge off is a flag named `--unsound-...`, and a run that used one is recorded as a control, never as a result.
+- Worth copying: write this project's statement the same way, as a list of edges with the attack each one prevents, and print which were bound with every proof.
+
+**How its Freivalds gadget is built**
+
+- It is two-sided: random `rv` over output index and random `s` over token index, each as powers of one challenge. The check is `r^T Y s = (r^T W)(X s)`, reduced to scalars.
+- Rows run over (input channel, token chunk). Each row holds several preprocessed weights and several committed activation bytes, which is how the committed cost per weight gets far below one cell.
+- Three kinds of extension-field running column, all read with `next_extension_interaction_mask(INTERACTION_TRACE_IDX, [-1, 0])`:
+  - `v = sum_t s^t * X[k, t]`, shared by every matmul with the same input.
+  - `u = sum_i rv^i * W[i, k]`, one per matmul.
+  - `acc = sum_k u * v`, one per matmul, compared with a claim on an `end` row.
+- Preprocessed selectors (`nofirst`, `last`, `notzero`, `end`) gate the recurrences.
+- The claim it compares against is the *same* random evaluation taken over the accumulator cells that the rescale component commits. Nothing is committed twice, and no per-element lookup links the matmul to the rescale.
+- The mechanism is exactly what `challenge_column` exercises here. Its `eval.claim(...)` call is an addition in its fork; on vanilla 2.3.0 a constant in the eval struct does the same job.
+
+**A design input for milestones 3 and 5**
+
+It wires tensors between components by comparing random-evaluation claims, not by per-element LogUp. Where a consumer reads a whole tensor in a fixed order, one running-sum column per side and one equality replace a lookup per element and its multiplicity. DESIGN.md wires everything with LogUp, which is more general (it handles the arbitrary index maps of convolution padding). Decide at milestone 3 whether dense layers should use claims instead.
+
+## tinygrad
+
+- **Run:** the pinned release installs under Python 3.14 and a trivial tensor expression evaluates. `tests/test_environment.py` checks the installed commit, because the version string alone does not identify it.
+- Nothing about integer semantics has been run yet. Every tinygrad statement in DESIGN.md is still a reading of master. Milestone 1 settles them.
+
+## Not verified
+
+- Whether the verifier-only build compiles on stable Rust.
+- Proof sizes and prover times. The probe tables are too small to mean anything.
+- Any security level. The test parameters are named `insecure_test_pcs_config` and give about 13 bits by Stwo's own conjectured accounting.

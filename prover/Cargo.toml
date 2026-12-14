@@ -1,0 +1,40 @@
+[package]
+name = "stark-tinygrad-prover"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "STARK prover and verifier for quantized tinygrad inference"
+publish = false
+
+[lib]
+name = "stark_tinygrad_prover"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stark-tinygrad-prover"
+path = "src/main.rs"
+
+[features]
+default = ["prover", "parallel"]
+# Everything that generates traces and proofs. Verification builds without it.
+prover = ["stwo/prover", "stwo-constraint-framework/prover"]
+parallel = ["stwo/parallel", "stwo-constraint-framework/parallel"]
+
+[dependencies]
+# Exact pins. Do not loosen: Stwo's unpublished 2.4.0 is incompatible with 2.3.0.
+stwo = { version = "=2.3.0", default-features = false, features = ["std"] }
+stwo-constraint-framework = { version = "=2.3.0", default-features = false, features = ["std"] }
+# Already in Stwo's own dependency tree at these major versions; needed to name
+# the traits its API is written against.
+num-traits = "0.2.19"
+itertools = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+# Byte format for proofs and JSON files. Stwo ships serde derives but no format
+# of its own. Recorded in docs/DECISIONS.md as awaiting owner confirmation.
+serde_json = "1.0"
+
+[profile.dev]
+opt-level = 1
+
+[profile.test]
+opt-level = 2

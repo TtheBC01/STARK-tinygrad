@@ -1,0 +1,6 @@
+# The nightly that Stwo 2.3.0 itself pins (rust-toolchain.toml at tag v2.3.0).
+# Stwo's prover uses unstable features, so a nightly is required to build it.
+[toolchain]
+channel = "nightly-2026-01-15"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
