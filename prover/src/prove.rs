@@ -19,7 +19,7 @@ use crate::commitment::{
     named_parameters, Commitment, OpInfo, PublicTensor, HASH, MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
-    LinearOp, LinearWitness, Model, ModelError, PublicIo, ARITHMETIZER, FIELD, QUANTIZATION,
+    LinearOp, Model, ModelError, ModelWitness, PublicIo, ARITHMETIZER, FIELD, QUANTIZATION,
     SCHEMA_VERSION,
 };
 use crate::util::trace::{column, evaluation, twiddles, Evaluation};
@@ -35,36 +35,56 @@ fn log_table_size(rows: usize) -> u32 {
     rows.next_power_of_two().ilog2().max(MIN_LOG_TABLE_SIZE)
 }
 
-/// The tables a dense layer needs, in the order they are committed.
-pub fn table_specs(op: &LinearOp) -> Vec<TableSpec> {
-    vec![
-        TableSpec::Input {
-            log_size: log_table_size(op.n_in),
-        },
-        TableSpec::Mac {
-            op: 0,
-            log_size: log_table_size(op.wiring.n_rows()),
-        },
-        TableSpec::Rescale {
-            op: 0,
-            log_size: log_table_size(op.n_out),
-            shift: op.shift,
-            q_bits: op.bound.q_bits,
-        },
-        TableSpec::Activation { op: 0 },
-        TableSpec::Range {},
-    ]
+/// The tables a model needs, in the order they are committed: the Input
+/// table; a multiply-accumulate, a rescale and an activation table for each
+/// operation; the Range table.
+pub fn table_specs(model: &Model) -> Vec<TableSpec> {
+    let mut tables = vec![TableSpec::Input {
+        log_size: log_table_size(model.n_in()),
+    }];
+    for (k, op) in model.ops.iter().enumerate() {
+        let op_id = k as u32;
+        tables.extend([
+            TableSpec::Mac {
+                op: op_id,
+                log_size: log_table_size(op.wiring.n_rows()),
+            },
+            TableSpec::Rescale {
+                op: op_id,
+                log_size: log_table_size(op.n_out),
+                shift: op.shift,
+                q_bits: op.bound.q_bits,
+            },
+            TableSpec::Activation { op: op_id },
+        ]);
+    }
+    tables.push(TableSpec::Range {});
+    tables
+}
+
+/// Where operation `k`'s three tables sit in the table list.
+const fn mac_table(k: usize) -> usize {
+    1 + 3 * k
+}
+const fn rescale_table(k: usize) -> usize {
+    2 + 3 * k
 }
 
 fn zeros(len: usize) -> Vec<M31> {
     vec![M31::zero(); len]
 }
 
-/// The preprocessed columns of every table, in row order.
-struct Preprocessed {
-    input_idx: Vec<M31>,
-    input_is_real: Vec<M31>,
-    input_read_count: Vec<M31>,
+/// A column that is `values` on the first rows and zero on the rest.
+fn padded(values: impl IntoIterator<Item = M31>, len: usize) -> Vec<M31> {
+    let mut column = zeros(len);
+    for (slot, value) in column.iter_mut().zip(values) {
+        *slot = value;
+    }
+    column
+}
+
+/// The preprocessed columns of one operation's tables, in row order.
+struct LayerPreprocessed {
     mac_w: Vec<M31>,
     mac_init: Vec<M31>,
     mac_keep: Vec<M31>,
@@ -77,18 +97,13 @@ struct Preprocessed {
     rescale_read_count: Vec<M31>,
     activation_x: Vec<M31>,
     activation_y: Vec<M31>,
-    range_value: Vec<M31>,
 }
 
-impl Preprocessed {
-    fn new(op: &LinearOp, tables: &[TableSpec]) -> Self {
-        let input_len = 1usize << tables[0].log_size();
-        let mac_len = 1usize << tables[1].log_size();
-        let rescale_len = 1usize << tables[2].log_size();
+impl LayerPreprocessed {
+    /// `output_read_counts` says how often each element of this operation's
+    /// output is read.
+    fn new(op: &LinearOp, mac_len: usize, rescale_len: usize, output_read_counts: &[u32]) -> Self {
         let mut p = Self {
-            input_idx: zeros(input_len),
-            input_is_real: zeros(input_len),
-            input_read_count: zeros(input_len),
             mac_w: zeros(mac_len),
             mac_init: zeros(mac_len),
             mac_keep: zeros(mac_len),
@@ -96,16 +111,12 @@ impl Preprocessed {
             mac_out_idx: zeros(mac_len),
             mac_in_idx: zeros(mac_len),
             mac_is_real: zeros(mac_len),
-            rescale_out_idx: zeros(rescale_len),
-            rescale_is_real: zeros(rescale_len),
-            rescale_read_count: zeros(rescale_len),
+            rescale_out_idx: padded((0..op.n_out).map(M31::from), rescale_len),
+            rescale_is_real: padded((0..op.n_out).map(|_| m31(1)), rescale_len),
+            rescale_read_count: padded(output_read_counts.iter().map(|&c| m31(c)), rescale_len),
             activation_x: (-128i64..128).map(felt).collect(),
             activation_y: op.table.iter().map(|&y| felt(y as i64)).collect(),
-            range_value: (0..BYTE_TABLE_ROWS as u32).map(m31).collect(),
         };
-
-        // How often each input element is read is fixed by the wiring.
-        let mut read_counts = vec![0u32; op.n_in];
         let rows = op.wiring.n_rows();
         let mut group = 0usize;
         for row in 0..rows {
@@ -114,8 +125,6 @@ impl Preprocessed {
                 group += 1;
             }
             let last = row + 1 == rows || op.wiring.reset[row + 1];
-            let input = op.wiring.input_index[row] as usize;
-            read_counts[input] += 1;
             p.mac_w[row] = felt(op.weight[op.wiring.weight_index[row] as usize] as i64);
             p.mac_init[row] = if reset {
                 felt(op.bias[group] as i64)
@@ -125,31 +134,15 @@ impl Preprocessed {
             p.mac_keep[row] = m31(!reset as u32);
             p.mac_is_last[row] = m31(last as u32);
             p.mac_out_idx[row] = M31::from(group);
-            p.mac_in_idx[row] = M31::from(input);
+            p.mac_in_idx[row] = M31::from(op.wiring.input_index[row] as usize);
             p.mac_is_real[row] = m31(1);
         }
         // Rows past `rows` stay zero: padding.
-
-        for (i, &count) in read_counts.iter().enumerate() {
-            p.input_idx[i] = M31::from(i);
-            p.input_is_real[i] = m31(1);
-            p.input_read_count[i] = m31(count);
-        }
-        for j in 0..op.n_out {
-            p.rescale_out_idx[j] = M31::from(j);
-            p.rescale_is_real[j] = m31(1);
-            // The model's output is read once, by the verifier.
-            p.rescale_read_count[j] = m31(1);
-        }
         p
     }
 
-    /// In the order of [`crate::air::preprocessed_ids`].
-    fn row_order_columns(&self) -> [&Vec<M31>; 16] {
+    fn row_order_columns(&self) -> [&Vec<M31>; 12] {
         [
-            &self.input_idx,
-            &self.input_is_real,
-            &self.input_read_count,
             &self.mac_w,
             &self.mac_init,
             &self.mac_keep,
@@ -162,18 +155,67 @@ impl Preprocessed {
             &self.rescale_read_count,
             &self.activation_x,
             &self.activation_y,
-            &self.range_value,
         ]
+    }
+}
+
+/// The preprocessed columns of every table, in row order.
+struct Preprocessed {
+    input_idx: Vec<M31>,
+    input_is_real: Vec<M31>,
+    input_read_count: Vec<M31>,
+    layers: Vec<LayerPreprocessed>,
+    range_value: Vec<M31>,
+}
+
+impl Preprocessed {
+    fn new(model: &Model, tables: &[TableSpec]) -> Self {
+        let input_len = 1usize << tables[0].log_size();
+        let n_in = model.n_in();
+        // How often each element of a tensor is read is fixed by the wiring
+        // of the operation that reads it.
+        let input_counts = model.read_counts(0);
+        let layers = model
+            .ops
+            .iter()
+            .enumerate()
+            .map(|(k, op)| {
+                LayerPreprocessed::new(
+                    op,
+                    1 << tables[mac_table(k)].log_size(),
+                    1 << tables[rescale_table(k)].log_size(),
+                    &model.read_counts(k + 1),
+                )
+            })
+            .collect();
+        Self {
+            input_idx: padded((0..n_in).map(M31::from), input_len),
+            input_is_real: padded((0..n_in).map(|_| m31(1)), input_len),
+            input_read_count: padded(input_counts.iter().map(|&c| m31(c)), input_len),
+            layers,
+            range_value: (0..BYTE_TABLE_ROWS as u32).map(m31).collect(),
+        }
+    }
+
+    /// In the order of [`crate::air::preprocessed_ids`].
+    fn row_order_columns(&self) -> Vec<&Vec<M31>> {
+        let mut columns = vec![&self.input_idx, &self.input_is_real, &self.input_read_count];
+        for layer in &self.layers {
+            columns.extend(layer.row_order_columns());
+        }
+        columns.push(&self.range_value);
+        columns
     }
 
     fn evaluations(&self) -> Vec<Evaluation> {
         self.row_order_columns()
+            .into_iter()
             .map(|c| evaluation(column(c)))
-            .to_vec()
+            .collect()
     }
 }
 
-/// The witness columns of the rescale table, in row order.
+/// The witness columns of a rescale table, in row order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RescaleTrace {
     pub acc: Vec<M31>,
@@ -186,15 +228,21 @@ pub struct RescaleTrace {
     pub y: Vec<M31>,
 }
 
+/// The witness columns of one operation's tables, in row order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerTrace {
+    pub mac_x: Vec<M31>,
+    pub mac_acc: Vec<M31>,
+    pub rescale: RescaleTrace,
+    pub activation_mult: Vec<M31>,
+}
+
 /// The witness columns of every table, in row order and padded to the table
 /// heights. Tests alter these to model a dishonest prover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Traces {
     pub input_value: Vec<M31>,
-    pub mac_x: Vec<M31>,
-    pub mac_acc: Vec<M31>,
-    pub rescale: RescaleTrace,
-    pub activation_mult: Vec<M31>,
+    pub layers: Vec<LayerTrace>,
     pub range_mult: Vec<M31>,
 }
 
@@ -246,134 +294,150 @@ impl RescaleTrace {
 }
 
 impl Traces {
-    /// Recomputes the Range and Activation tables' multiplicities from the
-    /// rescale table as it stands. A looked-up value that is not in a table
-    /// is not counted, which leaves the lookup unbalanced.
-    pub fn recount_multiplicities(&mut self, op: &LinearOp) {
-        let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
+    /// Recomputes the Range table's multiplicities, and every Activation
+    /// table's, from the rescale tables as they stand. A looked-up value that
+    /// is not in a table is not counted, which leaves the lookup unbalanced.
+    pub fn recount_multiplicities(&mut self, model: &Model) {
         let mut range = vec![0u32; BYTE_TABLE_ROWS];
-        for col in self.rescale.range_lookups(r_plan, q_plan) {
-            for value in col {
-                if let Some(count) = range.get_mut(value.0 as usize) {
-                    *count += 1;
+        for (op, layer) in model.ops.iter().zip(&mut self.layers) {
+            let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
+            for col in layer.rescale.range_lookups(r_plan, q_plan) {
+                for value in col {
+                    if let Some(count) = range.get_mut(value.0 as usize) {
+                        *count += 1;
+                    }
                 }
             }
-        }
-        let mut activation = vec![0u32; BYTE_TABLE_ROWS];
-        for (&x, &y) in self.rescale.y_sat.iter().zip(&self.rescale.y) {
-            if let Some(x) = as_int8(x) {
-                if felt(op.activate(x) as i64) == y {
-                    activation[(x as i16 + 128) as usize] += 1;
+            let mut activation = vec![0u32; BYTE_TABLE_ROWS];
+            for (&x, &y) in layer.rescale.y_sat.iter().zip(&layer.rescale.y) {
+                if let Some(x) = as_int8(x) {
+                    if felt(op.activate(x) as i64) == y {
+                        activation[(x as i16 + 128) as usize] += 1;
+                    }
                 }
             }
+            layer.activation_mult = activation.into_iter().map(m31).collect();
         }
         self.range_mult = range.into_iter().map(m31).collect();
-        self.activation_mult = activation.into_iter().map(m31).collect();
     }
 }
 
 /// Lays a witness into table rows.
 ///
-/// The multiply rows' running accumulators are computed here from the weights
-/// and the input. Everything in the rescale table is copied from the witness
-/// as given, so that a wrong hint is caught by the constraints and not
-/// corrected on the way in.
-pub fn build_traces(op: &LinearOp, witness: &LinearWitness) -> Result<Traces, ModelError> {
-    let per_output = [
-        ("acc", &witness.acc),
-        ("q", &witness.q),
-        ("r", &witness.r),
-        ("b_lo", &witness.b_lo),
-        ("b_hi", &witness.b_hi),
-        ("d", &witness.d),
-        ("pre", &witness.pre),
-        ("y", &witness.y),
-    ];
-    if witness.x.len() != op.n_in {
-        return Err(ModelError(format!(
-            "witness x has {} elements, expected {}",
-            witness.x.len(),
-            op.n_in
-        )));
+/// Each operation's multiply rows read the tensor the witness holds for that
+/// operation's input, and their running accumulators are computed here from
+/// the weights and those values. Everything in the rescale tables is copied
+/// from the witness as given, so that a wrong hint is caught by the
+/// constraints and not corrected on the way in.
+pub fn build_traces(model: &Model, witness: &ModelWitness) -> Result<Traces, ModelError> {
+    let mismatch = |what: String, len: usize, want: usize| {
+        ModelError(format!(
+            "witness {what} has {len} elements, expected {want}"
+        ))
+    };
+    if witness.x.len() != model.n_in() {
+        return Err(mismatch("x".into(), witness.x.len(), model.n_in()));
     }
-    for (what, values) in per_output {
-        if values.len() != op.n_out {
-            return Err(ModelError(format!(
-                "witness {what} has {} elements, expected {}",
-                values.len(),
-                op.n_out
-            )));
-        }
+    if witness.layers.len() != model.ops.len() {
+        return Err(mismatch(
+            "layer list".into(),
+            witness.layers.len(),
+            model.ops.len(),
+        ));
     }
-    let tables = table_specs(op);
-    let input_len = 1usize << tables[0].log_size();
-    let mac_len = 1usize << tables[1].log_size();
-    let rescale_len = 1usize << tables[2].log_size();
-    let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
-
-    let mut input_value = zeros(input_len);
-    for (slot, &x) in input_value.iter_mut().zip(&witness.x) {
-        *slot = felt(x);
-    }
-
-    let mut mac_x = zeros(mac_len);
-    let mut mac_acc = zeros(mac_len);
-    let mut group = 0usize;
-    let mut running = M31::zero();
-    for row in 0..op.wiring.n_rows() {
-        if op.wiring.reset[row] {
-            if row > 0 {
-                group += 1;
+    for (op, layer) in model.ops.iter().zip(&witness.layers) {
+        for (what, values) in [
+            ("acc", &layer.acc),
+            ("q", &layer.q),
+            ("r", &layer.r),
+            ("b_lo", &layer.b_lo),
+            ("b_hi", &layer.b_hi),
+            ("d", &layer.d),
+            ("pre", &layer.pre),
+            ("y", &layer.y),
+        ] {
+            if values.len() != op.n_out {
+                return Err(mismatch(
+                    format!("{}.{what}", op.name),
+                    values.len(),
+                    op.n_out,
+                ));
             }
-            running = felt(op.bias[group] as i64);
         }
-        let w = felt(op.weight[op.wiring.weight_index[row] as usize] as i64);
-        let x = felt(witness.x[op.wiring.input_index[row] as usize]);
-        running += w * x;
-        mac_x[row] = x;
-        mac_acc[row] = running;
     }
+    let tables = table_specs(model);
 
-    // A padding row of the rescale table is an honest rescale of a zero
-    // accumulator. Its range and activation lookups are real ones; only its
-    // links to other tables are switched off.
-    let half = 1i64 << (op.shift - 1);
-    let q_offset = 1i64 << (op.bound.q_bits - 1);
-    let padding_y = op.activate(0) as i64;
-    let row = |j: usize, real: &[i64], padding: i64| real.get(j).copied().unwrap_or(padding);
-    let limb_columns = |plan: LimbPlan, value_at: &dyn Fn(usize) -> i64| -> Vec<Vec<M31>> {
-        let rows: Vec<Vec<M31>> = (0..rescale_len)
-            .map(|j| decompose(value_at(j), plan))
-            .collect();
-        (0..plan.n_limbs)
-            .map(|i| rows.iter().map(|limbs| limbs[i]).collect())
-            .collect()
-    };
-    let scalar_column = |real: &[i64], padding: i64| -> Vec<M31> {
-        (0..rescale_len)
-            .map(|j| felt(row(j, real, padding)))
-            .collect()
-    };
-    let rescale = RescaleTrace {
-        acc: scalar_column(&witness.acc, 0),
-        r_limbs: limb_columns(r_plan, &|j| row(j, &witness.r, half)),
-        q_limbs: limb_columns(q_plan, &|j| row(j, &witness.q, 0) + q_offset),
-        b_lo: scalar_column(&witness.b_lo, 0),
-        b_hi: scalar_column(&witness.b_hi, 0),
-        d_limbs: limb_columns(q_plan, &|j| row(j, &witness.d, 0)),
-        y_sat: scalar_column(&witness.pre, 0),
-        y: scalar_column(&witness.y, padding_y),
-    };
+    let mut layers = Vec::with_capacity(model.ops.len());
+    for (k, (op, hints)) in model.ops.iter().zip(&witness.layers).enumerate() {
+        let mac_len = 1usize << tables[mac_table(k)].log_size();
+        let rescale_len = 1usize << tables[rescale_table(k)].log_size();
+        let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
+        let x = witness.input_of(k);
+
+        let mut mac_x = zeros(mac_len);
+        let mut mac_acc = zeros(mac_len);
+        let mut group = 0usize;
+        let mut running = M31::zero();
+        for row in 0..op.wiring.n_rows() {
+            if op.wiring.reset[row] {
+                if row > 0 {
+                    group += 1;
+                }
+                running = felt(op.bias[group] as i64);
+            }
+            let w = felt(op.weight[op.wiring.weight_index[row] as usize] as i64);
+            let value = felt(x[op.wiring.input_index[row] as usize]);
+            running += w * value;
+            mac_x[row] = value;
+            mac_acc[row] = running;
+        }
+
+        // A padding row of the rescale table is an honest rescale of a zero
+        // accumulator. Its range and activation lookups are real ones; only
+        // its links to other tables are switched off.
+        let half = 1i64 << (op.shift - 1);
+        let q_offset = 1i64 << (op.bound.q_bits - 1);
+        let padding_y = op.activate(0) as i64;
+        let row = |j: usize, real: &[i64], padding: i64| real.get(j).copied().unwrap_or(padding);
+        let limb_columns = |plan: LimbPlan, value_at: &dyn Fn(usize) -> i64| -> Vec<Vec<M31>> {
+            let rows: Vec<Vec<M31>> = (0..rescale_len)
+                .map(|j| decompose(value_at(j), plan))
+                .collect();
+            (0..plan.n_limbs)
+                .map(|i| rows.iter().map(|limbs| limbs[i]).collect())
+                .collect()
+        };
+        let scalar_column = |real: &[i64], padding: i64| -> Vec<M31> {
+            (0..rescale_len)
+                .map(|j| felt(row(j, real, padding)))
+                .collect()
+        };
+        layers.push(LayerTrace {
+            mac_x,
+            mac_acc,
+            rescale: RescaleTrace {
+                acc: scalar_column(&hints.acc, 0),
+                r_limbs: limb_columns(r_plan, &|j| row(j, &hints.r, half)),
+                q_limbs: limb_columns(q_plan, &|j| row(j, &hints.q, 0) + q_offset),
+                b_lo: scalar_column(&hints.b_lo, 0),
+                b_hi: scalar_column(&hints.b_hi, 0),
+                d_limbs: limb_columns(q_plan, &|j| row(j, &hints.d, 0)),
+                y_sat: scalar_column(&hints.pre, 0),
+                y: scalar_column(&hints.y, padding_y),
+            },
+            activation_mult: zeros(BYTE_TABLE_ROWS),
+        });
+    }
 
     let mut traces = Traces {
-        input_value,
-        mac_x,
-        mac_acc,
-        rescale,
-        activation_mult: zeros(BYTE_TABLE_ROWS),
+        input_value: padded(
+            witness.x.iter().map(|&v| felt(v)),
+            1 << tables[0].log_size(),
+        ),
+        layers,
         range_mult: zeros(BYTE_TABLE_ROWS),
     };
-    traces.recount_multiplicities(op);
+    traces.recount_multiplicities(model);
     Ok(traces)
 }
 
@@ -382,14 +446,13 @@ pub fn build_traces(op: &LinearOp, witness: &LinearWitness) -> Result<Traces, Mo
 pub fn setup(model: &Model, parameters: &str) -> Result<Commitment, String> {
     let config = named_parameters(parameters)
         .ok_or_else(|| format!("unknown proof parameters {parameters:?}"))?;
-    let op = &model.op;
-    let tables = table_specs(op);
+    let tables = table_specs(model);
     let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
     let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
     let mut commitment_scheme =
         CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
     let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(Preprocessed::new(op, &tables).evaluations());
+    tree_builder.extend_evals(Preprocessed::new(model, &tables).evaluations());
     tree_builder.commit(&mut Blake2sChannel::default());
 
     let commitment = Commitment {
@@ -403,21 +466,25 @@ pub fn setup(model: &Model, parameters: &str) -> Result<Commitment, String> {
         config,
         preprocessed_root: commitment_scheme.roots()[0],
         public_input: PublicTensor {
-            name: op.input.clone(),
-            len: op.n_in,
+            name: model.input_name().into(),
+            len: model.n_in(),
         },
         public_output: PublicTensor {
-            name: op.output.clone(),
-            len: op.n_out,
+            name: model.output_name().into(),
+            len: model.n_out(),
         },
         tables,
-        info: vec![OpInfo {
-            name: op.name.clone(),
-            n_in: op.n_in,
-            n_out: op.n_out,
-            shift: op.shift,
-            q_bits: op.bound.q_bits,
-        }],
+        info: model
+            .ops
+            .iter()
+            .map(|op| OpInfo {
+                name: op.name.clone(),
+                n_in: op.n_in,
+                n_out: op.n_out,
+                shift: op.shift,
+                q_bits: op.bound.q_bits,
+            })
+            .collect(),
     };
     commitment.validate()?;
     Ok(commitment)
@@ -450,17 +517,22 @@ struct Entry {
 }
 
 impl Entry {
-    fn read(id: u32, a: &[M31], b: Val) -> Self {
+    fn new(num: Num, id: u32, a: &[M31], b: &[M31]) -> Self {
         Self {
-            num: Num::One,
+            num,
             id,
             a: Val::Col(column(a)),
-            b,
+            b: Val::Col(column(b)),
         }
     }
 
     fn range(value: &[M31]) -> Self {
-        Self::read(bus::RANGE8, value, Val::Const(M31::zero()))
+        Self {
+            num: Num::One,
+            id: bus::RANGE8,
+            a: Val::Col(column(value)),
+            b: Val::Const(M31::zero()),
+        }
     }
 
     fn packed(&self, vec_row: usize, relation: &Bus) -> (PackedQM31, PackedQM31) {
@@ -480,6 +552,14 @@ impl Entry {
         ]);
         (numerator, denominator)
     }
+}
+
+fn read(multiplicity: &[M31]) -> Num {
+    Num::Col(column(multiplicity))
+}
+
+fn emit(multiplicity: &[M31]) -> Num {
+    Num::NegCol(column(multiplicity))
 }
 
 /// The interaction columns for a table's entries, batched two to a column in
@@ -519,13 +599,9 @@ pub fn prove(
     io: &PublicIo,
     traces: &Traces,
 ) -> Result<Proof, ProvingError> {
-    let op = &model.op;
-    let tables = table_specs(op);
-    let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
-    let col = |values: &Vec<M31>, table: usize| {
-        assert_eq!(values.len(), 1 << tables[table].log_size());
-        column(values)
-    };
+    let tables = table_specs(model);
+    let n_ops = model.ops.len();
+    assert_eq!(traces.layers.len(), n_ops);
 
     let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
     let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
@@ -535,7 +611,7 @@ pub fn prove(
         CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
 
     // Tree 0: preprocessed columns.
-    let pre = Preprocessed::new(op, &tables);
+    let pre = Preprocessed::new(model, &tables);
     let mut tree_builder = commitment_scheme.tree_builder();
     tree_builder.extend_evals(pre.evaluations());
     tree_builder.commit(channel);
@@ -544,27 +620,34 @@ pub fn prove(
 
     // Tree 1: main trace, table by table, in the order each table's
     // constraints ask for its columns.
-    let rs = &traces.rescale;
-    let mut main = vec![
-        col(&traces.input_value, 0),
-        col(&traces.mac_x, 1),
-        col(&traces.mac_acc, 1),
-        col(&rs.acc, 2),
-    ];
-    main.extend(rs.r_limbs.iter().map(|c| col(c, 2)));
-    main.extend(rs.q_limbs.iter().map(|c| col(c, 2)));
-    main.push(col(&rs.b_lo, 2));
-    main.push(col(&rs.b_hi, 2));
-    main.extend(rs.d_limbs.iter().map(|c| col(c, 2)));
-    main.push(col(&rs.y_sat, 2));
-    main.push(col(&rs.y, 2));
-    main.push(col(&traces.activation_mult, 3));
-    main.push(col(&traces.range_mult, 4));
-    assert_eq!(rs.r_limbs.len(), r_plan.n_limbs);
-    assert_eq!(rs.q_limbs.len(), q_plan.n_limbs);
-    assert_eq!(rs.d_limbs.len(), q_plan.n_limbs);
+    let mut main: Vec<(&Vec<M31>, usize)> = vec![(&traces.input_value, 0)];
+    for (k, (op, layer)) in model.ops.iter().zip(&traces.layers).enumerate() {
+        let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
+        let rs = &layer.rescale;
+        assert_eq!(rs.r_limbs.len(), r_plan.n_limbs);
+        assert_eq!(rs.q_limbs.len(), q_plan.n_limbs);
+        assert_eq!(rs.d_limbs.len(), q_plan.n_limbs);
+        main.push((&layer.mac_x, mac_table(k)));
+        main.push((&layer.mac_acc, mac_table(k)));
+        let rescale_columns = std::iter::once(&rs.acc)
+            .chain(&rs.r_limbs)
+            .chain(&rs.q_limbs)
+            .chain([&rs.b_lo, &rs.b_hi])
+            .chain(&rs.d_limbs)
+            .chain([&rs.y_sat, &rs.y]);
+        main.extend(rescale_columns.map(|c| (c, rescale_table(k))));
+        main.push((&layer.activation_mult, rescale_table(k) + 1));
+    }
+    main.push((&traces.range_mult, tables.len() - 1));
     let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(main.into_iter().map(evaluation).collect::<Vec<_>>());
+    tree_builder.extend_evals(
+        main.into_iter()
+            .map(|(values, table)| {
+                assert_eq!(values.len(), 1 << tables[table].log_size());
+                evaluation(column(values))
+            })
+            .collect::<Vec<_>>(),
+    );
     tree_builder.commit(channel);
 
     // Challenges exist only from here on.
@@ -572,79 +655,87 @@ pub fn prove(
 
     // Tree 2: interaction trace. Each list mirrors, entry for entry, what the
     // table's constraints declare.
-    let input_entries = [
-        Entry {
-            num: Num::Col(column(&pre.input_is_real)),
-            id: bus::PUBLIC_INPUT,
-            a: Val::Col(column(&pre.input_idx)),
-            b: Val::Col(column(&traces.input_value)),
-        },
-        Entry {
-            num: Num::NegCol(column(&pre.input_read_count)),
-            id: bus::tensor(0),
-            a: Val::Col(column(&pre.input_idx)),
-            b: Val::Col(column(&traces.input_value)),
-        },
-    ];
-    let mac_entries = [
-        Entry {
-            num: Num::Col(column(&pre.mac_is_real)),
-            id: bus::tensor(0),
-            a: Val::Col(column(&pre.mac_in_idx)),
-            b: Val::Col(column(&traces.mac_x)),
-        },
-        Entry {
-            num: Num::NegCol(column(&pre.mac_is_last)),
-            id: bus::accumulator(0),
-            a: Val::Col(column(&pre.mac_out_idx)),
-            b: Val::Col(column(&traces.mac_acc)),
-        },
-    ];
-    let mut rescale_entries = vec![Entry {
-        num: Num::Col(column(&pre.rescale_is_real)),
-        id: bus::accumulator(0),
-        a: Val::Col(column(&pre.rescale_out_idx)),
-        b: Val::Col(column(&rs.acc)),
-    }];
-    rescale_entries.extend(
-        rs.range_lookups(r_plan, q_plan)
-            .iter()
-            .map(|values| Entry::range(values)),
-    );
-    rescale_entries.push(Entry::read(
-        bus::activation(0),
-        &rs.y_sat,
-        Val::Col(column(&rs.y)),
-    ));
-    rescale_entries.push(Entry {
-        num: Num::NegCol(column(&pre.rescale_read_count)),
-        id: output_tensor_id(1),
-        a: Val::Col(column(&pre.rescale_out_idx)),
-        b: Val::Col(column(&rs.y)),
-    });
-    let activation_entries = [Entry {
-        num: Num::NegCol(column(&traces.activation_mult)),
-        id: bus::activation(0),
-        a: Val::Col(column(&pre.activation_x)),
-        b: Val::Col(column(&pre.activation_y)),
-    }];
-    let range_entries = [Entry {
-        num: Num::NegCol(column(&traces.range_mult)),
+    let mut per_table: Vec<Vec<Entry>> = vec![vec![
+        Entry::new(
+            read(&pre.input_is_real),
+            bus::PUBLIC_INPUT,
+            &pre.input_idx,
+            &traces.input_value,
+        ),
+        Entry::new(
+            emit(&pre.input_read_count),
+            bus::tensor(0),
+            &pre.input_idx,
+            &traces.input_value,
+        ),
+    ]];
+    for (k, ((op, layer), lp)) in model
+        .ops
+        .iter()
+        .zip(&traces.layers)
+        .zip(&pre.layers)
+        .enumerate()
+    {
+        let op_id = k as u32;
+        let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
+        let rs = &layer.rescale;
+        per_table.push(vec![
+            Entry::new(
+                read(&lp.mac_is_real),
+                bus::tensor(op_id),
+                &lp.mac_in_idx,
+                &layer.mac_x,
+            ),
+            Entry::new(
+                emit(&lp.mac_is_last),
+                bus::accumulator(op_id),
+                &lp.mac_out_idx,
+                &layer.mac_acc,
+            ),
+        ]);
+        let mut rescale_entries = vec![Entry::new(
+            read(&lp.rescale_is_real),
+            bus::accumulator(op_id),
+            &lp.rescale_out_idx,
+            &rs.acc,
+        )];
+        rescale_entries.extend(
+            rs.range_lookups(r_plan, q_plan)
+                .iter()
+                .map(|values| Entry::range(values)),
+        );
+        rescale_entries.push(Entry::new(
+            Num::One,
+            bus::activation(op_id),
+            &rs.y_sat,
+            &rs.y,
+        ));
+        rescale_entries.push(Entry::new(
+            emit(&lp.rescale_read_count),
+            bus::tensor(op_id + 1),
+            &lp.rescale_out_idx,
+            &rs.y,
+        ));
+        per_table.push(rescale_entries);
+        per_table.push(vec![Entry::new(
+            emit(&layer.activation_mult),
+            bus::activation(op_id),
+            &lp.activation_x,
+            &lp.activation_y,
+        )]);
+    }
+    per_table.push(vec![Entry {
+        num: emit(&traces.range_mult),
         id: bus::RANGE8,
         a: Val::Col(column(&pre.range_value)),
         b: Val::Const(M31::zero()),
-    }];
+    }]);
+    assert_eq!(per_table.len(), tables.len());
+    debug_assert_eq!(bus::tensor(n_ops as u32), output_tensor_id(n_ops as u32));
 
-    let per_table: [&[Entry]; 5] = [
-        &input_entries,
-        &mac_entries,
-        &rescale_entries,
-        &activation_entries,
-        &range_entries,
-    ];
     let mut interaction = Vec::new();
     let mut claimed_sums = Vec::new();
-    for (table, entries) in tables.iter().zip(per_table) {
+    for (table, entries) in tables.iter().zip(&per_table) {
         let (columns, sum) = logup_in_pairs(table.log_size(), entries, &relation);
         interaction.extend(columns);
         claimed_sums.push(sum);
@@ -667,7 +758,7 @@ pub fn prove(
 mod tests {
     use super::*;
     use crate::commitment::PARAMETERS_INSECURE_TEST;
-    use crate::model::{identity_table, relu_table};
+    use crate::model::{identity_table, relu_table, LayerWitness};
     use crate::verify::{verify, VerifyError};
 
     /// A small deterministic generator, so tests need no random-number crate.
@@ -701,7 +792,7 @@ mod tests {
         model: Model,
         commitment: Commitment,
         x: Vec<i8>,
-        witness: LinearWitness,
+        witness: ModelWitness,
         io: PublicIo,
         traces: Traces,
     }
@@ -728,11 +819,11 @@ mod tests {
             .collect();
         let x: Vec<i8> = (0..n_in).map(|_| rng.int8()).collect();
         let op = LinearOp::dense("fc", n_in, n_out, shift, weight, bias, table).unwrap();
-        let model = Model { op };
+        let model = Model::single(op);
         let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
-        let witness = LinearWitness::honest(&model.op, &x);
+        let witness = ModelWitness::honest(&model, &x);
         let io = witness.public_io();
-        let traces = build_traces(&model.op, &witness).unwrap();
+        let traces = build_traces(&model, &witness).unwrap();
         Fixture {
             model,
             commitment,
@@ -755,7 +846,7 @@ mod tests {
         (1..200)
             .map(|seed| fixture(seed, 7, 9, 7))
             .find(|f| {
-                let w = &f.witness;
+                let w = &f.witness.layers[0];
                 w.q.iter().any(|&q| q >= 140)
                     && w.q.iter().any(|&q| q <= -140)
                     && w.q.iter().any(|&q| (-100..-1).contains(&q))
@@ -767,7 +858,7 @@ mod tests {
 
     impl Fixture {
         fn op(&self) -> &LinearOp {
-            &self.model.op
+            &self.model.ops[0]
         }
 
         fn prove(&self, io: &PublicIo, traces: &Traces) -> Result<Proof, ProvingError> {
@@ -790,14 +881,22 @@ mod tests {
             }
         }
 
-        /// Alters the witness and the claimed statement, lets the limbs and
-        /// multiplicities follow as far as they can, and attempts a proof.
-        fn attempt_edit(&self, edit: impl FnOnce(&mut LinearWitness, &mut PublicIo)) -> Outcome {
+        /// Alters the whole witness and the claimed statement, lets the limbs
+        /// and multiplicities follow as far as they can, and attempts a proof.
+        fn attempt_model_edit(
+            &self,
+            edit: impl FnOnce(&mut ModelWitness, &mut PublicIo),
+        ) -> Outcome {
             let mut witness = self.witness.clone();
             let mut io = self.io.clone();
             edit(&mut witness, &mut io);
-            let traces = build_traces(self.op(), &witness).unwrap();
+            let traces = build_traces(&self.model, &witness).unwrap();
             self.attempt(&io, &traces)
+        }
+
+        /// The same, for the first layer's witness.
+        fn attempt_edit(&self, edit: impl FnOnce(&mut LayerWitness, &mut PublicIo)) -> Outcome {
+            self.attempt_model_edit(|witness, io| edit(&mut witness.layers[0], io))
         }
 
         fn attempt_traces(&self, edit: impl FnOnce(&mut Traces)) -> Outcome {
@@ -808,7 +907,7 @@ mod tests {
 
         /// The first output element whose quotient satisfies `pred`.
         fn row(&self, pred: impl Fn(i64) -> bool) -> usize {
-            self.witness
+            self.witness.layers[0]
                 .q
                 .iter()
                 .position(|&q| pred(q))
@@ -874,11 +973,11 @@ mod tests {
     #[test]
     fn the_standard_fixture_exercises_every_branch() {
         let f = standard();
-        let w = &f.witness;
+        let w = &f.witness.layers[0];
         assert_eq!(f.traces.input_value.len(), 16);
-        assert_eq!(f.traces.mac_x.len(), 64);
+        assert_eq!(f.traces.layers[0].mac_x.len(), 64);
         assert_eq!(f.real_mac_rows(), 63);
-        assert_eq!(f.traces.rescale.acc.len(), 16);
+        assert_eq!(f.traces.layers[0].rescale.acc.len(), 16);
         assert!(w.b_hi.contains(&1) && w.b_lo.contains(&1));
         assert!(w.b_hi.iter().zip(&w.b_lo).any(|(&hi, &lo)| hi + lo == 0));
         // ReLU zeroes a negative value and passes a positive one.
@@ -906,12 +1005,12 @@ mod tests {
             op.bound.q_bits + op.shift >= 29,
             "fixture should sit near the limit"
         );
-        let model = Model { op };
+        let model = Model::single(op);
         let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
-        let witness = LinearWitness::honest(&model.op, &vec![-128i8; n_in]);
-        assert!(witness.acc[0] > 1 << 28);
+        let witness = ModelWitness::honest(&model, &vec![-128i8; n_in]);
+        assert!(witness.layers[0].acc[0] > 1 << 28);
         let io = witness.public_io();
-        let traces = build_traces(&model.op, &witness).unwrap();
+        let traces = build_traces(&model, &witness).unwrap();
         let proof = prove(&model, commitment.config, &io, &traces).unwrap();
         verify(&commitment, &io, proof).unwrap();
     }
@@ -976,25 +1075,72 @@ mod tests {
         }
     }
 
-    /// Flips one bit at a time through a whole proof. Whatever decodes must
+    /// Flips every bit of a whole proof, one at a time. Whatever decodes must
     /// not be accepted, and nothing may panic out of `verify`.
+    ///
+    /// With the insecure test parameters a tampered proof has a real chance
+    /// of surviving the FRI queries, so this is not a test of soundness. It
+    /// is a test that no bit of the file is ignored: every flip so far that
+    /// was accepted pointed at a field the verifier did not check.
     #[test]
     fn no_single_bit_flip_of_a_proof_is_accepted() {
         let f = fixture(5, 5, 3, 4);
         let good = f.prove_honest().to_bytes();
-        let mut decoded = 0;
-        for position in 0..good.len() {
-            let mut bytes = good.clone();
-            bytes[position] ^= 1 << (position % 8);
-            if let Ok(proof) = Proof::from_bytes(&bytes) {
-                decoded += 1;
-                assert!(
-                    verify(&f.commitment, &f.io, proof).is_err(),
-                    "flipping a bit of byte {position} gave an accepted proof"
-                );
-            }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let positions: Vec<usize> = (0..good.len()).collect();
+        let decoded: usize = std::thread::scope(|scope| {
+            let workers: Vec<_> = positions
+                .chunks(good.len().div_ceil(threads))
+                .map(|chunk| {
+                    let (f, good) = (&f, &good);
+                    scope.spawn(move || {
+                        let mut decoded = 0;
+                        for &position in chunk {
+                            for bit in 0..8 {
+                                let mut bytes = good.clone();
+                                bytes[position] ^= 1 << bit;
+                                if let Ok(proof) = Proof::from_bytes(&bytes) {
+                                    decoded += 1;
+                                    assert!(
+                                        verify(&f.commitment, &f.io, proof).is_err(),
+                                        "flipping bit {bit} of byte {position} of {} gave an \
+                                         accepted proof",
+                                        good.len()
+                                    );
+                                }
+                            }
+                        }
+                        decoded
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        assert!(decoded > good.len() * 4, "most flips should still decode");
+    }
+
+    /// The last FRI layer's polynomial is stored with its coefficient count's
+    /// log beside it, and Stwo does not check the two agree. In a release
+    /// build a stored log of 64 where 0 is right changes nothing; in a debug
+    /// build it panics. Either way it is not the proof the prover made.
+    #[test]
+    fn fri_last_layer_with_a_wrong_stored_size_is_refused() {
+        let f = standard();
+        let mut bytes = f.prove_honest().to_bytes();
+        // The stored log is the proof's last byte, and is 0 for these parameters.
+        let last = bytes.len() - 1;
+        assert_eq!(bytes[last], 0);
+        for wrong in [64u8, 1, 2, 63] {
+            bytes[last] = wrong;
+            let proof = Proof::from_bytes(&bytes).expect("still decodes");
+            let result = verify(&f.commitment, &f.io, proof);
+            assert!(
+                matches!(result, Err(VerifyError::MalformedProof)),
+                "stored log {wrong}: {result:?}"
+            );
         }
-        assert!(decoded > good.len() / 2, "most flips should still decode");
+        bytes[last] = 0;
+        verify(&f.commitment, &f.io, Proof::from_bytes(&bytes).unwrap()).unwrap();
     }
 
     // ---- padding ------------------------------------------------------------
@@ -1006,7 +1152,7 @@ mod tests {
             for row in 7..16 {
                 t.input_value[row] = m31(1_000_000 + row as u32);
             }
-            t.mac_x[63] = m31(424_242);
+            t.layers[0].mac_x[63] = m31(424_242);
         });
         assert!(matches!(outcome, Accepted), "{outcome:?}");
     }
@@ -1015,7 +1161,7 @@ mod tests {
     fn multiply_accumulator_on_a_padding_row_must_be_zero() {
         let f = standard();
         assert!(matches!(
-            f.attempt_traces(|t| t.mac_acc[63] = m31(5)),
+            f.attempt_traces(|t| t.layers[0].mac_acc[63] = m31(5)),
             Refused
         ));
     }
@@ -1027,22 +1173,22 @@ mod tests {
         let f = standard();
         let padding = 12;
         assert!(matches!(
-            f.attempt_traces(|t| t.rescale.acc[padding] = m31(64)),
+            f.attempt_traces(|t| t.layers[0].rescale.acc[padding] = m31(64)),
             Refused
         ));
         assert!(matches!(
-            f.attempt_traces(|t| t.rescale.y_sat[padding] = m31(3)),
+            f.attempt_traces(|t| t.layers[0].rescale.y_sat[padding] = m31(3)),
             Refused
         ));
         // Its accumulator is not linked to anything, though: a padding row
         // rescaling some other accumulator, consistently, changes nothing.
         let outcome = f.attempt_traces(|t| {
             // acc = 128 with shift 7: acc + 64 = 1 * 128 + 64, so q = 1, r = 64.
-            t.rescale.acc[padding] = m31(128);
-            t.rescale.q_limbs[0][padding] += m31(1);
-            t.rescale.y_sat[padding] = m31(1);
-            t.rescale.y[padding] = m31(1);
-            t.recount_multiplicities(f.op());
+            t.layers[0].rescale.acc[padding] = m31(128);
+            t.layers[0].rescale.q_limbs[0][padding] += m31(1);
+            t.layers[0].rescale.y_sat[padding] = m31(1);
+            t.layers[0].rescale.y[padding] = m31(1);
+            t.recount_multiplicities(&f.model);
         });
         assert!(matches!(outcome, Accepted), "{outcome:?}");
     }
@@ -1054,7 +1200,7 @@ mod tests {
         let f = standard();
         for i in [0, 3, 6] {
             // The witness's input changes; nothing derived from it does.
-            let outcome = f.attempt_edit(|w, _| w.x[i] += 1);
+            let outcome = f.attempt_model_edit(|w, _| w.x[i] += 1);
             assert!(sum_check_rejects(&outcome), "input {i}: {outcome:?}");
         }
     }
@@ -1063,7 +1209,7 @@ mod tests {
     fn altered_running_accumulator_is_refused() {
         let f = standard();
         for row in [0, 3, 6, 7, 20, f.real_mac_rows() - 1] {
-            let outcome = f.attempt_traces(|t| t.mac_acc[row] += M31::from(1u32));
+            let outcome = f.attempt_traces(|t| t.layers[0].mac_acc[row] += M31::from(1u32));
             assert!(matches!(outcome, Refused), "row {row}: {outcome:?}");
         }
     }
@@ -1072,7 +1218,7 @@ mod tests {
     fn altered_accumulator_quotient_or_remainder_is_refused() {
         let f = standard();
         for j in [0, 4, 8] {
-            type Edit = fn(&mut LinearWitness, usize);
+            type Edit = fn(&mut LayerWitness, usize);
             let edits: [(&str, Edit); 3] = [
                 ("acc", |w, j| w.acc[j] += 1),
                 ("q", |w, j| w.q[j] += 1),
@@ -1089,7 +1235,7 @@ mod tests {
     fn altered_saturate_hint_or_pre_activation_is_refused() {
         let f = standard();
         let j = f.saturated_high();
-        type Edit = fn(&mut LinearWitness, usize);
+        type Edit = fn(&mut LayerWitness, usize);
         let edits: [(&str, Edit); 5] = [
             ("b_hi cleared", |w, j| w.b_hi[j] = 0),
             ("b_hi is 2", |w, j| w.b_hi[j] = 2),
@@ -1193,7 +1339,7 @@ mod tests {
     /// is not the true saturated value. Returns `(output, b, d, y_sat)`.
     fn find_fractional_selector(f: &Fixture, high: bool) -> (usize, M31, i64, i8) {
         let limit = 1i64 << f.op().bound.q_bits;
-        for (j, &q) in f.witness.q.iter().enumerate() {
+        for (j, &q) in f.witness.layers[0].q.iter().enumerate() {
             let (u, v) = if high {
                 (felt(q - 128), felt(127 - q))
             } else {
@@ -1208,7 +1354,7 @@ mod tests {
                 y_sat += step;
                 let b = felt(d) * u.inverse();
                 let Some(t) = as_int8(y_sat) else { continue };
-                if t as i64 != f.witness.pre[j] && b != M31::zero() && b != m31(1) {
+                if t as i64 != f.witness.layers[0].pre[j] && b != M31::zero() && b != m31(1) {
                     return (j, b, d, t);
                 }
             }
@@ -1288,7 +1434,7 @@ mod tests {
     fn remainder_too_wide_for_its_limbs_is_rejected() {
         let f = (1..200)
             .map(|seed| fixture(seed, 7, 9, 8))
-            .find(|f| f.witness.q.iter().any(|&q| q >= 140))
+            .find(|f| f.witness.layers[0].q.iter().any(|&q| q >= 140))
             .unwrap();
         let j = f.saturated_high();
         let outcome = f.attempt_edit(|w, _| {
@@ -1306,14 +1452,13 @@ mod tests {
     fn a_wrong_remainder_in_range_forces_a_quotient_out_of_range() {
         let f = standard();
         let shift = f.op().shift;
-        let j = f
-            .witness
+        let j = f.witness.layers[0]
             .r
             .iter()
             .position(|&r| r < 126)
             .expect("a row with room to raise r");
         let half = 1i64 << (shift - 1);
-        let w0 = &f.witness;
+        let w0 = &f.witness.layers[0];
         let forced_q = (felt(w0.acc[j] + half - w0.r[j] - 1) * m31(1 << shift).inverse()).0 as i64;
         assert!(
             forced_q > 1 << 20,
@@ -1340,11 +1485,11 @@ mod tests {
         // 7, so use the quotient, which has two: add 256 to limb 0 and take 1
         // from limb 1. The value is unchanged.
         let j = f.row(|q| q + (1 << (f.op().bound.q_bits - 1)) >= 256);
-        assert!(f.traces.rescale.q_limbs.len() >= 2);
+        assert!(f.traces.layers[0].rescale.q_limbs.len() >= 2);
         let outcome = f.attempt_traces(|t| {
-            t.rescale.q_limbs[0][j] += m31(256);
-            t.rescale.q_limbs[1][j] -= m31(1);
-            t.recount_multiplicities(f.op());
+            t.layers[0].rescale.q_limbs[0][j] += m31(256);
+            t.layers[0].rescale.q_limbs[1][j] -= m31(1);
+            t.recount_multiplicities(&f.model);
         });
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
     }
@@ -1354,7 +1499,7 @@ mod tests {
         let f = standard();
         let outcome = f.attempt_traces(|t| t.range_mult[5] += m31(1));
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
-        let outcome = f.attempt_traces(|t| t.activation_mult[200] += m31(1));
+        let outcome = f.attempt_traces(|t| t.layers[0].activation_mult[200] += m31(1));
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
     }
 
@@ -1425,9 +1570,12 @@ mod tests {
         let f = standard();
         let mut other_x = f.x.clone();
         other_x[2] = other_x[2].wrapping_add(1);
-        let other = LinearWitness::honest(f.op(), &other_x);
-        assert_ne!(other.y, f.witness.y, "the claim under test must be false");
-        let traces = build_traces(f.op(), &other).unwrap();
+        let other = ModelWitness::honest(&f.model, &other_x);
+        assert_ne!(
+            other.layers[0].y, f.witness.layers[0].y,
+            "the claim under test must be false"
+        );
+        let traces = build_traces(&f.model, &other).unwrap();
         // Statement: the real input, with the other input's output.
         let io = PublicIo {
             input: f.x.clone(),
@@ -1476,18 +1624,21 @@ mod tests {
         let op = f.op();
         let mut other_x = f.x.clone();
         other_x[2] = other_x[2].wrapping_add(9);
-        let other = LinearWitness::honest(op, &other_x);
-        let other_traces = build_traces(op, &other).unwrap();
-        assert_ne!(other.acc[0], f.witness.acc[0]);
+        let other = ModelWitness::honest(&f.model, &other_x);
+        let other_traces = build_traces(&f.model, &other).unwrap();
+        assert_ne!(other.layers[0].acc[0], f.witness.layers[0].acc[0]);
 
         let mut traces = f.traces.clone();
         // Output 0's multiply rows.
         for row in 0..op.n_in {
-            traces.mac_x[row] = other_traces.mac_x[row];
-            traces.mac_acc[row] = other_traces.mac_acc[row];
+            traces.layers[0].mac_x[row] = other_traces.layers[0].mac_x[row];
+            traces.layers[0].mac_acc[row] = other_traces.layers[0].mac_acc[row];
         }
         // Output 0's rescale row.
-        let (src, dst) = (&other_traces.rescale, &mut traces.rescale);
+        let (src, dst) = (
+            &other_traces.layers[0].rescale,
+            &mut traces.layers[0].rescale,
+        );
         dst.acc[0] = src.acc[0];
         dst.b_lo[0] = src.b_lo[0];
         dst.b_hi[0] = src.b_hi[0];
@@ -1502,10 +1653,10 @@ mod tests {
                 dl[0] = sl[0];
             }
         }
-        traces.recount_multiplicities(op);
+        traces.recount_multiplicities(&f.model);
 
         let mut io = f.io.clone();
-        io.output[0] = other.y[0] as i8;
+        io.output[0] = other.layers[0].y[0] as i8;
         let outcome = f.attempt(&io, &traces);
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
     }
@@ -1538,7 +1689,7 @@ mod tests {
         let (a, b) = (f.saturated_high(), f.in_range_positive());
         assert_ne!(f.io.output[a], f.io.output[b]);
         let mut traces = f.traces.clone();
-        let rs = &mut traces.rescale;
+        let rs = &mut traces.layers[0].rescale;
         for col in [
             &mut rs.acc,
             &mut rs.b_lo,
@@ -1583,9 +1734,12 @@ mod tests {
         let mut other_x = f.x.clone();
         other_x.swap(2, 3);
         assert_ne!(other_x, f.x);
-        let other = LinearWitness::honest(f.op(), &other_x);
-        assert_ne!(other.y, f.witness.y, "the claim under test must be false");
-        let traces = build_traces(f.op(), &other).unwrap();
+        let other = ModelWitness::honest(&f.model, &other_x);
+        assert_ne!(
+            other.layers[0].y, f.witness.layers[0].y,
+            "the claim under test must be false"
+        );
+        let traces = build_traces(&f.model, &other).unwrap();
         let io = PublicIo {
             input: f.x.clone(),
             output: other.public_io().output,
@@ -1603,9 +1757,12 @@ mod tests {
         let f = standard();
         let mut other_x = f.x.clone();
         other_x.swap(2, 3);
-        let other = LinearWitness::honest(f.op(), &other_x);
-        assert_ne!(other.y, f.witness.y, "the claim under test must be false");
-        let mut traces = build_traces(f.op(), &other).unwrap();
+        let other = ModelWitness::honest(&f.model, &other_x);
+        assert_ne!(
+            other.layers[0].y, f.witness.layers[0].y,
+            "the claim under test must be false"
+        );
+        let mut traces = build_traces(&f.model, &other).unwrap();
         traces.input_value = f.traces.input_value.clone();
         let io = PublicIo {
             input: f.x.clone(),
@@ -1615,10 +1772,298 @@ mod tests {
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
     }
 
+    // ---- several layers ----------------------------------------------------------
+
+    /// A model of several layers. `widths` has one more entry than there are
+    /// layers; layer `k` uses `shifts[k]` and `tables[k]`.
+    fn mlp_fixture(seed: u64, widths: &[usize], shifts: &[u32], tables: Vec<Vec<i8>>) -> Fixture {
+        let mut rng = Lcg(seed);
+        let ops: Vec<LinearOp> = widths
+            .windows(2)
+            .zip(shifts)
+            .zip(tables)
+            .enumerate()
+            .map(|(k, ((pair, &shift), table))| {
+                let (n_in, n_out) = (pair[0], pair[1]);
+                let weight: Vec<i8> = (0..n_in * n_out).map(|_| rng.int8()).collect();
+                let bias: Vec<i32> = (0..n_out)
+                    .map(|_| (rng.next() % 4001) as i32 - 2000)
+                    .collect();
+                LinearOp::new(
+                    &format!("op{k}"),
+                    &format!("t{k}"),
+                    &format!("t{}", k + 1),
+                    n_in,
+                    n_out,
+                    shift,
+                    weight,
+                    bias,
+                    crate::model::MacWiring::dense(n_in, n_out),
+                    table,
+                )
+                .unwrap()
+            })
+            .collect();
+        let x: Vec<i8> = (0..widths[0]).map(|_| rng.int8()).collect();
+        let model = Model::new(ops).unwrap();
+        let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
+        let witness = ModelWitness::honest(&model, &x);
+        let io = witness.public_io();
+        let traces = build_traces(&model, &witness).unwrap();
+        Fixture {
+            model,
+            commitment,
+            x,
+            witness,
+            io,
+            traces,
+        }
+    }
+
+    /// Three layers, 12 -> 10 -> 10 -> 5, with a different table on each.
+    /// The middle layers have equal widths so that one tensor could be
+    /// mistaken for another if nothing told them apart. The seed is chosen so
+    /// that the first layer's output has two unequal neighbours to exchange.
+    fn mlp() -> Fixture {
+        (1..200)
+            .map(|seed| {
+                mlp_fixture(
+                    seed,
+                    &[12, 10, 10, 5],
+                    &[8, 7, 6],
+                    vec![relu_table(), random_table(seed), identity_table()],
+                )
+            })
+            .find(|f| {
+                let y0 = &f.witness.layers[0].y;
+                y0[2] != y0[3] && f.witness.layers[0].y != f.witness.layers[1].y
+            })
+            .expect("some seed gives a usable first layer")
+    }
+
+    /// The witness with layers `from..` recomputed honestly from a given
+    /// value of the tensor that layer `from` reads.
+    fn rerun_from(f: &Fixture, from: usize, input: &[i64]) -> ModelWitness {
+        let mut witness = f.witness.clone();
+        let mut current: Vec<i8> = input.iter().map(|&v| v as i8).collect();
+        for k in from..f.model.ops.len() {
+            witness.layers[k] = LayerWitness::honest(&f.model.ops[k], &current);
+            current = witness.layers[k].y.iter().map(|&v| v as i8).collect();
+        }
+        witness
+    }
+
+    #[test]
+    fn multi_layer_models_prove_and_verify() {
+        let shapes: [(&[usize], &[u32]); 4] = [
+            (&[12, 10, 10, 5], &[8, 7, 6]),
+            (&[40, 3], &[9]),
+            (&[6, 6, 6, 6, 6, 6], &[7, 6, 6, 6, 6]),
+            (&[1, 17, 1], &[3, 9]),
+        ];
+        for (i, (widths, shifts)) in shapes.into_iter().enumerate() {
+            let tables = (0..shifts.len())
+                .map(|k| {
+                    if k % 2 == 0 {
+                        relu_table()
+                    } else {
+                        random_table(k as u64)
+                    }
+                })
+                .collect();
+            let f = mlp_fixture(50 + i as u64, widths, shifts, tables);
+            assert_eq!(f.commitment.tables.len(), 2 + 3 * shifts.len());
+            assert_eq!(f.commitment.info.len(), shifts.len());
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{widths:?}: {outcome:?}");
+        }
+    }
+
+    #[test]
+    fn the_three_layer_fixture_commits_to_eleven_tables() {
+        let f = mlp();
+        assert_eq!(crate::commitment::n_ops(&f.commitment.tables), Ok(3));
+        assert_eq!(f.commitment.public_input.name, "t0");
+        assert_eq!(f.commitment.public_output.name, "t3");
+        assert_eq!(f.commitment.public_output.len, 5);
+        // Each layer reads the previous layer's output.
+        assert_eq!(f.witness.input_of(2), f.witness.layers[1].y.as_slice());
+        assert!(matches!(f.attempt(&f.io, &f.traces), Accepted));
+    }
+
+    #[test]
+    fn any_altered_value_in_any_layer_is_not_accepted() {
+        let f = mlp();
+        type Edit = fn(&mut LayerWitness);
+        let edits: [(&str, Edit); 8] = [
+            ("acc", |w| w.acc[1] += 1),
+            ("q", |w| w.q[1] += 1),
+            ("r", |w| w.r[1] ^= 1),
+            ("b_lo", |w| w.b_lo[1] ^= 1),
+            ("b_hi", |w| w.b_hi[1] ^= 1),
+            ("d", |w| w.d[1] += 1),
+            ("pre", |w| {
+                w.pre[1] = if w.pre[1] < 100 {
+                    w.pre[1] + 1
+                } else {
+                    w.pre[1] - 1
+                }
+            }),
+            ("y", |w| {
+                w.y[1] = if w.y[1] < 100 { w.y[1] + 1 } else { w.y[1] - 1 }
+            }),
+        ];
+        for k in 0..3 {
+            for (what, edit) in edits {
+                let outcome = f.attempt_model_edit(|w, _| edit(&mut w.layers[k]));
+                assert!(
+                    !matches!(outcome, Accepted),
+                    "layer {k}, {what}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// The first layer is honest. Every later layer is run, honestly and
+    /// completely, on an intermediate tensor that differs in one element, and
+    /// the result is claimed. Each table is self-consistent; only the second
+    /// layer's read of the first layer's output finds a value that was never
+    /// emitted.
+    #[test]
+    fn later_layers_run_on_a_different_intermediate_tensor_are_rejected() {
+        let f = mlp();
+        let mut y0 = f.witness.layers[0].y.clone();
+        y0[4] = if y0[4] < 100 { y0[4] + 1 } else { y0[4] - 1 };
+        let mut forged = rerun_from(&f, 1, &y0);
+        assert_ne!(
+            forged.public_io().output,
+            f.io.output,
+            "the claim under test must be false"
+        );
+        // The second layer's multiply rows must read the altered tensor.
+        forged.layers[0].y = y0;
+        let mut traces = build_traces(&f.model, &forged).unwrap();
+        // ...while the first layer's own tables stay exactly honest.
+        traces.layers[0] = f.traces.layers[0].clone();
+        traces.recount_multiplicities(&f.model);
+        let io = PublicIo {
+            input: f.x.clone(),
+            output: forged.public_io().output,
+        };
+        let outcome = f.attempt(&io, &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// The same with two elements of the intermediate tensor exchanged: every
+    /// value the second layer reads was emitted, the right number of times.
+    /// Only the element index in the tuple objects.
+    #[test]
+    fn later_layers_run_on_a_reordered_intermediate_tensor_are_rejected() {
+        let f = mlp();
+        let mut y0 = f.witness.layers[0].y.clone();
+        y0.swap(2, 3);
+        let mut forged = rerun_from(&f, 1, &y0);
+        assert_ne!(
+            forged.public_io().output,
+            f.io.output,
+            "the claim under test must be false"
+        );
+        forged.layers[0].y = y0;
+        let mut traces = build_traces(&f.model, &forged).unwrap();
+        traces.layers[0] = f.traces.layers[0].clone();
+        traces.recount_multiplicities(&f.model);
+        let io = PublicIo {
+            input: f.x.clone(),
+            output: forged.public_io().output,
+        };
+        let outcome = f.attempt(&io, &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// The prover presents an intermediate tensor as the model's output. The
+    /// two have the same length here; the tensor id in the tuple is what
+    /// tells them apart.
+    #[test]
+    fn claiming_an_intermediate_tensor_as_the_output_is_rejected() {
+        let f = mlp_fixture(9, &[8, 6, 6], &[7, 6], vec![relu_table(), relu_table()]);
+        let intermediate: Vec<i8> = f.witness.layers[0].y.iter().map(|&v| v as i8).collect();
+        assert_ne!(intermediate, f.io.output);
+        let io = PublicIo {
+            input: f.x.clone(),
+            output: intermediate,
+        };
+        let outcome = f.attempt(&io, &f.traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// A layer applies another layer's activation table. The prover credits
+    /// the lookup to that other table, so the count of lookups made equals
+    /// the count claimed. Only the operation in the tuple's id objects.
+    #[test]
+    fn a_layer_cannot_use_another_layers_activation_table() {
+        let f = mlp();
+        let (op0, op1) = (&f.model.ops[0], &f.model.ops[1]);
+        let j = (0..op0.n_out)
+            .find(|&j| {
+                let pre = f.witness.layers[0].pre[j] as i8;
+                op0.activate(pre) != op1.activate(pre)
+            })
+            .expect("the two tables differ on some saturated value");
+        let pre = f.witness.layers[0].pre[j] as i8;
+        let mut y0 = f.witness.layers[0].y.clone();
+        y0[j] = op1.activate(pre) as i64;
+        let forged = {
+            let mut w = rerun_from(&f, 1, &y0);
+            w.layers[0].y = y0;
+            w
+        };
+        let mut traces = build_traces(&f.model, &forged).unwrap();
+        // Credit the first layer's lookup to the second layer's table.
+        traces.layers[1].activation_mult[(pre as i16 + 128) as usize] += m31(1);
+        let io = forged.public_io();
+        let outcome = f.attempt(&io, &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn proof_for_an_altered_later_layer_fails_against_the_original_commitment() {
+        let f = mlp();
+        type Edit = fn(&mut LinearOp);
+        let edits: [(usize, &str, Edit); 3] = [
+            (2, "weight", |op| {
+                op.weight[7] = op.weight[7].wrapping_add(1)
+            }),
+            (1, "bias", |op| op.bias[3] += 1),
+            (1, "activation table entry", |op| {
+                op.table[130] = op.table[130].wrapping_add(1)
+            }),
+        ];
+        for (k, what, edit) in edits {
+            let mut ops = f.model.ops.clone();
+            edit(&mut ops[k]);
+            let model = Model::new(ops).unwrap();
+            let witness = ModelWitness::honest(&model, &f.x);
+            let io = witness.public_io();
+            let traces = build_traces(&model, &witness).unwrap();
+            let proof = prove(&model, f.commitment.config, &io, &traces).unwrap();
+            verify(
+                &setup(&model, PARAMETERS_INSECURE_TEST).unwrap(),
+                &io,
+                proof.clone(),
+            )
+            .unwrap();
+            let result = verify(&f.commitment, &io, proof);
+            assert!(
+                matches!(result, Err(VerifyError::RootMismatch)),
+                "layer {k}, {what}: {result:?}"
+            );
+        }
+    }
+
     // ---- the description -------------------------------------------------------
 
     fn proof_for_altered_model(f: &Fixture, edit: impl FnOnce(&mut LinearOp)) -> (PublicIo, Proof) {
-        let mut op = f.model.op.clone();
+        let mut op = f.model.ops[0].clone();
         edit(&mut op);
         // Re-validate, as loading from disk would.
         let op = LinearOp::new(
@@ -1626,10 +2071,10 @@ mod tests {
             op.wiring, op.table,
         )
         .unwrap();
-        let model = Model { op };
-        let witness = LinearWitness::honest(&model.op, &f.x);
+        let model = Model::single(op);
+        let witness = ModelWitness::honest(&model, &f.x);
         let io = witness.public_io();
-        let traces = build_traces(&model.op, &witness).unwrap();
+        let traces = build_traces(&model, &witness).unwrap();
         // An honest proof for the altered model, with the original parameters.
         let proof = prove(&model, f.commitment.config, &io, &traces).unwrap();
         // It is a perfectly good proof for the altered model's own commitment.
@@ -1810,25 +2255,29 @@ mod tests {
     #[test]
     fn witness_of_the_wrong_length_is_an_error_not_a_panic() {
         let f = standard();
-        type Edit = fn(&mut LinearWitness);
-        let edits: [Edit; 6] = [
+        type Edit = fn(&mut ModelWitness);
+        let edits: [Edit; 8] = [
             |w| {
                 w.x.pop();
             },
-            |w| w.acc.push(0),
+            |w| w.layers[0].acc.push(0),
             |w| {
-                w.q.pop();
+                w.layers[0].q.pop();
             },
-            |w| w.r.push(0),
+            |w| w.layers[0].r.push(0),
             |w| {
-                w.b_hi.pop();
+                w.layers[0].b_hi.pop();
             },
-            |w| w.y.push(0),
+            |w| w.layers[0].y.push(0),
+            |w| {
+                w.layers.pop();
+            },
+            |w| w.layers.push(w.layers[0].clone()),
         ];
         for edit in edits {
             let mut witness = f.witness.clone();
             edit(&mut witness);
-            assert!(build_traces(f.op(), &witness).is_err());
+            assert!(build_traces(&f.model, &witness).is_err());
         }
     }
 

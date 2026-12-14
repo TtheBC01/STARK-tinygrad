@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use stark_tinygrad_prover::commitment::{Commitment, PARAMETERS_INSECURE_TEST};
-use stark_tinygrad_prover::model::{relu_table, LinearOp, LinearWitness, Model, PublicIo};
+use stark_tinygrad_prover::model::{relu_table, LinearOp, Model, ModelWitness, PublicIo};
 use stark_tinygrad_prover::prove::{build_traces, prove, setup};
 use stark_tinygrad_prover::verify::Proof;
 
@@ -29,10 +29,10 @@ impl Fixture {
         let weight: Vec<i8> = (0..35).map(|i| ((i * 37) % 251) as u8 as i8).collect();
         let bias = vec![100, -200, 300, -400, 500];
         let op = LinearOp::dense("fc", 7, 5, 4, weight, bias, relu_table()).unwrap();
-        let model = Model { op };
+        let model = Model::single(op);
         let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
-        let witness = LinearWitness::honest(&model.op, &[5, -6, 7, -128, 127, 0, 33]);
-        let traces = build_traces(&model.op, &witness).unwrap();
+        let witness = ModelWitness::honest(&model, &[5, -6, 7, -128, 127, 0, 33]);
+        let traces = build_traces(&model, &witness).unwrap();
         let io = witness.public_io();
         let proof = prove(&model, commitment.config, &io, &traces).unwrap();
 

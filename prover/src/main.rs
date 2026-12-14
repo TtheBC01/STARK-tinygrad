@@ -116,7 +116,7 @@ fn cmd_setup(args: &Args) -> ExitCode {
 
 #[cfg(feature = "prover")]
 fn cmd_prove(args: &Args) -> ExitCode {
-    use stark_tinygrad_prover::model::{LinearWitness, Model};
+    use stark_tinygrad_prover::model::{Model, ModelWitness};
     use stark_tinygrad_prover::prove::{build_traces, prove, setup};
 
     const MISMATCH_FLAG: &str = "--allow-commitment-mismatch";
@@ -156,8 +156,7 @@ fn cmd_prove(args: &Args) -> ExitCode {
             Err(e) => return fail(e),
         }
     }
-    let op = &model.op;
-    let witness = match LinearWitness::load(run_dir, op) {
+    let witness = match ModelWitness::load(run_dir, &model) {
         Ok(witness) => witness,
         Err(e) => return fail(e),
     };
@@ -165,13 +164,13 @@ fn cmd_prove(args: &Args) -> ExitCode {
     // two disagree the prover still runs; the proof will not verify.
     let io = match PublicIo::load(
         &run_dir.join("io.npz"),
-        (&op.input, op.n_in),
-        (&op.output, op.n_out),
+        (model.input_name(), model.n_in()),
+        (model.output_name(), model.n_out()),
     ) {
         Ok(io) => io,
         Err(e) => return fail(e),
     };
-    let traces = match build_traces(op, &witness) {
+    let traces = match build_traces(&model, &witness) {
         Ok(traces) => traces,
         Err(e) => return fail(e),
     };

@@ -1,25 +1,29 @@
-"""Writes the files the prover reads, and invokes the prover binary.
+"""Invokes the prover binary, and holds the files a single dense layer needs.
 
 Arrays go into uncompressed ``.npz`` archives. The prover reads only stored
 members, so they must be written with ``numpy.savez``, never
 ``savez_compressed``. Each archive holds exactly the arrays listed.
 
-    <model dir>/model.json      the description, including the activation table
+    <model dir>/model.json      the description, including activation tables
     <model dir>/weights.npz     <op>.weight        int8   (n_out, n_in)
                                 <op>.bias          int32  (n_out,)
     <model dir>/wiring.npz      <op>.weight_index  int64  (n_out * n_in,)
                                 <op>.input_index   int64  (n_out * n_in,)
                                 <op>.reset         uint8  (n_out * n_in,)
     <model dir>/commitment.json written by `setup`
-    <run dir>/witness.npz       <input tensor>     int8   (n_in,)
-                                <output tensor>    int8   (n_out,)
+    <run dir>/witness.npz       <model input>      int8   (n_in,)
+                                <op's output>      int8   (n_out,)  one per operation
                                 <op>.pre           int8   (n_out,)  saturated, before the activation
                                 <op>.acc           int64  (n_out,)
                                 <op>.q, .r         int64  (n_out,)  rescale hints
                                 <op>.b_lo, .b_hi, .d  int64 (n_out,)  saturate hints
-    <run dir>/io.npz            <input tensor>     int8   (n_in,)   the public statement
-                                <output tensor>    int8   (n_out,)
+    <run dir>/io.npz            <model input>      int8             the public statement
+                                <model output>     int8
     <run dir>/proof.bin         written by `prove`
+
+`export.py` writes the model directory and `run.py` the run directory for a
+model of any number of layers. The functions here do the same for one dense
+layer given directly, which is what the gadget-level tests use.
 """
 
 from __future__ import annotations
@@ -27,18 +31,29 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from dataclasses import dataclass
+import tempfile
 from pathlib import Path
 
 import numpy as np
 from tinygrad import Tensor
 
 from . import quant
+from .export import (  # noqa: F401 - re-exported
+    ARITHMETIZER,
+    FIELD,
+    HINT_PARTS,
+    SCHEMA_VERSION,
+    TENSOR_PARTS,
+    LayerValues,
+    ModelDescription,
+    OpDescription,
+    dense_wiring,
+    evaluate_ref,
+    layer_values,
+)
 from .quant import DenseLayer, QuantError
+from .run import Witness
 
-SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m3"
-FIELD = "m31"
 INSECURE_TEST_PARAMETERS = "insecure-test"
 
 #: verify's exit statuses.
@@ -46,165 +61,86 @@ ACCEPTED = 0
 NOT_ACCEPTED = 1
 USAGE_ERROR = 2
 
+#: Kept under its old name: the values of one dense layer.
+DenseWitness = LayerValues
+
 
 # --------------------------------------------------------------------------
-# The model description
+# One dense layer, given directly
 # --------------------------------------------------------------------------
 
 
-def dense_wiring(n_in: int, n_out: int) -> dict[str, np.ndarray]:
-    """For each multiply row of a dense layer: the weight and input element it
-    reads, and whether it starts a new output element. Rows run output by
-    output, inputs in order."""
-    rows = np.arange(n_in * n_out, dtype=np.int64)
-    return {
-        "weight_index": rows,
-        "input_index": rows % n_in,
-        "reset": (rows % n_in == 0).astype(np.uint8),
-    }
-
-
-def layer_table(layer: DenseLayer) -> np.ndarray:
-    """The layer's activation table. A layer without an activation is written
-    with the identity table, so that the prover has one kind of layer."""
-    return quant.identity_table() if layer.table is None else layer.table
-
-
-def write_model(
-    model_dir: Path,
-    layer: DenseLayer,
-    *,
-    name: str = "fc0",
-    input_name: str = "x",
-    output_name: str = "y",
-    input_scale: int = 0,
-    output_scale: int = 0,
-) -> None:
-    """Writes the description of a model that is one dense layer."""
-    model_dir = Path(model_dir)
-    model_dir.mkdir(parents=True, exist_ok=True)
-    params = layer.linear
-    description = {
-        "schema_version": SCHEMA_VERSION,
-        "arithmetizer": ARITHMETIZER,
-        "field": FIELD,
-        "quantization": quant.SPEC_ID,
-        "tensors": [
-            {"name": input_name, "shape": [params.n_in], "scale": input_scale},
-            {"name": output_name, "shape": [params.n_out], "scale": output_scale},
-        ],
-        "operations": [
-            {
-                "name": name,
-                "type": "linear",
-                "input": input_name,
-                "output": output_name,
-                "shift": int(params.shift),
-                "table": [int(v) for v in layer_table(layer)],
-            }
-        ],
-    }
-    (model_dir / "model.json").write_text(json.dumps(description, indent=2) + "\n")
-    np.savez(
-        model_dir / "weights.npz",
-        **{f"{name}.weight": params.weight, f"{name}.bias": params.bias},
+def describe_layer(
+    layer: DenseLayer, *, name: str = "fc0", input_name: str = "x", output_name: str = "y"
+) -> ModelDescription:
+    """The description of a model that is one dense layer."""
+    linear = layer.linear
+    return ModelDescription(
+        ops=(
+            OpDescription(
+                name=name,
+                input=input_name,
+                output=output_name,
+                layer=layer,
+                wiring=dense_wiring(linear.n_in, linear.n_out),
+            ),
+        )
     )
-    wiring = dense_wiring(params.n_in, params.n_out)
-    np.savez(model_dir / "wiring.npz", **{f"{name}.{part}": a for part, a in wiring.items()})
 
 
-# --------------------------------------------------------------------------
-# The witness
-# --------------------------------------------------------------------------
-
-#: Witness arrays that are int8 tensors, and those that are int64 hints.
-TENSOR_PARTS = ("x", "pre", "y")
-HINT_PARTS = ("acc", "q", "r", "b_lo", "b_hi", "d")
+def write_model(model_dir: Path, layer: DenseLayer, **names: str) -> None:
+    """Writes the description of a model that is one dense layer."""
+    describe_layer(layer, **names).write(model_dir)
 
 
-@dataclass
-class DenseWitness:
-    """What one inference supplies for a dense layer.
-
-    ``x`` is the input, ``pre`` the saturated value before the activation and
-    ``y`` the output; all int8. The rest are int64 hints, one entry per output
-    element: the accumulator, the rescale's quotient and remainder, and the
-    saturate's two selector bits and distance.
-    """
-
-    x: np.ndarray
-    pre: np.ndarray
-    y: np.ndarray
-    acc: np.ndarray
-    q: np.ndarray
-    r: np.ndarray
-    b_lo: np.ndarray
-    b_hi: np.ndarray
-    d: np.ndarray
+def dense_witness_ref(layer: DenseLayer, x: np.ndarray) -> LayerValues:
+    """One layer's witness computed by the numpy reference."""
+    if x.shape != (layer.linear.n_in,):
+        raise QuantError(f"x must have shape ({layer.linear.n_in},), got {x.shape}")
+    return evaluate_ref(describe_layer(layer), x)[0]
 
 
-def _check_input(layer: DenseLayer, shape) -> None:
-    if tuple(shape) != (layer.linear.n_in,):
-        raise QuantError(f"x must have shape ({layer.linear.n_in},), got {tuple(shape)}")
-
-
-def _witness_from(layer: DenseLayer, x: np.ndarray, acc: np.ndarray, q: np.ndarray) -> DenseWitness:
-    """Fills in the hints that follow from the accumulator and quotient."""
-    shift = layer.linear.shift
-    r = acc + (1 << (shift - 1)) - q * (1 << shift)
-    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q)
-    y = quant.activation_ref(pre, layer_table(layer))
-    return DenseWitness(x=x, pre=pre, y=y, acc=acc, q=q, r=r, b_lo=b_lo, b_hi=b_hi, d=d)
-
-
-def dense_witness_ref(layer: DenseLayer, x: np.ndarray) -> DenseWitness:
-    """The witness computed by the numpy reference."""
-    _check_input(layer, x.shape)
-    acc = quant.linear_accumulate_ref(x, layer.linear)
-    return _witness_from(layer, x, acc, quant.rescale_ref(acc, layer.linear.shift))
-
-
-def dense_witness(layer: DenseLayer, x: Tensor) -> DenseWitness:
-    """The witness computed by tinygrad: the accumulator, quotient, saturated
-    value and output are the model's own execution, on whatever backend ``x``
-    lives on. The remaining hints are derived from those."""
-    _check_input(layer, x.shape)
+def dense_witness(layer: DenseLayer, x: Tensor) -> LayerValues:
+    """One layer's witness computed by tinygrad, on whatever backend ``x``
+    lives on. The remainder and the saturate hints are derived from
+    tinygrad's accumulator and quotient."""
+    if tuple(x.shape) != (layer.linear.n_in,):
+        raise QuantError(f"x must have shape ({layer.linear.n_in},), got {tuple(x.shape)}")
     acc_t = quant.linear_accumulate(x, layer.linear).realize()
     q_t = quant.rescale(acc_t, layer.linear.shift).realize()
     pre_t = quant.saturate(q_t).realize()
-    y_t = quant.activation(pre_t, layer_table(layer)).realize()
-    witness = _witness_from(
-        layer, x.numpy(), acc_t.numpy().astype(np.int64), q_t.numpy().astype(np.int64)
+    table = quant.identity_table() if layer.table is None else layer.table
+    y_t = quant.activation(pre_t, table).realize()
+    values = layer_values(
+        describe_layer(layer).ops[0],
+        x.numpy(),
+        acc_t.numpy().astype(np.int64),
+        q_t.numpy().astype(np.int64),
     )
-    # The saturated value and the output are tinygrad's, not the reference's.
-    witness.pre = pre_t.numpy()
-    witness.y = y_t.numpy()
-    return witness
+    values.pre = pre_t.numpy()
+    values.y = y_t.numpy()
+    return values
 
 
-def write_run(
-    run_dir: Path,
-    witness: DenseWitness,
-    *,
-    name: str = "fc0",
-    input_name: str = "x",
-    output_name: str = "y",
-) -> None:
-    """Writes one inference: the witness, and the public input and output
-    taken from it."""
-    run_dir = Path(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    arrays = {input_name: witness.x, output_name: witness.y, f"{name}.pre": witness.pre}
-    for array in arrays.values():
-        if array.dtype != np.int8:
-            raise QuantError("the input, output and pre-activation tensors must be int8")
-    for part in HINT_PARTS:
-        array = getattr(witness, part)
-        if array.dtype != np.int64:
-            raise QuantError(f"{part} must be int64")
-        arrays[f"{name}.{part}"] = array
-    np.savez(run_dir / "witness.npz", **arrays)
-    np.savez(run_dir / "io.npz", **{input_name: witness.x, output_name: witness.y})
+def write_run(run_dir: Path, witness: LayerValues, **names: str) -> None:
+    """Writes one inference of a one-layer model: the witness, and the public
+    input and output taken from it."""
+    description = describe_layer(_placeholder_layer(witness), **names)
+    Witness(x=witness.x, layers=[witness]).write(run_dir, description)
+
+
+def _placeholder_layer(witness: LayerValues) -> DenseLayer:
+    """A layer of the right shape, used only for its names when writing a
+    one-layer run. Its weights are never read."""
+    n_in, n_out = witness.x.shape[0], witness.y.shape[0]
+    return DenseLayer(
+        linear=quant.LinearParams(
+            weight=np.zeros((n_out, n_in), dtype=np.int8),
+            bias=np.zeros(n_out, dtype=np.int32),
+            shift=1,
+        ),
+        table=None,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -230,7 +166,7 @@ class Prover:
 
     def _run(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [str(self.binary), *args], capture_output=True, text=True, timeout=600
+            [str(self.binary), *args], capture_output=True, text=True, timeout=3600
         )
 
     def setup(
@@ -254,3 +190,76 @@ class Prover:
         Exit status 0 means accepted, 1 not accepted, 2 a usage error.
         """
         return self._run("verify", str(commitment), str(io), str(proof))
+
+
+# --------------------------------------------------------------------------
+# The workflow: setup, prove, verify
+# --------------------------------------------------------------------------
+
+
+class ProverError(RuntimeError):
+    """The prover binary failed where it was expected to succeed."""
+
+
+def setup(
+    description: ModelDescription,
+    model_dir: Path,
+    *,
+    parameters: str = INSECURE_TEST_PARAMETERS,
+    prover: Prover | None = None,
+) -> Path:
+    """Writes the description to ``model_dir``, computes the model commitment
+    and returns the path of ``commitment.json``."""
+    model_dir = Path(model_dir)
+    description.write(model_dir)
+    result = (prover or Prover()).setup(model_dir, parameters)
+    if result.returncode != 0:
+        raise ProverError(f"setup failed: {result.stderr.strip()}")
+    return model_dir / "commitment.json"
+
+
+def prove(
+    description: ModelDescription,
+    witness: Witness,
+    model_dir: Path,
+    run_dir: Path,
+    *,
+    prover: Prover | None = None,
+) -> Path:
+    """Writes the witness to ``run_dir``, proves it against the model in
+    ``model_dir`` and returns the path of ``proof.bin``."""
+    run_dir = Path(run_dir)
+    witness.write(run_dir, description)
+    result = (prover or Prover()).prove(model_dir, run_dir)
+    if result.returncode != 0:
+        raise ProverError(f"prove failed: {result.stderr.strip()}")
+    return run_dir / "proof.bin"
+
+
+def verify(
+    commitment: Path,
+    *,
+    public_input: np.ndarray,
+    public_output: np.ndarray,
+    proof: Path,
+    prover: Prover | None = None,
+) -> bool:
+    """Whether the proof shows that the committed model, on ``public_input``,
+    produces ``public_output``.
+
+    Needs only the commitment, the two public arrays and the proof. The
+    arrays must be int8; they are written to a temporary ``io.npz`` under the
+    tensor names the commitment gives.
+    """
+    names = json.loads(Path(commitment).read_text())
+    arrays = {
+        names["public_input"]["name"]: np.asarray(public_input),
+        names["public_output"]["name"]: np.asarray(public_output),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        io_path = Path(tmp) / "io.npz"
+        np.savez(io_path, **arrays)
+        result = (prover or Prover()).verify(Path(commitment), io_path, Path(proof))
+    if result.returncode == USAGE_ERROR:
+        raise ProverError(f"verify was invoked incorrectly: {result.stderr.strip()}")
+    return result.returncode == ACCEPTED

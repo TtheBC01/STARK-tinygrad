@@ -9,13 +9,14 @@ use stwo::core::channel::{Blake2sChannel, Channel};
 use stwo::core::fields::m31::M31;
 use stwo::core::fields::qm31::SecureField;
 use stwo::core::pcs::CommitmentSchemeVerifier;
+use stwo::core::poly::line::LinePoly;
 use stwo::core::proof::StarkProof;
 use stwo::core::vcs_lifted::blake2_merkle::{Blake2sMerkleChannel, Blake2sMerkleHasher};
 use stwo::core::verifier::{verify as stwo_verify, VerificationError};
 use stwo_constraint_framework::Relation;
 
 use crate::air::{bus, column_log_sizes, components, Bus, TableSpec};
-use crate::commitment::{Commitment, STATEMENT};
+use crate::commitment::{n_ops, Commitment, STATEMENT};
 use crate::model::{PublicIo, ARITHMETIZER, QUANTIZATION};
 use crate::util::{checked_inverse, felt, m31};
 
@@ -106,6 +107,31 @@ impl Proof {
 
 /// The M31 modulus.
 const P: u64 = (1 << 31) - 1;
+
+/// Whether the last FRI layer's polynomial is stored the one way an honest
+/// prover stores it.
+///
+/// Stwo's `LinePoly` holds its coefficients and, redundantly, the log of
+/// their count. Deserialization takes both from the proof and nothing checks
+/// that they agree; the verifier reads the stored log in some places and the
+/// real count in others. In a release build a stored log that is off by a
+/// multiple of 64 makes no difference to the verdict, so the same proof has
+/// several byte strings. A proof must have one.
+fn last_fri_layer_is_canonical(proof: &Proof) -> bool {
+    let stored = &proof.stark_proof.fri_proof.last_layer_poly;
+    let coeffs: &[SecureField] = stored;
+    if !coeffs.len().is_power_of_two() {
+        return false;
+    }
+    let rebuilt = LinePoly::new(coeffs.to_vec());
+    match (
+        postcard::to_allocvec(stored),
+        postcard::to_allocvec(&rebuilt),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
 
 /// Whether every field element in the proof is in canonical form, below `P`.
 ///
@@ -226,7 +252,7 @@ pub const fn output_tensor_id(n_ops: u32) -> u32 {
 ///
 /// Returns `None` if a denominator is zero, which happens with negligible
 /// probability and is treated as a rejection.
-pub fn public_logup_sum(relation: &Bus, io: &PublicIo) -> Option<SecureField> {
+pub fn public_logup_sum(relation: &Bus, io: &PublicIo, n_ops: u32) -> Option<SecureField> {
     let combine = |id: u32, index: usize, value: i8| -> SecureField {
         <Bus as Relation<M31, SecureField>>::combine(
             relation,
@@ -238,7 +264,7 @@ pub fn public_logup_sum(relation: &Bus, io: &PublicIo) -> Option<SecureField> {
         sum -= checked_inverse(combine(bus::PUBLIC_INPUT, index, value))?;
     }
     for (index, &value) in io.output.iter().enumerate() {
-        sum += checked_inverse(combine(output_tensor_id(1), index, value))?;
+        sum += checked_inverse(combine(output_tensor_id(n_ops), index, value))?;
     }
     Some(sum)
 }
@@ -282,6 +308,9 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
     if !field_elements_are_canonical(&proof) {
         return Err(VerifyError::NonCanonicalFieldElement);
     }
+    if !last_fri_layer_is_canonical(&proof) {
+        return Err(VerifyError::MalformedProof);
+    }
 
     let tables = &commitment.tables;
     let config = commitment.config;
@@ -300,7 +329,8 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
 
     // Stwo checks each table's sum. That the sums cancel, together with the
     // verifier's own terms for the public values, is checked here.
-    let public_sum = public_logup_sum(&relation, io).ok_or(VerifyError::LogupSumNonZero)?;
+    let n_ops = n_ops(tables).map_err(VerifyError::Commitment)? as u32;
+    let public_sum = public_logup_sum(&relation, io, n_ops).ok_or(VerifyError::LogupSumNonZero)?;
     let total = proof
         .claimed_sums
         .iter()

@@ -6,7 +6,8 @@ use stwo::core::vcs::blake2_hash::Blake2sHash;
 
 use crate::air::TableSpec;
 use crate::model::{
-    ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_RESCALE_BITS, QUANTIZATION, SCHEMA_VERSION,
+    ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_RESCALE_BITS, QUANTIZATION,
+    SCHEMA_VERSION,
 };
 use crate::util::insecure_test_pcs_config;
 
@@ -112,34 +113,54 @@ impl Commitment {
 /// Smallest table the SIMD backend can hold.
 pub const MIN_LOG_TABLE_SIZE: u32 = 4;
 
-/// One dense layer with a table activation is exactly these five tables, in
-/// this order.
-pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
-    let &[TableSpec::Input { log_size: input }, TableSpec::Mac {
-        op: 0,
-        log_size: mac,
-    }, TableSpec::Rescale {
-        op: 0,
-        log_size: rescale,
-        shift,
-        q_bits,
-    }, TableSpec::Activation { op: 0 }, TableSpec::Range {}] = tables
-    else {
-        return Err(
-            "tables must be: input, mac, rescale and activation for operation 0, then range".into(),
-        );
+/// How many operations a table list describes, if it is well formed: the
+/// Input table, then a multiply-accumulate, a rescale and an activation table
+/// for each operation in order, then the Range table.
+pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
+    let malformed = || {
+        "tables must be: input; then mac, rescale and activation for each operation in order; \
+         then range"
+            .to_string()
     };
-    for log_size in [input, mac, rescale] {
-        if !(MIN_LOG_TABLE_SIZE..=MAX_LOG_TABLE_SIZE).contains(&log_size) {
-            return Err(format!("table log_size {log_size} is out of range"));
+    let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
+        return Err(malformed());
+    };
+    if middle.is_empty() || middle.len() % 3 != 0 || middle.len() / 3 > MAX_OPS {
+        return Err(malformed());
+    }
+    for (k, chunk) in middle.chunks_exact(3).enumerate() {
+        let k = k as u32;
+        let ok = matches!(
+            chunk,
+            [TableSpec::Mac { op: a, .. }, TableSpec::Rescale { op: b, .. }, TableSpec::Activation { op: c }]
+                if *a == k && *b == k && *c == k
+        );
+        if !ok {
+            return Err(malformed());
         }
     }
-    // The limb layout of the rescale table comes from these two numbers, and
-    // the proof's meaning depends on their sum staying within the field.
-    if shift < 1 || q_bits < 1 || q_bits + shift > MAX_RESCALE_BITS {
-        return Err(format!(
-            "rescale shift {shift} and quotient width {q_bits} are outside the spec"
-        ));
+    Ok(middle.len() / 3)
+}
+
+/// Checks the shape of the table list and the parameters of every table.
+pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
+    n_ops(tables)?;
+    for table in tables {
+        if !(MIN_LOG_TABLE_SIZE..=MAX_LOG_TABLE_SIZE).contains(&table.log_size()) {
+            return Err(format!(
+                "table log_size {} is out of range",
+                table.log_size()
+            ));
+        }
+        // The limb layout of a rescale table comes from these two numbers, and
+        // the proof's meaning depends on their sum staying within the field.
+        if let TableSpec::Rescale { shift, q_bits, .. } = *table {
+            if shift < 1 || q_bits < 1 || q_bits + shift > MAX_RESCALE_BITS {
+                return Err(format!(
+                    "rescale shift {shift} and quotient width {q_bits} are outside the spec"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -296,5 +317,48 @@ mod tests {
         let mut c = sample();
         set_rescale(&mut c, 3, 27);
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn table_lists_for_several_operations() {
+        let op = |k: u32| {
+            [
+                TableSpec::Mac { op: k, log_size: 6 },
+                TableSpec::Rescale {
+                    op: k,
+                    log_size: 4,
+                    shift: 3,
+                    q_bits: 12,
+                },
+                TableSpec::Activation { op: k },
+            ]
+        };
+        let list = |ops: &[u32]| -> Vec<TableSpec> {
+            let mut tables = vec![TableSpec::Input { log_size: 4 }];
+            tables.extend(ops.iter().flat_map(|&k| op(k)));
+            tables.push(TableSpec::Range {});
+            tables
+        };
+        assert_eq!(n_ops(&list(&[0])), Ok(1));
+        assert_eq!(n_ops(&list(&[0, 1, 2])), Ok(3));
+        validate_tables(&list(&[0, 1, 2])).unwrap();
+        // Operations out of order, repeated, skipped, or absent.
+        for bad in [&[1u32, 0][..], &[0, 0], &[0, 2], &[1], &[]] {
+            assert!(n_ops(&list(bad)).is_err(), "{bad:?}");
+        }
+        let too_many: Vec<u32> = (0..=MAX_OPS as u32).collect();
+        assert!(n_ops(&list(&too_many)).is_err());
+        // A stray table in the middle, or a bad parameter in a later operation.
+        let mut stray = list(&[0, 1]);
+        stray.insert(4, TableSpec::Range {});
+        assert!(n_ops(&stray).is_err());
+        let mut bad_shift = list(&[0, 1]);
+        bad_shift[5] = TableSpec::Rescale {
+            op: 1,
+            log_size: 4,
+            shift: 20,
+            q_bits: 12,
+        };
+        assert!(validate_tables(&bad_shift).is_err());
     }
 }

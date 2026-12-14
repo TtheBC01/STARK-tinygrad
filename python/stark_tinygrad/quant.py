@@ -321,6 +321,18 @@ def _require_dtype(t: Tensor, dtype, what: str) -> None:
         raise QuantError(f"{what} must be a {dtype} Tensor, got {got}")
 
 
+def dense_unfold(t: Tensor, n_out: int) -> Tensor:
+    """Lays an input of shape (..., n_in) out as the (..., n_out, n_in) grid a
+    dense layer multiplies: row ``j`` holds the inputs that output ``j`` reads.
+
+    This is movement only: it copies nothing and computes nothing. The same
+    function is applied to the values and, at export, to a tensor of element
+    indices. What comes out of the second call is the layer's wiring, so the
+    wiring cannot drift from what the values actually did.
+    """
+    return t.unsqueeze(-2).expand(*t.shape[:-1], n_out, t.shape[-1])
+
+
 def linear_accumulate(x: Tensor, params: LinearParams) -> Tensor:
     """acc = b + sum_i w_i * x_i, as int32. ``LinearParams`` guarantees the
     result fits."""
@@ -329,7 +341,8 @@ def linear_accumulate(x: Tensor, params: LinearParams) -> Tensor:
         raise QuantError(f"x has last dimension {x.shape[-1:]}, expected ({params.n_in},)")
     weight = Tensor(params.weight, device=x.device).cast(dtypes.int32)
     bias = Tensor(params.bias, device=x.device)
-    return x.cast(dtypes.int32) @ weight.T + bias
+    grid = dense_unfold(x.cast(dtypes.int32), params.n_out)
+    return (grid * weight).sum(axis=-1) + bias
 
 
 def rescale(acc: Tensor, shift: int) -> Tensor:

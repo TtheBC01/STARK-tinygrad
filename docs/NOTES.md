@@ -207,11 +207,80 @@ All are caught. The first pass missed four; two became removals and two became t
 
 For the standard test layer (7 inputs, 9 outputs, shift 7), the rescale table has 10 witness columns and 11 bus entries per row, which is 6 extension-field interaction columns. The multiply table has 2 witness columns and 2 bus entries. Nothing has been measured for speed.
 
+## Milestone 4: the exporter, and models of several layers
+
+### What was built
+
+- `trace.py`: the layer functions `linear` and `activation`, and the recorder behind them.
+- `export.py`: the model description, wiring from index tensors, the numpy re-evaluation, and the export self-check.
+- `run.py`: the forward pass that keeps every intermediate and derives the hints.
+- `bridge.py`: `setup`, `prove` and `verify` as functions, on top of the binary.
+- Rust: a model is a chain of layers; the table list, trace building, proving and verification all loop over operations.
+- `examples/mnist_scale_mlp.py`, and `tests/test_mlp_proof.py` with 60 tests. The crate has 122.
+
+### The exit test
+
+`test_mnist_scale_mlp_is_proved_from_a_script` runs the example: a 784-128-64-10 model, 109,184 multiplies, exported, committed, run with tinygrad, proved and verified with no hand-written file. It then reads the description back from the files the prover used, evaluates it in numpy through the wiring arrays, and requires every value of every layer to equal what tinygrad computed.
+
+One run on the development machine (16 cores), with the insecure test parameters:
+
+| Step | Time |
+| --- | --- |
+| export, including the self-check and tinygrad's first compile | 1.13 s |
+| setup | 0.04 s |
+| run | 0.03 s |
+| prove | 0.22 s |
+| verify | under 0.01 s |
+
+The proof was 27,853 bytes. The largest table has 2^17 rows. These are one run each and include starting the binary and reading files; they say the pipeline is not slow at this size and nothing about production parameters.
+
+### Facts established about tinygrad at the pin
+
+All **run**, on `NV` and `PYTHON`:
+
+- Pushing `arange(n_in)` through `unsqueeze` and `expand` gives the wiring of a dense layer exactly.
+- An unfold, multiply and sum computes the same accumulators as the matmul it replaced, bit for bit.
+- A realized tensor stays readable after later layers have run, which is all the run mode needs.
+- `x + 0` returns a new Tensor object. The recorder relies on that: it recognises tensors by identity, so anything a model does to a tensor between layers is noticed.
+
+### A proof with more than one byte string
+
+- **Found:** with one constraint removed during the checks below, the test that flips one bit of a proof at a time reported an accepted proof. The cause had nothing to do with the removed constraint.
+- **Read:** Stwo's `LinePoly`, the last FRI layer's polynomial, stores its coefficients and also the log of their count. Deserialization takes both from the proof. `len()` returns `1 << log_size` with only a debug assertion that it matches.
+- **Run:** in a release build, a stored log of 64 where 0 is correct is accepted: the shifts wrap. In a debug build it panics. A stored log of 1, 2 or 63 is rejected in both.
+- This is malleability, not a soundness break: the statement proved is the same, and trying to hide extra coefficients behind a small stored log fails an assertion in the fold. `verify` now rejects any proof whose stored size does not match.
+- **The test was weaker than it looked.** It flipped one bit per byte, chosen by position, and the last byte's bit happened not to be the one that matters. It now flips all eight bits of every byte, about 74,000 proofs, across threads, in both build modes.
+- With three FRI queries a tampered proof can also survive by chance, so that test is about ignored fields, not soundness.
+
+### Other things learned
+
+- **`st.export` and the module `stark_tinygrad.export` share a name.** `from stark_tinygrad import export` gives the function. Code that needs the module imports it by its full name.
+- **Dataclasses holding numpy arrays cannot be compared with `==`.** Two test bugs and one would-be bug in `run` came from that; `run` compares layers field by field.
+- **The earlier removal-check script mis-reported one result** by parsing test names loosely. It now reads cargo's own `FAILED` lines.
+
+### Checking that the tests bite
+
+Thirty-six changes: 28 in the Rust code, 7 in the Python code, and the last-FRI-layer check. Most of the Rust ones are milestone 3's, adapted to several layers. New at this milestone:
+
+- one activation id shared by every layer's table;
+- the index left out of every tensor's tuple at once, which the intermediate-tensor reordering test catches;
+- the chain checks in the model: a layer need not read the previous output, widths need not match, names need not be distinct;
+- the table list need not be in operation order;
+- in Python: the export self-check removed; the wiring not taken from the unfold; a layer may read any tensor; the model may return any tensor; an activation need not follow a linear layer; `run` accepts any model; the layer count need not match on write;
+- the last-FRI-layer check removed.
+
+All were caught on the first pass, apart from the bit-flip finding above, which the pass itself turned up.
+
+### Not covered
+
+- Two cross-layer confusions have no isolating test: a rescale table taking another layer's accumulator, and a layer reading another tensor's values. Each would need two layers to exchange values consistently, which the data dependencies between layers make circular. The ids that prevent them are tested only by honest proofs verifying.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
 - **The verifier has one more duty than DESIGN.md listed:** binding the statement to the transcript before challenges are drawn. Added to the design's table.
 - **A verdict must survive a verifier panic.** Not in the design. Added as a milestone 2 requirement.
+- **`run` takes the description**, and `setup` and `prove` take directories, unlike the first API sketch. DESIGN.md now shows the API as built.
 - **The saturate gadget lost a constraint and a lookup**, and the shift left the preprocessed columns. Both are described under milestone 3 above, and DESIGN.md now matches.
 - **A second preprocessed tree is possible on a fork.** zk-inference-prover commits selectors and wiring in a "shape tree" the verifier rebuilds itself, separate from the weights tree it compares with a published manifest. That is the two-root scheme DESIGN.md dropped. It runs on a modified Stwo, and vanilla 2.3.0 treats tree 0 specially, so the single-root decision stands, but the idea has a working precedent.
 

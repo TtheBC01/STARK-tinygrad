@@ -1,6 +1,6 @@
 # stark-tinygrad: Provable Inference for tinygrad (Project Concept)
 
-Dec 7, 2026 · @Todd · revised Dec 13, 2026 after a review against current library source, and again after milestones 0, 1, 2 and 3
+Dec 7, 2026 · @Todd · revised Dec 13, 2026 after a review against current library source, and again after milestones 0 to 4
 
 ## Summary
 
@@ -99,11 +99,15 @@ Three properties of Stwo's `verify` were confirmed by test, and the project's ve
 stark-tinygrad/
   python/stark_tinygrad/
     quant.py          # quantization spec v0: numpy reference and tinygrad ops
-    export.py         # milestone 4: recorded layer calls -> model description and wiring
-    run.py            # milestone 4: forward pass keeping intermediates, hints
-    bridge.py         # writes files, invokes the prover binary
+    trace.py          # the layer functions a model is written with, and the recorder
+    export.py         # recorded layer calls -> model description and wiring; self-check
+    run.py            # forward pass keeping intermediates, hints
+    bridge.py         # invokes the prover binary; setup / prove / verify workflow
   prover/             # Rust crate: tables, constraints, setup / prove / verify CLI
     rust-toolchain.toml
+    tests/            # tests that run the built binary
+  examples/
+    mnist_scale_mlp.py  # a 784-128-64-10 model proved end to end
   tests/              # differential and negative tests, driven from Python
   docs/
     DESIGN.md         # this document
@@ -251,6 +255,15 @@ The exporter does not read tinygrad's graph. A model is written as calls to this
 2. Appends a record of itself (type, tensor names, shapes, shift, table) to the description being built.
 3. For a multiply-accumulate layer, derives the wiring by running the layer's own movement operations on a tensor of element indices.
 
+**As built at milestone 4.**
+
+- A model is a Python function made of `st.linear` and `st.activation`. Called normally they just compute; called while a recorder is active they also note what they did and keep every intermediate tensor, realized.
+- `export` records one call of the model on a probe input and names the operations `op0`, `op1`, ... and the tensors `t0`, `t1`, ...
+- Version 0 records a plain chain: each layer reads the tensor the layer before it produced, unchanged, exactly once. A tensor is recognised by identity, so a model that applies any tinygrad operation of its own between layers is refused.
+- An activation must directly follow a linear layer and is folded into it. A layer with none is described with the identity table.
+- The dense layer's unfold is `quant.dense_unfold`: an `unsqueeze` and an `expand`. The value path multiplies the unfolded input by the weights and sums; the wiring is the same function applied to `arange(n_in)`.
+- **The self-check runs on every export.** The description is evaluated in numpy from its exported arrays alone, gathering through the wiring, and every accumulator, quotient, saturated value and output must equal what tinygrad computed on the probe input. A description that disagrees is never returned.
+
 **Why not walk the scheduled graph.** Reading current tinygrad source showed this is the most fragile option available:
 
 - `Tensor.schedule()`, `ScheduleItem` and ShapeTracker no longer exist on master. The schedule entry point has changed more than once since the August release, and several operations were renamed in the same period.
@@ -268,28 +281,33 @@ The exporter does not read tinygrad's graph. A model is written as calls to this
 
 **Keeping intermediates.** Each layer function realizes its output, and the run keeps a reference to it. A realized tensor's buffer stays readable for as long as the tensor is alive. This needs no hook into tinygrad.
 
-### Target user-facing API
+### User-facing API
 
-A sketch of the intended interface, to be refined:
+As built at milestone 4:
 
 ```python
 from tinygrad import Tensor
 import stark_tinygrad as st
 
-model = load_quantized_model()     # built from st's quantized layer functions
+def model(x):                      # built from st's layer functions
+    x = st.activation(st.linear(x, layer0), st.relu_table())
+    x = st.activation(st.linear(x, layer1), st.relu_table())
+    return st.linear(x, layer2)
 
 # once per model
-desc = st.export(model, input_shape=(1, 3, 224, 224))
-commitment = st.setup(desc)
+description = st.export(model, input_shape=(784,))
+commitment = st.setup(description, "model/")
 
 # per inference
 x = Tensor(image)
-y, witness = st.run(model, x)      # normal tinygrad run, intermediates recorded
-proof = st.prove(desc, witness)
+y, witness = st.run(model, x, description)   # normal tinygrad run, intermediates kept
+proof = st.prove(description, witness, "model/", "run/")
 
-# anywhere
+# anywhere: the commitment, the public input and output, and the proof
 assert st.verify(commitment, public_input=x.numpy(), public_output=y.numpy(), proof=proof)
 ```
+
+Differences from the first sketch: the bridge is files, so `setup` and `prove` take the directories they write to; and `run` takes the description, so that it can refuse a model other than the one exported. `examples/mnist_scale_mlp.py` is this, for a 784-128-64-10 model.
 
 ### Division of responsibility
 
@@ -407,6 +425,7 @@ Stwo's `verify` checks that the committed columns satisfy the constraints. It do
 | The public input and output are mixed into the transcript before any challenge is drawn | The prover looks at the lookup challenges and then searches for an output whose terms balance |
 | A panic inside the library's verifier is reported as a rejection | A malformed proof crashes the verifier, and a caller that treats "did not fail cleanly" loosely accepts it |
 | Every field element in the proof is in canonical form, below the modulus | Stwo's field type deserializes any 32-bit value and its arithmetic assumes reduced inputs. No accepted proof was found without this check; it is a second guard, not a known hole. |
+| The last FRI polynomial's stored size matches its coefficient count | Stwo stores the size beside the coefficients and never compares them. In a release build a size off by a multiple of 64 changes no verdict, so one proof has several byte strings. Found when a bit-flipped proof was accepted. |
 
 ### Matrix multiplication: two strategies
 
@@ -507,7 +526,7 @@ Testing it changed the gadget in three ways from the first proposal:
 
 ## File formats v0
 
-The formats are internal and may change freely until milestone 4. Each file carries a `schema_version` so the prover can reject a mismatch.
+The formats were free to change until milestone 4, which is now complete. From here a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1 and arithmetizer `stark-tinygrad-air/m4`. Each file carries a `schema_version` so the prover can reject a mismatch.
 
 **As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
 
@@ -678,31 +697,31 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 1 (done) | Quantized reference | Integer-only inference in tinygrad for a small MLP, with a written spec of scales, rounding and clamping | Output is bit-identical to an independent pure-numpy implementation of the spec |
 | 2 (done) | First gadget | Multiply-accumulate and rescale tables in Rust, fed by a hand-written description and witness for one linear layer | The proof verifies; a witness with one altered value is rejected; a witness with one altered hint is rejected |
 | 3 (done) | Lookups and wiring | The tensor and accumulator relations, the Input table, range and activation tables, saturate, and the public input and output binding | Linear layer plus ReLU verifies. Rejected: any altered witness value or activation output; one altered element of the public input or of the public output; a description with an altered weight or index, checked against the original commitment |
-| 4 | Exporter | Layer functions that record the description and derive wiring from index tensors; a run mode that retains intermediates and computes hints | An MNIST-scale MLP is proved from a Python script with no hand-written files, and the numpy re-evaluation of the exported description matches tinygrad |
+| 4 (done) | Exporter | Layer functions that record the description and derive wiring from index tensors; a run mode that retains intermediates and computes hints | An MNIST-scale MLP is proved from a Python script with no hand-written files, and the numpy re-evaluation of the exported description matches tinygrad |
 | 5 | Randomized matmul check | The check built with challenge-dependent columns, for a dense layer | Same layer proved both ways; measured cells and prover time for each; a false product is rejected |
 | 6 | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
 | 7 | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
 
 ### What a proof states
 
-From milestone 3 an accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. The model is one dense layer with a table activation.
+An accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. Since milestone 4 the model is a chain of dense layers, each with a table activation.
 
 | Edge | How it is bound |
 | --- | --- |
-| Weights, biases, wiring indices, read counts and the activation table into the tables | Preprocessed columns under the committed root |
-| The shift and quotient width | Parameters of the rescale table, in the commitment's table list |
+| Weights, biases, wiring indices, read counts and activation tables into the tables | Preprocessed columns under the committed root |
+| Each layer's shift and quotient width, and the list and order of tables | The commitment's table list |
 | The public input into the Input table | The verifier puts each (index, value) on the bus; the Input table reads it |
-| The Input table into each multiply row | The bus, with the element index in the tuple and a preprocessed read count |
+| A tensor into the multiply rows of the layer that reads it | The bus, with the tensor's id and the element index in the tuple, and a preprocessed read count on the side that emits it |
 | Each accumulator step, acc = acc\_prev + w · x | Constraint |
-| Each output's final accumulator into its rescale row | The bus, with the output index in the tuple |
+| Each output's final accumulator into its rescale row | The bus, with the operation's id and the output index in the tuple |
 | The rescale equation, and r and q in range | Constraint, and range lookups on the limbs |
 | Saturation | Constraints, and the range lookup on d |
-| The saturated value into the output | Activation lookup |
-| The output into the public output | The rescale table puts each (index, value) on the bus; the verifier reads it |
+| The saturated value into the layer's output | Lookup in that operation's activation table, which has its own id |
+| The last layer's output into the public output | The last rescale table puts each (index, value) on the bus under the output tensor's id; the verifier reads it |
 | The public values are int8 | The verifier reads them as int8 arrays |
 | The statement itself | Mixed into the transcript before any challenge is drawn |
 
-Milestone 2 left five of these unbound and marked its proofs as partial. The three `known_gap_m2_...` tests that recorded those gaps are now rejection tests.
+Milestone 2 left five of these unbound and marked its proofs as partial. The three `known_gap_m2_...` tests that recorded those gaps became rejection tests at milestone 3.
 
 ### Deferred until after milestone 7
 
@@ -752,6 +771,8 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] Should the range table have 16-bit entries? Byte limbs cost up to five lookups per range-checked value. A 65,536-row table would cut that to three, at the price of a large table in every proof.
 - [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
 - [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
+- [ ] Should a real MNIST classifier be trained and quantized now? Milestone 4's model has the shape of one and random weights. A real one needs the dataset downloaded and a float-to-int8 quantizer written; neither exists yet.
+- [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
 - [ ] Is on-chain verification a requirement or an option? If a requirement, the Cairo verifier work moves ahead of milestone 7.
 
@@ -760,6 +781,7 @@ Answered by the review, and recorded here so they are not reopened without cause
 - *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
 - *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.
 - *Does the proof carry its own PCS configuration?* Yes, and Stwo's examples trust it. The verifier compares it with the commitment's before anything else.
+- *Can the exporter work without touching tinygrad's internals?* Yes. It records the package's own layer calls, derives wiring by applying each layer's unfold to element indices, and checks the result against tinygrad's values. Confirmed at the pin on both working backends at milestone 4.
 - *Should dense layers be wired by random-evaluation claims instead of per-element lookups?* Not at milestone 3: everything is on one LogUp bus. Revisit at milestone 5, where the randomized matmul check brings the claim machinery in anyway.
 - *Which encoding should `proof.bin` use?* postcard, behind a marker and a version byte. Decided by the project owner on Dec 13, 2026.
 - *One `.npy` per array, or `.npz` archives?* `.npz` archives, uncompressed. Decided by the project owner on Dec 13, 2026.
@@ -814,7 +836,7 @@ Since then, milestone 0 built and ran Stwo 2.3.0 from crates.io, and read `docs/
 
 Limits of this reading:
 
-- The tinygrad facts were first read at master, not at the v0.14.0 pin. Milestone 1 has since established the integer semantics at the pin by test. The exporter facts (index tensors, the private pooling helper) are still readings of master.
+- The tinygrad facts were first read at master, not at the v0.14.0 pin. Milestone 1 has since established the integer semantics at the pin by test. The exporter's index-tensor technique was established at the pin at milestone 4, for dense layers. The private pooling helper that convolution needs is still a reading of master.
 - Most Stwo facts were first read in `proving`, not at the 2.3.0 tag. Milestone 0 has since established the ones the design depends on at the pin.
 - The Starknet protocol facts come from documentation, not code.
 - DeepProve's figures are second-hand; its paper page could not be fetched.

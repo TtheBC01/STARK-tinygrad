@@ -50,4 +50,15 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-13. Milestone 3: `verify` is `verify <commitment.json> <io.npz> <proof.bin>`. The `--unsound-partial-statement` flag and the `partial-m2` marker are gone.
 - 2026-12-13. Milestone 3: a hint the limb layout cannot hold is placed whole in the first limb, so that the arithmetic holds and the range lookup is what fails.
 - 2026-12-13. Milestone 3: kept per-element lookups for wiring; random-evaluation claims are deferred to milestone 5.
+- 2026-12-14. Milestone 4: a model is a chain of dense layers. Each layer has its own multiply-accumulate, rescale and activation tables; there is one Input table and one Range table for the whole model.
+- 2026-12-14. Milestone 4: version 0 records a plain chain only. A tensor is recognised by identity, so any tinygrad operation of the model's own between layers is refused, as is reading a tensor twice.
+- 2026-12-14. Milestone 4: an activation must directly follow a linear layer and is folded into it.
+- 2026-12-14. Milestone 4: `quant.linear_accumulate` is now an explicit unfold, multiply and sum, replacing the matmul, so that the same unfold can carry element indices for the wiring.
+- 2026-12-14. Milestone 4: `export` runs its self-check on every call and refuses to return a description that disagrees with tinygrad.
+- 2026-12-14. Milestone 4: `run` takes the description and refuses a model whose layers differ from the exported ones.
+- 2026-12-14. Milestone 4: operations are named `op0`, `op1`, ... and tensors `t0`, `t1`, ... by the exporter.
+- 2026-12-14. Milestone 4: the MNIST-scale model has random weights. Training and quantizing a real one is left as an open question for the owner, because it needs a dataset download and a quantizer.
+- 2026-12-14. Milestone 4, deviation: the example script adds `python/` to the import path itself when the package is not installed. Making the package installable needs a build backend and is left to the owner.
+- 2026-12-14. Milestone 4: `verify` refuses a proof whose last FRI polynomial has a stored size that does not match its coefficient count.
+- 2026-12-14. Milestone 4: the file formats are frozen as schema version 1, arithmetizer `stark-tinygrad-air/m4`. Further changes need the owner's agreement.
 - 2026-12-13. Go on the randomized matmul check: Stwo 2.3.0 hosts challenge-dependent witness columns next to LogUp in one component. The fallback pin to a `proving` repository commit is not needed.

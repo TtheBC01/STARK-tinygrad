@@ -15,14 +15,14 @@
 //! <model dir>/wiring.npz     <op>.weight_index  int64  (n_out * n_in,)
 //!                            <op>.input_index   int64  (n_out * n_in,)
 //!                            <op>.reset         uint8  (n_out * n_in,)
-//! <run dir>/witness.npz      <input tensor>     int8   (n_in,)
-//!                            <output tensor>    int8   (n_out,)
+//! <run dir>/witness.npz      <model input>      int8   (n_in,)
+//!                            <op's output>      int8   (n_out,)   one per operation
 //!                            <op>.pre           int8   (n_out,)   saturated, before the activation
 //!                            <op>.acc           int64  (n_out,)
 //!                            <op>.q, .r         int64  (n_out,)   rescale hints
 //!                            <op>.b_lo, .b_hi, .d  int64 (n_out,) saturate hints
-//! <run dir>/io.npz           <input tensor>     int8   (n_in,)    the public statement
-//!                            <output tensor>    int8   (n_out,)
+//! <run dir>/io.npz           <model input>      int8              the public statement
+//!                            <model output>     int8
 //! ```
 //!
 //! The activation table is 256 integers in `model.json`, entry `x + 128` for
@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m3";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m4";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -49,6 +49,9 @@ pub const MAX_RESCALE_BITS: u32 = 30;
 
 /// Largest table this crate will build, as a log2 row count.
 pub const MAX_LOG_TABLE_SIZE: u32 = 26;
+
+/// Most operations a model may have.
+pub const MAX_OPS: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ModelError(pub String);
@@ -334,10 +337,85 @@ fn check_dense_wiring(wiring: &MacWiring, n_in: usize, n_out: usize) -> Result<(
     Ok(())
 }
 
-/// The model. Milestone 2 supports exactly one linear layer.
+/// The model: a chain of dense layers. The first reads the model's input,
+/// each later one reads the previous one's output, and the last one's output
+/// is the model's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
-    pub op: LinearOp,
+    pub ops: Vec<LinearOp>,
+}
+
+impl Model {
+    /// Checks that the operations form a chain.
+    pub fn new(ops: Vec<LinearOp>) -> Result<Self, ModelError> {
+        if ops.is_empty() || ops.len() > MAX_OPS {
+            return err(format!("a model has between 1 and {MAX_OPS} operations"));
+        }
+        let mut names: Vec<&str> = vec![&ops[0].input];
+        for (k, op) in ops.iter().enumerate() {
+            if k > 0 {
+                let prev = &ops[k - 1];
+                if op.input != prev.output {
+                    return err(format!(
+                        "operation {:?} must read {:?}, the output of the operation before it",
+                        op.name, prev.output
+                    ));
+                }
+                if op.n_in != prev.n_out {
+                    return err(format!(
+                        "operation {:?} reads {} elements but {:?} has {}",
+                        op.name, op.n_in, prev.output, prev.n_out
+                    ));
+                }
+            }
+            names.push(&op.output);
+        }
+        let mut op_names: Vec<&str> = ops.iter().map(|op| op.name.as_str()).collect();
+        for list in [&mut names, &mut op_names] {
+            list.sort_unstable();
+            if list.windows(2).any(|pair| pair[0] == pair[1]) {
+                return err("operation names and tensor names must each be distinct");
+            }
+        }
+        Ok(Self { ops })
+    }
+
+    /// A model of one layer. Convenient for tests.
+    pub fn single(op: LinearOp) -> Self {
+        Self { ops: vec![op] }
+    }
+
+    pub fn input_name(&self) -> &str {
+        &self.ops[0].input
+    }
+
+    pub fn output_name(&self) -> &str {
+        &self.ops[self.ops.len() - 1].output
+    }
+
+    pub fn n_in(&self) -> usize {
+        self.ops[0].n_in
+    }
+
+    pub fn n_out(&self) -> usize {
+        self.ops[self.ops.len() - 1].n_out
+    }
+
+    /// How often each element of tensor `t` is read. Tensor `t` is the input
+    /// of operation `t`, whose wiring fixes the counts; the last tensor is
+    /// the model's output, read once per element by the verifier.
+    pub fn read_counts(&self, tensor: usize) -> Vec<u32> {
+        match self.ops.get(tensor) {
+            Some(op) => {
+                let mut counts = vec![0u32; op.n_in];
+                for &input in &op.wiring.input_index {
+                    counts[input as usize] += 1;
+                }
+                counts
+            }
+            None => vec![1; self.n_out()],
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -409,95 +487,121 @@ impl Model {
                 ));
             }
         }
-        let [op] = json.operations.as_slice() else {
-            return err("milestone 2 supports exactly one operation");
-        };
-        if op.kind != "linear" {
-            return err(format!("unsupported operation type {:?}", op.kind));
+        if json.operations.is_empty() || json.operations.len() > MAX_OPS {
+            return err(format!("a model has between 1 and {MAX_OPS} operations"));
         }
-        check_name("operation", &op.name)?;
-
-        check_name("tensor", &op.input)?;
-        check_name("tensor", &op.output)?;
-        let key = |part: &str| format!("{}.{part}", op.name);
-
-        let mut weights = Npz::open(&dir.join("weights.npz"))?;
-        weights.require_keys(&[key("weight"), key("bias")])?;
-        let weight = weights.array(&key("weight"), DType::I8)?;
-        let [n_out, n_in] = weight.shape[..] else {
-            return err("weight must have shape (n_out, n_in)");
-        };
-        let bias = weights.array(&key("bias"), DType::I32)?;
-        if bias.shape != [n_out] {
-            return err("bias must have shape (n_out,)");
-        }
-        let rows = n_in
-            .checked_mul(n_out)
-            .ok_or_else(|| ModelError("layer is too large".into()))?;
-
-        let mut wiring = Npz::open(&dir.join("wiring.npz"))?;
-        wiring.require_keys(&[key("weight_index"), key("input_index"), key("reset")])?;
-        let mut read_wiring = |part: &str, dtype| -> Result<Vec<i64>, ModelError> {
-            let array = wiring.array(&key(part), dtype)?;
-            if array.shape != [rows] {
-                return err(format!("wiring {part} must have shape ({rows},)"));
+        for op in &json.operations {
+            if op.kind != "linear" {
+                return err(format!("unsupported operation type {:?}", op.kind));
             }
-            Ok(array.data)
-        };
-        let weight_index = to_u32_indices(
-            "weight_index",
-            &read_wiring("weight_index", DType::I64)?,
-            rows,
-        )?;
-        let input_index = to_u32_indices(
-            "input_index",
-            &read_wiring("input_index", DType::I64)?,
-            n_in,
-        )?;
-        let reset = read_wiring("reset", DType::U8)?
-            .into_iter()
-            .map(|v| match v {
-                0 => Ok(false),
-                1 => Ok(true),
-                other => err(format!("reset flag must be 0 or 1, got {other}")),
-            })
-            .collect::<Result<Vec<bool>, _>>()?;
+            check_name("operation", &op.name)?;
+            check_name("tensor", &op.input)?;
+            check_name("tensor", &op.output)?;
+        }
 
-        // The tensor list must describe this layer's input and output.
-        for (name, len) in [(&op.input, n_in), (&op.output, n_out)] {
+        // Each archive holds exactly the arrays of every operation.
+        let keys = |parts: &[&str]| -> Vec<String> {
+            json.operations
+                .iter()
+                .flat_map(|op| parts.iter().map(move |part| format!("{}.{part}", op.name)))
+                .collect()
+        };
+        let mut weights = Npz::open(&dir.join("weights.npz"))?;
+        weights.require_keys(&keys(&["weight", "bias"]))?;
+        let mut wiring = Npz::open(&dir.join("wiring.npz"))?;
+        wiring.require_keys(&keys(&["weight_index", "input_index", "reset"]))?;
+
+        let mut ops = Vec::with_capacity(json.operations.len());
+        for op in &json.operations {
+            let key = |part: &str| format!("{}.{part}", op.name);
+            let weight = weights.array(&key("weight"), DType::I8)?;
+            let [n_out, n_in] = weight.shape[..] else {
+                return err(format!("{}: weight must have shape (n_out, n_in)", op.name));
+            };
+            let bias = weights.array(&key("bias"), DType::I32)?;
+            if bias.shape != [n_out] {
+                return err(format!("{}: bias must have shape (n_out,)", op.name));
+            }
+            let rows = n_in
+                .checked_mul(n_out)
+                .ok_or_else(|| ModelError("layer is too large".into()))?;
+
+            let mut read_wiring = |part: &str, dtype| -> Result<Vec<i64>, ModelError> {
+                let array = wiring.array(&key(part), dtype)?;
+                if array.shape != [rows] {
+                    return err(format!(
+                        "{}: wiring {part} must have shape ({rows},)",
+                        op.name
+                    ));
+                }
+                Ok(array.data)
+            };
+            let weight_index = to_u32_indices(
+                "weight_index",
+                &read_wiring("weight_index", DType::I64)?,
+                rows,
+            )?;
+            let input_index = to_u32_indices(
+                "input_index",
+                &read_wiring("input_index", DType::I64)?,
+                n_in,
+            )?;
+            let reset = read_wiring("reset", DType::U8)?
+                .into_iter()
+                .map(|v| match v {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    other => err(format!("reset flag must be 0 or 1, got {other}")),
+                })
+                .collect::<Result<Vec<bool>, _>>()?;
+
+            ops.push(LinearOp::new(
+                &op.name,
+                &op.input,
+                &op.output,
+                n_in,
+                n_out,
+                op.shift,
+                weight.data.iter().map(|&v| v as i8).collect(),
+                bias.data.iter().map(|&v| v as i32).collect(),
+                MacWiring {
+                    weight_index,
+                    input_index,
+                    reset,
+                },
+                op.table
+                    .iter()
+                    .map(|&v| {
+                        i8::try_from(v).map_err(|_| {
+                            ModelError(format!("activation table entry {v} is not int8"))
+                        })
+                    })
+                    .collect::<Result<Vec<i8>, _>>()?,
+            )?);
+        }
+        let model = Self::new(ops)?;
+
+        // The tensor list must declare exactly the model's tensors.
+        let mut expected: Vec<(&str, usize)> = vec![(model.input_name(), model.n_in())];
+        expected.extend(model.ops.iter().map(|op| (op.output.as_str(), op.n_out)));
+        if json.tensors.len() != expected.len() {
+            return err(format!(
+                "model.json declares {} tensors, the operations use {}",
+                json.tensors.len(),
+                expected.len()
+            ));
+        }
+        for (name, len) in expected {
             let tensor = json
                 .tensors
                 .iter()
-                .find(|t| &t.name == name)
+                .find(|t| t.name == name)
                 .ok_or_else(|| ModelError(format!("tensor {name:?} is not declared")))?;
             if tensor.shape != [len] {
                 return err(format!("tensor {name:?} must have shape ({len},)"));
             }
         }
-
-        let op = LinearOp::new(
-            &op.name,
-            &op.input,
-            &op.output,
-            n_in,
-            n_out,
-            op.shift,
-            weight.data.iter().map(|&v| v as i8).collect(),
-            bias.data.iter().map(|&v| v as i32).collect(),
-            MacWiring {
-                weight_index,
-                input_index,
-                reset,
-            },
-            op.table
-                .iter()
-                .map(|&v| {
-                    i8::try_from(v)
-                        .map_err(|_| ModelError(format!("activation table entry {v} is not int8")))
-                })
-                .collect::<Result<Vec<i8>, _>>()?,
-        )?;
-        Ok(Self { op })
+        Ok(model)
     }
 }
 
@@ -533,16 +637,14 @@ impl PublicIo {
     }
 }
 
-/// The values one inference supplies for a dense layer, one entry per output
-/// element except `x`.
+/// The values one inference supplies for one dense layer, one entry per
+/// output element.
 ///
 /// Everything here is taken as given. The prover does not recompute any of
 /// it, so a wrong value reaches the constraints instead of being silently
 /// repaired.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinearWitness {
-    /// The input tensor.
-    pub x: Vec<i64>,
+pub struct LayerWitness {
     /// The accumulators.
     pub acc: Vec<i64>,
     /// Rescale hints: `acc + 2^(s-1) = q * 2^s + r`.
@@ -555,12 +657,12 @@ pub struct LinearWitness {
     pub d: Vec<i64>,
     /// The saturated value, before the activation.
     pub pre: Vec<i64>,
-    /// The output tensor, after the activation.
+    /// The layer's output tensor, after the activation.
     pub y: Vec<i64>,
 }
 
-impl LinearWitness {
-    /// The witness the quantization spec defines for input `x`.
+impl LayerWitness {
+    /// What the quantization spec defines for this layer on input `x`.
     pub fn honest(op: &LinearOp, x: &[i8]) -> Self {
         assert_eq!(x.len(), op.n_in);
         let half = 1i64 << (op.shift - 1);
@@ -594,7 +696,6 @@ impl LinearWitness {
         let pre: Vec<i64> = q.iter().map(|&q| q.clamp(-128, 127)).collect();
         let y: Vec<i64> = pre.iter().map(|&v| op.activate(v as i8) as i64).collect();
         Self {
-            x: x.iter().map(|&v| v as i64).collect(),
             acc,
             q,
             r,
@@ -605,21 +706,60 @@ impl LinearWitness {
             y,
         }
     }
+}
 
-    /// The public statement this witness supports.
-    pub fn public_io(&self) -> PublicIo {
-        PublicIo {
-            input: self.x.iter().map(|&v| v as i8).collect(),
-            output: self.y.iter().map(|&v| v as i8).collect(),
+/// The values one inference supplies: the model's input and every layer's
+/// witness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelWitness {
+    /// The model's input tensor.
+    pub x: Vec<i64>,
+    pub layers: Vec<LayerWitness>,
+}
+
+impl ModelWitness {
+    /// The witness the quantization spec defines for input `x`.
+    pub fn honest(model: &Model, x: &[i8]) -> Self {
+        let mut layers = Vec::with_capacity(model.ops.len());
+        let mut current: Vec<i8> = x.to_vec();
+        for op in &model.ops {
+            let layer = LayerWitness::honest(op, &current);
+            current = layer.y.iter().map(|&v| v as i8).collect();
+            layers.push(layer);
+        }
+        Self {
+            x: x.iter().map(|&v| v as i64).collect(),
+            layers,
         }
     }
 
-    pub fn load(dir: &Path, op: &LinearOp) -> Result<Self, ModelError> {
-        let key = |part: &str| format!("{}.{part}", op.name);
-        let hints = ["acc", "q", "r", "b_lo", "b_hi", "d"];
+    /// The tensor that operation `k` reads: the model input, or the output
+    /// of the operation before it.
+    pub fn input_of(&self, k: usize) -> &[i64] {
+        match k {
+            0 => &self.x,
+            _ => &self.layers[k - 1].y,
+        }
+    }
+
+    /// The public statement this witness supports.
+    pub fn public_io(&self) -> PublicIo {
+        let last = &self.layers[self.layers.len() - 1];
+        PublicIo {
+            input: self.x.iter().map(|&v| v as i8).collect(),
+            output: last.y.iter().map(|&v| v as i8).collect(),
+        }
+    }
+
+    pub fn load(dir: &Path, model: &Model) -> Result<Self, ModelError> {
+        const HINTS: [&str; 6] = ["acc", "q", "r", "b_lo", "b_hi", "d"];
         let mut witness = Npz::open(&dir.join("witness.npz"))?;
-        let mut expected = vec![op.input.clone(), op.output.clone(), key("pre")];
-        expected.extend(hints.iter().map(|part| key(part)));
+        let mut expected = vec![model.input_name().to_string()];
+        for op in &model.ops {
+            expected.push(op.output.clone());
+            expected.push(format!("{}.pre", op.name));
+            expected.extend(HINTS.iter().map(|part| format!("{}.{part}", op.name)));
+        }
         witness.require_keys(&expected)?;
         let mut read = |key: String, dtype, len: usize| -> Result<Vec<i64>, ModelError> {
             let array = witness.array(&key, dtype)?;
@@ -628,17 +768,22 @@ impl LinearWitness {
             }
             Ok(array.data)
         };
-        Ok(Self {
-            x: read(op.input.clone(), DType::I8, op.n_in)?,
-            y: read(op.output.clone(), DType::I8, op.n_out)?,
-            pre: read(key("pre"), DType::I8, op.n_out)?,
-            acc: read(key("acc"), DType::I64, op.n_out)?,
-            q: read(key("q"), DType::I64, op.n_out)?,
-            r: read(key("r"), DType::I64, op.n_out)?,
-            b_lo: read(key("b_lo"), DType::I64, op.n_out)?,
-            b_hi: read(key("b_hi"), DType::I64, op.n_out)?,
-            d: read(key("d"), DType::I64, op.n_out)?,
-        })
+        let x = read(model.input_name().to_string(), DType::I8, model.n_in())?;
+        let mut layers = Vec::with_capacity(model.ops.len());
+        for op in &model.ops {
+            let key = |part: &str| format!("{}.{part}", op.name);
+            layers.push(LayerWitness {
+                y: read(op.output.clone(), DType::I8, op.n_out)?,
+                pre: read(key("pre"), DType::I8, op.n_out)?,
+                acc: read(key("acc"), DType::I64, op.n_out)?,
+                q: read(key("q"), DType::I64, op.n_out)?,
+                r: read(key("r"), DType::I64, op.n_out)?,
+                b_lo: read(key("b_lo"), DType::I64, op.n_out)?,
+                b_hi: read(key("b_hi"), DType::I64, op.n_out)?,
+                d: read(key("d"), DType::I64, op.n_out)?,
+            });
+        }
+        Ok(Self { x, layers })
     }
 }
 
@@ -797,7 +942,7 @@ mod tests {
             relu_table(),
         )
         .unwrap();
-        let w = LinearWitness::honest(&op, &[5, -7]);
+        let w = LayerWitness::honest(&op, &[5, -7]);
         assert_eq!(w.acc, vec![53, 450]);
         assert_eq!(w.q, vec![(53 + 4) / 8, (450 + 4) / 8]);
         assert_eq!(w.r, vec![(53 + 4) % 8, (450 + 4) % 8]);
@@ -805,7 +950,7 @@ mod tests {
         // Negative accumulators floor; they do not truncate.
         let op =
             LinearOp::dense("fc", 1, 3, 1, vec![1, 1, 1], vec![-3, -1, -2], relu_table()).unwrap();
-        let w = LinearWitness::honest(&op, &[0]);
+        let w = LayerWitness::honest(&op, &[0]);
         assert_eq!(w.acc, vec![-3, -1, -2]);
         assert_eq!(w.q, vec![-1, 0, -1]); // -1.5 -> -1, -0.5 -> 0, -1.0 -> -1
         assert_eq!(w.r, vec![0, 0, 1]);
@@ -813,5 +958,91 @@ mod tests {
             assert_eq!(acc + 1, q * 2 + r);
             assert!((0..2).contains(r));
         }
+    }
+
+    fn layer(name: &str, input: &str, output: &str, n_in: usize, n_out: usize) -> LinearOp {
+        LinearOp::new(
+            name,
+            input,
+            output,
+            n_in,
+            n_out,
+            3,
+            vec![1; n_in * n_out],
+            vec![0; n_out],
+            MacWiring::dense(n_in, n_out),
+            relu_table(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_model_is_a_chain_of_operations() {
+        let chain = vec![
+            layer("a", "t0", "t1", 4, 3),
+            layer("b", "t1", "t2", 3, 5),
+            layer("c", "t2", "t3", 5, 2),
+        ];
+        let model = Model::new(chain.clone()).unwrap();
+        assert_eq!((model.input_name(), model.output_name()), ("t0", "t3"));
+        assert_eq!((model.n_in(), model.n_out()), (4, 2));
+        // Each element of a tensor is read once per output of the operation
+        // that reads it.
+        assert_eq!(model.read_counts(0), vec![3; 4]);
+        assert_eq!(model.read_counts(1), vec![5; 3]);
+        assert_eq!(model.read_counts(2), vec![2; 5]);
+        // The model's output is read once per element, by the verifier.
+        assert_eq!(model.read_counts(3), vec![1; 2]);
+
+        assert!(Model::new(vec![]).is_err());
+        // Reads a tensor other than the previous output.
+        let mut broken = chain.clone();
+        broken[1] = layer("b", "t0", "t2", 3, 5);
+        assert!(Model::new(broken).is_err());
+        // Width does not match the previous output.
+        let mut broken = chain.clone();
+        broken[1] = layer("b", "t1", "t2", 4, 5);
+        assert!(Model::new(broken).is_err());
+        // Repeated operation name, and a tensor written twice.
+        let mut broken = chain.clone();
+        broken[2] = layer("a", "t2", "t3", 5, 2);
+        assert!(Model::new(broken).is_err());
+        let mut broken = chain.clone();
+        broken[2] = layer("c", "t2", "t1", 5, 2);
+        assert!(Model::new(broken).is_err());
+        // Too many operations.
+        let long: Vec<LinearOp> = (0..=MAX_OPS)
+            .map(|k| {
+                layer(
+                    &format!("op{k}"),
+                    &format!("t{k}"),
+                    &format!("t{}", k + 1),
+                    2,
+                    2,
+                )
+            })
+            .collect();
+        assert!(Model::new(long).is_err());
+    }
+
+    #[test]
+    fn honest_model_witness_feeds_each_layer_the_previous_output() {
+        let model = Model::new(vec![
+            layer("a", "t0", "t1", 4, 3),
+            layer("b", "t1", "t2", 3, 5),
+        ])
+        .unwrap();
+        let w = ModelWitness::honest(&model, &[10, -20, 30, 40]);
+        assert_eq!(w.layers.len(), 2);
+        assert_eq!(w.input_of(0), &[10, -20, 30, 40]);
+        assert_eq!(w.input_of(1), w.layers[0].y.as_slice());
+        // Layer a: every weight is 1, so each acc is the input's sum, 60.
+        assert_eq!(w.layers[0].acc, vec![60; 3]);
+        let second = LayerWitness::honest(
+            &model.ops[1],
+            &w.layers[0].y.iter().map(|&v| v as i8).collect::<Vec<_>>(),
+        );
+        assert_eq!(w.layers[1], second);
+        assert_eq!(w.public_io().output.len(), 5);
     }
 }
