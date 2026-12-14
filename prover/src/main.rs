@@ -5,39 +5,35 @@
 //! stark-tinygrad-prover setup   <model dir> --params <name>
 //!     writes <model dir>/commitment.json
 //! stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
-//!     writes <run dir>/proof.bin
-//! stark-tinygrad-prover verify  <commitment.json> <proof.bin> --unsound-partial-statement
+//!     reads <run dir>/witness.npz and <run dir>/io.npz, writes <run dir>/proof.bin
+//! stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 //!     exit status 0: accepted.  1: not accepted.  2: usage error.
 //! ```
 //!
-//! `verify` exits 1 for every proof it does not accept, including one it
-//! cannot parse and one that makes the proof library panic. Status 2 is only
-//! for a command line it does not understand, so that a caller can never
-//! mistake a usage error for a verdict.
+//! `verify` reads only the commitment, the public input and output, and the
+//! proof. It never sees the weights or the witness.
 //!
-//! At milestone 2 a proof does not yet say anything about a public input and
-//! output, so `verify` refuses to run unless the caller passes
-//! `--unsound-partial-statement`. The flag goes away when milestone 3 binds
-//! the public values.
+//! `verify` exits 1 for everything it does not accept, including a file it
+//! cannot parse and a proof that makes the proof library panic. Status 2 is
+//! only for a command line it does not understand, so that a caller can never
+//! mistake a usage error for a verdict.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use stark_tinygrad_prover::commitment::{Commitment, UNBOUND_AT_M2};
+use stark_tinygrad_prover::commitment::Commitment;
+use stark_tinygrad_prover::model::PublicIo;
 use stark_tinygrad_prover::verify::{verify, Proof};
 
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 
-const PARTIAL_FLAG: &str = "--unsound-partial-statement";
-const MISMATCH_FLAG: &str = "--allow-commitment-mismatch";
-
 const USAGE: &str = "\
 usage:
   stark-tinygrad-prover setup   <model dir> --params <name>
   stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
-  stark-tinygrad-prover verify  <commitment.json> <proof.bin> --unsound-partial-statement
+  stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 
 proof parameters:
   insecure-test   for tests only; provides no meaningful security";
@@ -83,6 +79,12 @@ fn read_commitment(path: &Path) -> Result<Commitment, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn read_io(path: &Path, commitment: &Commitment) -> Result<PublicIo, String> {
+    let (input, output) = (&commitment.public_input, &commitment.public_output);
+    PublicIo::load(path, (&input.name, input.len), (&output.name, output.len))
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(feature = "prover")]
 fn cmd_setup(args: &Args) -> ExitCode {
     use stark_tinygrad_prover::model::Model;
@@ -117,6 +119,7 @@ fn cmd_prove(args: &Args) -> ExitCode {
     use stark_tinygrad_prover::model::{LinearWitness, Model};
     use stark_tinygrad_prover::prove::{build_traces, prove, setup};
 
+    const MISMATCH_FLAG: &str = "--allow-commitment-mismatch";
     let allow_mismatch = match args.flags.as_slice() {
         [] => false,
         [flag] if flag == MISMATCH_FLAG => true,
@@ -153,15 +156,26 @@ fn cmd_prove(args: &Args) -> ExitCode {
             Err(e) => return fail(e),
         }
     }
-    let witness = match LinearWitness::load(run_dir, &model.op) {
+    let op = &model.op;
+    let witness = match LinearWitness::load(run_dir, op) {
         Ok(witness) => witness,
         Err(e) => return fail(e),
     };
-    let traces = match build_traces(&model.op, &witness) {
+    // The statement is read from io.npz, separately from the witness. If the
+    // two disagree the prover still runs; the proof will not verify.
+    let io = match PublicIo::load(
+        &run_dir.join("io.npz"),
+        (&op.input, op.n_in),
+        (&op.output, op.n_out),
+    ) {
+        Ok(io) => io,
+        Err(e) => return fail(e),
+    };
+    let traces = match build_traces(op, &witness) {
         Ok(traces) => traces,
         Err(e) => return fail(e),
     };
-    let proof = match prove(&model, commitment.config, &traces) {
+    let proof = match prove(&model, commitment.config, &io, &traces) {
         Ok(proof) => proof,
         Err(e) => return fail(format!("the witness does not satisfy the constraints: {e}")),
     };
@@ -183,23 +197,13 @@ fn cmd_prove(_: &Args) -> ExitCode {
 }
 
 fn cmd_verify(args: &Args) -> ExitCode {
-    let ([commitment_path, proof_path], None) = (args.positional.as_slice(), &args.params) else {
+    let ([commitment_path, io_path, proof_path], None, true) = (
+        args.positional.as_slice(),
+        &args.params,
+        args.flags.is_empty(),
+    ) else {
         return usage();
     };
-    match args.flags.as_slice() {
-        [flag] if flag == PARTIAL_FLAG => {}
-        [] => {
-            eprintln!(
-                "stark-tinygrad-prover: verify needs {PARTIAL_FLAG}.\n\
-                 A milestone 2 proof is not a statement about an inference. It does not establish:"
-            );
-            for gap in UNBOUND_AT_M2 {
-                eprintln!("  - {gap}");
-            }
-            return ExitCode::from(EXIT_USAGE);
-        }
-        _ => return usage(),
-    }
 
     // From here on every failure is a verdict: not accepted.
     let reject = |why: String| {
@@ -210,6 +214,15 @@ fn cmd_verify(args: &Args) -> ExitCode {
         Ok(commitment) => commitment,
         Err(e) => return reject(format!("unreadable commitment: {e}")),
     };
+    // The public tensors' names and lengths come from the commitment, so it
+    // has to be usable before io.npz can be read.
+    if let Err(e) = commitment.validate() {
+        return reject(format!("unusable commitment: {e}"));
+    }
+    let io = match read_io(Path::new(io_path), &commitment) {
+        Ok(io) => io,
+        Err(e) => return reject(format!("unreadable public values: {e}")),
+    };
     let proof = match std::fs::read(proof_path)
         .map_err(|e| e.to_string())
         .and_then(|bytes| Proof::from_bytes(&bytes).map_err(|e| e.to_string()))
@@ -217,14 +230,13 @@ fn cmd_verify(args: &Args) -> ExitCode {
         Ok(proof) => proof,
         Err(e) => return reject(format!("unreadable proof: {e}")),
     };
-    match verify(&commitment, proof) {
+    match verify(&commitment, &io, proof) {
         Ok(()) => {
+            println!("ACCEPTED (parameters: {})", commitment.parameters);
             println!(
-                "ACCEPTED (partial statement, milestone 2; parameters: {})",
-                commitment.parameters
+                "The committed model, on the given {}, produces the given {}.",
+                commitment.public_input.name, commitment.public_output.name
             );
-            println!("The accumulate and rescale equations hold for the committed layer.");
-            println!("This is not a statement about a public input or output.");
             ExitCode::from(EXIT_OK)
         }
         Err(e) => reject(e.to_string()),

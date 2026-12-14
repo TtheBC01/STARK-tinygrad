@@ -40,4 +40,14 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-13. Milestone 2: the prover copies `acc`, `q` and `r` from the witness as given and does not recompute them.
 - 2026-12-13. Milestone 2: `verify` exits 1 for anything it does not accept, including a panic in the proof library; 2 is only for usage errors. The release profile pins `panic = "unwind"` so this holds.
 - 2026-12-13. Milestone 2: the helpers shared with the milestone 0 probes moved to `prover/src/util.rs`.
+- 2026-12-13. Milestone 3: all lookups share one LogUp relation with tuples (id, a, b), so there is one pair of lookup challenges.
+- 2026-12-13. Milestone 3, reverses a milestone 2 choice: the rescale shift and quotient width are parameters of the rescale table, in the commitment's table list, not preprocessed columns. They fix the limb layout, which a column cannot. A proof for another shift now has the same preprocessed root and is rejected through the table list instead.
+- 2026-12-13. Milestone 3: range checks use byte limbs and a 256-row table, with a scaled lookup of the top limb when a width is not a whole number of bytes. The remainder, quotient and saturation distance are the sums of their limbs, not columns of their own.
+- 2026-12-13. Milestone 3, deviation from the proposed saturate gadget: the constraint b_lo · b_hi = 0 and the range lookup of y + 128 are dropped. Both are implied, by the range check on d and by the activation lookup. Removing each and finding no test could fail is what showed it.
+- 2026-12-13. Milestone 3: every layer has an activation table; a layer with no activation uses the identity table. The table is 256 integers in `model.json`.
+- 2026-12-13. Milestone 3: a padding row of the rescale table is an honest rescale of a zero accumulator, with real lookups; only its links to other tables are switched off.
+- 2026-12-13. Milestone 3: the statement is read from `io.npz`, separately from `witness.npz`, by `prove` as well as `verify`. The public values' range check is that the arrays are int8.
+- 2026-12-13. Milestone 3: `verify` is `verify <commitment.json> <io.npz> <proof.bin>`. The `--unsound-partial-statement` flag and the `partial-m2` marker are gone.
+- 2026-12-13. Milestone 3: a hint the limb layout cannot hold is placed whole in the first limb, so that the arithmetic holds and the range lookup is what fails.
+- 2026-12-13. Milestone 3: kept per-element lookups for wiring; random-evaluation claims are deferred to milestone 5.
 - 2026-12-13. Go on the randomized matmul check: Stwo 2.3.0 hosts challenge-dependent witness columns next to LogUp in one component. The fallback pin to a `proving` repository commit is not needed.

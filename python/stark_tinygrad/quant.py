@@ -195,6 +195,11 @@ def relu_table() -> np.ndarray:
     return np.maximum(x, 0).astype(np.int8)
 
 
+def identity_table() -> np.ndarray:
+    """T[x + 128] = x: a layer with no activation."""
+    return np.arange(INT8_MIN, INT8_MAX + 1, dtype=np.int64).astype(np.int8)
+
+
 def table_from_function(fn: Callable[[float], float], f_in: int, f_out: int) -> np.ndarray:
     """Builds the table of a real function for input scale f_in and output
     scale f_out.

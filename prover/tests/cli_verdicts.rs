@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use stark_tinygrad_prover::commitment::{Commitment, PARAMETERS_INSECURE_TEST};
-use stark_tinygrad_prover::model::{LinearOp, LinearWitness, Model};
+use stark_tinygrad_prover::model::{relu_table, LinearOp, LinearWitness, Model, PublicIo};
 use stark_tinygrad_prover::prove::{build_traces, prove, setup};
 use stark_tinygrad_prover::verify::Proof;
 
@@ -20,6 +20,7 @@ const BINARY: &str = env!("CARGO_BIN_EXE_stark-tinygrad-prover");
 struct Fixture {
     dir: PathBuf,
     commitment: Commitment,
+    io: PublicIo,
     proof: Proof,
 }
 
@@ -27,12 +28,13 @@ impl Fixture {
     fn new(name: &str) -> Self {
         let weight: Vec<i8> = (0..35).map(|i| ((i * 37) % 251) as u8 as i8).collect();
         let bias = vec![100, -200, 300, -400, 500];
-        let op = LinearOp::dense("fc", 7, 5, 4, weight, bias).unwrap();
+        let op = LinearOp::dense("fc", 7, 5, 4, weight, bias, relu_table()).unwrap();
         let model = Model { op };
         let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
         let witness = LinearWitness::honest(&model.op, &[5, -6, 7, -128, 127, 0, 33]);
         let traces = build_traces(&model.op, &witness).unwrap();
-        let proof = prove(&model, commitment.config, &traces).unwrap();
+        let io = witness.public_io();
+        let proof = prove(&model, commitment.config, &io, &traces).unwrap();
 
         let dir =
             std::env::temp_dir().join(format!("stark-tinygrad-cli-{}-{name}", std::process::id()));
@@ -42,9 +44,11 @@ impl Fixture {
             serde_json::to_string(&commitment).unwrap(),
         )
         .unwrap();
+        std::fs::write(dir.join("io.npz"), npz(&io)).unwrap();
         Self {
             dir,
             commitment,
+            io,
             proof,
         }
     }
@@ -53,8 +57,41 @@ impl Fixture {
     fn verify(&self, proof: &Proof) -> (Option<i32>, String) {
         let path = self.dir.join("proof.bin");
         std::fs::write(&path, proof.to_bytes()).unwrap();
-        run_verify(&self.dir.join("commitment.json"), &path)
+        run_verify(
+            &self.dir.join("commitment.json"),
+            &self.dir.join("io.npz"),
+            &path,
+        )
     }
+}
+
+/// An uncompressed `.npz` holding the public input `x` and output `y`, as
+/// `numpy.savez` would write it.
+fn npz(io: &PublicIo) -> Vec<u8> {
+    use std::io::Write;
+    fn npy(values: &[i8]) -> Vec<u8> {
+        let mut header = format!(
+            "{{'descr': '|i1', 'fortran_order': False, 'shape': ({},), }}",
+            values.len()
+        );
+        while (10 + header.len() + 1) % 64 != 0 {
+            header.push(' ');
+        }
+        header.push('\n');
+        let mut out = b"\x93NUMPY\x01\x00".to_vec();
+        out.extend((header.len() as u16).to_le_bytes());
+        out.extend(header.as_bytes());
+        out.extend(values.iter().map(|&v| v as u8));
+        out
+    }
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (key, values) in [("x", &io.input), ("y", &io.output)] {
+        writer.start_file(format!("{key}.npy"), options).unwrap();
+        writer.write_all(&npy(values)).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
 }
 
 impl Drop for Fixture {
@@ -63,12 +100,12 @@ impl Drop for Fixture {
     }
 }
 
-fn run_verify(commitment: &Path, proof: &Path) -> (Option<i32>, String) {
+fn run_verify(commitment: &Path, io: &Path, proof: &Path) -> (Option<i32>, String) {
     let output = Command::new(BINARY)
         .arg("verify")
         .arg(commitment)
+        .arg(io)
         .arg(proof)
-        .arg("--unsound-partial-statement")
         .output()
         .unwrap();
     (
@@ -83,7 +120,8 @@ fn an_honest_proof_is_accepted() {
     let (status, stdout) = f.verify(&f.proof);
     assert_eq!(status, Some(0), "{stdout}");
     assert!(stdout.starts_with("ACCEPTED"), "{stdout}");
-    assert_eq!(f.commitment.tables.len(), 2);
+    assert_eq!(f.commitment.tables.len(), 5);
+    assert_eq!(f.io.output.len(), 5);
 }
 
 #[test]

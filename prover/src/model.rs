@@ -16,10 +16,17 @@
 //!                            <op>.input_index   int64  (n_out * n_in,)
 //!                            <op>.reset         uint8  (n_out * n_in,)
 //! <run dir>/witness.npz      <input tensor>     int8   (n_in,)
+//!                            <output tensor>    int8   (n_out,)
+//!                            <op>.pre           int8   (n_out,)   saturated, before the activation
 //!                            <op>.acc           int64  (n_out,)
-//!                            <op>.q             int64  (n_out,)
-//!                            <op>.r             int64  (n_out,)
+//!                            <op>.q, .r         int64  (n_out,)   rescale hints
+//!                            <op>.b_lo, .b_hi, .d  int64 (n_out,) saturate hints
+//! <run dir>/io.npz           <input tensor>     int8   (n_in,)    the public statement
+//!                            <output tensor>    int8   (n_out,)
 //! ```
+//!
+//! The activation table is 256 integers in `model.json`, entry `x + 128` for
+//! input `x`.
 
 use std::fmt;
 use std::path::Path;
@@ -30,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m2";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m3";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -116,7 +123,21 @@ pub struct LinearOp {
     pub weight: Vec<i8>,
     pub bias: Vec<i32>,
     pub wiring: MacWiring,
+    /// The activation table: entry `x + 128` is the output for input `x`.
+    pub table: Vec<i8>,
     pub bound: AccumulatorBound,
+}
+
+pub const ACTIVATION_TABLE_SIZE: usize = 256;
+
+/// T[x + 128] = max(x, 0).
+pub fn relu_table() -> Vec<i8> {
+    (-128i16..128).map(|x| x.max(0) as i8).collect()
+}
+
+/// T[x + 128] = x: a layer with no activation.
+pub fn identity_table() -> Vec<i8> {
+    (-128i16..128).map(|x| x as i8).collect()
 }
 
 impl LinearOp {
@@ -131,6 +152,7 @@ impl LinearOp {
         weight: Vec<i8>,
         bias: Vec<i32>,
         wiring: MacWiring,
+        table: Vec<i8>,
     ) -> Result<Self, ModelError> {
         for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
             check_name(what, text)?;
@@ -155,6 +177,12 @@ impl LinearOp {
             ));
         }
         check_dense_wiring(&wiring, n_in, n_out)?;
+        if table.len() != ACTIVATION_TABLE_SIZE {
+            return err(format!(
+                "activation table has {} entries, expected {ACTIVATION_TABLE_SIZE}",
+                table.len()
+            ));
+        }
         let bound = accumulator_bound(&weight, &bias, n_in, shift)?;
         Ok(Self {
             name: name.into(),
@@ -166,8 +194,14 @@ impl LinearOp {
             weight,
             bias,
             wiring,
+            table,
             bound,
         })
+    }
+
+    /// The activation's output for a saturated value.
+    pub fn activate(&self, x: i8) -> i8 {
+        self.table[(x as i16 + 128) as usize]
     }
 
     /// A dense layer with the standard wiring. Convenient for tests.
@@ -178,6 +212,7 @@ impl LinearOp {
         shift: u32,
         weight: Vec<i8>,
         bias: Vec<i32>,
+        table: Vec<i8>,
     ) -> Result<Self, ModelError> {
         Self::new(
             name,
@@ -189,6 +224,7 @@ impl LinearOp {
             weight,
             bias,
             MacWiring::dense(n_in, n_out),
+            table,
         )
     }
 }
@@ -332,6 +368,8 @@ struct OperationJson {
     input: String,
     output: String,
     shift: u32,
+    /// 256 int8 values: entry `x + 128` is the activation's output for `x`.
+    table: Vec<i64>,
 }
 
 fn to_u32_indices(what: &str, data: &[i64], bound: usize) -> Result<Vec<u32>, ModelError> {
@@ -451,22 +489,74 @@ impl Model {
                 input_index,
                 reset,
             },
+            op.table
+                .iter()
+                .map(|&v| {
+                    i8::try_from(v)
+                        .map_err(|_| ModelError(format!("activation table entry {v} is not int8")))
+                })
+                .collect::<Result<Vec<i8>, _>>()?,
         )?;
         Ok(Self { op })
     }
 }
 
-/// The values one inference supplies for a linear layer.
+/// The public statement of one inference: the model's input and the output
+/// the prover claims for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicIo {
+    pub input: Vec<i8>,
+    pub output: Vec<i8>,
+}
+
+impl PublicIo {
+    /// Reads `io.npz`. Both arrays must be int8 by element type, which is the
+    /// range check on the public values, and must have the given lengths.
+    pub fn load(
+        path: &Path,
+        input: (&str, usize),
+        output: (&str, usize),
+    ) -> Result<Self, ModelError> {
+        let mut io = Npz::open(path)?;
+        io.require_keys(&[input.0.to_string(), output.0.to_string()])?;
+        let mut read = |(name, len): (&str, usize)| -> Result<Vec<i8>, ModelError> {
+            let array = io.array(name, DType::I8)?;
+            if array.shape != [len] {
+                return err(format!("public tensor {name:?} must have shape ({len},)"));
+            }
+            Ok(array.data.iter().map(|&v| v as i8).collect())
+        };
+        Ok(Self {
+            input: read(input)?,
+            output: read(output)?,
+        })
+    }
+}
+
+/// The values one inference supplies for a dense layer, one entry per output
+/// element except `x`.
 ///
-/// `x` is the input tensor. `acc`, `q` and `r` are per output element and are
-/// taken as given: the prover does not recompute them, so a wrong hint
-/// reaches the constraints instead of being silently repaired.
+/// Everything here is taken as given. The prover does not recompute any of
+/// it, so a wrong value reaches the constraints instead of being silently
+/// repaired.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearWitness {
+    /// The input tensor.
     pub x: Vec<i64>,
+    /// The accumulators.
     pub acc: Vec<i64>,
+    /// Rescale hints: `acc + 2^(s-1) = q * 2^s + r`.
     pub q: Vec<i64>,
     pub r: Vec<i64>,
+    /// Saturate hints: 1 where q is below -128, 1 where q is above 127, and
+    /// how far past the bound q is.
+    pub b_lo: Vec<i64>,
+    pub b_hi: Vec<i64>,
+    pub d: Vec<i64>,
+    /// The saturated value, before the activation.
+    pub pre: Vec<i64>,
+    /// The output tensor, after the activation.
+    pub y: Vec<i64>,
 }
 
 impl LinearWitness {
@@ -491,18 +581,46 @@ impl LinearWitness {
         // Euclidean division by a positive number floors, as the spec does.
         let q: Vec<i64> = acc.iter().map(|&a| (a + half).div_euclid(scale)).collect();
         let r: Vec<i64> = acc.iter().map(|&a| (a + half).rem_euclid(scale)).collect();
+        let b_hi: Vec<i64> = q.iter().map(|&q| (q > 127) as i64).collect();
+        let b_lo: Vec<i64> = q.iter().map(|&q| (q < -128) as i64).collect();
+        let d: Vec<i64> = q
+            .iter()
+            .map(|&q| match q {
+                q if q > 127 => q - 128,
+                q if q < -128 => -129 - q,
+                _ => 0,
+            })
+            .collect();
+        let pre: Vec<i64> = q.iter().map(|&q| q.clamp(-128, 127)).collect();
+        let y: Vec<i64> = pre.iter().map(|&v| op.activate(v as i8) as i64).collect();
         Self {
             x: x.iter().map(|&v| v as i64).collect(),
             acc,
             q,
             r,
+            b_lo,
+            b_hi,
+            d,
+            pre,
+            y,
+        }
+    }
+
+    /// The public statement this witness supports.
+    pub fn public_io(&self) -> PublicIo {
+        PublicIo {
+            input: self.x.iter().map(|&v| v as i8).collect(),
+            output: self.y.iter().map(|&v| v as i8).collect(),
         }
     }
 
     pub fn load(dir: &Path, op: &LinearOp) -> Result<Self, ModelError> {
         let key = |part: &str| format!("{}.{part}", op.name);
+        let hints = ["acc", "q", "r", "b_lo", "b_hi", "d"];
         let mut witness = Npz::open(&dir.join("witness.npz"))?;
-        witness.require_keys(&[op.input.clone(), key("acc"), key("q"), key("r")])?;
+        let mut expected = vec![op.input.clone(), op.output.clone(), key("pre")];
+        expected.extend(hints.iter().map(|part| key(part)));
+        witness.require_keys(&expected)?;
         let mut read = |key: String, dtype, len: usize| -> Result<Vec<i64>, ModelError> {
             let array = witness.array(&key, dtype)?;
             if array.shape != [len] {
@@ -512,9 +630,14 @@ impl LinearWitness {
         };
         Ok(Self {
             x: read(op.input.clone(), DType::I8, op.n_in)?,
+            y: read(op.output.clone(), DType::I8, op.n_out)?,
+            pre: read(key("pre"), DType::I8, op.n_out)?,
             acc: read(key("acc"), DType::I64, op.n_out)?,
             q: read(key("q"), DType::I64, op.n_out)?,
             r: read(key("r"), DType::I64, op.n_out)?,
+            b_lo: read(key("b_lo"), DType::I64, op.n_out)?,
+            b_hi: read(key("b_hi"), DType::I64, op.n_out)?,
+            d: read(key("d"), DType::I64, op.n_out)?,
         })
     }
 }
@@ -531,6 +654,7 @@ mod tests {
             shift,
             vec![w; n_in * n_out],
             vec![b; n_out],
+            relu_table(),
         )
     }
 
@@ -570,21 +694,43 @@ mod tests {
 
     #[test]
     fn shapes_must_agree() {
-        assert!(LinearOp::dense("fc", 3, 2, 1, vec![0; 5], vec![0; 2]).is_err());
-        assert!(LinearOp::dense("fc", 3, 2, 1, vec![0; 6], vec![0; 3]).is_err());
-        assert!(LinearOp::dense("fc", 0, 2, 1, vec![], vec![0; 2]).is_err());
-        assert!(LinearOp::dense("fc", 3, 0, 1, vec![], vec![]).is_err());
+        assert!(LinearOp::dense("fc", 3, 2, 1, vec![0; 5], vec![0; 2], relu_table()).is_err());
+        assert!(LinearOp::dense("fc", 3, 2, 1, vec![0; 6], vec![0; 3], relu_table()).is_err());
+        assert!(LinearOp::dense("fc", 0, 2, 1, vec![], vec![0; 2], relu_table()).is_err());
+        assert!(LinearOp::dense("fc", 3, 0, 1, vec![], vec![], relu_table()).is_err());
+    }
+
+    #[test]
+    fn activation_table_must_have_256_entries() {
+        for len in [0, 255, 257] {
+            assert!(
+                LinearOp::dense("fc", 1, 1, 1, vec![0], vec![0], vec![0i8; len]).is_err(),
+                "{len}"
+            );
+        }
+        let op = LinearOp::dense("fc", 1, 1, 1, vec![0], vec![0], relu_table()).unwrap();
+        assert_eq!(
+            [
+                op.activate(-128),
+                op.activate(-1),
+                op.activate(0),
+                op.activate(127)
+            ],
+            [0, 0, 0, 127]
+        );
+        assert_eq!(identity_table()[0], -128);
+        assert_eq!(identity_table()[255], 127);
     }
 
     #[test]
     fn names_cannot_escape_a_directory() {
         for bad in ["", "../x", "a/b", "a b", "a.b", "é", &"x".repeat(65)] {
             assert!(
-                LinearOp::dense(bad, 1, 1, 1, vec![0], vec![0]).is_err(),
+                LinearOp::dense(bad, 1, 1, 1, vec![0], vec![0], relu_table()).is_err(),
                 "{bad:?}"
             );
         }
-        assert!(LinearOp::dense("fc_0-a", 1, 1, 1, vec![0], vec![0]).is_ok());
+        assert!(LinearOp::dense("fc_0-a", 1, 1, 1, vec![0], vec![0], relu_table()).is_ok());
     }
 
     fn with_wiring(edit: impl FnOnce(&mut MacWiring)) -> Result<LinearOp, ModelError> {
@@ -601,6 +747,7 @@ mod tests {
             vec![1; 6],
             vec![0; 2],
             wiring,
+            relu_table(),
         )
     }
 
@@ -640,14 +787,24 @@ mod tests {
     #[test]
     fn honest_witness_follows_the_spec() {
         // acc = 10 + 3*5 + (-4)*(-7) = 53 and -50 + 100*5 = 450; shift 3.
-        let op = LinearOp::dense("fc", 2, 2, 3, vec![3, -4, 100, 0], vec![10, -50]).unwrap();
+        let op = LinearOp::dense(
+            "fc",
+            2,
+            2,
+            3,
+            vec![3, -4, 100, 0],
+            vec![10, -50],
+            relu_table(),
+        )
+        .unwrap();
         let w = LinearWitness::honest(&op, &[5, -7]);
         assert_eq!(w.acc, vec![53, 450]);
         assert_eq!(w.q, vec![(53 + 4) / 8, (450 + 4) / 8]);
         assert_eq!(w.r, vec![(53 + 4) % 8, (450 + 4) % 8]);
 
         // Negative accumulators floor; they do not truncate.
-        let op = LinearOp::dense("fc", 1, 3, 1, vec![1, 1, 1], vec![-3, -1, -2]).unwrap();
+        let op =
+            LinearOp::dense("fc", 1, 3, 1, vec![1, 1, 1], vec![-3, -1, -2], relu_table()).unwrap();
         let w = LinearWitness::honest(&op, &[0]);
         assert_eq!(w.acc, vec![-3, -1, -2]);
         assert_eq!(w.q, vec![-1, 0, -1]); // -1.5 -> -1, -0.5 -> 0, -1.0 -> -1

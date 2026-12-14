@@ -1,6 +1,6 @@
 # stark-tinygrad: Provable Inference for tinygrad (Project Concept)
 
-Dec 7, 2026 · @Todd · revised Dec 13, 2026 after a review against current library source, and again after milestones 0, 1 and 2
+Dec 7, 2026 · @Todd · revised Dec 13, 2026 after a review against current library source, and again after milestones 0, 1, 2 and 3
 
 ## Summary
 
@@ -241,7 +241,7 @@ In Stwo a table's constraints are Rust code, parameterized by the table's height
 
 The list of tables and their heights is therefore part of the statement. The verifier takes it from the model commitment and never from the proof.
 
-Nothing else about a layer reaches the verifier as a parameter. Even the rescale shift is held in preprocessed columns (2^s and 2^(s−1) on every real row), so the preprocessed root covers it and the table types need no per-layer constants. This also leaves room for a different shift per output element later.
+One thing besides heights reaches the verifier as a parameter: the rescale table's shift and quotient width. They decide how many limb columns that table has, so they cannot be data in a column. They are part of each rescale table's entry in the commitment's table list, which the verifier trusts as it trusts the root, and which is bound to the transcript. Milestone 2 held the shift in preprocessed columns instead; that stopped being possible once the range checks needed a limb layout.
 
 ### Exporter design
 
@@ -331,9 +331,9 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 
 | Table | Preprocessed columns | Witness columns |
 | --- | --- | --- |
-| Input | element index, read count | value |
-| Multiply-accumulate, one per linear layer | weight; `init` (the bias on an output's first row, else 0); `keep` (0 on an output's first row and on padding, else 1); last flag; output index. The input index joins at milestone 3. | input value, acc |
-| Rescale, one per layer output (also holds saturate and activation columns) | output index; real-row flag; 2^s; 2^(s−1). The read count joins at milestone 3. | acc, q, r. From milestone 3: limbs, b\_lo, b\_hi, d, pre-activation value, output value. |
+| Input | element index, real-row flag, read count | value |
+| Multiply-accumulate, one per linear layer | weight; `init` (the bias on an output's first row, else 0); `keep` (0 on an output's first row and on padding, else 1); last flag; output index; input index; real-row flag | input value, acc |
+| Rescale, one per layer output (also holds saturate and activation columns) | output index, real-row flag, read count. The shift and quotient width are table parameters. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value |
 | Add, one per elementwise add | both input indices, output index, read count | both input values, b\_lo, b\_hi, d, output value |
 | Activation function | input, output | multiplicity |
 | Range | value | multiplicity |
@@ -348,7 +348,11 @@ Three choices here differ from the first draft:
 
 Every table is padded to a power-of-two height. Padding rows have every preprocessed column zero, and every constraint and lookup must be written so that a padding row contributes nothing. The constraints wrap from the last row to the first, so the first row's `keep = 0` is what isolates it from the padding.
 
-As built at milestone 2, the multiply-accumulate constraint is acc = keep · acc\_prev + init + w · x, which forces acc to zero on padding rows. The rescale constraint is acc + half = q · 2^s + r with both constants zero on padding, which leaves padding cells free; they take part in no relation, and a test fills them with garbage to confirm the proof still verifies.
+As built, the multiply-accumulate constraint is acc = keep · acc\_prev + init + w · x, which forces acc to zero on padding rows. A padding row of the rescale table is different: it is an honest rescale of a zero accumulator, with real range and activation lookups, and only its links to other tables switched off by the real-row flag and a zero read count. That needs no gating on the arithmetic.
+
+**One relation.** All lookups share a single LogUp relation, the bus, with tuples (id, a, b). The id says what the tuple is: the public input, a tensor, an operation's accumulators, an operation's activation table, or the byte range table. One relation means one pair of lookup challenges, which is one of the rules that keeps the Starknet route open.
+
+**Limbs.** A value of k bits is ⌈k/8⌉ byte limbs, least significant first, each looked up in the 256-row range table. When k is not a multiple of 8, the top limb times 2^(8 − k mod 8) is looked up as well, which holds only if that limb fits its share of the bits. The remainder, the shifted quotient and the saturation distance are not columns of their own; they are what their limbs add up to.
 
 ### Wiring
 
@@ -486,14 +490,20 @@ Signed values are range-checked by adding an offset: v in \[−2^(B−1), 2^(B�
 
 | Gadget | Witness supplied by the prover | Constraints |
 | --- | --- | --- |
-| Multiply-accumulate | x, acc per row | acc starts at b on a reset row; acc\_next = acc + w · x; x tied to its producer by the tensor relation; x forced to 0 on a padding row; the final acc put into the accumulator relation |
-| Rescale | q, r, limbs | acc taken from the accumulator relation; acc + 2^(s−1) = q · 2^s + r; r in \[0, 2^s) by limb lookups; q in B\_q signed bits by limb lookups |
-| Saturate | bits b\_lo, b\_hi; value d | Each bit is 0 or 1; b\_lo · b\_hi = 0; y = (1 − b\_lo − b\_hi) · q + 127 · b\_hi − 128 · b\_lo; d = b\_hi · (q − 128) + b\_lo · (−129 − q); d in \[0, 2^(B\_q)); y + 128 in \[0, 256) |
+| Multiply-accumulate | x, acc per row | acc starts at b on a reset row; acc\_next = acc + w · x; x read from its producer over the bus at a preprocessed index; the final acc put on the bus |
+| Rescale | limbs of r and of q + 2^(B\_q−1) | acc read from the bus; acc + 2^(s−1) = q · 2^s + r; every limb in the range table, and the scaled top limb where the width is not a whole number of bytes |
+| Saturate | bits b\_lo, b\_hi; limbs of d | Each bit is 0 or 1; y = (1 − b\_lo − b\_hi) · q + 127 · b\_hi − 128 · b\_lo; d = b\_hi · (q − 128) + b\_lo · (−129 − q); d in \[0, 2^(B\_q)) by limb lookups |
 | Activation | none beyond x and y | (x, y) is in the activation table |
 
 The hints are defined in the reference (`rescale_hints_ref`, `saturate_hints_ref`): r = acc + 2^(s−1) − q · 2^s; b\_hi = 1 exactly when q > 127; b\_lo = 1 exactly when q < −128. A test checks that they satisfy every equation in the table above.
 
-The saturate gadget has been checked on paper and by that test on the Python side, and not yet as constraints. With both bits clear, y = q and the lookup on y + 128 forces q into int8 range. With b\_hi set, d = q − 128 must be non-negative, so q ≥ 128. With b\_lo set, d = −129 − q must be non-negative, so q ≤ −129. A negative d is a field element near p and fails the range lookup. Its negative tests must cover all three cases, including a prover that sets a selector bit while q is in range and one that leaves both bits clear while q is out of range.
+The saturate gadget is now built and tested as constraints. How it works: with both bits clear, y = q, and the activation lookup forces q into int8 range, because the activation table has entries for int8 inputs only. With b\_hi set, d = q − 128 must be non-negative, so q ≥ 128. With b\_lo set, d = −129 − q must be non-negative, so q ≤ −129. A negative d is a field element near p and fails the range lookup.
+
+Testing it changed the gadget in three ways from the first proposal:
+
+- **The bit constraints are essential, and needed a forgery to show it.** Left free, the two selectors are two unknowns in two linear equations, and can be solved to make the saturated value anything. Even one free selector is enough when the quotient is wide: among millions of allowed distances a few make the saturated value land on a wrong int8. A test searches for such a forgery, in which every other constraint and lookup holds, and checks that the prover cannot prove it.
+- **The constraint b\_lo · b\_hi = 0 was dropped.** With both bits set the equation for d gives −257 whatever q is, and the range check on d rejects it. No test could be written that only this constraint catches, which is what showed it was redundant.
+- **The lookup of y + 128 was dropped.** The activation lookup already forces the saturated value into int8. Every layer has an activation table; a layer with no activation uses the identity table. An operation without a table would need this lookup back.
 
 ## File formats v0
 
@@ -531,18 +541,20 @@ stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>   -> exit c
 
 Verify takes only the commitment, the public input and output, and the proof. It must not read the weights or the witness. It exits 1 for any proof it does not accept, including one it cannot parse and one that makes the library panic. Exit status 2 is reserved for a command line it does not understand, so a usage error can never be read as a verdict.
 
-As built at milestone 2:
+As built:
 
 ```
 stark-tinygrad-prover setup   <model dir> --params <name>
 stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
-stark-tinygrad-prover verify  <commitment.json> <proof.bin> --unsound-partial-statement
+stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 ```
 
 - **Proof parameters are chosen by name.** The only set so far is `insecure-test`. A commitment cannot carry parameters as bare numbers.
-- **`verify` takes no public input or output yet**, because a milestone 2 proof binds none. It refuses to run without `--unsound-partial-statement`, and lists what the proof does not establish. The flag and the `partial-m2` statement marker go away at milestone 3.
+- **The statement is `io.npz`, separately from the witness.** `prove` reads both. If they disagree it still runs, and the proof does not verify.
+- **The public values' range check is their element type.** `io.npz` must hold int8 arrays of the committed lengths, under the tensor names the commitment gives.
 - **`prove` checks that the model files still match `commitment.json`** and stops if they do not. `--allow-commitment-mismatch` skips that check; it exists so tests can make the proof a dishonest prover would.
-- **`setup` enforces the spec itself**: the accumulator bound, and that the wiring arrays really describe a dense layer. Anyone recomputing a commitment relies on setup for that, so it cannot be left to the Python side.
+- **`setup` enforces the spec itself**: the accumulator bound, the activation table's size and range, and that the wiring arrays really describe a dense layer. Anyone recomputing a commitment relies on setup for that, so it cannot be left to the Python side.
+- **The activation table is in `model.json`**, as 256 integers per operation. A layer with no activation is written with the identity table.
 
 ## Design decisions
 
@@ -665,31 +677,32 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 0 (done) | Orientation | Notes on zk-inference-prover's statement and Freivalds gadget; two Stwo tables linked by LogUp, with a preprocessed column and a preprocessed multiplicity; a spike of one challenge-dependent witness column; the capability checklist | The two-table proof verifies; a wrong public value is rejected; a proof with a substituted preprocessed root is rejected; the spike either verifies or is reported as a blocker |
 | 1 (done) | Quantized reference | Integer-only inference in tinygrad for a small MLP, with a written spec of scales, rounding and clamping | Output is bit-identical to an independent pure-numpy implementation of the spec |
 | 2 (done) | First gadget | Multiply-accumulate and rescale tables in Rust, fed by a hand-written description and witness for one linear layer | The proof verifies; a witness with one altered value is rejected; a witness with one altered hint is rejected |
-| 3 | Lookups and wiring | The tensor and accumulator relations, the Input table, range and activation tables, saturate, and the public input and output binding | Linear layer plus ReLU verifies. Rejected: any altered witness value or activation output; one altered element of the public input or of the public output; a description with an altered weight or index, checked against the original commitment |
+| 3 (done) | Lookups and wiring | The tensor and accumulator relations, the Input table, range and activation tables, saturate, and the public input and output binding | Linear layer plus ReLU verifies. Rejected: any altered witness value or activation output; one altered element of the public input or of the public output; a description with an altered weight or index, checked against the original commitment |
 | 4 | Exporter | Layer functions that record the description and derive wiring from index tensors; a run mode that retains intermediates and computes hints | An MNIST-scale MLP is proved from a Python script with no hand-written files, and the numpy re-evaluation of the exported description matches tinygrad |
 | 5 | Randomized matmul check | The check built with challenge-dependent columns, for a dense layer | Same layer proved both ways; measured cells and prover time for each; a false product is rejected |
 | 6 | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
 | 7 | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
 
-### What a milestone 2 proof states
+### What a proof states
 
-Milestone 2 builds the arithmetic of one linear layer, not yet a statement about an inference. An accepted proof means: for the committed layer there are per-row input values, accumulators, quotients and remainders that satisfy the accumulate and rescale equations, with the rescale table reading the multiply table's final accumulators.
+From milestone 3 an accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. The model is one dense layer with a table activation.
 
-The accumulator relation between the two tables was brought forward from milestone 3, because without it the rescale table would be an equation about nothing.
-
-| Edge | State at milestone 2 |
+| Edge | How it is bound |
 | --- | --- |
-| Weights, biases and shift into the tables | Bound: preprocessed columns under the committed root |
-| Each accumulator step, acc = acc\_prev + w · x | Bound: constraint |
-| Final accumulator of each output into its rescale row | Bound: accumulator relation, with the output index in the tuple |
-| Rescale equation, acc + 2^(s−1) = q · 2^s + r | Bound: constraint |
-| Multiply rows' input values to the public input | **Unbound** |
-| Two rows reading the same input element see the same value | **Unbound** |
-| Input values are int8 | **Unbound** |
-| q and r are in range, so that r < 2^s | **Unbound** |
-| q to a saturated, public output | **Absent**: there is no output yet |
+| Weights, biases, wiring indices, read counts and the activation table into the tables | Preprocessed columns under the committed root |
+| The shift and quotient width | Parameters of the rescale table, in the commitment's table list |
+| The public input into the Input table | The verifier puts each (index, value) on the bus; the Input table reads it |
+| The Input table into each multiply row | The bus, with the element index in the tuple and a preprocessed read count |
+| Each accumulator step, acc = acc\_prev + w · x | Constraint |
+| Each output's final accumulator into its rescale row | The bus, with the output index in the tuple |
+| The rescale equation, and r and q in range | Constraint, and range lookups on the limbs |
+| Saturation | Constraints, and the range lookup on d |
+| The saturated value into the output | Activation lookup |
+| The output into the public output | The rescale table puts each (index, value) on the bus; the verifier reads it |
+| The public values are int8 | The verifier reads them as int8 arrays |
+| The statement itself | Mixed into the transcript before any challenge is drawn |
 
-Each unbound edge has a test in `prover/src/prove.rs` named `known_gap_m2_...` that builds a false claim of that kind and asserts the proof is accepted. Milestone 3 has to turn each one into a rejection test. Until then `verify` will not run without a flag that names the statement as partial.
+Milestone 2 left five of these unbound and marked its proofs as partial. The three `known_gap_m2_...` tests that recorded those gaps are now rejection tests.
 
 ### Deferred until after milestone 7
 
@@ -736,7 +749,7 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 ### Open questions
 
 - [ ] Should clang be installed so that tinygrad's CPU backend can be tested? Only the NVIDIA backend and the Python emulator work on the development machine.
-- [ ] Should dense layers be wired by random-evaluation claims instead of per-element lookups? Decide at milestone 3.
+- [ ] Should the range table have 16-bit entries? Byte limbs cost up to five lookups per range-checked value. A 65,536-row table would cut that to three, at the price of a large table in every proof.
 - [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
 - [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
@@ -747,6 +760,7 @@ Answered by the review, and recorded here so they are not reopened without cause
 - *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
 - *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.
 - *Does the proof carry its own PCS configuration?* Yes, and Stwo's examples trust it. The verifier compares it with the commitment's before anything else.
+- *Should dense layers be wired by random-evaluation claims instead of per-element lookups?* Not at milestone 3: everything is on one LogUp bus. Revisit at milestone 5, where the randomized matmul check brings the claim machinery in anyway.
 - *Which encoding should `proof.bin` use?* postcard, behind a marker and a version byte. Decided by the project owner on Dec 13, 2026.
 - *One `.npy` per array, or `.npz` archives?* `.npz` archives, uncompressed. Decided by the project owner on Dec 13, 2026.
 - *Do the tinygrad integer rules hold at the pinned release?* Yes, all of them. Confirmed by test at milestone 1.

@@ -162,11 +162,57 @@ Twenty-one changes, one at a time, each caught by at least one test:
 - Model: the dense-wiring check removed; the bound's limit raised to 31; |x| taken as 127; the bias ignored.
 - Files and command line: the element-type check removed; `verify` running without its flag; `prove` skipping the commitment check; `setup` not enforcing the bound.
 
+## Milestone 3: a full statement about a dense layer
+
+### What was built
+
+- Five tables on one LogUp relation: Input, Multiply-accumulate, Rescale (with saturate and the activation lookup), Activation and Range.
+- The verifier takes the public input and output, adds its own lookup terms for them, and binds them to the transcript.
+- `verify <commitment.json> <io.npz> <proof.bin>` with no flags. It runs from a directory holding only those three files.
+- The crate has 110 tests; `tests/test_dense_proof.py` has 81.
+
+### Results
+
+- **Run:** a linear layer plus ReLU proves and verifies, as do layers with tanh, random and identity tables, from 1×1 to 784×16, with shifts chosen to give the remainder a top limb of 1 bit, a full byte, and 1 bit of a second limb.
+- **Run:** a witness computed by tinygrad on `NV` and on `PYTHON` proves and verifies.
+- **Run:** any single altered witness value is not accepted: the input, the output, the saturated value, the accumulator, and each of the six hints, at three positions each.
+- **Run:** an altered activation output is rejected even when the prover claims it as the public output too.
+- **Run:** one altered element of the public input or output is rejected, whether it is altered after proving or before.
+- **Run:** a proof for an altered weight, bias, shift, wiring order or activation table entry is rejected against the original commitment.
+- **Run:** the three false claims that milestone 2 accepted are rejected.
+
+### Things learned
+
+- **Two checks in the proposed saturate gadget were redundant.** Removing "both bits cannot be set" and the range lookup of the saturated value failed no test. Working out why showed each is implied: both bits set forces d = −257, and the activation table only has int8 inputs. Both were removed.
+- **Two essential constraints had no test.** Removing "b_lo is a bit" or "b_hi is a bit" also failed no test, but for the opposite reason: the tests were too weak. The forgery that needs them uses a selector that is a field element, not 0 or 1, chosen so the distance is small and the saturated value lands on a wrong int8. It exists only when the quotient is wide (about 23 bits here) and has to be searched for. `a_selector_that_is_not_a_bit_is_refused` now does that.
+- **The index in each bus tuple needed reordering tests.** A wrong value was always caught without the index, because read counts are exact. What the index stops is the same values in another order: the model run on a permuted input, or its output claimed in another order. Four tests now cover the four indices.
+- **The shift is no longer under the root.** It moved to the table list. The altered-shift test first expected a root mismatch and failed; the proof was still rejected, through the table list. The test now says so.
+- **serde does not apply `deny_unknown_fields` to a unit variant** of an internally tagged enum. `{"kind":"range","extra":1}` was accepted until the variant was written `Range {}`.
+- **Stwo's `ProvingError` has a single variant**, `ConstraintsNotSatisfied`.
+
+### Checking that the tests bite
+
+Twenty-seven changes, each made in the constraints and, where a lookup was involved, in the trace generator too, so that honest proofs still verified:
+
+- Constraints: the accumulate step, the rescale equation, each selector being a bit, and the definitions of the saturated value and the distance.
+- Lookups: the limbs of the remainder, the quotient and the distance; the scaled top-limb lookup; the output left out of the activation tuple.
+- Indices: left out of the tuple for the public input, the input tensor, the accumulators and the output tensor.
+- Verifier: the sum check; the root, and the parameters, taken from the proof; panics not caught; the commitment not validated; public lengths not checked; the canonical-form check.
+- Commitment and model: the rescale parameters not bounded; the wiring check; the bound's limit; the table length.
+- Command line: `prove` skipping the commitment check.
+
+All are caught. The first pass missed four; two became removals and two became the forgery test, as described above.
+
+### Cost, for orientation only
+
+For the standard test layer (7 inputs, 9 outputs, shift 7), the rescale table has 10 witness columns and 11 bus entries per row, which is 6 extension-field interaction columns. The multiply table has 2 witness columns and 2 bus entries. Nothing has been measured for speed.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
 - **The verifier has one more duty than DESIGN.md listed:** binding the statement to the transcript before challenges are drawn. Added to the design's table.
 - **A verdict must survive a verifier panic.** Not in the design. Added as a milestone 2 requirement.
+- **The saturate gadget lost a constraint and a lookup**, and the shift left the preprocessed columns. Both are described under milestone 3 above, and DESIGN.md now matches.
 - **A second preprocessed tree is possible on a fork.** zk-inference-prover commits selectors and wiring in a "shape tree" the verifier rebuilds itself, separate from the weights tree it compares with a published manifest. That is the two-root scheme DESIGN.md dropped. It runs on a modified Stwo, and vanilla 2.3.0 treats tree 0 specially, so the single-root decision stands, but the idea has a working precedent.
 
 ## Notes on zk-inference-prover

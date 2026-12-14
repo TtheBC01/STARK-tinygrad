@@ -13,7 +13,7 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 80, f"expected at least 80 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 100, f"expected at least 100 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
@@ -21,8 +21,11 @@ def test_rust_tests_pass(cargo):
         "challenge_column::tests::honest_proof_verifies_with_logup_in_the_same_component",
         "challenge_column::tests::column_differing_from_public_vector_cannot_be_proved",
         "prove::tests::honest_proofs_verify_across_shapes",
-        "prove::tests::altered_quotient_is_refused",
-        "prove::tests::rescale_of_a_different_accumulator_is_caught_by_the_sum_check",
+        "prove::tests::quotient_and_remainder_shifted_together_are_rejected",
+        "prove::tests::one_output_computed_from_a_different_input_is_rejected",
+        "prove::tests::selector_bit_set_while_in_range_is_rejected",
+        "prove::tests::altered_activation_output_is_rejected",
+        "prove::tests::claiming_a_false_output_is_rejected",
         "prove::tests::non_canonical_field_elements_are_refused",
         "a_proof_that_makes_the_library_panic_is_rejected_not_crashed_on",
     ):

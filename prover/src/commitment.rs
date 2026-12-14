@@ -4,26 +4,17 @@ use serde::{Deserialize, Serialize};
 use stwo::core::pcs::PcsConfig;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 
-use crate::air::{TableKind, TableSpec};
-use crate::model::{ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION};
+use crate::air::TableSpec;
+use crate::model::{
+    ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_RESCALE_BITS, QUANTIZATION, SCHEMA_VERSION,
+};
 use crate::util::insecure_test_pcs_config;
 
 pub const HASH: &str = "blake2s";
 
-/// What a milestone 2 proof states. It is deliberately not "the model's
-/// output on this input": see [`UNBOUND_AT_M2`].
-pub const STATEMENT_M2: &str = "partial-m2";
-
-/// What a milestone 2 proof does **not** establish. Each of these is closed
-/// at milestone 3. Until then a proof is a test of the arithmetic, not a
-/// statement about an inference.
-pub const UNBOUND_AT_M2: [&str; 5] = [
-    "the input values read by the multiply rows are not tied to any public input",
-    "two rows that read the same input element are not forced to read the same value",
-    "the input values are not range-checked to int8",
-    "the quotient q and remainder r are not range-checked, so r need not be below 2^s",
-    "no public output exists yet: q is not saturated and not exposed",
-];
+/// What an accepted proof states: the committed model, on the public input,
+/// produces the public output.
+pub const STATEMENT: &str = "inference";
 
 /// The only proof parameters that exist so far. INSECURE: for tests.
 pub const PARAMETERS_INSECURE_TEST: &str = "insecure-test";
@@ -35,6 +26,14 @@ pub fn named_parameters(name: &str) -> Option<PcsConfig> {
         PARAMETERS_INSECURE_TEST => Some(insecure_test_pcs_config()),
         _ => None,
     }
+}
+
+/// A public tensor: its key in `io.npz` and its length.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicTensor {
+    pub name: String,
+    pub len: usize,
 }
 
 /// Facts about an operation, for people reading the file. Verification does
@@ -62,6 +61,8 @@ pub struct Commitment {
     pub config: PcsConfig,
     #[serde(with = "hex_root")]
     pub preprocessed_root: Blake2sHash,
+    pub public_input: PublicTensor,
+    pub public_output: PublicTensor,
     pub tables: Vec<TableSpec>,
     pub info: Vec<OpInfo>,
 }
@@ -80,7 +81,7 @@ impl Commitment {
             ("field", &self.field, FIELD),
             ("hash", &self.hash, HASH),
             ("quantization", &self.quantization, QUANTIZATION),
-            ("statement", &self.statement, STATEMENT_M2),
+            ("statement", &self.statement, STATEMENT),
         ] {
             if got != want {
                 return Err(format!("{what} is {got:?}, this verifier needs {want:?}"));
@@ -96,6 +97,14 @@ impl Commitment {
             }
             Some(_) => {}
         }
+        for tensor in [&self.public_input, &self.public_output] {
+            if tensor.len == 0 || tensor.len > 1 << MAX_LOG_TABLE_SIZE {
+                return Err(format!("public tensor {:?} has a bad length", tensor.name));
+            }
+        }
+        if self.public_input.name == self.public_output.name {
+            return Err("the public input and output must have different names".into());
+        }
         validate_tables(&self.tables)
     }
 }
@@ -103,17 +112,34 @@ impl Commitment {
 /// Smallest table the SIMD backend can hold.
 pub const MIN_LOG_TABLE_SIZE: u32 = 4;
 
-/// Milestone 2 has one linear layer: a multiply-accumulate table and a
-/// rescale table for operation 0.
+/// One dense layer with a table activation is exactly these five tables, in
+/// this order.
 pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
-    let kinds: Vec<(u32, TableKind)> = tables.iter().map(|t| (t.op, t.kind)).collect();
-    if kinds != [(0, TableKind::Mac), (0, TableKind::Rescale)] {
-        return Err("tables must be one mac table and one rescale table for operation 0".into());
-    }
-    for table in tables {
-        if !(MIN_LOG_TABLE_SIZE..=MAX_LOG_TABLE_SIZE).contains(&table.log_size) {
-            return Err(format!("table log_size {} is out of range", table.log_size));
+    let &[TableSpec::Input { log_size: input }, TableSpec::Mac {
+        op: 0,
+        log_size: mac,
+    }, TableSpec::Rescale {
+        op: 0,
+        log_size: rescale,
+        shift,
+        q_bits,
+    }, TableSpec::Activation { op: 0 }, TableSpec::Range {}] = tables
+    else {
+        return Err(
+            "tables must be: input, mac, rescale and activation for operation 0, then range".into(),
+        );
+    };
+    for log_size in [input, mac, rescale] {
+        if !(MIN_LOG_TABLE_SIZE..=MAX_LOG_TABLE_SIZE).contains(&log_size) {
+            return Err(format!("table log_size {log_size} is out of range"));
         }
+    }
+    // The limb layout of the rescale table comes from these two numbers, and
+    // the proof's meaning depends on their sum staying within the field.
+    if shift < 1 || q_bits < 1 || q_bits + shift > MAX_RESCALE_BITS {
+        return Err(format!(
+            "rescale shift {shift} and quotient width {q_bits} are outside the spec"
+        ));
     }
     Ok(())
 }
@@ -159,21 +185,29 @@ mod tests {
             field: FIELD.into(),
             hash: HASH.into(),
             quantization: QUANTIZATION.into(),
-            statement: STATEMENT_M2.into(),
+            statement: STATEMENT.into(),
             parameters: PARAMETERS_INSECURE_TEST.into(),
             config: insecure_test_pcs_config(),
             preprocessed_root: Blake2sHash(std::array::from_fn(|i| (i * 7 + 1) as u8)),
+            public_input: PublicTensor {
+                name: "x".into(),
+                len: 8,
+            },
+            public_output: PublicTensor {
+                name: "y".into(),
+                len: 8,
+            },
             tables: vec![
-                TableSpec {
+                TableSpec::Input { log_size: 4 },
+                TableSpec::Mac { op: 0, log_size: 6 },
+                TableSpec::Rescale {
                     op: 0,
-                    kind: TableKind::Mac,
-                    log_size: 6,
-                },
-                TableSpec {
-                    op: 0,
-                    kind: TableKind::Rescale,
                     log_size: 4,
+                    shift: 3,
+                    q_bits: 12,
                 },
+                TableSpec::Activation { op: 0 },
+                TableSpec::Range {},
             ],
             info: vec![OpInfo {
                 name: "fc".into(),
@@ -210,6 +244,15 @@ mod tests {
         assert!(serde_json::from_str::<Commitment>(&extra).is_err());
     }
 
+    fn set_rescale(c: &mut Commitment, shift: u32, q_bits: u32) {
+        c.tables[2] = TableSpec::Rescale {
+            op: 0,
+            log_size: 4,
+            shift,
+            q_bits,
+        };
+    }
+
     #[test]
     fn validate_refuses_what_this_verifier_cannot_interpret() {
         type Edit = Box<dyn Fn(&mut Commitment)>;
@@ -219,23 +262,39 @@ mod tests {
             Box::new(|c| c.field = "goldilocks".into()),
             Box::new(|c| c.hash = "poseidon".into()),
             Box::new(|c| c.quantization = "other".into()),
-            Box::new(|c| c.statement = "full".into()),
+            Box::new(|c| c.statement = "partial-m2".into()),
             Box::new(|c| c.parameters = "production".into()),
             Box::new(|c| c.config.pow_bits = 0),
             Box::new(|c| c.config.fri_config.n_queries = 1),
+            Box::new(|c| c.public_input.len = 0),
+            Box::new(|c| c.public_output.name = "x".into()),
             Box::new(|c| c.tables.swap(0, 1)),
-            Box::new(|c| c.tables[0].op = 1),
-            Box::new(|c| c.tables[1].log_size = 3),
-            Box::new(|c| c.tables[0].log_size = MAX_LOG_TABLE_SIZE + 1),
+            Box::new(|c| c.tables[1] = TableSpec::Mac { op: 1, log_size: 6 }),
+            Box::new(|c| c.tables[0] = TableSpec::Input { log_size: 3 }),
+            Box::new(|c| {
+                c.tables[1] = TableSpec::Mac {
+                    op: 0,
+                    log_size: MAX_LOG_TABLE_SIZE + 1,
+                }
+            }),
             Box::new(|c| {
                 c.tables.pop();
             }),
-            Box::new(|c| c.tables.push(c.tables[0])),
+            Box::new(|c| c.tables.push(TableSpec::Range {})),
+            // The rescale parameters must stay within the spec.
+            Box::new(|c| set_rescale(c, 0, 12)),
+            Box::new(|c| set_rescale(c, 3, 0)),
+            Box::new(|c| set_rescale(c, 3, 28)),
+            Box::new(|c| set_rescale(c, 29, 2)),
         ];
         for (i, edit) in edits.iter().enumerate() {
             let mut c = sample();
             edit(&mut c);
             assert!(c.validate().is_err(), "edit {i} was accepted");
         }
+        // The limit itself is fine.
+        let mut c = sample();
+        set_rescale(&mut c, 3, 27);
+        c.validate().unwrap();
     }
 }

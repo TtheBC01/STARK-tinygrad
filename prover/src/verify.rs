@@ -6,15 +6,18 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use stwo::core::channel::{Blake2sChannel, Channel};
+use stwo::core::fields::m31::M31;
 use stwo::core::fields::qm31::SecureField;
 use stwo::core::pcs::CommitmentSchemeVerifier;
 use stwo::core::proof::StarkProof;
 use stwo::core::vcs_lifted::blake2_merkle::{Blake2sMerkleChannel, Blake2sMerkleHasher};
 use stwo::core::verifier::{verify as stwo_verify, VerificationError};
+use stwo_constraint_framework::Relation;
 
-use crate::air::{column_log_sizes, components, AccumulatorRelation, TableSpec};
-use crate::commitment::{Commitment, STATEMENT_M2};
-use crate::model::{ARITHMETIZER, QUANTIZATION};
+use crate::air::{bus, column_log_sizes, components, Bus, TableSpec};
+use crate::commitment::{Commitment, STATEMENT};
+use crate::model::{PublicIo, ARITHMETIZER, QUANTIZATION};
+use crate::util::{checked_inverse, felt, m31};
 
 /// Number of Merkle roots in a proof: preprocessed, main trace, interaction
 /// trace, composition polynomial.
@@ -141,6 +144,8 @@ pub enum VerifyError {
     MalformedProof,
     /// The proof's preprocessed root is not the commitment's.
     RootMismatch,
+    /// The public input or output does not have the committed length.
+    PublicValueShape,
     /// A field element in the proof is not in canonical form.
     NonCanonicalFieldElement,
     /// The tables' claimed sums do not add to zero.
@@ -160,6 +165,9 @@ impl fmt::Display for VerifyError {
             VerifyError::MalformedProof => f.write_str("proof has the wrong shape"),
             VerifyError::RootMismatch => {
                 f.write_str("proof is for different preprocessed columns than the commitment's")
+            }
+            VerifyError::PublicValueShape => {
+                f.write_str("the public input or output has the wrong length")
             }
             VerifyError::NonCanonicalFieldElement => {
                 f.write_str("proof holds a field element that is not in canonical form")
@@ -185,39 +193,80 @@ fn mix_text(channel: &mut Blake2sChannel, text: &str) {
     channel.mix_u32s(&words);
 }
 
-/// Binds the statement to the transcript before any challenge is drawn. Both
-/// sides call this with the same table list.
-pub fn mix_statement(channel: &mut Blake2sChannel, tables: &[TableSpec]) {
-    mix_text(channel, ARITHMETIZER);
-    mix_text(channel, QUANTIZATION);
-    mix_text(channel, STATEMENT_M2);
-    channel.mix_u64(tables.len() as u64);
-    for table in tables {
-        channel.mix_u64(table.op as u64);
-        channel.mix_u64(table.kind as u64);
-        channel.mix_u64(table.log_size as u64);
-    }
+fn mix_int8(channel: &mut Blake2sChannel, values: &[i8]) {
+    channel.mix_u64(values.len() as u64);
+    channel.mix_u32s(&values.iter().map(|&v| v as u8 as u32).collect::<Vec<_>>());
 }
 
-/// Verifies a proof against a model commitment.
+/// Binds the statement to the transcript before any challenge is drawn: the
+/// table list, and the public input and output.
 ///
-/// At milestone 2 an accepted proof means only this: for the committed layer
-/// there are per-row input values, accumulators, quotients and remainders
-/// satisfying the accumulate and rescale equations. It is **not** yet a
-/// statement about a public input and output; see
-/// [`crate::commitment::UNBOUND_AT_M2`].
+/// Without the public values here, a prover could look at the lookup
+/// challenges first and then search for an output whose terms balance.
+pub fn mix_statement(channel: &mut Blake2sChannel, tables: &[TableSpec], io: &PublicIo) {
+    mix_text(channel, ARITHMETIZER);
+    mix_text(channel, QUANTIZATION);
+    mix_text(channel, STATEMENT);
+    mix_text(
+        channel,
+        &serde_json::to_string(tables).expect("a table list serializes"),
+    );
+    mix_int8(channel, &io.input);
+    mix_int8(channel, &io.output);
+}
+
+/// The bus id of the model's output tensor: the output of its last operation.
+pub const fn output_tensor_id(n_ops: u32) -> u32 {
+    bus::tensor(n_ops)
+}
+
+/// The LogUp terms the verifier contributes. It produces every public input
+/// element once, for the Input table to read, and reads every public output
+/// element once.
+///
+/// Returns `None` if a denominator is zero, which happens with negligible
+/// probability and is treated as a rejection.
+pub fn public_logup_sum(relation: &Bus, io: &PublicIo) -> Option<SecureField> {
+    let combine = |id: u32, index: usize, value: i8| -> SecureField {
+        <Bus as Relation<M31, SecureField>>::combine(
+            relation,
+            &[m31(id), M31::from(index), felt(value as i64)],
+        )
+    };
+    let mut sum = SecureField::zero();
+    for (index, &value) in io.input.iter().enumerate() {
+        sum -= checked_inverse(combine(bus::PUBLIC_INPUT, index, value))?;
+    }
+    for (index, &value) in io.output.iter().enumerate() {
+        sum += checked_inverse(combine(output_tensor_id(1), index, value))?;
+    }
+    Some(sum)
+}
+
+/// Verifies that `io.output` is the committed model's output on `io.input`.
+///
+/// Stwo's `verify` checks that some committed columns satisfy the
+/// constraints. The checks that turn that into the statement above are made
+/// here: the root, the table list and the proof parameters come from the
+/// commitment; the public values are bound to the transcript and enter the
+/// lookup sum; and the sums must cancel.
 ///
 /// Never panics: Stwo's verifier does on some malformed proofs, and that is
 /// reported as [`VerifyError::Panicked`].
-pub fn verify(commitment: &Commitment, proof: Proof) -> Result<(), VerifyError> {
-    match catch_unwind(AssertUnwindSafe(|| verify_checked(commitment, proof))) {
+pub fn verify(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Result<(), VerifyError> {
+    match catch_unwind(AssertUnwindSafe(|| verify_checked(commitment, io, proof))) {
         Ok(result) => result,
         Err(_) => Err(VerifyError::Panicked),
     }
 }
 
-fn verify_checked(commitment: &Commitment, proof: Proof) -> Result<(), VerifyError> {
+fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Result<(), VerifyError> {
     commitment.validate().map_err(VerifyError::Commitment)?;
+    if io.input.len() != commitment.public_input.len
+        || io.output.len() != commitment.public_output.len
+    {
+        return Err(VerifyError::PublicValueShape);
+    }
     // The proof carries its own parameters; they must be the commitment's.
     if proof.stark_proof.config != commitment.config {
         return Err(VerifyError::ConfigMismatch);
@@ -243,17 +292,19 @@ fn verify_checked(commitment: &Commitment, proof: Proof) -> Result<(), VerifyErr
 
     // The root comes from the commitment, never from the proof.
     commitment_scheme.commit(commitment.preprocessed_root, &sizes[0], channel);
-    mix_statement(channel, tables);
+    mix_statement(channel, tables, io);
     commitment_scheme.commit(proof.stark_proof.commitments[1], &sizes[1], channel);
 
-    let relation = AccumulatorRelation::draw(channel);
+    let relation = Bus::draw(channel);
     channel.mix_felts(&proof.claimed_sums);
 
-    // Stwo checks each table's sum. That the sums cancel is checked here.
+    // Stwo checks each table's sum. That the sums cancel, together with the
+    // verifier's own terms for the public values, is checked here.
+    let public_sum = public_logup_sum(&relation, io).ok_or(VerifyError::LogupSumNonZero)?;
     let total = proof
         .claimed_sums
         .iter()
-        .fold(SecureField::zero(), |acc, &sum| acc + sum);
+        .fold(public_sum, |acc, &sum| acc + sum);
     if total != SecureField::zero() {
         return Err(VerifyError::LogupSumNonZero);
     }
