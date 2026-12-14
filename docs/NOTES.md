@@ -552,6 +552,114 @@ One thing the cross-check does not pin: it compares whole bits, and the out-of-d
 - The measurement program's memory readings on anything but Linux, where they are empty.
 - The timings test allows the four parts to be 90% of a call on any one of five attempts. A machine slow enough to fail that five times running would fail it without a bug.
 
+## Milestone 8: use the CPU
+
+The first item of the work milestone 7 proposed. Nothing about what is proved changed: no constraint, no file format, no parameter. Every proof is byte for byte the one milestone 7's prover made.
+
+### What was built
+
+- **`util::threads::in_order`.** Runs independent jobs on threads from the standard library and returns the results in order. No new dependency. The number of threads is the proof library's: `RAYON_NUM_THREADS` when set, the machine's parallelism when not, and one when the crate is built without the `parallel` feature.
+- **This project's own column building on threads.** Preprocessed columns, a matmul check table a column at a time and every other table whole; the conversion of every column to the library's layout; each layer's trace columns in `build_traces`; each checked layer's running columns; and each table's lookup columns.
+- **`ModelProver`.** A model made ready to prove: its preprocessed columns and their committed tree, built once. `prove(&io, &traces)` proves one input from it, and the tree is lent to the library's commitment scheme for the length of that proof. `setup` and the one-shot `prove` are now built on it.
+- **`prove <model dir> <run dir>...`.** The command takes several run directories and prepares the model once for all of them. It used to build the preprocessed tree twice for a single run: once to check the model against `commitment.json`, once to prove.
+- **`prover/.cargo/config.toml`**: `-C target-cpu=native`, with the reason and how to build without it.
+- **The measurement program** also reports the time to prepare a model, the time of a proof from a prepared model, and a checksum of the proof's bytes.
+
+### The exit test
+
+Proofs unchanged, and measured again on the same models.
+
+- **Unchanged.** Before any change, the measurement program recorded a checksum of 16 proofs: eight models under both parameter sets. After the changes, on the generic build and on the host-CPU build, all 16 checksums are the same. In `docs/measurements/m8.jsonl` every model and parameter set has one checksum across the three groups of measurements, 26 pairs in all.
+- **Measured again.** Under the draft parameters, on the development machine:
+
+| Spec | Prove at milestone 7 | Prove now | Faster by | Each further input | Peak memory at milestone 7 | Peak memory now |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mlp` | 206 ms | 97 ms | 2.1x | 95 ms | 16 MB | 19 MB |
+| `dense:1024:1024` | 237 ms | 113 ms | 2.1x | 110 ms | 53 MB | 60 MB |
+| `dense:4096:4096` | 852 ms | 357 ms | 2.4x | 273 ms | 684 MB | 779 MB |
+| `cnn:16:8` | 232 ms | 107 ms | 2.2x | 105 ms | 26 MB | 30 MB |
+| `cnn:32:16` | 382 ms | 171 ms | 2.2x | 161 ms | 134 MB | 166 MB |
+| `cnn:64:16` | 843 ms | 391 ms | 2.2x | 359 ms | 528 MB | 632 MB |
+| `resnet:1:16:32` | 569 ms | 222 ms | 2.6x | 210 ms | 242 MB | 283 MB |
+| `resnet:3:16:32` | 1,117 ms | 390 ms | 2.9x | 357 ms | 584 MB | 643 MB |
+| `resnet:5:16:32` | 1,643 ms | 557 ms | 3.0x | 508 ms | 942 MB | 993 MB |
+| `resnet:3:32:32` | 1,890 ms | 670 ms | 2.8x | 590 ms | 1,174 MB | 1,279 MB |
+| `resnet:3:64:32` | 3,592 ms | 1,246 ms | 2.9x | 1,092 ms | 2,394 MB | 2,613 MB |
+| `resnet:3:16:64` | 3,549 ms | 1,211 ms | 2.9x | 1,070 ms | 2,281 MB | 2,484 MB |
+| `resnet:3:32:64` | 6,605 ms | 2,495 ms | 2.6x | 2,177 ms | 4,556 MB | 4,961 MB |
+
+"Prove now" prepares the model and proves, as one call does. "Each further input" is a proof from a model already prepared.
+
+- **Peak memory is 5 to 24% higher.** Columns that were built one after another are now built at once. The cause was not looked into further.
+- **The two changes are worth about the same.** Threads and one preparation alone, on the generic build, then the host-CPU build on top:
+
+| Spec | Milestone 7 | Threads and one preparation | And built for this CPU |
+| --- | --- | --- | --- |
+| `dense:4096:4096` | 852 ms | 600 ms | 357 ms |
+| `resnet:3:16:32` | 1,117 ms | 721 ms | 390 ms |
+| `resnet:3:64:32` | 3,592 ms | 2,211 ms | 1,246 ms |
+
+- **The prover now scales with threads.** With the test parameters, so that proof of work does not blur it:
+
+| Spec | Threads | Milestone 7 | Now | Over one thread, milestone 7 | Over one thread, now |
+| --- | --- | --- | --- | --- | --- |
+| `resnet:3:16:32` | 1 | 2,815 ms | 1,580 ms | 1.0x | 1.0x |
+| `resnet:3:16:32` | 4 | 1,126 ms | 421 ms | 2.5x | 3.8x |
+| `resnet:3:16:32` | 8 | 805 ms | 261 ms | 3.5x | 6.1x |
+| `resnet:3:16:32` | 16 | 765 ms | 239 ms | 3.7x | 6.6x |
+| `dense:4096:4096` | 1 | 1,785 ms | 1,014 ms | 1.0x | 1.0x |
+| `dense:4096:4096` | 8 | 596 ms | 256 ms | 3.0x | 4.0x |
+| `dense:4096:4096` | 16 | 544 ms | 205 ms | 3.3x | 5.0x |
+
+- **Where the time is now**, for `resnet:3:64:32` under the draft parameters: preparing the model 156 ms, the main trace 93 ms, the interaction trace 342 ms, the library's own part 648 ms. At milestone 7 these were 379, 217, 1,756 and 1,148 ms. The library's part is now the largest.
+- **Setup is 2.4 to 4 times faster** for the larger models, since it is the same preparation: 572 ms to 237 ms for `resnet:3:64:32`.
+- **Building the trace columns from a witness** fell from 255 ms to 109 ms for the largest model.
+- **Verification and proof sizes are as they were**, as they must be.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean.
+- `cargo test --release` and `cargo test`: 186 library tests and 3 integration tests pass. Eleven are new.
+- `cargo check --no-default-features --lib`, and the same with only the `prover` feature: both build.
+- `uv run pytest`: 520 passed, 7 skipped, all seven "too slow on the emulator". 15 are new: 14 in `tests/test_prove_several_runs.py`, and one that checks the recorded measurements hold one proof for each model and parameter set.
+
+### Things learned about the library
+
+- **The commitment scheme can be lent a tree.** `CommitmentSchemeProver::trees` holds each tree owned or borrowed, and `commit_tree` takes a tree built elsewhere and mixes its root into the transcript. That is what makes one preparation possible without touching the library.
+- **A tree is built from coefficients in two public steps**: `PolyOps::interpolate_columns`, then `CommitmentTreeProver::new` with the blowup, the twiddles, whether to keep coefficients, the lifting size and a column pool. `ModelProver::new` takes those steps with the settings the library's own `commit` uses, and the unchanged proofs show it.
+- **The library's lookup-column finisher runs on its own thread pool** when called from one of this crate's threads. Nothing went wrong with one inside the other.
+- **Proofs do not depend on the instruction set.** The generic and the host-CPU builds gave the same bytes for every proof compared.
+- **An environment `RUSTFLAGS` replaces the flags in `.cargo/config.toml`**, which is how a portable binary is built.
+
+### Checking that the tests bite
+
+19 removals or alterations (`mutate_m8.py`, outside the repository). 17 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| Results returned in the order jobs finished; threads never used; a job's panic swallowed | The thread helper's own tests |
+| Every value column given the first column's wiring; every weight column the first column's weights; a group's last-row flag never set | Rust: honest proofs no longer verify |
+| The preprocessed root not put in the transcript | Rust: a prepared model's proof is not the one `prove` makes |
+| The timed prover leaving out the time to prepare | Rust: the four parts must come to 90% of a call |
+| Lookup columns committed in another table order | Rust: honest proofs no longer verify |
+| `prove` going on after a run that fails; proving only the first run; proving in reverse; not saying which run failed; accepting no run | The Python tests of several runs |
+| `prove` not checking the model against the commitment | Python, old and new |
+| The bridge passing only the first run, or accepting none | Python |
+
+The two that were not caught at first:
+
+- **The test hook handed a layer's columns under the next layer's number.** No test looked at the number. This is test plumbing and not the prover, and it was so before this milestone. A test now checks that each checked layer's columns arrive once, under its own number.
+- **A prepared model putting any known name on its numbers.** Still refused, because the commitment it builds is validated and validation compares the name with the numbers. The first check gives the clearer message and stays; the alteration changes no behaviour.
+
+### Not covered
+
+- Machines other than the development one, and processors without AVX2. The host-CPU build was not run anywhere else.
+- A generic build under test. The tests run the host-CPU build; the generic build was built once, measured, and its proofs compared.
+- The crate's tests with the `parallel` feature off. That configuration was only checked to build.
+- Why peak memory rose.
+- The command-line `prove` timed end to end against milestone 7's. The saving there is one whole preparation for a single run, by construction, and was not measured separately.
+- Thread counts above 16, and what happens when the proof library's pool and this crate's threads are both large on a machine with many cores.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
@@ -562,6 +670,7 @@ One thing the cross-check does not pin: it compares whole bits, and the out-of-d
 - **The matmul check became two-sided with one challenge**, where the design's formula had two. The powers of one challenge do both jobs.
 - **"Elementwise add with rescale"** in the milestone table is not what the quantization spec says, and the spec was followed: no rescale.
 - **The model stopped being a chain** one milestone later than the exporter design implied: the design's description of layer functions already included `add`, which needs a graph.
+- **The command line no longer takes exactly one run.** DESIGN.md gave `prove <model dir> <run dir>`. Since milestone 8 it takes one or more run directories. It is still the one `prove` entry point.
 - **"At least 100 bits, sized by the proven FRI bound" cannot be met by choosing parameters.** DESIGN.md treated the level as a property of the parameter set. Milestone 7 found two rounds whose level depends on the proof's size and the field's, and which no parameter of Stwo 2.3.0 moves. DESIGN.md now states the target as the query round's level and the cap separately.
 - **"Production parameters are chosen at milestone 7"** became a draft set and a finding. There is no production set.
 - **The cost risk was the wrong one to rank first** for the models built so far. The design feared an AIR too slow even with the randomized check. Measured, proving is seconds; proof size and the capped rounds are what the measurements turned up instead.

@@ -105,6 +105,7 @@ stark-tinygrad/
     bridge.py         # invokes the prover binary; setup / prove / verify workflow
   prover/             # Rust crate: tables, constraints, setup / prove / verify CLI
     rust-toolchain.toml
+    .cargo/config.toml  # builds for the host CPU; says how to build without
     tests/            # tests that run the built binary
     examples/         # compare_matmul.rs: the same models proved both ways, measured
                       # measure.rs: time, peak memory and proof size against model size
@@ -660,11 +661,12 @@ As built:
 
 ```
 stark-tinygrad-prover setup   <model dir> --params <name> [--matmul rows|check]
-stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
+stark-tinygrad-prover prove   <model dir> <run dir>... [--allow-commitment-mismatch]
 stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 ```
 
 - **How a dense layer's products are proved is chosen at setup.** `check` is the randomized matmul check and the default; `rows` is one row per multiply. A convolution is always proved with the check. The choice is recorded in the commitment's table list and `prove` reads it from there. It is not in `model.json`: the two choices are two commitments to the same model, and a proof made under one is not accepted under the other.
+- **`prove` takes one run directory or several.** It prepares the model once, which is the part of proving that depends on the model alone, checks it against the commitment, and writes `proof.bin` into each run directory in the order given. It stops at the first run it cannot prove and says which. Proving runs together gives the same proofs as proving them one at a time.
 - **Proof parameters are chosen by name.** There are two sets: `insecure-test`, and since milestone 7 `unreviewed-draft-1`. A commitment cannot carry parameters as bare numbers, and its name and numbers must agree.
 - **The statement is `io.npz`, separately from the witness.** `prove` reads both. If they disagree it still runs, and the proof does not verify.
 - **The public values' range check is their element type.** `io.npz` must hold int8 arrays of the committed lengths, under the tensor names the commitment gives.
@@ -798,8 +800,9 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 5 (done) | Randomized matmul check | The check built with challenge-dependent columns, for a dense layer | Same layer proved both ways; measured cells and prover time for each; a false product is rejected |
 | 6 (done) | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
 | 7 (done) | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
+| 8 (done) | Use the CPU | This project's own column building on threads; the preprocessed tree built once for a model and reused; `prove` taking several runs; a build for the host CPU | Proofs byte for byte those of milestone 7; measured again on the same models |
 
-Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proves in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
+Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Its numbers are in `docs/NOTES.md` and `docs/measurements/m8.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
 
 ### Security parameters after milestone 7
 
@@ -896,13 +899,13 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
 - [ ] Is on-chain verification a requirement or an option? Milestone 7 decided not to start the Starknet route. If on-chain verification becomes a requirement, that decision has to be looked at again.
-- [ ] Is the proposed order of work right: CPU use, shared tables, proof of work before the lookup challenges, then new operations?
+- [ ] Is the rest of the proposed order of work right: shared tables, proof of work before the lookup challenges, then new operations? The first item, CPU use, was milestone 8.
 - [ ] Should the prover do proof of work before the lookup challenges? It lifts one of the two capped rounds, and it adds a nonce to `proof.bin`, which is a format change.
-- [ ] Should the default build target the host CPU? It makes the prover 1.4 to 1.8 times faster on the development machine, and the binary then runs only on processors like the one it was built on.
 - [ ] Who reviews the constraints and the parameter arithmetic before anything is called secure?
 
 Answered by the review, and recorded here so they are not reopened without cause:
 
+- *Should the default build target the host CPU?* Yes. It was part of the CPU work the project owner asked for on Dec 14, 2026, and milestone 8 did it. `prover/.cargo/config.toml` says how to build a binary for other processors.
 - *Are milestone 7's four decisions accepted?* Yes: stay with the AIR; no production parameter set, with `unreviewed-draft-1` kept as a draft and the security target restated; no GPU prover now; do not start the Starknet route. Confirmed by the project owner on Dec 14, 2026.
 - *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
 - *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.

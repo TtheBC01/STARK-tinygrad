@@ -31,12 +31,19 @@
 //! The weights are random. Nothing here is a trained model, and the networks
 //! have a dense layer where the originals pool, because there is no pooling.
 //!
+//! "prove" prepares the model and proves, as one call does. "prepared" is
+//! the proof alone from a model prepared beforehand, which is what each
+//! further input of the same model costs.
+//!
 //! "inference" is this crate's own integer forward pass on one thread, which
 //! is what the witness is computed from. It is a yardstick, not a tuned
 //! inference engine.
 //!
 //! Memory is read from `/proc/self/status`, so the memory columns are empty
 //! anywhere but Linux.
+
+// The one JSON object a measurement prints has many fields.
+#![recursion_limit = "256"]
 
 use std::time::{Duration, Instant};
 
@@ -47,7 +54,7 @@ use stark_tinygrad_prover::model::{
     identity_table, relu_table, AddOp, ConvShape, LinearOp, MacWiring, Matmul, Model, ModelWitness,
     Op,
 };
-use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ProveTimings};
+use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
 use stark_tinygrad_prover::verify::verify;
 use stwo::core::fri::FriConfig;
 use stwo::core::pcs::PcsConfig;
@@ -392,7 +399,38 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
     }
     let (prove_time, timings) = best.expect("at least one run");
     let proof = proof.expect("at least one run");
-    let bytes = proof.to_bytes().len();
+
+    // The same proof from a model prepared beforehand, as a caller with
+    // several inputs would make it.
+    let start = Instant::now();
+    let prepared = ModelProver::new(model, config)?;
+    let prepare_time = start.elapsed();
+    let mut best_prepared: Option<(Duration, ProveTimings)> = None;
+    let mut prepared_peak = None;
+    for _ in 0..runs {
+        reset_peak();
+        let start = Instant::now();
+        let (again, timings) = prepared
+            .prove_timed(&io, &traces)
+            .map_err(|e| format!("{e:?}"))?;
+        let elapsed = start.elapsed();
+        prepared_peak = peak_mb();
+        if again.to_bytes() != proof.to_bytes() {
+            return Err("a prepared model gave another proof".into());
+        }
+        if best_prepared.as_ref().is_none_or(|(b, _)| elapsed < *b) {
+            best_prepared = Some((elapsed, timings));
+        }
+    }
+    let (prepared_time, prepared_timings) = best_prepared.expect("at least one run");
+    drop(prepared);
+    let encoded = proof.to_bytes();
+    let bytes = encoded.len();
+    // FNV-1a over the proof's bytes. Not a commitment to anything: it is
+    // here so that two builds of the prover can be seen to give one proof.
+    let checksum = encoded.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    });
     // Every value opened at the out-of-domain point. The proof library
     // combines them all with powers of one challenge before FRI.
     let opened_values = proof
@@ -485,8 +523,15 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         "prove_main_ms": ms(timings.main),
         "prove_interaction_ms": ms(timings.interaction),
         "prove_stark_ms": ms(timings.stark),
+        "prepare_ms": ms(prepare_time),
+        "prove_prepared_ms": ms(prepared_time),
+        "prove_prepared_main_ms": ms(prepared_timings.main),
+        "prove_prepared_interaction_ms": ms(prepared_timings.interaction),
+        "prove_prepared_stark_ms": ms(prepared_timings.stark),
+        "prove_prepared_peak_mb": prepared_peak,
         "verify_ms": verify_time,
         "proof_bytes": bytes,
+        "proof_checksum": format!("{checksum:016x}"),
         "setup_peak_mb": setup_peak,
         "resident_before_prove_mb": resident,
         "prove_peak_mb": prove_peak,
@@ -500,7 +545,7 @@ fn field(value: &Value, name: &str) -> f64 {
 
 fn print_header() {
     println!(
-        "{:<18} {:<22} {:>3} {:>11} {:>12} {:>8} {:>9} {:>9} {:>8} {:>9} {:>9}",
+        "{:<18} {:<22} {:>3} {:>11} {:>12} {:>8} {:>9} {:>9} {:>9} {:>8} {:>9} {:>9}",
         "model",
         "parameters",
         "thr",
@@ -508,6 +553,7 @@ fn print_header() {
         "cells",
         "infer",
         "prove",
+        "prepared",
         "verify",
         "proof",
         "peak",
@@ -521,7 +567,7 @@ fn print_row(value: &Value) {
         .map(|c| c.iter().filter_map(Value::as_f64).sum())
         .unwrap_or(f64::NAN);
     println!(
-        "{:<18} {:<22} {:>3} {:>11} {:>12} {:>6.1}ms {:>7.0}ms {:>7.1}ms {:>6.0}kB {:>7.0}MB {:>8.0}x",
+        "{:<18} {:<22} {:>3} {:>11} {:>12} {:>6.1}ms {:>7.0}ms {:>7.0}ms {:>7.1}ms {:>6.0}kB {:>7.0}MB {:>8.0}x",
         value["spec"].as_str().unwrap_or("?"),
         value["parameters_name"].as_str().unwrap_or("?"),
         field(value, "threads"),
@@ -529,6 +575,7 @@ fn print_row(value: &Value) {
         cells,
         field(value, "inference_ms"),
         field(value, "prove_ms"),
+        field(value, "prove_prepared_ms"),
         field(value, "verify_ms"),
         field(value, "proof_bytes") / 1e3,
         field(value, "prove_peak_mb"),

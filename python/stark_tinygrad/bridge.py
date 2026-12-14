@@ -203,12 +203,19 @@ class Prover:
         return self._run("setup", str(model_dir), "--params", parameters, *choice)
 
     def prove(
-        self, model_dir: Path, run_dir: Path, *, allow_commitment_mismatch: bool = False
+        self, model_dir: Path, *run_dirs: Path, allow_commitment_mismatch: bool = False
     ) -> subprocess.CompletedProcess:
-        """Reads the run's ``witness.npz`` and ``io.npz`` and writes its
-        ``proof.bin``."""
+        """Reads each run's ``witness.npz`` and ``io.npz`` and writes its
+        ``proof.bin``.
+
+        Given several run directories, the prover prepares the model once and
+        proves them in order. It stops at the first run it cannot prove; the
+        runs before that one have their proofs.
+        """
+        if not run_dirs:
+            raise ValueError("prove needs at least one run directory")
         flags = ["--allow-commitment-mismatch"] if allow_commitment_mismatch else []
-        return self._run("prove", str(model_dir), str(run_dir), *flags)
+        return self._run("prove", str(model_dir), *map(str, run_dirs), *flags)
 
     def verify(self, commitment: Path, io: Path, proof: Path) -> subprocess.CompletedProcess:
         """Checks that the committed model, on the public input in ``io``,

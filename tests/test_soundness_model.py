@@ -197,3 +197,28 @@ def test_the_committed_measurements_are_of_this_prover():
             assert (row["pow_bits"], row["log_blowup"], row["n_queries"]) == (22, 2, 116)
         sm.round_bits(sm.shape_of(row), UNIQUE)
     assert PROVER_DIR.is_dir()
+
+
+def test_the_milestone_8_measurements_record_one_proof_per_model_and_parameters():
+    """docs/measurements/m8.jsonl is what docs/NOTES.md quotes for milestone
+    8. Its point is that a faster prover makes the same proofs: on any number
+    of threads, and on a build for the host CPU or for any x86-64."""
+    path = REPO_ROOT / "docs" / "measurements" / "m8.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert {row["group"] for row in rows} == {"sizes", "threads", "generic-cpu"}
+    checksums = {}
+    for row in rows:
+        assert row["verified"] is True
+        assert row["prove_prepared_ms"] <= row["prove_ms"]
+        key = (row["spec"], row["parameters_name"])
+        checksums.setdefault(key, set()).add(row["proof_checksum"])
+    assert len(checksums) == 26
+    assert all(len(seen) == 1 for seen in checksums.values()), checksums
+    # The comparison means something: models were measured more than once.
+    threads = {row["threads"] for row in rows if row["group"] == "threads"}
+    assert threads == {1, 2, 4, 8, 16}
+    generic = {(r["spec"], r["parameters_name"]) for r in rows if r["group"] == "generic-cpu"}
+    sizes = {(r["spec"], r["parameters_name"]) for r in rows if r["group"] == "sizes"}
+    assert len(generic) == 6 and generic <= sizes
+    # Different models have different proofs, so a checksum is not a constant.
+    assert len({next(iter(seen)) for seen in checksums.values()}) == 26

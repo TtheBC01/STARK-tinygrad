@@ -13,7 +13,7 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 175, f"expected at least 175 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 185, f"expected at least 185 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
@@ -41,6 +41,13 @@ def test_rust_tests_pass(cargo):
         "prove::tests::the_parameter_sets_do_not_stand_in_for_each_other",
         "prove::tests::the_timed_prover_gives_the_same_proof_and_accounts_for_its_time",
         "commitment::tests::every_parameter_set_has_a_name_and_no_two_are_the_same",
+        "prove::tests::a_prepared_model_gives_the_proof_prove_gives_for_every_input",
+        "prove::tests::the_number_of_threads_does_not_change_a_proof",
+        "prove::tests::a_prepared_model_commits_to_what_setup_commits_to",
+        "prove::tests::a_refused_proof_does_not_spoil_a_prepared_model",
+        "prove::tests::a_prepared_model_is_for_its_own_model_and_parameters",
+        "util::threads::tests::results_come_back_in_order_whatever_the_threads_and_weights",
+        "util::threads::tests::a_panic_in_a_job_reaches_the_caller_with_its_message",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"
 
@@ -74,6 +81,9 @@ def test_cli_usage_errors_exit_with_status_2(prover_binary):
         ["setup", "a", "--params", "unreviewed-draft-1", "--matmul"],
         ["setup", "a", "--params"],
         ["prove", "a", "b", "--matmul", "check"],
+        ["prove", "a"],
+        ["prove", "a", "b", "c", "--params", "insecure-test"],
+        ["prove", "a", "b", "c", "--frobnicate"],
         ["verify", "a", "b", "c", "--matmul", "check"],
     ):
         result = subprocess.run(

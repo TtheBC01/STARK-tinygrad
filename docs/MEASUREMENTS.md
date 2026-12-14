@@ -4,6 +4,8 @@ Dec 14, 2026
 
 This is the milestone 7 deliverable: prover time, peak memory and proof size against model size, and a written decision on four questions. The project owner confirmed the four decisions, and the restated security target under Decision 2, on Dec 14, 2026. The order of work proposed at the end is still a proposal.
 
+**The times and memory figures here are milestone 7's.** Milestone 8 did the first item of the proposed work and made the prover 2.1 to 3.0 times faster, with proofs unchanged byte for byte. The newer numbers are in `docs/NOTES.md` under milestone 8 and in `docs/measurements/m8.jsonl`. Proof sizes, verification times and everything under Decision 2 are as they were.
+
 ## Summary
 
 | Question | Decision | Main reason |
@@ -317,7 +319,7 @@ One thing learned that helps the route later: StarkWare's Cairo AIR does proof o
 
 A proposal for the owner, in order. None of it is started.
 
-1. **Use the CPU.** Build for the host CPU, compute lookup columns on threads, and stop rebuilding the preprocessed tree where one process proves several inputs. Measured at 2.3 times for the first two.
+1. **Use the CPU.** Build for the host CPU, compute lookup columns on threads, and stop rebuilding the preprocessed tree where one process proves several inputs. Measured at 2.3 times for the first two. *Done at milestone 8.*
 2. **Share tables between layers**, so that columns, proof size and verification time stop growing with depth, and the limit of 64 operations can go. This changes the table list in `commitment.json` and the arithmetizer identifier.
 3. **Decide on proof of work before the lookup challenges.** It changes `proof.bin`.
 4. **The operations a first real model needs**: pooling first, since both residual networks here had to do without it.

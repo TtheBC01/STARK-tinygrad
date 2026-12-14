@@ -32,13 +32,16 @@ const EXIT_USAGE: u8 = 2;
 const USAGE: &str = "\
 usage:
   stark-tinygrad-prover setup   <model dir> --params <name> [--matmul rows|check]
-  stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
+  stark-tinygrad-prover prove   <model dir> <run dir>... [--allow-commitment-mismatch]
   stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 
 proof parameters:
   insecure-test        for tests only; provides no meaningful security
   unreviewed-draft-1   a first draft of real parameters; not reviewed, and
                        no security level is claimed for it
+
+prove writes proof.bin into each run directory, in the order given, and
+stops at the first run it cannot prove. The model is prepared once for all.
 
 how a dense layer's products are proved (default: check):
   check           the randomized matmul check
@@ -135,7 +138,7 @@ fn cmd_setup(args: &Args) -> ExitCode {
 fn cmd_prove(args: &Args) -> ExitCode {
     use stark_tinygrad_prover::commitment::matmul_choices;
     use stark_tinygrad_prover::model::{Matmul, Model, ModelWitness};
-    use stark_tinygrad_prover::prove::{build_traces, prove, setup};
+    use stark_tinygrad_prover::prove::{build_traces, ModelProver};
 
     const MISMATCH_FLAG: &str = "--allow-commitment-mismatch";
     let allow_mismatch = match args.flags.as_slice() {
@@ -143,12 +146,15 @@ fn cmd_prove(args: &Args) -> ExitCode {
         [flag] if flag == MISMATCH_FLAG => true,
         _ => return usage(),
     };
-    let ([model_dir, run_dir], None, None) =
+    let ([model_dir, run_dirs @ ..], None, None) =
         (args.positional.as_slice(), &args.params, &args.matmul)
     else {
         return usage();
     };
-    let (model_dir, run_dir) = (Path::new(model_dir), Path::new(run_dir));
+    if run_dirs.is_empty() {
+        return usage();
+    }
+    let model_dir = Path::new(model_dir);
 
     let mut model = match Model::load(model_dir) {
         Ok(model) => model,
@@ -178,11 +184,17 @@ fn cmd_prove(args: &Args) -> ExitCode {
         Ok(_) => return fail("commitment.json is for a model with another number of layers"),
         Err(e) => return fail(format!("commitment.json: {e}")),
     }
+    // The preprocessed columns are built and committed once, for the check
+    // below and for every run.
+    let prepared = match ModelProver::new(&model, commitment.config) {
+        Ok(prepared) => prepared,
+        Err(e) => return fail(e),
+    };
     // An honest prover wants to know when its model files no longer match
     // the commitment. The flag exists so tests can produce exactly the proof
     // a dishonest prover would.
     if !allow_mismatch {
-        match setup(&model, &commitment.parameters) {
+        match prepared.commitment(&commitment.parameters) {
             Ok(fresh) if fresh == commitment => {}
             Ok(_) => {
                 return fail(
@@ -193,31 +205,39 @@ fn cmd_prove(args: &Args) -> ExitCode {
             Err(e) => return fail(e),
         }
     }
-    let witness = match ModelWitness::load(run_dir, &model) {
-        Ok(witness) => witness,
-        Err(e) => return fail(e),
-    };
-    // The statement is read from io.npz, separately from the witness. If the
-    // two disagree the prover still runs; the proof will not verify.
-    let io = match PublicIo::load(
-        &run_dir.join("io.npz"),
-        (model.input_name(), model.n_in()),
-        (model.output_name(), model.n_out()),
-    ) {
-        Ok(io) => io,
-        Err(e) => return fail(e),
-    };
-    let traces = match build_traces(&model, &witness) {
-        Ok(traces) => traces,
-        Err(e) => return fail(e),
-    };
-    let proof = match prove(&model, commitment.config, &io, &traces) {
-        Ok(proof) => proof,
-        Err(e) => return fail(format!("the witness does not satisfy the constraints: {e}")),
-    };
-    let path = run_dir.join("proof.bin");
-    if let Err(e) = std::fs::write(&path, proof.to_bytes()) {
-        return fail(format!("{}: {e}", path.display()));
+    for run_dir in run_dirs {
+        let run_dir = Path::new(run_dir);
+        // With several runs, a failure says which.
+        let fail = |message: String| match run_dirs.len() {
+            1 => fail(message),
+            _ => fail(format!("{}: {message}", run_dir.display())),
+        };
+        let witness = match ModelWitness::load(run_dir, &model) {
+            Ok(witness) => witness,
+            Err(e) => return fail(e.to_string()),
+        };
+        // The statement is read from io.npz, separately from the witness. If
+        // the two disagree the prover still runs; the proof will not verify.
+        let io = match PublicIo::load(
+            &run_dir.join("io.npz"),
+            (model.input_name(), model.n_in()),
+            (model.output_name(), model.n_out()),
+        ) {
+            Ok(io) => io,
+            Err(e) => return fail(e.to_string()),
+        };
+        let traces = match build_traces(&model, &witness) {
+            Ok(traces) => traces,
+            Err(e) => return fail(e.to_string()),
+        };
+        let proof = match prepared.prove(&io, &traces) {
+            Ok(proof) => proof,
+            Err(e) => return fail(format!("the witness does not satisfy the constraints: {e}")),
+        };
+        let path = run_dir.join("proof.bin");
+        if let Err(e) = std::fs::write(&path, proof.to_bytes()) {
+            return fail(format!("{}: {e}", path.display()));
+        }
     }
     ExitCode::from(EXIT_OK)
 }

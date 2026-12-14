@@ -78,6 +78,175 @@ pub fn felt(x: i64) -> M31 {
 }
 
 #[cfg(feature = "prover")]
+pub mod threads {
+    //! Running this crate's own column building on several threads.
+    //!
+    //! The proof library runs its part of a proof on a thread pool. What
+    //! this crate builds for it, column by column and table by table, is
+    //! independent work too, and these helpers spread it over threads from
+    //! the standard library. The results never depend on the number of
+    //! threads or on which thread ran what.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// How many threads this crate's own work may use.
+    ///
+    /// One when the crate is built without the `parallel` feature. Otherwise
+    /// what the proof library's pool uses: `RAYON_NUM_THREADS` when it is
+    /// set to a positive number, and the machine's parallelism when not.
+    pub fn worker_threads() -> usize {
+        if !cfg!(feature = "parallel") {
+            return 1;
+        }
+        std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+            .filter(|&threads| threads > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+    }
+
+    /// `job(i)` for every `i` below `n`, in order of `i`, computed on up to
+    /// `threads` threads.
+    ///
+    /// Jobs are handed out heaviest first, by `weight`, so that one large
+    /// job does not start last and finish alone. A job that panics makes
+    /// this call panic with the same payload, once the other threads have
+    /// stopped.
+    pub fn in_order<T: Send>(
+        n: usize,
+        threads: usize,
+        weight: impl Fn(usize) -> u64,
+        job: impl Fn(usize) -> T + Sync,
+    ) -> Vec<T> {
+        let threads = threads.clamp(1, n.max(1));
+        if threads == 1 {
+            return (0..n).map(job).collect();
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(weight(i)));
+        let next = AtomicUsize::new(0);
+        let finished: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut mine = Vec::new();
+                        while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            mine.push((i, job(i)));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            let joined: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+            joined
+                .into_iter()
+                .map(|result| result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect()
+        });
+        let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+        for (i, value) in finished.into_iter().flatten() {
+            assert!(slots[i].replace(value).is_none(), "job {i} ran twice");
+        }
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("every job ran"))
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn results_come_back_in_order_whatever_the_threads_and_weights() {
+            for n in [0usize, 1, 2, 7, 100] {
+                let expected: Vec<usize> = (0..n).map(|i| i * i + 1).collect();
+                for threads in [0usize, 1, 2, 3, 16, 1000] {
+                    for weight in [
+                        (|_| 0) as fn(usize) -> u64,
+                        |i| i as u64,
+                        |i| 1000 - i as u64,
+                        |i| (i as u64 * 7919) % 13,
+                    ] {
+                        let got = in_order(n, threads, weight, |i| i * i + 1);
+                        assert_eq!(got, expected, "n {n}, threads {threads}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn every_job_runs_exactly_once() {
+            let counts: Vec<AtomicUsize> = (0..500).map(|_| AtomicUsize::new(0)).collect();
+            in_order(
+                500,
+                8,
+                |i| i as u64 % 3,
+                |i| counts[i].fetch_add(1, Ordering::Relaxed),
+            );
+            assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        }
+
+        #[test]
+        fn more_than_one_thread_is_really_used() {
+            // Each job waits until two jobs are running at once, so this
+            // would never finish on one thread.
+            let running = AtomicUsize::new(0);
+            let seen_two = std::sync::atomic::AtomicBool::new(false);
+            in_order(
+                2,
+                2,
+                |_| 0,
+                |_| {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    let start = std::time::Instant::now();
+                    while !seen_two.load(Ordering::SeqCst) {
+                        if running.load(Ordering::SeqCst) == 2 {
+                            seen_two.store(true, Ordering::SeqCst);
+                        }
+                        assert!(start.elapsed().as_secs() < 30, "the jobs never overlapped");
+                        std::thread::yield_now();
+                    }
+                },
+            );
+            assert!(seen_two.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn a_panic_in_a_job_reaches_the_caller_with_its_message() {
+            let caught = std::panic::catch_unwind(|| {
+                in_order(
+                    20,
+                    4,
+                    |_| 0,
+                    |i| {
+                        if i == 13 {
+                            panic!("job thirteen failed");
+                        }
+                        i
+                    },
+                )
+            });
+            let payload = caught.expect_err("the panic was swallowed");
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|text| text.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert_eq!(message, "job thirteen failed");
+        }
+
+        #[test]
+        fn the_thread_count_is_at_least_one() {
+            assert!(worker_threads() >= 1);
+            if !cfg!(feature = "parallel") {
+                assert_eq!(worker_threads(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "prover")]
 pub mod trace {
     //! Laying values into Stwo trace columns.
     //!

@@ -7,13 +7,20 @@ use stwo::core::channel::{Blake2sChannel, Channel};
 use stwo::core::fields::m31::M31;
 use stwo::core::fields::qm31::SecureField;
 use stwo::core::pcs::PcsConfig;
+use stwo::core::utils::MaybeOwned;
+use stwo::core::vcs::blake2_hash::Blake2sHash;
 use stwo::core::vcs_lifted::blake2_merkle::Blake2sMerkleChannel;
 use stwo::core::ColumnVec;
 use stwo::prover::backend::simd::column::BaseColumn;
 use stwo::prover::backend::simd::m31::{PackedM31, LOG_N_LANES};
 use stwo::prover::backend::simd::qm31::PackedQM31;
 use stwo::prover::backend::simd::SimdBackend;
-use stwo::prover::{prove as stwo_prove, CommitmentSchemeProver, ProvingError};
+use stwo::prover::mempool::BaseColumnPool;
+use stwo::prover::poly::circle::PolyOps;
+use stwo::prover::poly::twiddles::TwiddleTree;
+use stwo::prover::{
+    prove as stwo_prove, CommitmentSchemeProver, CommitmentTreeProver, ProvingError,
+};
 use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 use crate::air::{
@@ -29,6 +36,7 @@ use crate::model::{
     AddOp, LinearOp, Matmul, Model, ModelError, ModelWitness, Op, PublicIo, ARITHMETIZER, FIELD,
     QUANTIZATION, SCHEMA_VERSION,
 };
+use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
 use crate::util::{felt, m31};
 use crate::verify::{mix_statement, output_tensor_id, Proof};
@@ -229,51 +237,59 @@ fn mac_columns(op: &LinearOp, len: usize) -> Vec<(String, Vec<M31>)> {
     ]
 }
 
-/// The matmul check table: group `k` is column `k` of the weight matrix, on
-/// rows `k * rows_per_group ..`. See [`CheckShape`] for where the weights and
-/// the input elements sit in a group.
-fn check_columns(op: &LinearOp, len: usize) -> Vec<(String, Vec<M31>)> {
-    let shape = check_shape(op);
+/// One weight column of a matmul check table. Group `k` of the table is
+/// column `k` of the weight matrix, on rows `k * rows_per_group ..`. See
+/// [`CheckShape`] for where the weights and the input elements sit in a
+/// group.
+fn check_weight_column(op: &LinearOp, shape: &CheckShape, len: usize, t: usize) -> Vec<M31> {
     let rows = shape.rows_per_group();
-    let mut weights = vec![zeros(len); shape.w_cols];
-    let mut indices = vec![zeros(len); shape.x_cols];
-    let mut reals = vec![zeros(len); shape.x_cols];
+    let mut column = zeros(len);
+    for k in 0..op.groups {
+        for c in 0..rows {
+            if let Some(o) = shape.output_of_slot(c * shape.w_cols + t) {
+                column[k * rows + c] = felt(op.weight_at(o, k) as i64);
+            }
+        }
+    }
+    column
+}
+
+/// The wiring of one value column of a matmul check table: the input
+/// element each row reads, and whether it reads one at all.
+fn check_read_columns(
+    op: &LinearOp,
+    shape: &CheckShape,
+    len: usize,
+    t: usize,
+) -> (Vec<M31>, Vec<M31>) {
+    let rows = shape.rows_per_group();
+    let (mut index, mut real) = (zeros(len), zeros(len));
+    for k in 0..op.groups {
+        for c in 0..rows {
+            let read = shape
+                .position_of_slot(c * shape.x_cols + t)
+                .and_then(|p| op.read_at(k, p));
+            if let Some(input) = read {
+                index[k * rows + c] = M31::from(input);
+                real[k * rows + c] = m31(1);
+            }
+        }
+    }
+    (index, real)
+}
+
+/// The two columns that mark where a group of several rows continues and
+/// where it ends.
+fn check_flag_columns(op: &LinearOp, shape: &CheckShape, len: usize) -> (Vec<M31>, Vec<M31>) {
+    let rows = shape.rows_per_group();
     let (mut keep, mut last) = (zeros(len), zeros(len));
     for k in 0..op.groups {
         for c in 0..rows {
-            let row = k * rows + c;
-            for (t, column) in weights.iter_mut().enumerate() {
-                if let Some(o) = shape.output_of_slot(c * shape.w_cols + t) {
-                    column[row] = felt(op.weight_at(o, k) as i64);
-                }
-            }
-            for t in 0..shape.x_cols {
-                let read = shape
-                    .position_of_slot(c * shape.x_cols + t)
-                    .and_then(|p| op.read_at(k, p));
-                if let Some(input) = read {
-                    indices[t][row] = M31::from(input);
-                    reals[t][row] = m31(1);
-                }
-            }
-            keep[row] = m31((c > 0) as u32);
-            last[row] = m31((c + 1 == rows) as u32);
+            keep[k * rows + c] = m31((c > 0) as u32);
+            last[k * rows + c] = m31((c + 1 == rows) as u32);
         }
     }
-    let mut columns = Vec::new();
-    let numbered = |name: fn(u32) -> String, list: Vec<Vec<M31>>| {
-        list.into_iter()
-            .enumerate()
-            .map(move |(t, column)| (name(t as u32), column))
-    };
-    columns.extend(numbered(weight_column_name, weights));
-    columns.extend(numbered(index_column_name, indices));
-    columns.extend(numbered(real_column_name, reals));
-    if !shape.single_row() {
-        columns.push(named("keep", keep));
-        columns.push(named("last", last));
-    }
-    columns
+    (keep, last)
 }
 
 fn rescale_columns(op: &LinearOp, len: usize, read_counts: &[u32]) -> Vec<(String, Vec<M31>)> {
@@ -316,56 +332,121 @@ fn element_columns(n: usize, len: usize, read_counts: &[u32]) -> Vec<(String, Ve
     ]
 }
 
+/// A piece of one table's preprocessed columns that is built on its own.
+/// A matmul check table is by far the largest, so it is built a column at a
+/// time; every other table is built whole.
+#[derive(Clone, Copy)]
+enum PrePiece {
+    Whole,
+    CheckWeight(usize),
+    CheckRead(usize),
+    CheckFlags,
+}
+
 /// The preprocessed columns of every table, in table order.
 struct Preprocessed {
     tables: Vec<TablePre>,
 }
 
 impl Preprocessed {
-    fn new(model: &Model, tables: &[TableSpec]) -> Self {
-        let built = tables
-            .iter()
-            .map(|spec| {
-                let len = 1usize << spec.log_size();
+    fn new(model: &Model, tables: &[TableSpec], threads: usize) -> Self {
+        let op = |op: u32| &model.ops[op as usize];
+        let mut pieces: Vec<(usize, PrePiece)> = Vec::new();
+        for (i, spec) in tables.iter().enumerate() {
+            match *spec {
+                TableSpec::MatmulCheck { op: k, .. } => {
+                    let shape = check_shape(op(k).linear());
+                    pieces.extend((0..shape.w_cols).map(|t| (i, PrePiece::CheckWeight(t))));
+                    pieces.extend((0..shape.x_cols).map(|t| (i, PrePiece::CheckRead(t))));
+                    if !shape.single_row() {
+                        pieces.push((i, PrePiece::CheckFlags));
+                    }
+                }
+                _ => pieces.push((i, PrePiece::Whole)),
+            }
+        }
+        let cells = |j: usize| {
+            let (i, piece) = pieces[j];
+            let columns = match piece {
+                PrePiece::Whole => tables[i].preprocessed_names().len() as u64,
+                PrePiece::CheckWeight(_) => 1,
+                PrePiece::CheckRead(_) | PrePiece::CheckFlags => 2,
+            };
+            columns << tables[i].log_size()
+        };
+        let built = in_order(pieces.len(), threads, cells, |j| {
+            let (i, piece) = pieces[j];
+            let spec = &tables[i];
+            let len = 1usize << spec.log_size();
+            match (*spec, piece) {
+                (TableSpec::MatmulCheck { op: k, .. }, piece) => {
+                    let linear = op(k).linear();
+                    let shape = check_shape(linear);
+                    match piece {
+                        PrePiece::CheckWeight(t) => vec![(
+                            weight_column_name(t as u32),
+                            check_weight_column(linear, &shape, len, t),
+                        )],
+                        PrePiece::CheckRead(t) => {
+                            let (index, real) = check_read_columns(linear, &shape, len, t);
+                            vec![
+                                (index_column_name(t as u32), index),
+                                (real_column_name(t as u32), real),
+                            ]
+                        }
+                        PrePiece::CheckFlags => {
+                            let (keep, last) = check_flag_columns(linear, &shape, len);
+                            vec![named("keep", keep), named("last", last)]
+                        }
+                        PrePiece::Whole => unreachable!("a check table is built in pieces"),
+                    }
+                }
                 // How often each element of a tensor is read is fixed by the
                 // operations that read it.
-                let op = |op: u32| &model.ops[op as usize];
-                let columns = match *spec {
-                    TableSpec::Input { .. } => {
-                        element_columns(model.n_in(), len, &model.read_counts(0))
-                    }
-                    TableSpec::Mac { op: k, .. } => mac_columns(op(k).linear(), len),
-                    TableSpec::MatmulCheck { op: k, .. } => check_columns(op(k).linear(), len),
-                    TableSpec::Rescale { op: k, .. } => {
-                        rescale_columns(op(k).linear(), len, &model.read_counts(k as usize + 1))
-                    }
-                    TableSpec::Add { op: k, .. } => {
-                        element_columns(op(k).n_out(), len, &model.read_counts(k as usize + 1))
-                    }
-                    TableSpec::Activation { op: k } => vec![
-                        named("x", (-128i64..128).map(felt).collect()),
-                        named("y", op(k).table().iter().map(|&y| felt(y as i64)).collect()),
-                    ],
-                    TableSpec::Range {} => {
-                        vec![named(
-                            "value",
-                            (0..BYTE_TABLE_ROWS as u32).map(m31).collect(),
-                        )]
-                    }
-                };
-                TablePre::new(spec, columns)
-            })
-            .collect();
-        Self { tables: built }
+                (TableSpec::Input { .. }, _) => {
+                    element_columns(model.n_in(), len, &model.read_counts(0))
+                }
+                (TableSpec::Mac { op: k, .. }, _) => mac_columns(op(k).linear(), len),
+                (TableSpec::Rescale { op: k, .. }, _) => {
+                    rescale_columns(op(k).linear(), len, &model.read_counts(k as usize + 1))
+                }
+                (TableSpec::Add { op: k, .. }, _) => {
+                    element_columns(op(k).n_out(), len, &model.read_counts(k as usize + 1))
+                }
+                (TableSpec::Activation { op: k }, _) => vec![
+                    named("x", (-128i64..128).map(felt).collect()),
+                    named("y", op(k).table().iter().map(|&y| felt(y as i64)).collect()),
+                ],
+                (TableSpec::Range {}, _) => {
+                    vec![named(
+                        "value",
+                        (0..BYTE_TABLE_ROWS as u32).map(m31).collect(),
+                    )]
+                }
+            }
+        });
+        let mut columns: Vec<Vec<(String, Vec<M31>)>> = tables.iter().map(|_| Vec::new()).collect();
+        for (&(i, _), piece) in pieces.iter().zip(built) {
+            columns[i].extend(piece);
+        }
+        Self {
+            tables: tables
+                .iter()
+                .zip(columns)
+                .map(|(spec, columns)| TablePre::new(spec, columns))
+                .collect(),
+        }
     }
 
     /// In the order of [`crate::air::preprocessed_ids`].
-    fn evaluations(&self) -> Vec<Evaluation> {
-        self.tables
-            .iter()
-            .flat_map(|table| &table.columns)
-            .map(|c| evaluation(column(c)))
-            .collect()
+    fn evaluations(&self, threads: usize) -> Vec<Evaluation> {
+        let columns: Vec<&Vec<M31>> = self.tables.iter().flat_map(|t| &t.columns).collect();
+        in_order(
+            columns.len(),
+            threads,
+            |i| columns[i].len() as u64,
+            |i| evaluation(column(columns[i])),
+        )
     }
 }
 
@@ -652,6 +733,16 @@ fn add_trace(
 /// witness as given, so that a wrong hint is caught by the constraints and
 /// not corrected on the way in.
 pub fn build_traces(model: &Model, witness: &ModelWitness) -> Result<Traces, ModelError> {
+    build_traces_on(model, witness, worker_threads())
+}
+
+/// [`build_traces`] on a given number of threads. The columns do not depend
+/// on it.
+fn build_traces_on(
+    model: &Model,
+    witness: &ModelWitness,
+    threads: usize,
+) -> Result<Traces, ModelError> {
     let mismatch = |what: String, len: usize, want: usize| {
         ModelError(format!(
             "witness {what} has {len} elements, expected {want}"
@@ -696,27 +787,34 @@ pub fn build_traces(model: &Model, witness: &ModelWitness) -> Result<Traces, Mod
     let tables = table_specs(model);
     let first = first_tables(&tables);
 
-    let mut layers = Vec::with_capacity(model.ops.len());
-    for (k, (op, hints)) in model.ops.iter().zip(&witness.layers).enumerate() {
-        let len = |table: usize| 1usize << tables[table].log_size();
-        let inputs = model.inputs(k);
-        layers.push(match op {
-            Op::Linear(op) => linear_trace(
-                op,
-                witness.tensor(inputs[0]),
-                hints,
-                len(first[k]),
-                len(first[k] + 1),
-            ),
-            Op::Add(op) => add_trace(
-                op,
-                witness.tensor(inputs[0]),
-                witness.tensor(inputs[1]),
-                hints,
-                len(first[k]),
-            ),
-        });
-    }
+    // Each operation's columns come from its own hints and the tensors it
+    // reads, so they are built independently.
+    let len = |table: usize| 1usize << tables[table].log_size();
+    let layers = in_order(
+        model.ops.len(),
+        threads,
+        |k| len(first[k]) as u64,
+        |k| {
+            let hints = &witness.layers[k];
+            let inputs = model.inputs(k);
+            match &model.ops[k] {
+                Op::Linear(op) => linear_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    hints,
+                    len(first[k]),
+                    len(first[k] + 1),
+                ),
+                Op::Add(op) => add_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    witness.tensor(inputs[1]),
+                    hints,
+                    len(first[k]),
+                ),
+            }
+        },
+    );
 
     let mut traces = Traces {
         input_value: padded(
@@ -735,58 +833,7 @@ pub fn build_traces(model: &Model, witness: &ModelWitness) -> Result<Traces, Mod
 pub fn setup(model: &Model, parameters: &str) -> Result<Commitment, String> {
     let config = named_parameters(parameters)
         .ok_or_else(|| format!("unknown proof parameters {parameters:?}"))?;
-    check_provable(model)?;
-    let tables = table_specs(model);
-    let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
-    let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
-    let mut commitment_scheme =
-        CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
-    let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(Preprocessed::new(model, &tables).evaluations());
-    tree_builder.commit(&mut Blake2sChannel::default());
-
-    let commitment = Commitment {
-        schema_version: SCHEMA_VERSION,
-        arithmetizer: ARITHMETIZER.into(),
-        field: FIELD.into(),
-        hash: HASH.into(),
-        quantization: QUANTIZATION.into(),
-        statement: STATEMENT.into(),
-        parameters: parameters.into(),
-        config,
-        preprocessed_root: commitment_scheme.roots()[0],
-        public_input: PublicTensor {
-            name: model.input_name().into(),
-            len: model.n_in(),
-        },
-        public_output: PublicTensor {
-            name: model.output_name().into(),
-            len: model.n_out(),
-        },
-        tables,
-        info: model
-            .ops
-            .iter()
-            .map(|op| {
-                let linear = op.as_linear();
-                OpInfo {
-                    name: op.name().into(),
-                    kind: match linear {
-                        Some(op) if op.conv.is_some() => "conv2d",
-                        Some(_) => "linear",
-                        None => "add",
-                    }
-                    .into(),
-                    n_in: op.n_in(),
-                    n_out: op.n_out(),
-                    shift: linear.map(|op| op.shift),
-                    q_bits: linear.map(|op| op.bound.q_bits),
-                }
-            })
-            .collect(),
-    };
-    commitment.validate()?;
-    Ok(commitment)
+    ModelProver::new(model, config)?.commitment(parameters)
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,6 +1308,9 @@ fn bus_entries(spec: &TableSpec, model: &Model, pre: &TablePre, traces: &Traces)
 ///
 /// The statement and the trace are separate arguments so that tests can
 /// claim something the trace does not support.
+///
+/// This prepares the model and proves once. To prove several inputs of one
+/// model, prepare it once with [`ModelProver::new`].
 pub fn prove(
     model: &Model,
     config: PcsConfig,
@@ -1270,12 +1320,13 @@ pub fn prove(
     prove_timed(model, config, io, traces).map(|(proof, _)| proof)
 }
 
-/// Where the time of one [`prove`] call went. The four parts are everything
-/// the call does, in order.
+/// Where the time of one proof went. The four parts are everything proving
+/// does, in order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProveTimings {
-    /// Building and committing the preprocessed columns. Every proof repeats
-    /// this, although the columns depend on the model alone.
+    /// Building and committing the preprocessed columns, which depend on the
+    /// model alone. Next to nothing for a proof from a [`ModelProver`] that
+    /// was prepared beforehand.
     pub preprocessed: Duration,
     /// Building and committing the main trace.
     pub main: Duration,
@@ -1294,139 +1345,320 @@ pub fn prove_timed(
     io: &PublicIo,
     traces: &Traces,
 ) -> Result<(Proof, ProveTimings), ProvingError> {
-    let mut timings = ProveTimings::default();
-    let proof = prove_with(model, config, io, traces, &mut |_, _, _| {}, &mut timings)?;
+    let prepared = ModelProver::new(model, config).expect("a model this prover can lay out");
+    let (proof, mut timings) = prepared.prove_timed(io, traces)?;
+    timings.preprocessed += prepared.prepared_in;
     Ok((proof, timings))
 }
 
-/// [`prove`], with a hook that is handed each checked layer's
-/// challenge-dependent columns before they are committed. Those columns do
-/// not exist until the challenge is drawn, so this is the only place a test
-/// can alter them.
-fn prove_with(
-    model: &Model,
+/// A model made ready to prove: everything a proof needs that depends on
+/// the model and the proof parameters alone.
+///
+/// That is the preprocessed columns and their committed tree. Building them
+/// is work every proof of the model shares, so a caller with several inputs
+/// prepares the model once and proves each input from it. A proof made this
+/// way is byte for byte the proof [`prove`] makes.
+pub struct ModelProver<'a> {
+    model: &'a Model,
     config: PcsConfig,
-    io: &PublicIo,
-    traces: &Traces,
-    alter_check: &mut dyn FnMut(usize, &CheckInputs, &mut CheckTrace),
-    timings: &mut ProveTimings,
-) -> Result<Proof, ProvingError> {
-    let mut clock = Instant::now();
-    // The time since the last call, which becomes the next part's start.
-    let mut lap = move || {
-        let now = Instant::now();
-        let elapsed = now - clock;
-        clock = now;
-        elapsed
-    };
-    check_provable(model).expect("a model this prover can lay out");
-    let tables = table_specs(model);
-    let first = first_tables(&tables);
-    let n_ops = model.ops.len();
-    assert_eq!(traces.layers.len(), n_ops);
+    tables: Vec<TableSpec>,
+    pre: Preprocessed,
+    twiddles: TwiddleTree<SimdBackend>,
+    tree: CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>,
+    /// Threads for this crate's own column building.
+    threads: usize,
+    /// How long preparing took.
+    pub prepared_in: Duration,
+}
 
-    let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
-    let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
-    let channel = &mut Blake2sChannel::default();
-    config.mix_into(channel);
-    let mut commitment_scheme =
-        CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(config, &twiddles);
-
-    // Tree 0: preprocessed columns.
-    let pre = Preprocessed::new(model, &tables);
-    let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(pre.evaluations());
-    tree_builder.commit(channel);
-    timings.preprocessed = lap();
-
-    mix_statement(channel, &tables, io);
-
-    // Tree 1: main trace, table by table.
-    let mut main = Vec::new();
-    for spec in &tables {
-        for values in main_columns(spec, traces) {
-            assert_eq!(values.len(), 1 << spec.log_size(), "{spec:?}");
-            main.push(evaluation(column(values)));
-        }
+impl<'a> ModelProver<'a> {
+    /// Builds and commits the model's preprocessed columns. Refuses a model
+    /// this prover cannot lay out.
+    pub fn new(model: &'a Model, config: PcsConfig) -> Result<Self, String> {
+        Self::with_threads(model, config, worker_threads())
     }
-    let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(main);
-    tree_builder.commit(channel);
-    timings.main = lap();
 
-    // Challenges exist only from here on.
-    let challenges = Challenges::draw(channel);
-    let relation = &challenges.relation;
-
-    // The matmul check's running columns, for the layers that use it.
-    let checks: Vec<Option<CheckTrace>> = model
-        .ops
-        .iter()
-        .zip(&traces.layers)
-        .enumerate()
-        .map(|(k, (op, layer))| {
-            let op = op.as_linear().filter(|op| op.matmul == Matmul::Check)?;
-            let inputs = CheckInputs::new(
-                op,
-                &pre.tables[first[k]],
-                &pre.tables[first[k] + 1],
-                layer,
-                challenges.matmul,
-            );
-            let mut check = inputs.honest();
-            alter_check(k, &inputs, &mut check);
-            assert_eq!(check.matmul_sum.len(), layer.check_x[0].len());
-            assert_eq!(check.rescale_sum.len(), layer.rescale.acc.len());
-            Some(check)
+    /// [`ModelProver::new`] with a given number of threads for this crate's
+    /// own work. The proofs do not depend on it.
+    pub fn with_threads(
+        model: &'a Model,
+        config: PcsConfig,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let start = Instant::now();
+        check_provable(model)?;
+        let tables = table_specs(model);
+        let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
+        let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
+        let pre = Preprocessed::new(model, &tables, threads);
+        // The same steps, with the same settings, as the library takes when
+        // it is handed columns to commit.
+        let polynomials = SimdBackend::interpolate_columns(pre.evaluations(threads), &twiddles);
+        let tree = CommitmentTreeProver::new(
+            polynomials,
+            config.fri_config.log_blowup_factor,
+            &twiddles,
+            false,
+            config.lifting_log_size,
+            &BaseColumnPool::new(),
+        );
+        Ok(Self {
+            model,
+            config,
+            tables,
+            pre,
+            twiddles,
+            tree,
+            threads,
+            prepared_in: start.elapsed(),
         })
-        .collect();
-
-    // Tree 2: interaction trace. Within a table the running columns come
-    // first and the LogUp columns after, which is the order the constraints
-    // ask for them.
-    let mut interaction = Vec::new();
-    let mut claimed_sums = Vec::new();
-    for (spec, table_pre) in tables.iter().zip(&pre.tables) {
-        let check = |op: u32| checks[op as usize].as_ref().expect("a checked layer");
-        match *spec {
-            TableSpec::MatmulCheck { op, .. } => {
-                let check = check(op);
-                if !spec.check_shape().expect("a check table").single_row() {
-                    interaction.extend(extension_evaluations(&check.group_weights));
-                    interaction.extend(extension_evaluations(&check.group_values));
-                }
-                interaction.extend(extension_evaluations(&check.matmul_sum));
-            }
-            TableSpec::Rescale {
-                op,
-                matmul: Matmul::Check,
-                ..
-            } => interaction.extend(extension_evaluations(&check(op).rescale_sum)),
-            _ => {}
-        }
-        let entries = bus_entries(spec, model, table_pre, traces);
-        let (columns, sum) = logup_in_pairs(spec.log_size(), &entries, relation);
-        interaction.extend(columns);
-        claimed_sums.push(sum);
     }
-    debug_assert_eq!(bus::tensor(n_ops as u32), output_tensor_id(n_ops as u32));
-    let matmul_claims: Vec<SecureField> = checks.iter().flatten().map(|c| c.claim).collect();
-    channel.mix_felts(&claimed_sums);
-    channel.mix_felts(&matmul_claims);
-    let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(interaction);
-    tree_builder.commit(channel);
-    timings.interaction = lap();
 
-    let built = components(&tables, &challenges, &claimed_sums, &matmul_claims);
-    let provers: Vec<_> = built.iter().map(|c| c.as_prover()).collect();
-    let stark_proof = stwo_prove(&provers, channel, commitment_scheme)?;
-    timings.stark = lap();
-    Ok(Proof {
-        claimed_sums,
-        matmul_claims,
-        stark_proof,
-    })
+    /// The root of the preprocessed tree: the model commitment's root.
+    pub fn root(&self) -> Blake2sHash {
+        self.tree.commitment.root()
+    }
+
+    /// The model's tables, in the order they are committed.
+    pub fn tables(&self) -> &[TableSpec] {
+        &self.tables
+    }
+
+    /// The model commitment, under the named parameter set. The name must
+    /// be the name of the parameters this model was prepared with.
+    pub fn commitment(&self, parameters: &str) -> Result<Commitment, String> {
+        if named_parameters(parameters) != Some(self.config) {
+            return Err(format!(
+                "the model was not prepared with the proof parameters {parameters:?}"
+            ));
+        }
+        let commitment = Commitment {
+            schema_version: SCHEMA_VERSION,
+            arithmetizer: ARITHMETIZER.into(),
+            field: FIELD.into(),
+            hash: HASH.into(),
+            quantization: QUANTIZATION.into(),
+            statement: STATEMENT.into(),
+            parameters: parameters.into(),
+            config: self.config,
+            preprocessed_root: self.root(),
+            public_input: PublicTensor {
+                name: self.model.input_name().into(),
+                len: self.model.n_in(),
+            },
+            public_output: PublicTensor {
+                name: self.model.output_name().into(),
+                len: self.model.n_out(),
+            },
+            tables: self.tables.clone(),
+            info: self
+                .model
+                .ops
+                .iter()
+                .map(|op| {
+                    let linear = op.as_linear();
+                    OpInfo {
+                        name: op.name().into(),
+                        kind: match linear {
+                            Some(op) if op.conv.is_some() => "conv2d",
+                            Some(_) => "linear",
+                            None => "add",
+                        }
+                        .into(),
+                        n_in: op.n_in(),
+                        n_out: op.n_out(),
+                        shift: linear.map(|op| op.shift),
+                        q_bits: linear.map(|op| op.bound.q_bits),
+                    }
+                })
+                .collect(),
+        };
+        commitment.validate()?;
+        Ok(commitment)
+    }
+
+    /// Proves that `io.output` is the model's output on `io.input`, for the
+    /// given trace columns.
+    pub fn prove(&self, io: &PublicIo, traces: &Traces) -> Result<Proof, ProvingError> {
+        self.prove_timed(io, traces).map(|(proof, _)| proof)
+    }
+
+    /// [`ModelProver::prove`], also reporting where the time went.
+    pub fn prove_timed(
+        &self,
+        io: &PublicIo,
+        traces: &Traces,
+    ) -> Result<(Proof, ProveTimings), ProvingError> {
+        let mut timings = ProveTimings::default();
+        let proof = self.prove_with(io, traces, &mut |_, _, _| {}, &mut timings)?;
+        Ok((proof, timings))
+    }
+
+    /// [`ModelProver::prove`], with a hook that is handed each checked
+    /// layer's challenge-dependent columns before they are committed. Those
+    /// columns do not exist until the challenge is drawn, so this is the
+    /// only place a test can alter them.
+    fn prove_with(
+        &self,
+        io: &PublicIo,
+        traces: &Traces,
+        alter_check: &mut dyn FnMut(usize, &CheckInputs, &mut CheckTrace),
+        timings: &mut ProveTimings,
+    ) -> Result<Proof, ProvingError> {
+        let mut clock = Instant::now();
+        // The time since the last call, which becomes the next part's start.
+        let mut lap = move || {
+            let now = Instant::now();
+            let elapsed = now - clock;
+            clock = now;
+            elapsed
+        };
+        let (model, tables, pre, threads) = (self.model, &self.tables, &self.pre, self.threads);
+        let first = first_tables(tables);
+        let n_ops = model.ops.len();
+        assert_eq!(traces.layers.len(), n_ops);
+
+        let channel = &mut Blake2sChannel::default();
+        self.config.mix_into(channel);
+        let mut commitment_scheme =
+            CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(
+                self.config,
+                &self.twiddles,
+            );
+
+        // Tree 0: preprocessed columns, committed when the model was
+        // prepared. Its root goes into the transcript here.
+        commitment_scheme.commit_tree(MaybeOwned::Borrowed(&self.tree), channel);
+        timings.preprocessed = lap();
+
+        mix_statement(channel, tables, io);
+
+        // Tree 1: main trace, table by table.
+        let main: Vec<&Vec<M31>> = tables
+            .iter()
+            .flat_map(|spec| {
+                let columns = main_columns(spec, traces);
+                for values in &columns {
+                    assert_eq!(values.len(), 1 << spec.log_size(), "{spec:?}");
+                }
+                columns
+            })
+            .collect();
+        let main = in_order(
+            main.len(),
+            threads,
+            |i| main[i].len() as u64,
+            |i| evaluation(column(main[i])),
+        );
+        let mut tree_builder = commitment_scheme.tree_builder();
+        tree_builder.extend_evals(main);
+        tree_builder.commit(channel);
+        timings.main = lap();
+
+        // Challenges exist only from here on.
+        let challenges = Challenges::draw(channel);
+        let relation = &challenges.relation;
+
+        // The matmul check's running columns, for the layers that use it.
+        // Each layer's are computed on their own; the hook then sees them
+        // one layer at a time, in order.
+        let honest: Vec<Option<(CheckInputs, CheckTrace)>> = in_order(
+            n_ops,
+            threads,
+            |k| {
+                traces.layers[k]
+                    .check_x
+                    .iter()
+                    .map(|x| x.len() as u64)
+                    .sum()
+            },
+            |k| {
+                let op = model.ops[k]
+                    .as_linear()
+                    .filter(|op| op.matmul == Matmul::Check)?;
+                let inputs = CheckInputs::new(
+                    op,
+                    &pre.tables[first[k]],
+                    &pre.tables[first[k] + 1],
+                    &traces.layers[k],
+                    challenges.matmul,
+                );
+                let check = inputs.honest();
+                Some((inputs, check))
+            },
+        );
+        let checks: Vec<Option<CheckTrace>> = honest
+            .into_iter()
+            .zip(&traces.layers)
+            .enumerate()
+            .map(|(k, (computed, layer))| {
+                let (inputs, mut check) = computed?;
+                alter_check(k, &inputs, &mut check);
+                assert_eq!(check.matmul_sum.len(), layer.check_x[0].len());
+                assert_eq!(check.rescale_sum.len(), layer.rescale.acc.len());
+                Some(check)
+            })
+            .collect();
+
+        // Tree 2: interaction trace. Within a table the running columns come
+        // first and the LogUp columns after, which is the order the
+        // constraints ask for them. Each table's columns are computed on
+        // their own and committed in table order.
+        let per_table: Vec<(Vec<Evaluation>, SecureField)> = in_order(
+            tables.len(),
+            threads,
+            |i| 1u64 << tables[i].log_size(),
+            |i| {
+                let (spec, table_pre) = (&tables[i], &pre.tables[i]);
+                let check = |op: u32| checks[op as usize].as_ref().expect("a checked layer");
+                let mut columns = Vec::new();
+                match *spec {
+                    TableSpec::MatmulCheck { op, .. } => {
+                        let check = check(op);
+                        if !spec.check_shape().expect("a check table").single_row() {
+                            columns.extend(extension_evaluations(&check.group_weights));
+                            columns.extend(extension_evaluations(&check.group_values));
+                        }
+                        columns.extend(extension_evaluations(&check.matmul_sum));
+                    }
+                    TableSpec::Rescale {
+                        op,
+                        matmul: Matmul::Check,
+                        ..
+                    } => columns.extend(extension_evaluations(&check(op).rescale_sum)),
+                    _ => {}
+                }
+                let entries = bus_entries(spec, model, table_pre, traces);
+                let (logup, sum) = logup_in_pairs(spec.log_size(), &entries, relation);
+                columns.extend(logup);
+                (columns, sum)
+            },
+        );
+        let mut interaction = Vec::new();
+        let mut claimed_sums = Vec::new();
+        for (columns, sum) in per_table {
+            interaction.extend(columns);
+            claimed_sums.push(sum);
+        }
+        debug_assert_eq!(bus::tensor(n_ops as u32), output_tensor_id(n_ops as u32));
+        let matmul_claims: Vec<SecureField> = checks.iter().flatten().map(|c| c.claim).collect();
+        channel.mix_felts(&claimed_sums);
+        channel.mix_felts(&matmul_claims);
+        let mut tree_builder = commitment_scheme.tree_builder();
+        tree_builder.extend_evals(interaction);
+        tree_builder.commit(channel);
+        timings.interaction = lap();
+
+        let built = components(tables, &challenges, &claimed_sums, &matmul_claims);
+        let provers: Vec<_> = built.iter().map(|c| c.as_prover()).collect();
+        let stark_proof = stwo_prove(&provers, channel, commitment_scheme)?;
+        timings.stark = lap();
+        Ok(Proof {
+            claimed_sums,
+            matmul_claims,
+            stark_proof,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1589,14 +1821,9 @@ mod tests {
             traces: &Traces,
             mut alter: impl FnMut(usize, &CheckInputs, &mut CheckTrace),
         ) -> Outcome {
-            match prove_with(
-                &self.model,
-                self.commitment.config,
-                io,
-                traces,
-                &mut alter,
-                &mut ProveTimings::default(),
-            ) {
+            let prepared = ModelProver::new(&self.model, self.commitment.config)
+                .expect("a model this prover can lay out");
+            match prepared.prove_with(io, traces, &mut alter, &mut ProveTimings::default()) {
                 Err(ProvingError::ConstraintsNotSatisfied) => Refused,
                 Ok(proof) => match verify(&self.commitment, io, proof) {
                     Ok(()) => Accepted,
@@ -4636,6 +4863,200 @@ mod tests {
                 Err(VerifyError::ConfigMismatch)
             ));
         }
+    }
+
+    // ---- prepared models and threads -------------------------------------
+
+    /// Fixtures that between them have every kind of table: dense layers
+    /// proved both ways, a convolution with groups of several rows, an add
+    /// with two readers of a tensor, and a small CNN.
+    fn fixtures_of_every_kind() -> Vec<Fixture> {
+        let mut all = Vec::from(standard_both());
+        all.extend(mlp_all());
+        all.extend([
+            conv(),
+            residual(Matmul::Check),
+            residual(Matmul::Rows),
+            cnn(Matmul::Check),
+        ]);
+        all
+    }
+
+    /// Another input for a fixture's model, with its honest statement and
+    /// trace columns.
+    fn another_input(f: &Fixture, seed: u64) -> (PublicIo, Traces) {
+        let mut rng = Lcg(seed);
+        let x: Vec<i8> = (0..f.model.n_in()).map(|_| rng.int8()).collect();
+        let witness = ModelWitness::honest(&f.model, &x);
+        let traces = build_traces(&f.model, &witness).unwrap();
+        (witness.public_io(), traces)
+    }
+
+    #[test]
+    fn a_prepared_model_gives_the_proof_prove_gives_for_every_input() {
+        for f in fixtures_of_every_kind() {
+            eprintln!("fixture: {:?}", f.modes());
+            let config = f.commitment.config;
+            let prepared = ModelProver::new(&f.model, config).unwrap();
+            assert_eq!(prepared.root(), f.commitment.preprocessed_root);
+            assert_eq!(prepared.tables(), f.commitment.tables.as_slice());
+            let mut proofs = Vec::new();
+            let inputs = [
+                (f.io.clone(), f.traces.clone()),
+                another_input(&f, 11),
+                another_input(&f, 12),
+            ];
+            for (io, traces) in &inputs {
+                let proof = prepared.prove(io, traces).unwrap();
+                let fresh = prove(&f.model, config, io, traces).unwrap();
+                assert_eq!(proof.to_bytes(), fresh.to_bytes());
+                verify(&f.commitment, io, proof.clone()).unwrap();
+                proofs.push(proof.to_bytes());
+            }
+            // Three inputs, three proofs: none is a stale copy of another.
+            assert_ne!(inputs[0].0, inputs[1].0);
+            assert!(proofs[0] != proofs[1] && proofs[1] != proofs[2] && proofs[0] != proofs[2]);
+            // And each proof is of its own input alone.
+            let first = Proof::from_bytes(&proofs[0]).unwrap();
+            assert!(verify(&f.commitment, &inputs[1].0, first).is_err());
+        }
+    }
+
+    #[test]
+    fn the_number_of_threads_does_not_change_a_proof() {
+        for f in fixtures_of_every_kind() {
+            eprintln!("fixture: {:?}", f.modes());
+            let config = f.commitment.config;
+            let expected = f.prove_honest().to_bytes();
+            for threads in [1usize, 2, 5, 64] {
+                let prepared = ModelProver::with_threads(&f.model, config, threads).unwrap();
+                assert_eq!(prepared.root(), f.commitment.preprocessed_root, "{threads}");
+                let proof = prepared.prove(&f.io, &f.traces).unwrap();
+                assert_eq!(proof.to_bytes(), expected, "{threads} threads");
+                assert_eq!(
+                    build_traces_on(&f.model, &f.witness, threads).unwrap(),
+                    f.traces,
+                    "{threads} threads"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_prepared_model_commits_to_what_setup_commits_to() {
+        for f in fixtures_of_every_kind() {
+            for name in crate::commitment::PARAMETER_NAMES {
+                let config = crate::commitment::named_parameters(name).unwrap();
+                let prepared = ModelProver::new(&f.model, config).unwrap();
+                assert_eq!(
+                    prepared.commitment(name).unwrap(),
+                    setup(&f.model, name).unwrap()
+                );
+                // It will not put another set's name on its own numbers.
+                for other in crate::commitment::PARAMETER_NAMES {
+                    if other != name {
+                        assert!(prepared.commitment(other).is_err(), "{name} as {other}");
+                    }
+                }
+                assert!(prepared.commitment("production").is_err());
+            }
+        }
+    }
+
+    /// The test hook is handed each checked layer's columns once, under
+    /// that layer's own number, and no other layer's.
+    #[test]
+    fn the_check_hook_is_given_each_checked_layer_under_its_own_number() {
+        for f in mlp_all() {
+            let mut seen = Vec::new();
+            let outcome = f.attempt_check(&f.io, &f.traces, |k, inputs, _| {
+                seen.push((k, inputs.terms.clone()));
+            });
+            assert!(matches!(outcome, Accepted), "{outcome:?}");
+            // A layer's terms are its own accumulators less its own biases.
+            let expected: Vec<(usize, Vec<M31>)> = f
+                .modes()
+                .iter()
+                .enumerate()
+                .filter(|(_, &mode)| mode == Matmul::Check)
+                .map(|(k, _)| {
+                    let bias = &f.model.ops[k].linear().bias;
+                    let terms = f.traces.layers[k]
+                        .rescale
+                        .acc
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &acc)| acc - felt(bias.get(j).copied().unwrap_or(0) as i64))
+                        .collect();
+                    (k, terms)
+                })
+                .collect();
+            assert_eq!(seen, expected, "{:?}", f.modes());
+            // No two layers have the same terms, so a layer's columns under
+            // another layer's number would show.
+            for (i, a) in expected.iter().enumerate() {
+                for b in &expected[i + 1..] {
+                    assert_ne!(a.1, b.1);
+                }
+            }
+        }
+    }
+
+    /// A proof that fails leaves the prepared model as it was: the next
+    /// honest proof is the one a fresh prover makes.
+    #[test]
+    fn a_refused_proof_does_not_spoil_a_prepared_model() {
+        for f in [checked(), conv(), cnn(Matmul::Check)] {
+            let prepared = ModelProver::new(&f.model, f.commitment.config).unwrap();
+            let expected = f.prove_honest().to_bytes();
+            let mut broken = f.traces.clone();
+            let acc = &mut broken.layers[0].rescale.acc[0];
+            *acc += m31(1);
+            assert!(matches!(
+                prepared.prove(&f.io, &broken),
+                Err(ProvingError::ConstraintsNotSatisfied)
+            ));
+            // A false statement proves, and is rejected.
+            let mut io = f.io.clone();
+            io.output[0] = io.output[0].wrapping_add(1);
+            let false_claim = prepared.prove(&io, &f.traces).unwrap();
+            assert!(verify(&f.commitment, &io, false_claim).is_err());
+            let proof = prepared.prove(&f.io, &f.traces).unwrap();
+            assert_eq!(proof.to_bytes(), expected);
+            verify(&f.commitment, &f.io, proof).unwrap();
+        }
+    }
+
+    /// A model prepared for one parameter set makes proofs for that set
+    /// only, and a model that cannot be laid out is refused when prepared.
+    #[test]
+    fn a_prepared_model_is_for_its_own_model_and_parameters() {
+        let f = checked();
+        let weak = crate::util::insecure_weaker_test_pcs_config();
+        let prepared = ModelProver::new(&f.model, weak).unwrap();
+        let proof = prepared.prove(&f.io, &f.traces).unwrap();
+        assert!(matches!(
+            verify(&f.commitment, &f.io, proof),
+            Err(VerifyError::ConfigMismatch)
+        ));
+        // A model with one weight changed has another root, and its proofs
+        // are refused under the first model's commitment.
+        let mut other = f.model.clone();
+        let weight = &mut other.ops[0].linear_mut().weight[0];
+        *weight = weight.wrapping_add(1);
+        let prepared = ModelProver::new(&other, f.commitment.config).unwrap();
+        assert_ne!(prepared.root(), f.commitment.preprocessed_root);
+        let witness = ModelWitness::honest(&other, &f.x);
+        let traces = build_traces(&other, &witness).unwrap();
+        let proof = prepared.prove(&witness.public_io(), &traces).unwrap();
+        assert!(matches!(
+            verify(&f.commitment, &witness.public_io(), proof),
+            Err(VerifyError::RootMismatch)
+        ));
+        // A convolution by rows cannot be laid out.
+        let mut by_rows = conv().model;
+        by_rows.ops[0].linear_mut().matmul = Matmul::Rows;
+        assert!(ModelProver::new(&by_rows, f.commitment.config).is_err());
     }
 
     // ---- the draft parameters -------------------------------------------

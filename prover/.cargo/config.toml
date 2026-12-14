@@ -1,0 +1,15 @@
+# Build for the processor of the machine doing the build.
+#
+# The proof library's SIMD backend compiles to whatever instructions the
+# target allows, and the default target is a generic x86-64 without AVX2.
+# Measured at milestone 7, this flag makes the prover 1.4 to 1.8 times
+# faster on the development machine. Proofs are the same bytes either way.
+#
+# The cost: a binary built here may not run on an older or different
+# processor. For a binary to copy elsewhere, build without the flag:
+#
+#     RUSTFLAGS="-C target-cpu=x86-64" cargo build --release
+#
+# (An environment RUSTFLAGS replaces these flags.)
+[build]
+rustflags = ["-C", "target-cpu=native"]
