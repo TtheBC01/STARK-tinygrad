@@ -109,6 +109,7 @@ stark-tinygrad/
     examples/         # compare_matmul.rs: the same models proved both ways, measured
   examples/
     mnist_scale_mlp.py  # a 784-128-64-10 model proved end to end, both ways
+    residual_cnn.py     # a small CNN with a residual connection proved end to end
   tests/              # differential and negative tests, driven from Python
   docs/
     DESIGN.md         # this document
@@ -260,8 +261,8 @@ The exporter does not read tinygrad's graph. A model is written as calls to this
 
 - A model is a Python function made of `st.linear` and `st.activation`. Called normally they just compute; called while a recorder is active they also note what they did and keep every intermediate tensor, realized.
 - `export` records one call of the model on a probe input and names the operations `op0`, `op1`, ... and the tensors `t0`, `t1`, ...
-- Version 0 records a plain chain: each layer reads the tensor the layer before it produced, unchanged, exactly once. A tensor is recognised by identity, so a model that applies any tinygrad operation of its own between layers is refused.
-- An activation must directly follow a linear layer and is folded into it. A layer with none is described with the identity table.
+- At milestone 4 a model was a plain chain: each layer read the tensor the layer before it produced, exactly once. Since milestone 6 it is a graph; see below. In both, a tensor is recognised by identity, so a model that applies any tinygrad operation of its own between layers is refused.
+- An activation must directly follow the layer whose output it reads, before anything else reads that output, and is folded into that layer. A layer with none is described with the identity table.
 - The dense layer's unfold is `quant.dense_unfold`: an `unsqueeze` and an `expand`. The value path multiplies the unfolded input by the weights and sums; the wiring is the same function applied to `arange(n_in)`.
 - **The self-check runs on every export.** The description is evaluated in numpy from its exported arrays alone, gathering through the wiring, and every accumulator, quotient, saturated value and output must equal what tinygrad computed on the probe input. A description that disagrees is never returned.
 
@@ -276,8 +277,17 @@ The exporter does not read tinygrad's graph. A model is written as calls to this
 
 **Wiring from index tensors.** For a convolution, the layer function owns its unfold: pad, pool into windows, reshape and permute. It applies exactly the same calls twice, once to the values and once to an int32 tensor holding each input element's flat index, padded with −1. The second result is the input index of every multiply. It does not call `Tensor.conv2d`, whose internals would then have to match.
 
-- A row whose input index is −1 reads padding. It carries a preprocessed flag that forces its input value to zero and makes no lookup.
+- A multiply whose input index is −1 reads padding. As built, its cell in the check table has a preprocessed flag that leaves its value out of the sum and makes no lookup. The value is not forced to zero; it is not read at all, so what the prover writes there does not matter.
 - The pooling helper tinygrad uses for this is private (`_pool`). Pin it and cover it with a test.
+
+**As built at milestone 6.**
+
+- A model is a graph. The layer functions are `st.linear`, `st.conv2d`, `st.add`, `st.activation` and `st.flatten`. A layer may read the model's input or the output of any earlier layer, and a tensor may be read more than once, which is what a residual connection needs. Every layer's output must be read by something, or be the model's output.
+- `st.flatten` is not a layer. It gives the same tensor another shape with its elements in the same order, and nothing is proved about it. A dense layer reads a flattened tensor. An add does not accept one tensor flattened and the other not.
+- A convolution reads a (channels, height, width) tensor, with zero padding and a stride. There is no dilation, no groups and no batch dimension in version 0.
+- The convolution's unfold is `quant.conv_unfold`: tinygrad's `pad`, its pooling helper, a permute and a reshape. The values go through it padded with 0, and at export a tensor of element indices goes through it padded with −1. tinygrad's own `conv2d` is the same two steps followed by a multiply and a sum; it is not called, and a test compares it with this implementation.
+- **The wiring is derived twice.** The exporter writes the index array it got from tinygrad's movement operations. Setup computes the same array from the declared kernel, stride and padding alone, and refuses a description whose array differs. So a description cannot say `conv2d` and commit to other wiring.
+- The pooling helper is pinned by a test that compares the exporter's wiring with the convolution's definition written as plain loops, on each working backend.
 - The exporter checks itself: it gathers values in numpy using the exported wiring, recomputes every accumulator, and compares with what tinygrad produced.
 
 **Keeping intermediates.** Each layer function realizes its output, and the run keeps a reference to it. A realized tensor's buffer stays readable for as long as the tensor is alive. This needs no hook into tinygrad.
@@ -310,6 +320,17 @@ assert st.verify(commitment, public_input=x.numpy(), public_output=y.numpy(), pr
 
 Differences from the first sketch: the bridge is files, so `setup` and `prove` take the directories they write to; and `run` takes the description, so that it can refuse a model other than the one exported. `examples/mnist_scale_mlp.py` is this, for a 784-128-64-10 model.
 
+Since milestone 6 a model may have convolutions and a residual connection. `examples/residual_cnn.py` is this:
+
+```python
+def model(x):                                  # x has shape (1, 16, 16)
+    h = st.activation(st.conv2d(x, stem), relu)
+    r = st.conv2d(h, block)
+    h = st.activation(st.add(r, h), relu)      # the residual connection
+    h = st.activation(st.conv2d(h, down), relu)
+    return st.linear(st.flatten(h), fc)
+```
+
 ### Division of responsibility
 
 | Python (on tinygrad) | Rust (prover crate) |
@@ -339,11 +360,11 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Operation | Constraint | Notes |
 | --- | --- | --- |
 | Multiply-accumulate (linear) | acc\_next = acc + w · x, with a preprocessed flag that resets acc to the bias at the start of each output element | Degree 2. One row per scalar multiply. The only way through milestone 4; kept since as the baseline. |
-| Randomized matmul check (linear, convolution) | r^T Y = (r^T W) X for a random r | Built for dense layers at milestone 5, and the default since. See below. |
+| Randomized matmul check (linear, convolution) | r^T Y s = (r^T W)(X s) for random r and s | Built for dense layers at milestone 5 and for convolution at milestone 6. The default for dense layers; the only way for a convolution. See below. |
 | Rescale (shift right by s with rounding; v0 uses power-of-two scales, so there is no multiplier) | Prover supplies q and r. Constrain acc + 2^(s−1) = q · 2^s + r, with 0 ≤ r < 2^s | Division is not a field operation, so the prover supplies the result and the constraint multiplies back. |
 | Clamp to int8 | Saturate q to \[−128, 127\] with two selector bits and range lookups; constraints are in the quantization spec |  |
 | Single-input activation (ReLU, SiLU, GELU, sigmoid, tanh) | Lookup of (x, y) into a 256-row table | The table is computed once offline in floating point. Cost is the same for every function. |
-| Elementwise add (residual connections) | y = a + b after both are brought to a common scale by the rescale gadget |  |
+| Elementwise add (residual connections) | y = saturate(a + b), then the activation table | Both inputs are at the same scale in v0, so there is no rescale: each input was brought to that scale by the layer that produced it. Built at milestone 6. |
 | Movement (reshape, permute, pad, expand, stride) | None | Changes only which index reads which, which is wiring. |
 
 ### Tables
@@ -352,9 +373,9 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | --- | --- | --- |
 | Input | element index, real-row flag, read count | value |
 | Multiply-accumulate, one per linear layer | weight; `init` (the bias on an output's first row, else 0); `keep` (0 on an output's first row and on padding, else 1); last flag; output index; input index; real-row flag | input value, acc |
-| Matmul check, one per linear layer, in place of multiply-accumulate | input index; real-row flag; one column of weights per output | input value; in the interaction trace, a running sum |
+| Matmul check, one per linear layer or convolution, in place of multiply-accumulate | weights, a few per row; for each value column the index of the input element it reads and a flag saying whether it reads one; with several rows to a group, two selectors marking a group's first and last row | input values, a few per row; in the interaction trace, a running sum, and with several rows to a group the group's running weights and running values |
 | Rescale, one per layer output (also holds saturate and activation columns) | output index, real-row flag, read count. The shift and quotient width are table parameters. With the matmul check: output index, read count, bias, and two selectors for the running sum. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value. With the matmul check, a running sum in the interaction trace. |
-| Add, one per elementwise add | both input indices, output index, read count | both input values, b\_lo, b\_hi, d, output value |
+| Add, one per elementwise add (also holds its saturate and activation columns) | element index, real-row flag, read count | both input values, b\_lo, b\_hi, d, saturated value, output value |
 | Activation function | input, output | multiplicity |
 | Range | value | multiplicity |
 
@@ -465,20 +486,46 @@ What it costs, measured on the development machine with the insecure test parame
 
 | Model | Way | Preprocessed cells | Committed cells | Columns | Prove | Verify | Proof |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 784 → 128 | rows | 921,728 | 798,592 | 72 | 149 ms | 0.7 ms | 23,310 B |
-|  | check | 137,600 | 21,888 | 204 | 9 ms | 0.8 ms | 15,964 B |
-| 1024 → 1024 | rows | 7,346,944 | 6,334,976 | 72 | 1,241 ms | 0.9 ms | 29,656 B |
-|  | check | 1,059,584 | 56,832 | 1,100 | 36 ms | 5.9 ms | 48,832 B |
-| 4096 → 256 | rows | 7,353,856 | 6,323,456 | 72 | 1,248 ms | 1.2 ms | 28,974 B |
-|  | check | 1,071,104 | 69,888 | 332 | 35 ms | 1.7 ms | 22,257 B |
-| 784 → 128 → 64 → 10 | rows | 987,504 | 859,248 | 188 | 155 ms | 0.9 ms | 27,863 B |
-|  | check | 148,240 | 29,296 | 402 | 12 ms | 1.3 ms | 23,692 B |
+| 784 → 128 | rows | 921,728 | 798,592 | 72 | 152 ms | 0.6 ms | 19,891 B |
+|  | check | 137,600 | 21,888 | 204 | 10 ms | 0.8 ms | 15,893 B |
+| 1024 → 1024 | rows | 7,346,944 | 6,334,976 | 72 | 1,226 ms | 0.9 ms | 27,560 B |
+|  | check | 1,073,920 | 117,248 | 342 | 38 ms | 1.5 ms | 24,415 B |
+| 4096 → 256 | rows | 7,353,856 | 6,323,456 | 72 | 1,226 ms | 1.2 ms | 27,061 B |
+|  | check | 1,071,104 | 69,888 | 332 | 33 ms | 1.7 ms | 23,150 B |
+| 784 → 128 → 64 → 10 | rows | 987,504 | 859,248 | 188 | 154 ms | 0.9 ms | 26,597 B |
+|  | check | 148,240 | 29,296 | 402 | 13 ms | 1.4 ms | 24,091 B |
 
 Committed cells are the main and interaction traces together. The numbers are for whole proofs, so they include the rescale, activation and range tables, which are the same both ways.
 
-- **The prover is 13 to 36 times faster**, and the gap grows with the layer.
+- **The prover is 12 to 37 times faster**, and the gap grows with the layer.
 - **Committed cells fall to a few per input element.** What remains is about one preprocessed cell per weight, as the prior art found.
-- **The cost moved to the column count.** A layer with n outputs has n weight columns, and every column is opened at every query. With 1024 outputs the proof is larger than by rows and verification is six times slower. Wide layers need the weight columns split over several rows per input, which zk-inference-prover does and this does not yet do.
+- **The cost moved to the column count.** A layer with n outputs had n weight columns at milestone 5, and every column is opened at every query: with 1024 outputs the proof was larger than by rows and verification six times slower. Milestone 6 splits the weights over several rows, as described next, and the table above is from after that change.
+
+**As built at milestone 6, for convolution and for dense layers alike.** To the prover a dense layer and a convolution are the same thing: a matrix product over an unfolded input. With c\_out rows of weights, P output positions, and u\_kp the input element that element k of a window reads at position p (zero for padding):
+
+```latex
+acc_{o,p} = b_o + \sum_k W_{ok} \, u_{kp}
+```
+
+A dense layer has one position. The check is now two-sided, over outputs and positions, but still with one challenge z: output element (o, p) is weighted by z^(c\_out · P − 1 − o · P − p), which is r^(c\_out − 1 − o) · z^(P − 1 − p) with r = z^P. A wrong accumulator anywhere passes with probability at most (c\_out · P − 1)/|QM31|.
+
+- **The rescale table** is unchanged. It holds the output elements in order, so Horner's rule with z gives exactly these weights.
+- **The check table** has a group of rows for each column k of the weight matrix. Over a group's rows it holds that column's c\_out weights, a few per row, and the P input elements the column multiplies, a few per row. Two running columns fold each side by Horner's rule, the weights with r and the values with z, and the group's last row adds the product of the two to the table's running sum. Spare slots come first in a group and hold zeros, which Horner's rule ignores.
+- **A group that fits one row has no running columns.** Its two sides are expressions over that row. A dense layer of up to 256 outputs is laid out this way, exactly as at milestone 5.
+- **The layout is a choice of the prover**, recorded in the commitment's table list: 16 input values to a row where a layer has that many positions, and at most 256 weight columns. So a dense layer of 1024 outputs now has 4 rows per input and 256 weight columns.
+- **A convolution reads an input element once for every window it is in**, each read a lookup. That is the convolution's unfold made explicit, and it is where a convolution's committed cells go.
+- **A convolution has no table with a row per multiply.** `--matmul rows` applies to dense layers.
+
+Measured the same way (the second table's `rows` line is what the multiply tables alone would hold, if they existed):
+
+| Model | Way | Preprocessed cells | Committed cells | Columns | Prove | Verify | Proof |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CNN, 1 × 16 × 16 image, 8 channels: 249,856 multiplies | check | 147,792 | 416,112 | 551 | 30 ms | 1.4 ms | 31,774 B |
+|  | rows | about 1.8 million | about 1.6 million |  |  |  |  |
+| CNN, 1 × 32 × 32 image, 16 channels: 3,768,320 multiplies | check | 1,114,960 | 3,204,144 | 545 | 151 ms | 1.6 ms | 35,612 B |
+|  | rows | about 29 million | about 25 million |  |  |  |  |
+
+The CNN is the shape of `examples/residual_cnn.py`: a convolution, a residual block, a strided convolution and a dense layer. For the larger one that is 0.85 committed cells and 0.3 preprocessed cells per multiply.
 
 ## Quantization spec v0
 
@@ -511,7 +558,9 @@ The floor is toward negative infinity, which is Python's `//` and an arithmetic 
 
 **Activation.** y = T\[x + 128\], where T is a 256-entry int8 table stored in the model description, so entry 0 is the value for x = −128. For ReLU the entry for x is max(x, 0). For any other function g, with input scale f\_in and output scale f\_out, the entry for x is saturate(⌊g(x · 2^(−f\_in)) · 2^(f\_out) + 0.5⌋), computed once at export in float64. That is round-half-up, the same rule as the rescale. The stored table values are normative, not the formula, so floating-point differences between machines cannot affect a proof.
 
-**Elementwise add.** Both inputs must have the same scale in v0. q = a + b, then saturate.
+**Elementwise add.** Both inputs must have the same scale in v0. q = a + b, then saturate. An activation table may follow, as it may follow a linear layer.
+
+**Convolution** is the linear layer's formula at every output position: each output element sums one window of the input, and a window element that falls on padding contributes nothing. The accumulator bound is taken over one whole window per output channel; padding only removes terms, so it holds at the borders too.
 
 ### Rules for the tinygrad implementation
 
@@ -548,6 +597,8 @@ Signed values are range-checked by adding an offset: v in \[−2^(B−1), 2^(B�
 | Rescale | limbs of r and of q + 2^(B\_q−1) | acc read from the bus; acc + 2^(s−1) = q · 2^s + r; every limb in the range table, and the scaled top limb where the width is not a whole number of bytes |
 | Saturate | bits b\_lo, b\_hi; limbs of d | Each bit is 0 or 1; y = (1 − b\_lo − b\_hi) · q + 127 · b\_hi − 128 · b\_lo; d = b\_hi · (q − 128) + b\_lo · (−129 − q); d in \[0, 2^(B\_q)) by limb lookups |
 | Activation | none beyond x and y | (x, y) is in the activation table |
+| Matmul check | the input values; in the interaction trace, running sums | every input value that is read is its producer's, over the bus at a preprocessed index; the layer's products, weighted by powers of a challenge, add up to the layer's claim; so do the rescale table's accumulators less their biases |
+| Add | both input values; b\_lo, b\_hi, d | each input read from its producer over the bus at the element's own index; the saturate gadget on a + b, with d a single byte; the activation lookup |
 
 The hints are defined in the reference (`rescale_hints_ref`, `saturate_hints_ref`): r = acc + 2^(s−1) − q · 2^s; b\_hi = 1 exactly when q > 127; b\_lo = 1 exactly when q < −128. A test checks that they satisfy every equation in the table above.
 
@@ -561,9 +612,12 @@ Testing it changed the gadget in three ways from the first proposal:
 
 ## File formats v0
 
-The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 2 and arithmetizer `stark-tinygrad-air/m5`. Each file carries a `schema_version` so the prover can reject a mismatch.
+The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 2 and arithmetizer `stark-tinygrad-air/m6`. Each file carries a `schema_version` so the prover can reject a mismatch.
 
-One change has been agreed since the freeze, at milestone 5: the proof carries one matmul claim per checked layer, which took `proof.bin` from version 1 to 2; the commitment's table list gained the `matmul_check` table and a `matmul` field on the rescale table; and the arithmetizer name moved from `m4` to `m5`. The layout of `model.json` and of the `.npz` files did not change.
+Two changes have been agreed since the freeze:
+
+- **Milestone 5.** The proof carries one matmul claim per checked layer, which took `proof.bin` from version 1 to 2; the commitment's table list gained the `matmul_check` table and a `matmul` field on the rescale table; and the arithmetizer name moved from `m4` to `m5`.
+- **Milestone 6, additions only.** `model.json` gained two operation types, `conv2d` (with `kernel`, `stride` and `padding`) and `add` (with `inputs`, two tensor names, in place of `input`, and no `shift`), and a tensor's shape may have three dimensions. `wiring.npz` gained one array per convolution, `<operation>.unfold_index`. `witness.npz` holds an add's `pre`, `b_lo`, `b_hi` and `d`, and no accumulator or rescale hints for it. The commitment's table list gained the `add` table; the `mac` and `matmul_check` tables name the tensor they read, and `matmul_check` has `c_out`, `positions`, `w_cols` and `x_cols` in place of `n_out`; each entry of `info` has a `kind`. The arithmetizer name moved to `m6`. `proof.bin` kept its layout and its version. What a dense-only model's files contain did not change, apart from the arithmetizer name.
 
 **As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
 
@@ -571,16 +625,16 @@ One change has been agreed since the freeze, at milestone 5: the proof carries o
 - **Each archive holds exactly the arrays expected.** A missing array is unusable; an extra one usually means a misspelled key, so it is refused too.
 - **Every array's element type is checked on read and never converted.**
 
-Array keys are `<operation>.weight`, `<operation>.bias`, `<operation>.weight_index`, `<operation>.input_index`, `<operation>.reset`, the input tensor's name, and `<operation>.acc`, `.q` and `.r`.
+Array keys are `<operation>.weight`, `<operation>.bias`, `<operation>.weight_index`, `<operation>.input_index`, `<operation>.reset`, `<operation>.unfold_index`, the tensors' names, and `<operation>.pre`, `.acc`, `.q`, `.r`, `.b_lo`, `.b_hi` and `.d`. A dense layer's weight has shape (n\_out, n\_in) and a convolution's (c\_out, c\_in, kernel height, kernel width). Every other array has one dimension: a tensor is its elements in row-major order, whatever its shape, and the shape is in `model.json`.
 
 The proof file's version byte is bumped whenever the bytes after it change meaning, which includes any Stwo upgrade that changes its proof type. The decoder refuses an unknown version, a wrong marker, and any bytes after the proof.
 
 | File | Format | Written by | Contents |
 | --- | --- | --- | --- |
-| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift), activation tables |
+| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift, activation table; for a convolution its kernel, stride and padding) |
 | `weights.npz` | numpy archive | Python export | int8 weight arrays and int32 bias arrays, keyed by tensor name |
-| `wiring.npz` | numpy archive | Python export | For each multiply-accumulate operation: the weight index, input index (−1 for padding) and reset flag of every row, as explicit integer arrays |
-| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name, plus the hints q, r, b\_lo, b\_hi and d for each rescale |
+| `wiring.npz` | numpy archive | Python export | For each dense layer: the weight index, input index and reset flag of every multiply, as explicit integer arrays. For each convolution: for every element of a window and every output position, the input element read, or −1 for padding |
+| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name; for each dense layer and convolution the accumulators and the hints q, r, b\_lo, b\_hi and d; for each add the hints b\_lo, b\_hi and d; for every operation the saturated value before its activation |
 | `io.npz` | numpy archive | Python run | The public input and output tensors |
 | `commitment.json` | JSON | Rust setup | The preprocessed root in hex, the list of tables with their heights, the proof parameters, and the field, hash and versions they depend on |
 | `proof.bin` | Four marker bytes `STGP`, one format-version byte, then the postcard encoding of the proof. Stwo provides serde derives and no byte format of its own, so the encoding is this project's. | Rust prove | The proof |
@@ -605,7 +659,7 @@ stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch
 stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 ```
 
-- **How a layer's products are proved is chosen at setup.** `check` is the randomized matmul check and the default; `rows` is one row per multiply. The choice is recorded in the commitment's table list and `prove` reads it from there. It is not in `model.json`: the two choices are two commitments to the same model, and a proof made under one is not accepted under the other.
+- **How a dense layer's products are proved is chosen at setup.** `check` is the randomized matmul check and the default; `rows` is one row per multiply. A convolution is always proved with the check. The choice is recorded in the commitment's table list and `prove` reads it from there. It is not in `model.json`: the two choices are two commitments to the same model, and a proof made under one is not accepted under the other.
 - **Proof parameters are chosen by name.** The only set so far is `insecure-test`. A commitment cannot carry parameters as bare numbers.
 - **The statement is `io.npz`, separately from the witness.** `prove` reads both. If they disagree it still runs, and the proof does not verify.
 - **The public values' range check is their element type.** `io.npz` must hold int8 arrays of the committed lengths, under the tensor names the commitment gives.
@@ -737,22 +791,25 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 3 (done) | Lookups and wiring | The tensor and accumulator relations, the Input table, range and activation tables, saturate, and the public input and output binding | Linear layer plus ReLU verifies. Rejected: any altered witness value or activation output; one altered element of the public input or of the public output; a description with an altered weight or index, checked against the original commitment |
 | 4 (done) | Exporter | Layer functions that record the description and derive wiring from index tensors; a run mode that retains intermediates and computes hints | An MNIST-scale MLP is proved from a Python script with no hand-written files, and the numpy re-evaluation of the exported description matches tinygrad |
 | 5 (done) | Randomized matmul check | The check built with challenge-dependent columns, for a dense layer | Same layer proved both ways; measured cells and prover time for each; a false product is rejected |
-| 6 | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
+| 6 (done) | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
 | 7 | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
 
 ### What a proof states
 
-An accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. Since milestone 4 the model is a chain of dense layers, each with a table activation.
+An accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. Since milestone 6 the model is a graph of dense layers, convolutions and adds, each with a table activation.
 
 | Edge | How it is bound |
 | --- | --- |
 | Weights, biases, wiring indices, read counts and activation tables into the tables | Preprocessed columns under the committed root |
 | Each layer's shift and quotient width, and the list and order of tables | The commitment's table list |
 | The public input into the Input table | The verifier puts each (index, value) on the bus; the Input table reads it |
-| A tensor into the multiply rows of the layer that reads it | The bus, with the tensor's id and the element index in the tuple, and a preprocessed read count on the side that emits it |
+| A tensor into every operation that reads it: multiply rows, a matmul check table's cells, an add's two columns | The bus, with the tensor's number and the element index in the tuple, and on the side that emits it a preprocessed read count that is the total over all its readers |
+| Which tensors each operation reads | The commitment's table list, which names them by number |
+| Which input element each multiply of a convolution reads, and which read nothing | Preprocessed columns of the check table. Setup requires them to be the wiring of the declared kernel, stride and padding. |
+| An add's sum | Constraint: the saturate gadget is applied to a + b directly, with both read from their tensors |
 | By rows: each accumulator step, acc = acc\_prev + w · x | Constraint |
 | By rows: each output's final accumulator into its rescale row | The bus, with the operation's id and the output index in the tuple |
-| With the matmul check: every accumulator of a layer at once | Two running sums against powers of a challenge, one in the check table over the inputs and weights and one in the rescale table over the accumulators and biases, each compared with the layer's claim. Sound up to (n\_out − 1)/\|QM31\| per layer. |
+| With the matmul check: every accumulator of a layer or convolution at once | Running sums against powers of a challenge: in the check table over the input values and the weights, and in the rescale table over the accumulators and biases, each compared with the layer's claim. Sound up to (c\_out · P − 1)/\|QM31\| per layer. |
 | Which way each layer is proved | The commitment's table list |
 | The rescale equation, and r and q in range | Constraint, and range lookups on the limbs |
 | Saturation | Constraints, and the range lookup on d |
@@ -811,7 +868,9 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] Should the range table have 16-bit entries? Byte limbs cost up to five lookups per range-checked value. A 65,536-row table would cut that to three, at the price of a large table in every proof.
 - [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
 - [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
-- [ ] Should the matmul check's weight columns be split over several rows per input? As built, a layer with n outputs has n columns, and each column is opened at every query. Up to a few hundred outputs the proof is smaller than by rows; at 1024 outputs it is 65% larger and takes six times as long to verify. Splitting needs one more running column and is what zk-inference-prover does.
+- [ ] Is the check table's default layout the right one? Milestone 6 splits a layer's weights and input values over several rows: 16 input values to a row, and at most 256 weight columns. That fixed the wide-layer cost found at milestone 5. The two numbers were chosen by judgement and one measurement each, not tuned.
+- [ ] Should an add accept inputs at different scales? The milestone table says "elementwise add with rescale"; the quantization spec says both inputs are at the same scale and that is what is built. Different scales would change the spec.
+- [ ] Which operations does the first real model need next? Not built: pooling, batch dimensions, dilation, groups, concatenation.
 - [ ] Should a real MNIST classifier be trained and quantized now? Milestone 4's model has the shape of one and random weights. A real one needs the dataset downloaded and a float-to-int8 quantizer written; neither exists yet.
 - [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?

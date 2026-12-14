@@ -1,8 +1,8 @@
 """The model description: what the prover is told about a model.
 
 :func:`export` records one call of the model and turns the record into a
-:class:`ModelDescription`: the operations, their parameters, and for each
-multiply the index of the weight and of the input element it reads.
+:class:`ModelDescription`: the operations, the tensors they read and write,
+their parameters, and for each multiply the input element it reads.
 
 The wiring is not written down by hand and not read out of tinygrad. Each
 layer has an unfold, a function made only of movement operations, that lays
@@ -18,97 +18,183 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 from tinygrad import Tensor, dtypes
 
 from . import quant
-from .quant import DenseLayer, LinearParams, QuantError
-from .trace import record
+from .quant import AddLayer, ConvLayer, ConvParams, DenseLayer, LinearParams, QuantError
+from .trace import ADD, CONV2D, LINEAR, record
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m5"
+ARITHMETIZER = "stark-tinygrad-air/m6"
 FIELD = "m31"
 
+#: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
 WIRING_PARTS = ("weight_index", "input_index", "reset")
+CONV_WIRING_PARTS = ("unfold_index",)
+WIRING_PARTS_BY_KIND = {LINEAR: WIRING_PARTS, CONV2D: CONV_WIRING_PARTS, ADD: ()}
+
+Layer = DenseLayer | ConvLayer | AddLayer
 
 
 @dataclass(frozen=True)
 class OpDescription:
-    """One dense layer, with the tensors it reads and writes."""
+    """One operation, with the tensors it reads and writes.
+
+    ``layer`` says what kind it is: a :class:`DenseLayer`, a
+    :class:`ConvLayer` or an :class:`AddLayer`. A dense layer and a
+    convolution read one tensor; an add reads two.
+    """
 
     name: str
-    input: str
     output: str
-    layer: DenseLayer
-    #: Per multiply row: ``weight_index`` and ``input_index`` (int64) and
-    #: ``reset`` (uint8), 1 on the first row of each output element.
-    wiring: dict[str, np.ndarray]
+    layer: Layer
+    #: Dense: per multiply row, ``weight_index`` and ``input_index`` (int64)
+    #: and ``reset`` (uint8), 1 on the first row of each output element.
+    #: Convolution: ``unfold_index`` (int64), for each element of a window
+    #: and each output position the input element read, or -1 for padding.
+    #: An add has no wiring: element ``i`` reads element ``i`` of each input.
+    wiring: dict[str, np.ndarray] = field(default_factory=dict)
+    #: The tensor read, for an operation that reads one.
+    input: str = ""
+    #: The tensors read. Left empty, it is ``(input,)``.
+    inputs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        inputs = tuple(self.inputs) or ((self.input,) if self.input else ())
+        if len(inputs) != (2 if self.kind == ADD else 1):
+            raise QuantError(f"operation {self.name!r} reads the wrong number of tensors")
+        object.__setattr__(self, "inputs", inputs)
+        object.__setattr__(self, "input", inputs[0])
+
+    @property
+    def kind(self) -> str:
+        return {DenseLayer: LINEAR, ConvLayer: CONV2D, AddLayer: ADD}[type(self.layer)]
+
+    @property
+    def params(self) -> LinearParams | ConvParams | None:
+        """The parameters of a dense layer or a convolution; None for an add."""
+        return {LINEAR: lambda: self.layer.linear, CONV2D: lambda: self.layer.conv}.get(
+            self.kind, lambda: None
+        )()
 
     @property
     def table(self) -> np.ndarray:
-        """The activation table. A layer with no activation has the identity
-        table, so that the prover knows one kind of layer."""
+        """The activation table. An operation with no activation has the
+        identity table, so that the prover knows one kind of each."""
         return quant.identity_table() if self.layer.table is None else self.layer.table
+
+    def output_shape(self, input_shapes: list[tuple[int, ...]]) -> tuple[int, ...]:
+        """The shape of the output, given the shapes of the inputs. Raises if
+        the operation cannot read tensors of those shapes."""
+        if self.kind == LINEAR:
+            n_in = self.layer.linear.n_in
+            if int(np.prod(input_shapes[0])) != n_in:
+                raise QuantError(
+                    f"{self.name}: a linear layer with {n_in} inputs cannot read a tensor of "
+                    f"shape {input_shapes[0]}"
+                )
+            return (self.layer.linear.n_out,)
+        if self.kind == CONV2D:
+            return self.layer.conv.output_shape(input_shapes[0])
+        if input_shapes[0] != input_shapes[1]:
+            raise QuantError(f"{self.name}: an add needs two tensors of the same shape")
+        return input_shapes[0]
 
 
 @dataclass(frozen=True)
 class ModelDescription:
-    """A chain of dense layers."""
+    """A model: operations in the order they run. Each reads the model's
+    input or the output of an earlier operation, and the last one's output is
+    the model's."""
 
     ops: tuple[OpDescription, ...]
+    #: The shape of the model's input. Left out, it is the input count of a
+    #: first operation that is a dense layer.
+    input_shape: tuple[int, ...] | None = None
+    #: The shape of every tensor, by name, in the order they are produced.
+    shapes: dict[str, tuple[int, ...]] = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not self.ops:
+            raise QuantError("a model has at least one operation")
+        first = self.ops[0]
+        shape = self.input_shape
+        if shape is None:
+            if first.kind != LINEAR:
+                raise QuantError("input_shape is needed unless the first operation is linear")
+            shape = (first.layer.linear.n_in,)
+        shape = tuple(int(n) for n in shape)
+        object.__setattr__(self, "input_shape", shape)
+        shapes = {first.inputs[0]: shape}
+        for op in self.ops:
+            for name in op.inputs:
+                if name not in shapes:
+                    raise QuantError(f"{op.name} reads {name!r}, which nothing before it produces")
+            if op.output in shapes:
+                raise QuantError(f"tensor {op.output!r} is produced twice")
+            shapes[op.output] = op.output_shape([shapes[name] for name in op.inputs])
+        object.__setattr__(self, "shapes", shapes)
 
     @property
     def input_name(self) -> str:
-        return self.ops[0].input
+        return self.ops[0].inputs[0]
 
     @property
     def output_name(self) -> str:
         return self.ops[-1].output
 
     @property
+    def output_shape(self) -> tuple[int, ...]:
+        return self.shapes[self.output_name]
+
+    @property
     def n_in(self) -> int:
-        return self.ops[0].layer.linear.n_in
+        return int(np.prod(self.input_shape))
 
     @property
     def n_out(self) -> int:
-        return self.ops[-1].layer.linear.n_out
+        return int(np.prod(self.output_shape))
 
     def write(self, model_dir: Path) -> None:
         """Writes ``model.json``, ``weights.npz`` and ``wiring.npz``."""
         model_dir = Path(model_dir)
         model_dir.mkdir(parents=True, exist_ok=True)
-        tensors = [{"name": self.input_name, "shape": [self.n_in], "scale": 0}]
-        tensors += [
-            {"name": op.output, "shape": [op.layer.linear.n_out], "scale": 0} for op in self.ops
-        ]
+        operations, weights, wiring = [], {}, {}
+        for op in self.ops:
+            entry = {"name": op.name, "type": op.kind}
+            if op.kind == ADD:
+                entry["inputs"] = list(op.inputs)
+                entry["output"] = op.output
+            else:
+                entry["input"] = op.input
+                entry["output"] = op.output
+                entry["shift"] = int(op.params.shift)
+                weights[f"{op.name}.weight"] = op.params.weight
+                weights[f"{op.name}.bias"] = op.params.bias
+            entry["table"] = [int(v) for v in op.table]
+            if op.kind == CONV2D:
+                entry["kernel"] = list(op.params.kernel)
+                entry["stride"] = list(op.params.stride)
+                entry["padding"] = list(op.params.padding)
+            operations.append(entry)
+            for part in WIRING_PARTS_BY_KIND[op.kind]:
+                wiring[f"{op.name}.{part}"] = op.wiring[part]
         description = {
             "schema_version": SCHEMA_VERSION,
             "arithmetizer": ARITHMETIZER,
             "field": FIELD,
             "quantization": quant.SPEC_ID,
-            "tensors": tensors,
-            "operations": [
-                {
-                    "name": op.name,
-                    "type": "linear",
-                    "input": op.input,
-                    "output": op.output,
-                    "shift": int(op.layer.linear.shift),
-                    "table": [int(v) for v in op.table],
-                }
-                for op in self.ops
+            "tensors": [
+                {"name": name, "shape": list(shape), "scale": 0}
+                for name, shape in self.shapes.items()
             ],
+            "operations": operations,
         }
         (model_dir / "model.json").write_text(json.dumps(description, indent=2) + "\n")
-        weights, wiring = {}, {}
-        for op in self.ops:
-            weights[f"{op.name}.weight"] = op.layer.linear.weight
-            weights[f"{op.name}.bias"] = op.layer.linear.bias
-            for part in WIRING_PARTS:
-                wiring[f"{op.name}.{part}"] = op.wiring[part]
         np.savez(model_dir / "weights.npz", **weights)
         np.savez(model_dir / "wiring.npz", **wiring)
 
@@ -117,27 +203,50 @@ class ModelDescription:
         """Reads back what :meth:`write` wrote."""
         model_dir = Path(model_dir)
         description = json.loads((model_dir / "model.json").read_text())
+        ops = []
         with np.load(model_dir / "weights.npz") as weights, np.load(
             model_dir / "wiring.npz"
         ) as wiring:
-            ops = tuple(
-                OpDescription(
-                    name=op["name"],
-                    input=op["input"],
-                    output=op["output"],
-                    layer=DenseLayer(
+            for op in description["operations"]:
+                name, kind = op["name"], op["type"]
+                table = np.array(op["table"], dtype=np.int8)
+                if kind == ADD:
+                    layer = AddLayer(table=table)
+                elif kind == CONV2D:
+                    layer = ConvLayer(
+                        conv=ConvParams(
+                            weight=weights[f"{name}.weight"],
+                            bias=weights[f"{name}.bias"],
+                            shift=op["shift"],
+                            stride=tuple(op["stride"]),
+                            padding=tuple(op["padding"]),
+                        ),
+                        table=table,
+                    )
+                elif kind == LINEAR:
+                    layer = DenseLayer(
                         linear=LinearParams(
-                            weight=weights[f"{op['name']}.weight"],
-                            bias=weights[f"{op['name']}.bias"],
+                            weight=weights[f"{name}.weight"],
+                            bias=weights[f"{name}.bias"],
                             shift=op["shift"],
                         ),
-                        table=np.array(op["table"], dtype=np.int8),
-                    ),
-                    wiring={part: wiring[f"{op['name']}.{part}"] for part in WIRING_PARTS},
+                        table=table,
+                    )
+                else:
+                    raise QuantError(f"unknown operation type {kind!r}")
+                ops.append(
+                    OpDescription(
+                        name=name,
+                        output=op["output"],
+                        layer=layer,
+                        wiring={
+                            part: wiring[f"{name}.{part}"] for part in WIRING_PARTS_BY_KIND[kind]
+                        },
+                        inputs=tuple(op["inputs"]) if kind == ADD else (op["input"],),
+                    )
                 )
-                for op in description["operations"]
-            )
-        return cls(ops=ops)
+        input_shape = tuple(description["tensors"][0]["shape"])
+        return cls(ops=tuple(ops), input_shape=input_shape)
 
 
 def dense_wiring(n_in: int, n_out: int, device: str | None = None) -> dict[str, np.ndarray]:
@@ -160,10 +269,30 @@ def dense_wiring(n_in: int, n_out: int, device: str | None = None) -> dict[str, 
     }
 
 
+def conv_wiring(
+    params: ConvParams, input_shape: tuple[int, ...], device: str | None = None
+) -> dict[str, np.ndarray]:
+    """The wiring of a convolution, derived by pushing element indices through
+    the convolution's own unfold, padded with -1.
+
+    Entry ``k * positions + p`` is the input element that element ``k`` of
+    the kernel reads at output position ``p``, or -1 where it reads padding.
+    """
+    c_out, oh, ow = params.output_shape(input_shape)
+    count = int(np.prod(input_shape))
+    indices = Tensor(np.arange(count, dtype=np.int32).reshape(input_shape), device=device)
+    grid = quant.conv_unfold(indices, params.kernel, params.stride, params.padding, -1)
+    expected = (params.matrix.shape[1], oh * ow)
+    if grid.shape != expected:
+        raise QuantError(f"the unfold gave shape {grid.shape}, expected {expected}")
+    return {"unfold_index": grid.numpy().astype(np.int64).reshape(-1)}
+
+
 @dataclass
 class LayerValues:
-    """Every value of one layer, in numpy. ``x``, ``pre`` and ``y`` are int8;
-    the rest are int64 with one entry per output element."""
+    """Every value of one dense layer or convolution, in numpy, each as one
+    dimension. ``x``, ``pre`` and ``y`` are int8; the rest are int64 with one
+    entry per output element."""
 
     x: np.ndarray
     pre: np.ndarray
@@ -176,50 +305,92 @@ class LayerValues:
     d: np.ndarray
 
 
+@dataclass
+class AddValues:
+    """Every value of one add. ``a``, ``b``, ``pre`` and ``y`` are int8; the
+    sum ``q`` and the saturate hints are int64."""
+
+    a: np.ndarray
+    b: np.ndarray
+    pre: np.ndarray
+    y: np.ndarray
+    q: np.ndarray
+    b_lo: np.ndarray
+    b_hi: np.ndarray
+    d: np.ndarray
+
+
 TENSOR_PARTS = ("x", "pre", "y")
 HINT_PARTS = ("acc", "q", "r", "b_lo", "b_hi", "d")
+#: The hints an add supplies. Its sum is not one: it follows from its inputs.
+ADD_HINT_PARTS = ("b_lo", "b_hi", "d")
+HINT_PARTS_BY_KIND = {LINEAR: HINT_PARTS, CONV2D: HINT_PARTS, ADD: ADD_HINT_PARTS}
 
 
 def layer_values(op: OpDescription, x: np.ndarray, acc: np.ndarray, q: np.ndarray) -> LayerValues:
     """Fills in everything that follows from a layer's accumulator and
     quotient: the remainder, the saturate hints, and the output."""
-    shift = op.layer.linear.shift
+    shift = op.params.shift
+    x, acc, q = x.reshape(-1), acc.reshape(-1), q.reshape(-1)
     r = acc + (1 << (shift - 1)) - q * (1 << shift)
     pre, b_lo, b_hi, d = quant.saturate_hints_ref(q)
     y = quant.activation_ref(pre, op.table)
     return LayerValues(x=x, pre=pre, y=y, acc=acc, q=q, r=r, b_lo=b_lo, b_hi=b_hi, d=d)
 
 
-def evaluate_ref(description: ModelDescription, x: np.ndarray) -> list[LayerValues]:
+def add_values(op: OpDescription, a: np.ndarray, b: np.ndarray, q: np.ndarray) -> AddValues:
+    """Fills in everything that follows from an add's sum."""
+    a, b, q = a.reshape(-1), b.reshape(-1), q.reshape(-1)
+    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q)
+    y = quant.activation_ref(pre, op.table)
+    return AddValues(a=a, b=b, pre=pre, y=y, q=q, b_lo=b_lo, b_hi=b_hi, d=d)
+
+
+def evaluate_ref(description: ModelDescription, x: np.ndarray) -> list[LayerValues | AddValues]:
     """Evaluates a description in numpy, from its exported arrays alone.
 
-    The accumulators are gathered row by row through the wiring: nothing here
-    knows that the layers are dense. This is the independent re-evaluation
-    that an exported model is checked against.
+    The accumulators are gathered through the wiring: nothing here knows what
+    a dense layer or a convolution is, only which input element each multiply
+    reads. This is the independent re-evaluation that an exported model is
+    checked against.
     """
-    if x.dtype != np.int8 or x.shape != (description.n_in,):
-        raise QuantError(f"x must be an int8 array of shape ({description.n_in},)")
+    if x.dtype != np.int8 or x.size != description.n_in:
+        raise QuantError(f"x must be an int8 array of {description.n_in} elements")
+    tensors = {description.input_name: x.reshape(-1)}
     values = []
     for op in description.ops:
-        linear = op.layer.linear
-        weight = linear.weight.astype(np.int64).reshape(-1)
-        products = weight[op.wiring["weight_index"]] * x.astype(np.int64)[op.wiring["input_index"]]
-        group = np.cumsum(op.wiring["reset"].astype(np.int64)) - 1
-        acc = linear.bias.astype(np.int64).copy()
-        np.add.at(acc, group, products)
-        layer = layer_values(op, x, acc, quant.rescale_ref(acc, linear.shift))
+        inputs = [tensors[name] for name in op.inputs]
+        if op.kind == ADD:
+            a, b = inputs
+            layer = add_values(op, a, b, a.astype(np.int64) + b.astype(np.int64))
+        else:
+            x64 = inputs[0].astype(np.int64)
+            if op.kind == LINEAR:
+                weight = op.params.weight.astype(np.int64).reshape(-1)
+                products = weight[op.wiring["weight_index"]] * x64[op.wiring["input_index"]]
+                group = np.cumsum(op.wiring["reset"].astype(np.int64)) - 1
+                acc = op.params.bias.astype(np.int64).copy()
+                np.add.at(acc, group, products)
+            else:
+                matrix = op.params.matrix.astype(np.int64)
+                index = op.wiring["unfold_index"].reshape(matrix.shape[1], -1)
+                # An index of -1 is padding: the multiply reads zero.
+                unfolded = np.where(index >= 0, x64[np.maximum(index, 0)], 0)
+                acc = (matrix @ unfolded + op.params.bias.astype(np.int64)[:, None]).reshape(-1)
+            layer = layer_values(op, inputs[0], acc, quant.rescale_ref(acc, op.params.shift))
         values.append(layer)
-        x = layer.y
+        tensors[op.output] = layer.y
     return values
 
 
-def _probe_input(n_in: int) -> np.ndarray:
+def _probe_input(shape: tuple[int, ...]) -> np.ndarray:
     """A fixed input that exercises the extremes."""
     rng = np.random.default_rng(0x5EED)
+    n_in = int(np.prod(shape))
     x = rng.integers(-128, 128, size=n_in, dtype=np.int64)
     x[rng.random(n_in) < 0.1] = -128
     x[rng.random(n_in) < 0.1] = 127
-    return x.astype(np.int8)
+    return x.astype(np.int8).reshape(shape)
 
 
 def export(
@@ -232,36 +403,37 @@ def export(
     what tinygrad computed; a description that disagrees is never returned.
     """
     shape = (input_shape,) if isinstance(input_shape, int) else tuple(input_shape)
-    if len(shape) != 1 or shape[0] < 1:
-        raise QuantError("version 0 exports models with a 1-D input")
-    probe = _probe_input(shape[0])
+    if len(shape) not in (1, 3) or any(n < 1 for n in shape):
+        raise QuantError(
+            "a model's input has one dimension, or three: (channels, height, width)"
+        )
+    probe = _probe_input(shape)
     recorded = record(model, Tensor(probe, device=device))
 
     ops = []
     for k, op in enumerate(recorded.ops):
-        params = op.params
-        if op.input.shape != (params.n_in,):
-            raise QuantError(f"layer {k} reads a tensor of shape {op.input.shape}")
-        ops.append(
-            OpDescription(
-                name=f"op{k}",
-                input=f"t{k}",
-                output=f"t{k + 1}",
-                layer=DenseLayer(linear=params, table=op.table),
-                wiring=dense_wiring(params.n_in, params.n_out, device),
-            )
-        )
-    description = ModelDescription(ops=tuple(ops))
+        common = dict(name=f"op{k}", output=f"t{k + 1}", inputs=tuple(f"t{i}" for i in op.inputs))
+        if op.kind == LINEAR:
+            layer = DenseLayer(linear=op.params, table=op.table)
+            wiring = dense_wiring(op.params.n_in, op.params.n_out, device)
+        elif op.kind == CONV2D:
+            layer = ConvLayer(conv=op.params, table=op.table)
+            wiring = conv_wiring(op.params, tuple(op.input_tensors[0].shape), device)
+        else:
+            layer, wiring = AddLayer(table=op.table), {}
+        ops.append(OpDescription(layer=layer, wiring=wiring, **common))
+    description = ModelDescription(ops=tuple(ops), input_shape=shape)
 
     for k, (got, want) in enumerate(zip(recorded.ops, evaluate_ref(description, probe))):
-        checks = (
-            ("accumulator", got.acc.numpy().astype(np.int64), want.acc),
-            ("quotient", got.q.numpy().astype(np.int64), want.q),
+        checks = [
+            ("value before saturation", got.q.numpy().astype(np.int64), want.q),
             ("saturated value", got.pre.numpy(), want.pre),
             ("output", got.output.numpy(), want.y),
-        )
+        ]
+        if got.acc is not None:
+            checks.append(("accumulator", got.acc.numpy().astype(np.int64), want.acc))
         for what, tinygrad_value, exported_value in checks:
-            if not np.array_equal(tinygrad_value, exported_value):
+            if not np.array_equal(tinygrad_value.reshape(-1), exported_value):
                 raise QuantError(
                     f"export self-check failed: layer {k}'s {what} from the exported wiring "
                     "differs from what tinygrad computed"

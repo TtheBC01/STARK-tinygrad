@@ -22,6 +22,9 @@ tinygrad implementation that must match it bit for bit. See docs/DESIGN.md.
 from .bridge import MATMUL_CHECK, MATMUL_ROWS, Prover, ProverError, prove, setup, verify
 from .export import ModelDescription, evaluate_ref, export
 from .quant import (
+    AddLayer,
+    ConvLayer,
+    ConvParams,
     DenseLayer,
     LinearParams,
     QuantError,
@@ -30,12 +33,18 @@ from .quant import (
     table_from_function,
 )
 from .run import Witness, run
-from .trace import activation, linear
+from .trace import activation, add, conv2d, flatten, linear
 
 __version__ = "0.0.0"
 
 __all__ = [
+    "AddLayer",
+    "ConvLayer",
+    "ConvParams",
     "DenseLayer",
+    "add",
+    "conv2d",
+    "flatten",
     "LinearParams",
     "ModelDescription",
     "Prover",

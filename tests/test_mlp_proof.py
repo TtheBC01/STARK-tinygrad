@@ -184,7 +184,10 @@ def test_mnist_scale_mlp_is_proved_from_a_script(prover_binary, tmp_path, monkey
     first_tables = [t for t in commitment["tables"] if t["kind"] == first_table]
     assert [t["log_size"] for t in first_tables] == heights
     if matmul == "check":
-        assert [t["n_out"] for t in first_tables] == [128, 64, 10]
+        assert [t["c_out"] for t in first_tables] == [128, 64, 10]
+        # A dense layer of up to 256 outputs has a row per input element.
+        assert all(t["w_cols"] == t["c_out"] and t["positions"] == 1 for t in first_tables)
+    assert [t["input"] for t in first_tables] == [0, 1, 2]
     assert all(t["matmul"] == matmul for t in commitment["tables"] if t["kind"] == "rescale")
     assert commitment["public_input"] == {"name": "t0", "len": 784}
     assert commitment["public_output"] == {"name": "t3", "len": 10}
@@ -255,7 +258,7 @@ def test_description_round_trips_through_its_files(tmp_path):
         for part in export_mod.WIRING_PARTS:
             assert np.array_equal(a.wiring[part], b.wiring[part])
     written = json.loads((tmp_path / "model.json").read_text())
-    assert written["arithmetizer"] == "stark-tinygrad-air/m5"
+    assert written["arithmetizer"] == "stark-tinygrad-air/m6"
     assert [t["name"] for t in written["tensors"]] == ["t0", "t1", "t2", "t3"]
     assert [t["shape"] for t in written["tensors"]] == [[12], [10], [10], [5]]
 
@@ -300,7 +303,7 @@ def test_export_refuses_wiring_that_disagrees_with_tinygrad(monkeypatch):
         st.export(make_model(layers), input_shape=(12,))
 
 
-def test_export_refuses_models_that_are_not_a_plain_chain():
+def test_export_refuses_models_it_cannot_account_for():
     a, b, c = random_layers(5, **SMALL)
 
     def no_layers(x):
@@ -310,7 +313,9 @@ def test_export_refuses_models_that_are_not_a_plain_chain():
         x = st.linear(x, a.linear)
         return st.linear(x + 0, b.linear)
 
-    def reads_a_tensor_twice(x):
+    def computes_a_tensor_nothing_reads(x):
+        # Reading a tensor twice is allowed; leaving a layer's output unused
+        # is not.
         first = st.linear(x, a.linear)
         st.linear(first, b.linear)
         return st.linear(first, b.linear)
@@ -334,10 +339,12 @@ def test_export_refuses_models_that_are_not_a_plain_chain():
         # The first layer has 10 outputs; it is applied again, wanting 12 inputs.
         return st.linear(st.linear(x, a.linear), a.linear)
 
+    with pytest.raises(st.QuantError, match="must read the model's input or a tensor produced"):
+        st.export(tinygrad_op_between, input_shape=(12,))
     for model in (
         no_layers,
         tinygrad_op_between,
-        reads_a_tensor_twice,
+        computes_a_tensor_nothing_reads,
         activation_first,
         activation_twice,
         returns_something_else,
@@ -404,11 +411,11 @@ def test_run_refuses_a_model_other_than_the_one_exported():
         st.run(fewer, x, description)
 
     other = random_layers(12, **SMALL)
-    with pytest.raises(st.QuantError, match="other than the exported"):
+    with pytest.raises(st.QuantError, match="ran differently from the exported"):
         st.run(make_model(other), x, description)
 
     retabled = [layers[0], st.DenseLayer(layers[1].linear, Q.relu_table()), layers[2]]
-    with pytest.raises(st.QuantError, match="other than the exported"):
+    with pytest.raises(st.QuantError, match="ran differently from the exported"):
         st.run(make_model(retabled), x, description)
 
     with pytest.raises(st.QuantError):

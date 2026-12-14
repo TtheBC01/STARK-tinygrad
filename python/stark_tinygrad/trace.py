@@ -1,20 +1,24 @@
 """The layer functions a model is written with, and the recorder behind them.
 
 A model is an ordinary Python function that takes a tinygrad Tensor and
-returns one, built from :func:`linear` and :func:`activation`:
+returns one, built from the functions here:
 
     def model(x):
-        x = st.activation(st.linear(x, layer0), st.relu_table())
-        x = st.activation(st.linear(x, layer1), st.relu_table())
-        return st.linear(x, layer2)
+        h = st.activation(st.conv2d(x, conv0), st.relu_table())
+        r = st.conv2d(h, conv1)
+        h = st.activation(st.add(r, h), st.relu_table())     # a residual
+        return st.linear(st.flatten(h), fc)
 
 Called normally, the functions just compute, with tinygrad. Called while a
 :class:`Recorder` is active, they also note what they were asked to do and
 keep every intermediate tensor. The exporter and the run mode are both a
 recorded call of the model; neither looks inside tinygrad.
 
-Version 0 records a plain chain: each layer reads the tensor the previous
-layer produced, and reads it once. Anything else is refused.
+A recorded model is a graph of layers. A layer may read the model's input or
+the output of any earlier layer, and a tensor may be read more than once. A
+tensor is recognised by identity, so a model that applies a tinygrad
+operation of its own between layers is refused: the tensor it then passes on
+is not one the recorder produced.
 """
 
 from __future__ import annotations
@@ -27,20 +31,30 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 
 from . import quant
-from .quant import LinearParams, QuantError
+from .quant import ConvParams, LinearParams, QuantError
+
+LINEAR, CONV2D, ADD = "linear", "conv2d", "add"
 
 
 @dataclass
 class RecordedOp:
-    """One dense layer as it ran: its parameters and every intermediate
-    tensor, each realized so that its buffer stays readable."""
+    """One layer as it ran: its parameters and every intermediate tensor,
+    each realized so that its buffer stays readable."""
 
-    params: LinearParams
+    kind: str
+    #: ``LinearParams``, ``ConvParams``, or None for an add.
+    params: LinearParams | ConvParams | None
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
-    #: The tensor the layer read.
-    input: Tensor
-    acc: Tensor
+    #: The tensors the layer read, as indices: 0 is the model's input and
+    #: ``k + 1`` is the output of layer ``k``.
+    inputs: tuple[int, ...]
+    #: The same tensors, as the layer read them.
+    input_tensors: tuple[Tensor, ...]
+    #: The accumulators. None for an add.
+    acc: Tensor | None
+    #: The value that is saturated: the rescaled accumulator, or for an add
+    #: the sum of its inputs.
     q: Tensor
     #: The saturated value, before any activation.
     pre: Tensor
@@ -54,42 +68,110 @@ class Recorder:
     def __init__(self, x: Tensor) -> None:
         self.input = x
         self.ops: list[RecordedOp] = []
-        # The tensor the next layer must read. Compared by identity: a tensor
+        # Which tensor a Tensor object is. Compared by identity: a tensor
         # that went through any tinygrad operation of the model's own is a
-        # different object, and is refused.
-        self._head: Tensor = x
+        # different object, and is refused. The objects are kept alive so
+        # that an identity cannot be reused.
+        self._known: dict[int, int] = {id(x): 0}
+        self._alive: list[Tensor] = [x]
+        self._read: set[int] = set()
+        #: What the model returned: its last layer's output, as the model
+        #: shaped it.
+        self.result: Tensor | None = None
 
     @property
     def output(self) -> Tensor:
-        return self._head
+        return self.ops[-1].output
 
-    def _require_head(self, x: Tensor, what: str) -> None:
-        if x is not self._head:
+    def tensor_index(self, x: Tensor) -> int | None:
+        """Which recorded tensor ``x`` is, if it is one."""
+        return self._known.get(id(x))
+
+    def unread(self) -> list[int]:
+        """The tensors nothing reads, other than the model's output."""
+        return [t for t in range(len(self.ops)) if t not in self._read]
+
+    def _register(self, x: Tensor, index: int) -> None:
+        self._known[id(x)] = index
+        self._alive.append(x)
+
+    def _require(self, x: Tensor, what: str) -> int:
+        index = self._known.get(id(x)) if isinstance(x, Tensor) else None
+        if index is None:
             raise QuantError(
-                f"{what} must read the tensor produced by the layer before it (or the model's "
-                "input), unchanged. Version 0 supports a plain chain of layers only."
+                f"{what} must read the model's input or a tensor produced by a stark_tinygrad "
+                "layer, unchanged. A tensor that went through any other operation is not one "
+                "the proof can account for."
             )
+        return index
 
-    def linear(self, x: Tensor, params: LinearParams) -> Tensor:
-        self._require_head(x, "a linear layer")
-        acc = quant.linear_accumulate(x, params).realize()
-        q = quant.rescale(acc, params.shift).realize()
+    def _append(self, kind, params, inputs, tensors, acc, q) -> Tensor:
         pre = quant.saturate(q).realize()
         self.ops.append(
-            RecordedOp(params=params, table=None, input=x, acc=acc, q=q, pre=pre, output=pre)
+            RecordedOp(
+                kind=kind,
+                params=params,
+                table=None,
+                inputs=inputs,
+                input_tensors=tensors,
+                acc=acc,
+                q=q,
+                pre=pre,
+                output=pre,
+            )
         )
-        self._head = pre
+        self._read.update(inputs)
+        self._register(pre, len(self.ops))
         return pre
 
+    def linear(self, x: Tensor, params: LinearParams) -> Tensor:
+        index = self._require(x, "a linear layer")
+        if tuple(x.shape) != (params.n_in,):
+            raise QuantError(
+                f"a linear layer with {params.n_in} inputs cannot read a tensor of shape "
+                f"{tuple(x.shape)}; flatten it first"
+            )
+        acc = quant.linear_accumulate(x, params).realize()
+        q = quant.rescale(acc, params.shift).realize()
+        return self._append(LINEAR, params, (index,), (x,), acc, q)
+
+    def conv2d(self, x: Tensor, params: ConvParams) -> Tensor:
+        index = self._require(x, "a convolution")
+        acc = quant.conv_accumulate(x, params).realize()
+        q = quant.rescale(acc, params.shift).realize()
+        return self._append(CONV2D, params, (index,), (x,), acc, q)
+
+    def add(self, a: Tensor, b: Tensor) -> Tensor:
+        ia, ib = self._require(a, "an add"), self._require(b, "an add")
+        q = quant.add_sum(a, b).realize()
+        return self._append(ADD, None, (ia, ib), (a, b), None, q)
+
     def activation(self, x: Tensor, table: np.ndarray) -> Tensor:
-        self._require_head(x, "an activation")
-        if not self.ops or self.ops[-1].table is not None:
-            raise QuantError("an activation must directly follow a linear layer")
-        op = self.ops[-1]
+        index = self._require(x, "an activation")
+        op = self.ops[index - 1] if index > 0 else None
+        # The table is applied inside the layer that produced the value, so
+        # the value must come straight from a layer, must not have a table
+        # already, and must not have been read by anything else.
+        if op is None or x is not op.pre or op.table is not None or index in self._read:
+            raise QuantError(
+                "an activation must directly follow the layer whose output it reads, before "
+                "anything else reads that output"
+            )
         out = quant.activation(x, table).realize()
         op.table = table
         op.output = out
-        self._head = out
+        # From here on the tensor is the activated one. The value before the
+        # activation is not a tensor of the model.
+        for key in [k for k, t in self._known.items() if t == index]:
+            del self._known[key]
+        self._register(out, index)
+        return out
+
+    def flatten(self, x: Tensor) -> Tensor:
+        index = self._require(x, "a flatten")
+        out = x.reshape(-1)
+        # The same tensor under another shape: the elements keep their order.
+        self._register(out, index)
         return out
 
 
@@ -106,6 +188,24 @@ def linear(x: Tensor, params: LinearParams) -> Tensor:
     return recorder.linear(x, params)
 
 
+def conv2d(x: Tensor, params: ConvParams) -> Tensor:
+    """A 2-D convolution with zero padding: accumulate, rescale and saturate.
+    Reads and writes (channels, height, width) int8 tensors."""
+    recorder = _active.get()
+    if recorder is None:
+        return quant.conv2d(x, params)
+    return recorder.conv2d(x, params)
+
+
+def add(a: Tensor, b: Tensor) -> Tensor:
+    """An elementwise add of two tensors of the same shape and scale,
+    saturated. This is what a residual connection is made of."""
+    recorder = _active.get()
+    if recorder is None:
+        return quant.add(a, b)
+    return recorder.add(a, b)
+
+
 def activation(x: Tensor, table: np.ndarray) -> Tensor:
     """A table activation: ``y = table[x + 128]``."""
     recorder = _active.get()
@@ -114,10 +214,22 @@ def activation(x: Tensor, table: np.ndarray) -> Tensor:
     return recorder.activation(x, table)
 
 
+def flatten(x: Tensor) -> Tensor:
+    """The same tensor as one dimension, elements in row-major order. Only
+    the shape changes, so this is not a layer: nothing is proved about it."""
+    recorder = _active.get()
+    if recorder is None:
+        return x.reshape(-1)
+    return recorder.flatten(x)
+
+
 def record(model: Callable[[Tensor], Tensor], x: Tensor) -> Recorder:
     """Runs ``model`` on ``x`` and returns what it did."""
-    if not isinstance(x, Tensor) or x.dtype != dtypes.int8 or len(x.shape) != 1:
-        raise QuantError("a model's input must be a 1-D int8 Tensor in version 0")
+    if not isinstance(x, Tensor) or x.dtype != dtypes.int8 or len(x.shape) not in (1, 3):
+        raise QuantError(
+            "a model's input must be an int8 Tensor of one dimension, or of three: "
+            "(channels, height, width)"
+        )
     if _active.get() is not None:
         raise QuantError("a model is already being recorded")
     recorder = Recorder(x)
@@ -128,6 +240,13 @@ def record(model: Callable[[Tensor], Tensor], x: Tensor) -> Recorder:
         _active.reset(token)
     if not recorder.ops:
         raise QuantError("the model applied no stark_tinygrad layer")
-    if result is not recorder.output:
+    if not isinstance(result, Tensor) or recorder.tensor_index(result) != len(recorder.ops):
         raise QuantError("the model must return the tensor its last layer produced, unchanged")
+    recorder.result = result
+    unread = recorder.unread()
+    if unread:
+        raise QuantError(
+            f"the model computes {len(unread)} tensor(s) that nothing reads; every layer's "
+            "output must be used, or be the model's output"
+        )
     return recorder

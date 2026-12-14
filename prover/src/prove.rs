@@ -15,15 +15,17 @@ use stwo::prover::{prove as stwo_prove, CommitmentSchemeProver, ProvingError};
 use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 use crate::air::{
-    bus, claim_share, components, matmul_powers, rescale_limb_plans, Bus, Challenges, LimbPlan,
-    TableSpec, LOG_BYTE_TABLE,
+    bus, claim_share, components, index_column_name, real_column_name, rescale_limb_plans,
+    weight_column_name, Bus, Challenges, CheckPowers, CheckShape, LimbPlan, TableSpec,
+    ADD_DISTANCE_PLAN, LOG_BYTE_TABLE,
 };
 use crate::commitment::{
-    named_parameters, Commitment, OpInfo, PublicTensor, HASH, MIN_LOG_TABLE_SIZE, STATEMENT,
+    named_parameters, op_tables, Commitment, OpInfo, PublicTensor, HASH, MIN_LOG_TABLE_SIZE,
+    STATEMENT,
 };
 use crate::model::{
-    LinearOp, Matmul, Model, ModelError, ModelWitness, PublicIo, ARITHMETIZER, FIELD, QUANTIZATION,
-    SCHEMA_VERSION,
+    AddOp, LinearOp, Matmul, Model, ModelError, ModelWitness, Op, PublicIo, ARITHMETIZER, FIELD,
+    QUANTIZATION, SCHEMA_VERSION,
 };
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
 use crate::util::{felt, m31};
@@ -38,48 +40,94 @@ fn log_table_size(rows: usize) -> u32 {
     rows.next_power_of_two().ilog2().max(MIN_LOG_TABLE_SIZE)
 }
 
+/// The shape of a layer's matmul check table.
+fn check_shape(op: &LinearOp) -> CheckShape {
+    CheckShape {
+        c_out: op.c_out,
+        positions: op.positions,
+        w_cols: op.layout.w_cols,
+        x_cols: op.layout.x_cols,
+    }
+}
+
 /// The tables a model needs, in the order they are committed: the Input
-/// table; for each operation a multiply-accumulate or matmul check table, a
-/// rescale table and an activation table; the Range table.
+/// table; each operation's tables; the Range table. A dense layer or a
+/// convolution has a multiply-accumulate or matmul check table, a rescale
+/// table and an activation table. An add has an add table and an activation
+/// table.
 pub fn table_specs(model: &Model) -> Vec<TableSpec> {
     let mut tables = vec![TableSpec::Input {
         log_size: log_table_size(model.n_in()),
     }];
     for (k, op) in model.ops.iter().enumerate() {
         let op_id = k as u32;
-        tables.extend([
-            match op.matmul {
-                Matmul::Rows => TableSpec::Mac {
+        let inputs = model.inputs(k);
+        match op {
+            Op::Linear(op) => {
+                let input = inputs[0] as u32;
+                tables.push(match op.matmul {
+                    Matmul::Rows => TableSpec::Mac {
+                        op: op_id,
+                        input,
+                        log_size: log_table_size(op.wiring.n_rows()),
+                    },
+                    Matmul::Check => {
+                        let shape = check_shape(op);
+                        TableSpec::MatmulCheck {
+                            op: op_id,
+                            input,
+                            log_size: log_table_size(op.groups * shape.rows_per_group()),
+                            c_out: shape.c_out as u32,
+                            positions: shape.positions as u32,
+                            w_cols: shape.w_cols as u32,
+                            x_cols: shape.x_cols as u32,
+                        }
+                    }
+                });
+                tables.push(TableSpec::Rescale {
                     op: op_id,
-                    log_size: log_table_size(op.wiring.n_rows()),
-                },
-                Matmul::Check => TableSpec::MatmulCheck {
-                    op: op_id,
-                    log_size: log_table_size(op.n_in),
-                    n_out: op.n_out as u32,
-                },
-            },
-            TableSpec::Rescale {
+                    log_size: log_table_size(op.n_out),
+                    shift: op.shift,
+                    q_bits: op.bound.q_bits,
+                    matmul: op.matmul,
+                });
+            }
+            Op::Add(op) => tables.push(TableSpec::Add {
                 op: op_id,
-                log_size: log_table_size(op.n_out),
-                shift: op.shift,
-                q_bits: op.bound.q_bits,
-                matmul: op.matmul,
-            },
-            TableSpec::Activation { op: op_id },
-        ]);
+                a: inputs[0] as u32,
+                b: inputs[1] as u32,
+                log_size: log_table_size(op.n),
+            }),
+        }
+        tables.push(TableSpec::Activation { op: op_id });
     }
     tables.push(TableSpec::Range {});
     tables
 }
 
-/// Where operation `k`'s three tables sit in the table list. The first is
-/// its multiply-accumulate table or its matmul check table.
-const fn mac_table(k: usize) -> usize {
-    1 + 3 * k
+/// The index of each operation's first table in the model's table list.
+fn first_tables(tables: &[TableSpec]) -> Vec<usize> {
+    op_tables(tables)
+        .expect("a model's own table list is well formed")
+        .iter()
+        .map(|op| op.first)
+        .collect()
 }
-const fn rescale_table(k: usize) -> usize {
-    2 + 3 * k
+
+/// A model this prover can lay out. A convolution has no table with a row
+/// per multiply.
+fn check_provable(model: &Model) -> Result<(), String> {
+    for op in &model.ops {
+        if let Op::Linear(op) = op {
+            if op.conv.is_some() && op.matmul != Matmul::Check {
+                return Err(format!(
+                    "operation {:?}: a convolution is proved with the matmul check only",
+                    op.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn zeros(len: usize) -> Vec<M31> {
@@ -95,206 +143,236 @@ fn padded(values: impl IntoIterator<Item = M31>, len: usize) -> Vec<M31> {
     column
 }
 
-/// The preprocessed columns of one operation's tables, in row order.
-///
-/// The `mac_` columns exist when the operation has a multiply-accumulate
-/// table. The `check_` columns, and the rescale table's bias and selectors,
-/// exist when it uses the matmul check. The others are empty.
-struct LayerPreprocessed {
-    matmul: Matmul,
-    mac_w: Vec<M31>,
-    mac_init: Vec<M31>,
-    mac_keep: Vec<M31>,
-    mac_is_last: Vec<M31>,
-    mac_out_idx: Vec<M31>,
-    mac_in_idx: Vec<M31>,
-    mac_is_real: Vec<M31>,
-    check_in_idx: Vec<M31>,
-    check_is_real: Vec<M31>,
-    /// One column per output: `check_w[j][i]` is the weight of input `i` in
-    /// output `j`.
-    check_w: Vec<Vec<M31>>,
-    rescale_out_idx: Vec<M31>,
-    rescale_is_real: Vec<M31>,
-    rescale_read_count: Vec<M31>,
-    rescale_bias: Vec<M31>,
-    /// 1 on every real row but the first.
-    rescale_step: Vec<M31>,
-    /// 1 on the last real row.
-    rescale_is_end: Vec<M31>,
-    activation_x: Vec<M31>,
-    activation_y: Vec<M31>,
+// ---------------------------------------------------------------------------
+// Preprocessed columns
+// ---------------------------------------------------------------------------
+
+/// The preprocessed columns of one table, in row order, by name.
+struct TablePre {
+    names: Vec<String>,
+    columns: Vec<Vec<M31>>,
 }
 
-impl LayerPreprocessed {
-    /// `output_read_counts` says how often each element of this operation's
-    /// output is read.
-    /// `mac_len` is the height of the operation's first table, whichever
-    /// kind it is.
-    fn new(op: &LinearOp, mac_len: usize, rescale_len: usize, output_read_counts: &[u32]) -> Self {
-        let mut p = Self {
-            matmul: op.matmul,
-            mac_w: Vec::new(),
-            mac_init: Vec::new(),
-            mac_keep: Vec::new(),
-            mac_is_last: Vec::new(),
-            mac_out_idx: Vec::new(),
-            mac_in_idx: Vec::new(),
-            mac_is_real: Vec::new(),
-            check_in_idx: Vec::new(),
-            check_is_real: Vec::new(),
-            check_w: Vec::new(),
-            rescale_out_idx: padded((0..op.n_out).map(M31::from), rescale_len),
-            rescale_is_real: Vec::new(),
-            rescale_read_count: padded(output_read_counts.iter().map(|&c| m31(c)), rescale_len),
-            rescale_bias: Vec::new(),
-            rescale_step: Vec::new(),
-            rescale_is_end: Vec::new(),
-            activation_x: (-128i64..128).map(felt).collect(),
-            activation_y: op.table.iter().map(|&y| felt(y as i64)).collect(),
-        };
-        if op.matmul == Matmul::Check {
-            p.check_in_idx = padded((0..op.n_in).map(M31::from), mac_len);
-            p.check_is_real = padded((0..op.n_in).map(|_| m31(1)), mac_len);
-            p.check_w = (0..op.n_out)
-                .map(|j| {
-                    padded(
-                        (0..op.n_in).map(|i| felt(op.weight_at(j, i) as i64)),
-                        mac_len,
-                    )
-                })
-                .collect();
-            p.rescale_bias = padded(op.bias.iter().map(|&b| felt(b as i64)), rescale_len);
-            p.rescale_step = padded((0..op.n_out).map(|j| m31((j > 0) as u32)), rescale_len);
-            p.rescale_is_end = padded(
-                (0..op.n_out).map(|j| m31((j + 1 == op.n_out) as u32)),
-                rescale_len,
-            );
-            return p;
-        }
-        p.mac_w = zeros(mac_len);
-        p.mac_init = zeros(mac_len);
-        p.mac_keep = zeros(mac_len);
-        p.mac_is_last = zeros(mac_len);
-        p.mac_out_idx = zeros(mac_len);
-        p.mac_in_idx = zeros(mac_len);
-        p.mac_is_real = zeros(mac_len);
-        p.rescale_is_real = padded((0..op.n_out).map(|_| m31(1)), rescale_len);
-        let rows = op.wiring.n_rows();
-        let mut group = 0usize;
-        for row in 0..rows {
-            let reset = op.wiring.reset[row];
-            if reset && row > 0 {
-                group += 1;
-            }
-            let last = row + 1 == rows || op.wiring.reset[row + 1];
-            p.mac_w[row] = felt(op.weight[op.wiring.weight_index[row] as usize] as i64);
-            p.mac_init[row] = if reset {
-                felt(op.bias[group] as i64)
-            } else {
-                M31::zero()
-            };
-            p.mac_keep[row] = m31(!reset as u32);
-            p.mac_is_last[row] = m31(last as u32);
-            p.mac_out_idx[row] = M31::from(group);
-            p.mac_in_idx[row] = M31::from(op.wiring.input_index[row] as usize);
-            p.mac_is_real[row] = m31(1);
-        }
-        // Rows past `rows` stay zero: padding.
-        p
+impl TablePre {
+    /// Puts named columns in the order the table's spec lists them. Every
+    /// column the spec names must be given, and no other.
+    fn new(spec: &TableSpec, mut given: Vec<(String, Vec<M31>)>) -> Self {
+        let names = spec.preprocessed_names();
+        let len = 1usize << spec.log_size();
+        let columns = names
+            .iter()
+            .map(|name| {
+                let at = given
+                    .iter()
+                    .position(|(given_name, _)| given_name == name)
+                    .unwrap_or_else(|| panic!("no column {name:?} was built for {spec:?}"));
+                let (_, column) = given.swap_remove(at);
+                assert_eq!(column.len(), len, "column {name:?} of {spec:?}");
+                column
+            })
+            .collect();
+        assert!(
+            given.is_empty(),
+            "columns {spec:?} does not have were built"
+        );
+        Self { names, columns }
     }
 
-    /// In the order of the three tables' `preprocessed_names`.
-    fn row_order_columns(&self) -> Vec<&Vec<M31>> {
-        let mut columns = match self.matmul {
-            Matmul::Rows => vec![
-                &self.mac_w,
-                &self.mac_init,
-                &self.mac_keep,
-                &self.mac_is_last,
-                &self.mac_out_idx,
-                &self.mac_in_idx,
-                &self.mac_is_real,
-                &self.rescale_out_idx,
-                &self.rescale_is_real,
-                &self.rescale_read_count,
-            ],
-            Matmul::Check => {
-                let mut columns = vec![&self.check_in_idx, &self.check_is_real];
-                columns.extend(&self.check_w);
-                columns.extend([
-                    &self.rescale_out_idx,
-                    &self.rescale_read_count,
-                    &self.rescale_bias,
-                    &self.rescale_step,
-                    &self.rescale_is_end,
-                ]);
-                columns
-            }
-        };
-        columns.extend([&self.activation_x, &self.activation_y]);
-        columns
+    fn col(&self, name: &str) -> &Vec<M31> {
+        let at = self
+            .names
+            .iter()
+            .position(|known| known == name)
+            .unwrap_or_else(|| panic!("no preprocessed column {name:?}"));
+        &self.columns[at]
     }
 }
 
-/// The preprocessed columns of every table, in row order.
+fn named(name: &str, column: Vec<M31>) -> (String, Vec<M31>) {
+    (name.to_string(), column)
+}
+
+fn mac_columns(op: &LinearOp, len: usize) -> Vec<(String, Vec<M31>)> {
+    let (mut w, mut init, mut keep, mut is_last) = (zeros(len), zeros(len), zeros(len), zeros(len));
+    let (mut out_idx, mut in_idx, mut is_real) = (zeros(len), zeros(len), zeros(len));
+    let rows = op.wiring.n_rows();
+    let mut group = 0usize;
+    for row in 0..rows {
+        let reset = op.wiring.reset[row];
+        if reset && row > 0 {
+            group += 1;
+        }
+        let last = row + 1 == rows || op.wiring.reset[row + 1];
+        w[row] = felt(op.weight[op.wiring.weight_index[row] as usize] as i64);
+        init[row] = if reset {
+            felt(op.bias[group] as i64)
+        } else {
+            M31::zero()
+        };
+        keep[row] = m31(!reset as u32);
+        is_last[row] = m31(last as u32);
+        out_idx[row] = M31::from(group);
+        in_idx[row] = M31::from(op.wiring.input_index[row] as usize);
+        is_real[row] = m31(1);
+    }
+    // Rows past `rows` stay zero: padding.
+    vec![
+        named("w", w),
+        named("init", init),
+        named("keep", keep),
+        named("is_last", is_last),
+        named("out_idx", out_idx),
+        named("in_idx", in_idx),
+        named("is_real", is_real),
+    ]
+}
+
+/// The matmul check table: group `k` is column `k` of the weight matrix, on
+/// rows `k * rows_per_group ..`. See [`CheckShape`] for where the weights and
+/// the input elements sit in a group.
+fn check_columns(op: &LinearOp, len: usize) -> Vec<(String, Vec<M31>)> {
+    let shape = check_shape(op);
+    let rows = shape.rows_per_group();
+    let mut weights = vec![zeros(len); shape.w_cols];
+    let mut indices = vec![zeros(len); shape.x_cols];
+    let mut reals = vec![zeros(len); shape.x_cols];
+    let (mut keep, mut last) = (zeros(len), zeros(len));
+    for k in 0..op.groups {
+        for c in 0..rows {
+            let row = k * rows + c;
+            for (t, column) in weights.iter_mut().enumerate() {
+                if let Some(o) = shape.output_of_slot(c * shape.w_cols + t) {
+                    column[row] = felt(op.weight_at(o, k) as i64);
+                }
+            }
+            for t in 0..shape.x_cols {
+                let read = shape
+                    .position_of_slot(c * shape.x_cols + t)
+                    .and_then(|p| op.read_at(k, p));
+                if let Some(input) = read {
+                    indices[t][row] = M31::from(input);
+                    reals[t][row] = m31(1);
+                }
+            }
+            keep[row] = m31((c > 0) as u32);
+            last[row] = m31((c + 1 == rows) as u32);
+        }
+    }
+    let mut columns = Vec::new();
+    let numbered = |name: fn(u32) -> String, list: Vec<Vec<M31>>| {
+        list.into_iter()
+            .enumerate()
+            .map(move |(t, column)| (name(t as u32), column))
+    };
+    columns.extend(numbered(weight_column_name, weights));
+    columns.extend(numbered(index_column_name, indices));
+    columns.extend(numbered(real_column_name, reals));
+    if !shape.single_row() {
+        columns.push(named("keep", keep));
+        columns.push(named("last", last));
+    }
+    columns
+}
+
+fn rescale_columns(op: &LinearOp, len: usize, read_counts: &[u32]) -> Vec<(String, Vec<M31>)> {
+    let n = op.n_out;
+    let mut columns = vec![
+        named("out_idx", padded((0..n).map(M31::from), len)),
+        named(
+            "read_count",
+            padded(read_counts.iter().map(|&c| m31(c)), len),
+        ),
+    ];
+    match op.matmul {
+        Matmul::Rows => columns.push(named("is_real", padded((0..n).map(|_| m31(1)), len))),
+        Matmul::Check => columns.extend([
+            named(
+                "bias",
+                padded((0..n).map(|j| felt(op.bias_of(j) as i64)), len),
+            ),
+            // 1 on every real row but the first.
+            named("step", padded((0..n).map(|j| m31((j > 0) as u32)), len)),
+            // 1 on the last real row.
+            named(
+                "is_end",
+                padded((0..n).map(|j| m31((j + 1 == n) as u32)), len),
+            ),
+        ]),
+    }
+    columns
+}
+
+/// The Input table's columns, and an add table's: one row per element.
+fn element_columns(n: usize, len: usize, read_counts: &[u32]) -> Vec<(String, Vec<M31>)> {
+    vec![
+        named("idx", padded((0..n).map(M31::from), len)),
+        named("is_real", padded((0..n).map(|_| m31(1)), len)),
+        named(
+            "read_count",
+            padded(read_counts.iter().map(|&c| m31(c)), len),
+        ),
+    ]
+}
+
+/// The preprocessed columns of every table, in table order.
 struct Preprocessed {
-    input_idx: Vec<M31>,
-    input_is_real: Vec<M31>,
-    input_read_count: Vec<M31>,
-    layers: Vec<LayerPreprocessed>,
-    range_value: Vec<M31>,
+    tables: Vec<TablePre>,
 }
 
 impl Preprocessed {
     fn new(model: &Model, tables: &[TableSpec]) -> Self {
-        let input_len = 1usize << tables[0].log_size();
-        let n_in = model.n_in();
-        // How often each element of a tensor is read is fixed by the wiring
-        // of the operation that reads it.
-        let input_counts = model.read_counts(0);
-        let layers = model
-            .ops
+        let built = tables
             .iter()
-            .enumerate()
-            .map(|(k, op)| {
-                LayerPreprocessed::new(
-                    op,
-                    1 << tables[mac_table(k)].log_size(),
-                    1 << tables[rescale_table(k)].log_size(),
-                    &model.read_counts(k + 1),
-                )
+            .map(|spec| {
+                let len = 1usize << spec.log_size();
+                // How often each element of a tensor is read is fixed by the
+                // operations that read it.
+                let op = |op: u32| &model.ops[op as usize];
+                let columns = match *spec {
+                    TableSpec::Input { .. } => {
+                        element_columns(model.n_in(), len, &model.read_counts(0))
+                    }
+                    TableSpec::Mac { op: k, .. } => mac_columns(op(k).linear(), len),
+                    TableSpec::MatmulCheck { op: k, .. } => check_columns(op(k).linear(), len),
+                    TableSpec::Rescale { op: k, .. } => {
+                        rescale_columns(op(k).linear(), len, &model.read_counts(k as usize + 1))
+                    }
+                    TableSpec::Add { op: k, .. } => {
+                        element_columns(op(k).n_out(), len, &model.read_counts(k as usize + 1))
+                    }
+                    TableSpec::Activation { op: k } => vec![
+                        named("x", (-128i64..128).map(felt).collect()),
+                        named("y", op(k).table().iter().map(|&y| felt(y as i64)).collect()),
+                    ],
+                    TableSpec::Range {} => {
+                        vec![named(
+                            "value",
+                            (0..BYTE_TABLE_ROWS as u32).map(m31).collect(),
+                        )]
+                    }
+                };
+                TablePre::new(spec, columns)
             })
             .collect();
-        Self {
-            input_idx: padded((0..n_in).map(M31::from), input_len),
-            input_is_real: padded((0..n_in).map(|_| m31(1)), input_len),
-            input_read_count: padded(input_counts.iter().map(|&c| m31(c)), input_len),
-            layers,
-            range_value: (0..BYTE_TABLE_ROWS as u32).map(m31).collect(),
-        }
+        Self { tables: built }
     }
 
     /// In the order of [`crate::air::preprocessed_ids`].
-    fn row_order_columns(&self) -> Vec<&Vec<M31>> {
-        let mut columns = vec![&self.input_idx, &self.input_is_real, &self.input_read_count];
-        for layer in &self.layers {
-            columns.extend(layer.row_order_columns());
-        }
-        columns.push(&self.range_value);
-        columns
-    }
-
     fn evaluations(&self) -> Vec<Evaluation> {
-        self.row_order_columns()
-            .into_iter()
+        self.tables
+            .iter()
+            .flat_map(|table| &table.columns)
             .map(|c| evaluation(column(c)))
             .collect()
     }
 }
 
+// ---------------------------------------------------------------------------
+// Witness columns
+// ---------------------------------------------------------------------------
+
 /// The witness columns of a rescale table, in row order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RescaleTrace {
     pub acc: Vec<M31>,
     pub r_limbs: Vec<Vec<M31>>,
@@ -306,17 +384,31 @@ pub struct RescaleTrace {
     pub y: Vec<M31>,
 }
 
+/// The witness columns of an add table, in row order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddTrace {
+    pub a: Vec<M31>,
+    pub b: Vec<M31>,
+    pub b_lo: Vec<M31>,
+    pub b_hi: Vec<M31>,
+    pub d: Vec<M31>,
+    pub y_sat: Vec<M31>,
+    pub y: Vec<M31>,
+}
+
 /// The witness columns of one operation's tables, in row order.
 ///
-/// `mac_x` and `mac_acc` are the multiply-accumulate table's columns and are
-/// empty when the operation uses the matmul check. `check_x` is the matmul
-/// check table's column and is empty otherwise.
+/// Which are filled depends on the operation. A dense layer proved by rows
+/// has `mac_x` and `mac_acc`; a layer proved with the matmul check has
+/// `check_x`, one column per value column of its table. Both have `rescale`.
+/// An add has `add`. The others are empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerTrace {
     pub mac_x: Vec<M31>,
     pub mac_acc: Vec<M31>,
-    pub check_x: Vec<M31>,
+    pub check_x: Vec<Vec<M31>>,
     pub rescale: RescaleTrace,
+    pub add: AddTrace,
     pub activation_mult: Vec<M31>,
 }
 
@@ -356,6 +448,18 @@ fn as_int8(value: M31) -> Option<i8> {
     }
 }
 
+/// The values of a set of limb columns as the Range table sees them: each
+/// limb, and the scaled top limb if the plan calls for it. In the order the
+/// constraints declare the lookups.
+fn limb_lookups(limbs: &[Vec<M31>], plan: LimbPlan) -> Vec<Vec<M31>> {
+    let mut columns: Vec<Vec<M31>> = limbs.to_vec();
+    if plan.needs_scaled_lookup() {
+        let scale = m31(plan.top_scale());
+        columns.push(limbs[plan.n_limbs - 1].iter().map(|&l| l * scale).collect());
+    }
+    columns
+}
+
 impl RescaleTrace {
     /// Every value this table looks up in the Range table, as row-order
     /// columns, in the order the constraints declare the lookups.
@@ -366,25 +470,35 @@ impl RescaleTrace {
             (&self.q_limbs, q_plan),
             (&self.d_limbs, q_plan),
         ] {
-            columns.extend(limbs.iter().cloned());
-            if plan.needs_scaled_lookup() {
-                let scale = m31(plan.top_scale());
-                columns.push(limbs[plan.n_limbs - 1].iter().map(|&l| l * scale).collect());
-            }
+            columns.extend(limb_lookups(limbs, plan));
         }
         columns
     }
 }
 
+impl AddTrace {
+    fn range_lookups(&self) -> Vec<Vec<M31>> {
+        limb_lookups(std::slice::from_ref(&self.d), ADD_DISTANCE_PLAN)
+    }
+}
+
 impl Traces {
     /// Recomputes the Range table's multiplicities, and every Activation
-    /// table's, from the rescale tables as they stand. A looked-up value that
-    /// is not in a table is not counted, which leaves the lookup unbalanced.
+    /// table's, from the rescale and add tables as they stand. A looked-up
+    /// value that is not in a table is not counted, which leaves the lookup
+    /// unbalanced.
     pub fn recount_multiplicities(&mut self, model: &Model) {
         let mut range = vec![0u32; BYTE_TABLE_ROWS];
         for (op, layer) in model.ops.iter().zip(&mut self.layers) {
-            let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
-            for col in layer.rescale.range_lookups(r_plan, q_plan) {
+            let (lookups, y_sat, y) = match op {
+                Op::Linear(op) => {
+                    let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
+                    let rs = &layer.rescale;
+                    (rs.range_lookups(r_plan, q_plan), &rs.y_sat, &rs.y)
+                }
+                Op::Add(_) => (layer.add.range_lookups(), &layer.add.y_sat, &layer.add.y),
+            };
+            for col in lookups {
                 for value in col {
                     if let Some(count) = range.get_mut(value.0 as usize) {
                         *count += 1;
@@ -392,7 +506,7 @@ impl Traces {
                 }
             }
             let mut activation = vec![0u32; BYTE_TABLE_ROWS];
-            for (&x, &y) in layer.rescale.y_sat.iter().zip(&layer.rescale.y) {
+            for (&x, &y) in y_sat.iter().zip(y) {
                 if let Some(x) = as_int8(x) {
                     if felt(op.activate(x) as i64) == y {
                         activation[(x as i16 + 128) as usize] += 1;
@@ -405,20 +519,143 @@ impl Traces {
     }
 }
 
+/// A column of `len` rows: `real` on the first rows, `padding` on the rest.
+fn scalar_column(real: &[i64], padding: i64, len: usize) -> Vec<M31> {
+    (0..len)
+        .map(|j| felt(real.get(j).copied().unwrap_or(padding)))
+        .collect()
+}
+
+/// Limb columns of `len` rows for a value per row.
+fn limb_columns(plan: LimbPlan, len: usize, value_at: &dyn Fn(usize) -> i64) -> Vec<Vec<M31>> {
+    let rows: Vec<Vec<M31>> = (0..len).map(|j| decompose(value_at(j), plan)).collect();
+    (0..plan.n_limbs)
+        .map(|i| rows.iter().map(|limbs| limbs[i]).collect())
+        .collect()
+}
+
+fn linear_trace(
+    op: &LinearOp,
+    x: &[i64],
+    hints: &crate::model::LayerWitness,
+    mac_len: usize,
+    rescale_len: usize,
+) -> LayerTrace {
+    let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
+    let mut mac_x = Vec::new();
+    let mut mac_acc = Vec::new();
+    let mut check_x = Vec::new();
+    match op.matmul {
+        Matmul::Check => {
+            // Each value column holds the input elements its slots read.
+            // Where a slot reads nothing the cell is left at zero; the
+            // constraints ignore it.
+            let shape = check_shape(op);
+            let rows = shape.rows_per_group();
+            check_x = vec![zeros(mac_len); shape.x_cols];
+            for k in 0..op.groups {
+                for c in 0..rows {
+                    for (t, column) in check_x.iter_mut().enumerate() {
+                        let read = shape
+                            .position_of_slot(c * shape.x_cols + t)
+                            .and_then(|p| op.read_at(k, p));
+                        if let Some(input) = read {
+                            column[k * rows + c] = felt(x[input]);
+                        }
+                    }
+                }
+            }
+        }
+        Matmul::Rows => {
+            mac_x = zeros(mac_len);
+            mac_acc = zeros(mac_len);
+            let mut group = 0usize;
+            let mut running = M31::zero();
+            for row in 0..op.wiring.n_rows() {
+                if op.wiring.reset[row] {
+                    if row > 0 {
+                        group += 1;
+                    }
+                    running = felt(op.bias[group] as i64);
+                }
+                let w = felt(op.weight[op.wiring.weight_index[row] as usize] as i64);
+                let value = felt(x[op.wiring.input_index[row] as usize]);
+                running += w * value;
+                mac_x[row] = value;
+                mac_acc[row] = running;
+            }
+        }
+    }
+
+    // A padding row of the rescale table is an honest rescale of a zero
+    // accumulator. Its range and activation lookups are real ones; only
+    // its links to other tables are switched off.
+    let half = 1i64 << (op.shift - 1);
+    let q_offset = 1i64 << (op.bound.q_bits - 1);
+    let row = |j: usize, real: &[i64], padding: i64| real.get(j).copied().unwrap_or(padding);
+    LayerTrace {
+        mac_x,
+        mac_acc,
+        check_x,
+        rescale: RescaleTrace {
+            acc: scalar_column(&hints.acc, 0, rescale_len),
+            r_limbs: limb_columns(r_plan, rescale_len, &|j| row(j, &hints.r, half)),
+            q_limbs: limb_columns(q_plan, rescale_len, &|j| row(j, &hints.q, 0) + q_offset),
+            b_lo: scalar_column(&hints.b_lo, 0, rescale_len),
+            b_hi: scalar_column(&hints.b_hi, 0, rescale_len),
+            d_limbs: limb_columns(q_plan, rescale_len, &|j| row(j, &hints.d, 0)),
+            y_sat: scalar_column(&hints.pre, 0, rescale_len),
+            y: scalar_column(&hints.y, op.activate(0) as i64, rescale_len),
+        },
+        add: AddTrace::default(),
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+    }
+}
+
+fn add_trace(
+    op: &AddOp,
+    a: &[i64],
+    b: &[i64],
+    hints: &crate::model::LayerWitness,
+    len: usize,
+) -> LayerTrace {
+    // A padding row is an honest add of two zeros, with real lookups. The
+    // distance is one column: a hint that is not a byte goes in as it is,
+    // and its range lookup is what fails.
+    LayerTrace {
+        mac_x: Vec::new(),
+        mac_acc: Vec::new(),
+        check_x: Vec::new(),
+        rescale: RescaleTrace::default(),
+        add: AddTrace {
+            a: scalar_column(a, 0, len),
+            b: scalar_column(b, 0, len),
+            b_lo: scalar_column(&hints.b_lo, 0, len),
+            b_hi: scalar_column(&hints.b_hi, 0, len),
+            d: scalar_column(&hints.d, 0, len),
+            y_sat: scalar_column(&hints.pre, 0, len),
+            y: scalar_column(&hints.y, op.activate(0) as i64, len),
+        },
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+    }
+}
+
 /// Lays a witness into table rows.
 ///
-/// Each operation's multiply rows read the tensor the witness holds for that
-/// operation's input, and their running accumulators are computed here from
-/// the weights and those values. A matmul check table holds that tensor and
-/// nothing else. Everything in the rescale tables is copied from the witness
-/// as given, so that a wrong hint is caught by the constraints and not
-/// corrected on the way in.
+/// Each operation's rows read the tensors the witness holds for that
+/// operation's inputs. A multiply-accumulate table's running accumulators
+/// are computed here from the weights and those values; a matmul check
+/// table and an add table hold the values and nothing else. Everything in
+/// the rescale tables, and an add's saturate hints, are copied from the
+/// witness as given, so that a wrong hint is caught by the constraints and
+/// not corrected on the way in.
 pub fn build_traces(model: &Model, witness: &ModelWitness) -> Result<Traces, ModelError> {
     let mismatch = |what: String, len: usize, want: usize| {
         ModelError(format!(
             "witness {what} has {len} elements, expected {want}"
         ))
     };
+    check_provable(model).map_err(ModelError)?;
     if witness.x.len() != model.n_in() {
         return Err(mismatch("x".into(), witness.x.len(), model.n_in()));
     }
@@ -430,95 +667,52 @@ pub fn build_traces(model: &Model, witness: &ModelWitness) -> Result<Traces, Mod
         ));
     }
     for (op, layer) in model.ops.iter().zip(&witness.layers) {
-        for (what, values) in [
-            ("acc", &layer.acc),
-            ("q", &layer.q),
-            ("r", &layer.r),
-            ("b_lo", &layer.b_lo),
-            ("b_hi", &layer.b_hi),
-            ("d", &layer.d),
-            ("pre", &layer.pre),
-            ("y", &layer.y),
+        // An add has no accumulator and no rescale.
+        let rescale = match op {
+            Op::Linear(_) => op.n_out(),
+            Op::Add(_) => 0,
+        };
+        for (what, values, want) in [
+            ("acc", &layer.acc, rescale),
+            ("q", &layer.q, rescale),
+            ("r", &layer.r, rescale),
+            ("b_lo", &layer.b_lo, op.n_out()),
+            ("b_hi", &layer.b_hi, op.n_out()),
+            ("d", &layer.d, op.n_out()),
+            ("pre", &layer.pre, op.n_out()),
+            ("y", &layer.y, op.n_out()),
         ] {
-            if values.len() != op.n_out {
+            if values.len() != want {
                 return Err(mismatch(
-                    format!("{}.{what}", op.name),
+                    format!("{}.{what}", op.name()),
                     values.len(),
-                    op.n_out,
+                    want,
                 ));
             }
         }
     }
     let tables = table_specs(model);
+    let first = first_tables(&tables);
 
     let mut layers = Vec::with_capacity(model.ops.len());
     for (k, (op, hints)) in model.ops.iter().zip(&witness.layers).enumerate() {
-        let mac_len = 1usize << tables[mac_table(k)].log_size();
-        let rescale_len = 1usize << tables[rescale_table(k)].log_size();
-        let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
-        let x = witness.input_of(k);
-
-        let mut mac_x = Vec::new();
-        let mut mac_acc = Vec::new();
-        let mut check_x = Vec::new();
-        match op.matmul {
-            Matmul::Check => check_x = padded(x.iter().map(|&v| felt(v)), mac_len),
-            Matmul::Rows => {
-                mac_x = zeros(mac_len);
-                mac_acc = zeros(mac_len);
-                let mut group = 0usize;
-                let mut running = M31::zero();
-                for row in 0..op.wiring.n_rows() {
-                    if op.wiring.reset[row] {
-                        if row > 0 {
-                            group += 1;
-                        }
-                        running = felt(op.bias[group] as i64);
-                    }
-                    let w = felt(op.weight[op.wiring.weight_index[row] as usize] as i64);
-                    let value = felt(x[op.wiring.input_index[row] as usize]);
-                    running += w * value;
-                    mac_x[row] = value;
-                    mac_acc[row] = running;
-                }
-            }
-        }
-
-        // A padding row of the rescale table is an honest rescale of a zero
-        // accumulator. Its range and activation lookups are real ones; only
-        // its links to other tables are switched off.
-        let half = 1i64 << (op.shift - 1);
-        let q_offset = 1i64 << (op.bound.q_bits - 1);
-        let padding_y = op.activate(0) as i64;
-        let row = |j: usize, real: &[i64], padding: i64| real.get(j).copied().unwrap_or(padding);
-        let limb_columns = |plan: LimbPlan, value_at: &dyn Fn(usize) -> i64| -> Vec<Vec<M31>> {
-            let rows: Vec<Vec<M31>> = (0..rescale_len)
-                .map(|j| decompose(value_at(j), plan))
-                .collect();
-            (0..plan.n_limbs)
-                .map(|i| rows.iter().map(|limbs| limbs[i]).collect())
-                .collect()
-        };
-        let scalar_column = |real: &[i64], padding: i64| -> Vec<M31> {
-            (0..rescale_len)
-                .map(|j| felt(row(j, real, padding)))
-                .collect()
-        };
-        layers.push(LayerTrace {
-            mac_x,
-            mac_acc,
-            check_x,
-            rescale: RescaleTrace {
-                acc: scalar_column(&hints.acc, 0),
-                r_limbs: limb_columns(r_plan, &|j| row(j, &hints.r, half)),
-                q_limbs: limb_columns(q_plan, &|j| row(j, &hints.q, 0) + q_offset),
-                b_lo: scalar_column(&hints.b_lo, 0),
-                b_hi: scalar_column(&hints.b_hi, 0),
-                d_limbs: limb_columns(q_plan, &|j| row(j, &hints.d, 0)),
-                y_sat: scalar_column(&hints.pre, 0),
-                y: scalar_column(&hints.y, padding_y),
-            },
-            activation_mult: zeros(BYTE_TABLE_ROWS),
+        let len = |table: usize| 1usize << tables[table].log_size();
+        let inputs = model.inputs(k);
+        layers.push(match op {
+            Op::Linear(op) => linear_trace(
+                op,
+                witness.tensor(inputs[0]),
+                hints,
+                len(first[k]),
+                len(first[k] + 1),
+            ),
+            Op::Add(op) => add_trace(
+                op,
+                witness.tensor(inputs[0]),
+                witness.tensor(inputs[1]),
+                hints,
+                len(first[k]),
+            ),
         });
     }
 
@@ -539,6 +733,7 @@ pub fn build_traces(model: &Model, witness: &ModelWitness) -> Result<Traces, Mod
 pub fn setup(model: &Model, parameters: &str) -> Result<Commitment, String> {
     let config = named_parameters(parameters)
         .ok_or_else(|| format!("unknown proof parameters {parameters:?}"))?;
+    check_provable(model)?;
     let tables = table_specs(model);
     let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
     let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
@@ -570,12 +765,21 @@ pub fn setup(model: &Model, parameters: &str) -> Result<Commitment, String> {
         info: model
             .ops
             .iter()
-            .map(|op| OpInfo {
-                name: op.name.clone(),
-                n_in: op.n_in,
-                n_out: op.n_out,
-                shift: op.shift,
-                q_bits: op.bound.q_bits,
+            .map(|op| {
+                let linear = op.as_linear();
+                OpInfo {
+                    name: op.name().into(),
+                    kind: match linear {
+                        Some(op) if op.conv.is_some() => "conv2d",
+                        Some(_) => "linear",
+                        None => "add",
+                    }
+                    .into(),
+                    n_in: op.n_in(),
+                    n_out: op.n_out(),
+                    shift: linear.map(|op| op.shift),
+                    q_bits: linear.map(|op| op.bound.q_bits),
+                }
             })
             .collect(),
     };
@@ -587,12 +791,26 @@ pub fn setup(model: &Model, parameters: &str) -> Result<Commitment, String> {
 // The matmul check's challenge-dependent columns
 // ---------------------------------------------------------------------------
 
-/// What a checked layer's running sums are computed from, once the challenge
-/// is known. In row order and padded to the tables' heights.
+/// What a checked layer's challenge-dependent columns are computed from,
+/// once the challenge is known. In row order and padded to the tables'
+/// heights.
 pub struct CheckInputs {
-    /// The matmul challenge `r`.
+    /// The matmul challenge.
     pub challenge: SecureField,
-    /// Per row of the matmul check table: `x_i * sum_j rho_j * W[j][i]`.
+    /// Per row of the matmul check table: the row's weights, folded with
+    /// powers of the challenge.
+    pub row_weights: Vec<SecureField>,
+    /// Per row of the matmul check table: the row's input values, folded.
+    pub row_values: Vec<SecureField>,
+    /// Whether a group is a single row. If it is not, `keep`, `last` and the
+    /// two steps say how the folded weights and values run over a group.
+    pub single_row: bool,
+    pub keep: Vec<M31>,
+    pub last: Vec<M31>,
+    pub w_step: SecureField,
+    pub x_step: SecureField,
+    /// Per row of the matmul check table: the product an honest prover's row
+    /// adds to the running sum.
     pub products: Vec<SecureField>,
     /// Per row of the rescale table: `acc_j - bias_j`.
     pub terms: Vec<M31>,
@@ -604,6 +822,10 @@ pub struct CheckInputs {
 /// the claim that links them. Tests alter these to model a dishonest prover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckTrace {
+    /// The running weights and values of each group. Empty when a group is a
+    /// single row.
+    pub group_weights: Vec<SecureField>,
+    pub group_values: Vec<SecureField>,
     /// The matmul check table's running sum.
     pub matmul_sum: Vec<SecureField>,
     /// The rescale table's running sum.
@@ -628,65 +850,144 @@ pub fn matmul_sum_column(products: &[SecureField], claim: SecureField) -> Vec<Se
         .collect()
 }
 
-/// The rescale table's running sum: Horner's rule over the real rows.
-pub fn rescale_sum_column(terms: &[M31], step: &[M31], challenge: SecureField) -> Vec<SecureField> {
+/// A running column by Horner's rule: each row multiplies what came before
+/// by `step`, where its selector is 1, and adds its own term.
+fn horner_column(
+    terms: impl IntoIterator<Item = SecureField>,
+    selector: &[M31],
+    step: SecureField,
+) -> Vec<SecureField> {
     let mut running = SecureField::zero();
     terms
-        .iter()
-        .zip(step)
-        .map(|(&term, &step)| {
-            running = running * challenge * step + term;
+        .into_iter()
+        .zip(selector)
+        .map(|(term, &selector)| {
+            running = running * step * selector + term;
             running
         })
         .collect()
 }
 
+/// The rescale table's running sum: Horner's rule over the real rows.
+pub fn rescale_sum_column(terms: &[M31], step: &[M31], challenge: SecureField) -> Vec<SecureField> {
+    horner_column(terms.iter().map(|&t| SecureField::from(t)), step, challenge)
+}
+
+/// `sum_t columns[t][row] * powers[t]` for every row.
+fn fold_columns(columns: &[&[M31]], powers: &[SecureField], len: usize) -> Vec<SecureField> {
+    let mut sums = vec![[M31::zero(); 4]; len];
+    for (column, power) in columns.iter().zip(powers) {
+        let parts = power.to_m31_array();
+        for (sum, &value) in sums.iter_mut().zip(*column) {
+            for (coordinate, part) in sum.iter_mut().zip(parts) {
+                *coordinate += value * part;
+            }
+        }
+    }
+    sums.into_iter().map(SecureField::from_m31_array).collect()
+}
+
 impl CheckInputs {
     fn new(
         op: &LinearOp,
-        pre: &LayerPreprocessed,
+        check: &TablePre,
+        rescale: &TablePre,
         layer: &LayerTrace,
         challenge: SecureField,
     ) -> Self {
-        // u_i = sum_j rho_j * W[j][i], a coordinate at a time.
-        let mut u = vec![[M31::zero(); 4]; op.n_in];
-        for (j, power) in matmul_powers(challenge, op.n_out).into_iter().enumerate() {
-            let parts = power.to_m31_array();
-            let weights = &op.weight[j * op.n_in..(j + 1) * op.n_in];
-            for (u_i, &w) in u.iter_mut().zip(weights) {
-                let w = felt(w as i64);
-                for (coordinate, part) in u_i.iter_mut().zip(parts) {
-                    *coordinate += w * part;
-                }
-            }
-        }
-        let mut products = vec![SecureField::zero(); layer.check_x.len()];
-        for ((product, &x), u_i) in products.iter_mut().zip(&layer.check_x).zip(u) {
-            *product = SecureField::from_m31_array(u_i) * x;
-        }
-        Self {
+        let shape = check_shape(op);
+        let powers = CheckPowers::new(challenge, shape);
+        let len = layer.check_x[0].len();
+        let weights: Vec<&[M31]> = (0..shape.w_cols as u32)
+            .map(|t| check.col(&weight_column_name(t)).as_slice())
+            .collect();
+        // A value column counts only where it reads an input element.
+        let values: Vec<Vec<M31>> = layer
+            .check_x
+            .iter()
+            .enumerate()
+            .map(|(t, x)| {
+                let real = check.col(&real_column_name(t as u32));
+                x.iter().zip(real).map(|(&x, &real)| x * real).collect()
+            })
+            .collect();
+        let values: Vec<&[M31]> = values.iter().map(Vec::as_slice).collect();
+        let single_row = shape.single_row();
+        let selector = |name: &str| match single_row {
+            true => Vec::new(),
+            false => check.col(name).clone(),
+        };
+        let mut inputs = Self {
             challenge,
-            products,
+            row_weights: fold_columns(&weights, &powers.w, len),
+            row_values: fold_columns(&values, &powers.x, len),
+            single_row,
+            keep: selector("keep"),
+            last: selector("last"),
+            w_step: powers.w_step,
+            x_step: powers.x_step,
+            products: Vec::new(),
             terms: layer
                 .rescale
                 .acc
                 .iter()
-                .zip(&pre.rescale_bias)
+                .zip(rescale.col("bias"))
                 .map(|(&acc, &bias)| acc - bias)
                 .collect(),
-            step: pre.rescale_step.clone(),
+            step: rescale.col("step").clone(),
+        };
+        let (group_weights, group_values) = inputs.group_columns();
+        inputs.products = inputs.products_of(&group_weights, &group_values);
+        inputs
+    }
+
+    /// The running weights and values of each group, as an honest prover
+    /// commits to them. Empty when a group is a single row.
+    pub fn group_columns(&self) -> (Vec<SecureField>, Vec<SecureField>) {
+        if self.single_row {
+            return (Vec::new(), Vec::new());
         }
+        (
+            horner_column(self.row_weights.iter().copied(), &self.keep, self.w_step),
+            horner_column(self.row_values.iter().copied(), &self.keep, self.x_step),
+        )
+    }
+
+    /// The product each row adds to the running sum, for given running
+    /// columns: the group's two sides multiplied on its last row.
+    pub fn products_of(
+        &self,
+        group_weights: &[SecureField],
+        group_values: &[SecureField],
+    ) -> Vec<SecureField> {
+        if self.single_row {
+            return self
+                .row_weights
+                .iter()
+                .zip(&self.row_values)
+                .map(|(&w, &x)| w * x)
+                .collect();
+        }
+        group_weights
+            .iter()
+            .zip(group_values)
+            .zip(&self.last)
+            .map(|((&w, &x), &last)| w * x * last)
+            .collect()
     }
 
     /// What an honest prover commits to. The claim is the matmul side's
     /// total; if the rescale table's accumulators are not the products, its
     /// own sum ends somewhere else and the proof fails there.
     pub fn honest(&self) -> CheckTrace {
+        let (group_weights, group_values) = self.group_columns();
         let claim = self
             .products
             .iter()
             .fold(SecureField::zero(), |total, &product| total + product);
         CheckTrace {
+            group_weights,
+            group_values,
             matmul_sum: matmul_sum_column(&self.products, claim),
             rescale_sum: rescale_sum_column(&self.terms, &self.step, self.challenge),
             claim,
@@ -799,6 +1100,160 @@ fn logup_in_pairs(
     logup_gen.finalize_last()
 }
 
+/// One table's main-trace columns, in the order its constraints ask for
+/// them.
+fn main_columns<'a>(spec: &TableSpec, traces: &'a Traces) -> Vec<&'a Vec<M31>> {
+    let layer = |op: u32| &traces.layers[op as usize];
+    match *spec {
+        TableSpec::Input { .. } => vec![&traces.input_value],
+        TableSpec::Mac { op, .. } => vec![&layer(op).mac_x, &layer(op).mac_acc],
+        TableSpec::MatmulCheck { op, .. } => layer(op).check_x.iter().collect(),
+        TableSpec::Rescale { op, .. } => {
+            let rs = &layer(op).rescale;
+            std::iter::once(&rs.acc)
+                .chain(&rs.r_limbs)
+                .chain(&rs.q_limbs)
+                .chain([&rs.b_lo, &rs.b_hi])
+                .chain(&rs.d_limbs)
+                .chain([&rs.y_sat, &rs.y])
+                .collect()
+        }
+        TableSpec::Add { op, .. } => {
+            let add = &layer(op).add;
+            vec![
+                &add.a, &add.b, &add.b_lo, &add.b_hi, &add.d, &add.y_sat, &add.y,
+            ]
+        }
+        TableSpec::Activation { op } => vec![&layer(op).activation_mult],
+        TableSpec::Range {} => vec![&traces.range_mult],
+    }
+}
+
+/// One table's bus entries. The list mirrors, entry for entry, what the
+/// table's constraints declare.
+fn bus_entries(spec: &TableSpec, model: &Model, pre: &TablePre, traces: &Traces) -> Vec<Entry> {
+    let layer = |op: u32| &traces.layers[op as usize];
+    match *spec {
+        TableSpec::Input { .. } => vec![
+            Entry::new(
+                read(pre.col("is_real")),
+                bus::PUBLIC_INPUT,
+                pre.col("idx"),
+                &traces.input_value,
+            ),
+            Entry::new(
+                emit(pre.col("read_count")),
+                bus::tensor(0),
+                pre.col("idx"),
+                &traces.input_value,
+            ),
+        ],
+        TableSpec::Mac { op, input, .. } => vec![
+            Entry::new(
+                read(pre.col("is_real")),
+                bus::tensor(input),
+                pre.col("in_idx"),
+                &layer(op).mac_x,
+            ),
+            Entry::new(
+                emit(pre.col("is_last")),
+                bus::accumulator(op),
+                pre.col("out_idx"),
+                &layer(op).mac_acc,
+            ),
+        ],
+        TableSpec::MatmulCheck { op, input, .. } => layer(op)
+            .check_x
+            .iter()
+            .enumerate()
+            .map(|(t, x)| {
+                Entry::new(
+                    read(pre.col(&real_column_name(t as u32))),
+                    bus::tensor(input),
+                    pre.col(&index_column_name(t as u32)),
+                    x,
+                )
+            })
+            .collect(),
+        TableSpec::Rescale { op, matmul, .. } => {
+            let linear = model.ops[op as usize].linear();
+            let (r_plan, q_plan) = rescale_limb_plans(linear.shift, linear.bound.q_bits);
+            let rs = &layer(op).rescale;
+            let mut entries = Vec::new();
+            // By rows the accumulator crosses the bus. With the matmul check
+            // it does not: the claim links it.
+            if matmul == Matmul::Rows {
+                entries.push(Entry::new(
+                    read(pre.col("is_real")),
+                    bus::accumulator(op),
+                    pre.col("out_idx"),
+                    &rs.acc,
+                ));
+            }
+            entries.extend(
+                rs.range_lookups(r_plan, q_plan)
+                    .iter()
+                    .map(|values| Entry::range(values)),
+            );
+            entries.push(Entry::new(Num::One, bus::activation(op), &rs.y_sat, &rs.y));
+            entries.push(Entry::new(
+                emit(pre.col("read_count")),
+                bus::tensor(op + 1),
+                pre.col("out_idx"),
+                &rs.y,
+            ));
+            entries
+        }
+        TableSpec::Add { op, a, b, .. } => {
+            let add = &layer(op).add;
+            let mut entries = vec![
+                Entry::new(
+                    read(pre.col("is_real")),
+                    bus::tensor(a),
+                    pre.col("idx"),
+                    &add.a,
+                ),
+                Entry::new(
+                    read(pre.col("is_real")),
+                    bus::tensor(b),
+                    pre.col("idx"),
+                    &add.b,
+                ),
+            ];
+            entries.extend(
+                add.range_lookups()
+                    .iter()
+                    .map(|values| Entry::range(values)),
+            );
+            entries.push(Entry::new(
+                Num::One,
+                bus::activation(op),
+                &add.y_sat,
+                &add.y,
+            ));
+            entries.push(Entry::new(
+                emit(pre.col("read_count")),
+                bus::tensor(op + 1),
+                pre.col("idx"),
+                &add.y,
+            ));
+            entries
+        }
+        TableSpec::Activation { op } => vec![Entry::new(
+            emit(&layer(op).activation_mult),
+            bus::activation(op),
+            pre.col("x"),
+            pre.col("y"),
+        )],
+        TableSpec::Range {} => vec![Entry {
+            num: emit(&traces.range_mult),
+            id: bus::RANGE8,
+            a: Val::Col(column(pre.col("value"))),
+            b: Val::Const(M31::zero()),
+        }],
+    }
+}
+
 /// Proves that `io.output` is the committed model's output on `io.input`,
 /// for the given trace columns.
 ///
@@ -824,7 +1279,9 @@ fn prove_with(
     traces: &Traces,
     alter_check: &mut dyn FnMut(usize, &CheckInputs, &mut CheckTrace),
 ) -> Result<Proof, ProvingError> {
+    check_provable(model).expect("a model this prover can lay out");
     let tables = table_specs(model);
+    let first = first_tables(&tables);
     let n_ops = model.ops.len();
     assert_eq!(traces.layers.len(), n_ops);
 
@@ -843,167 +1300,60 @@ fn prove_with(
 
     mix_statement(channel, &tables, io);
 
-    // Tree 1: main trace, table by table, in the order each table's
-    // constraints ask for its columns.
-    let mut main: Vec<(&Vec<M31>, usize)> = vec![(&traces.input_value, 0)];
-    for (k, (op, layer)) in model.ops.iter().zip(&traces.layers).enumerate() {
-        let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
-        let rs = &layer.rescale;
-        assert_eq!(rs.r_limbs.len(), r_plan.n_limbs);
-        assert_eq!(rs.q_limbs.len(), q_plan.n_limbs);
-        assert_eq!(rs.d_limbs.len(), q_plan.n_limbs);
-        match op.matmul {
-            Matmul::Rows => {
-                main.push((&layer.mac_x, mac_table(k)));
-                main.push((&layer.mac_acc, mac_table(k)));
-            }
-            Matmul::Check => main.push((&layer.check_x, mac_table(k))),
+    // Tree 1: main trace, table by table.
+    let mut main = Vec::new();
+    for spec in &tables {
+        for values in main_columns(spec, traces) {
+            assert_eq!(values.len(), 1 << spec.log_size(), "{spec:?}");
+            main.push(evaluation(column(values)));
         }
-        let rescale_columns = std::iter::once(&rs.acc)
-            .chain(&rs.r_limbs)
-            .chain(&rs.q_limbs)
-            .chain([&rs.b_lo, &rs.b_hi])
-            .chain(&rs.d_limbs)
-            .chain([&rs.y_sat, &rs.y]);
-        main.extend(rescale_columns.map(|c| (c, rescale_table(k))));
-        main.push((&layer.activation_mult, rescale_table(k) + 1));
     }
-    main.push((&traces.range_mult, tables.len() - 1));
     let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(
-        main.into_iter()
-            .map(|(values, table)| {
-                assert_eq!(values.len(), 1 << tables[table].log_size());
-                evaluation(column(values))
-            })
-            .collect::<Vec<_>>(),
-    );
+    tree_builder.extend_evals(main);
     tree_builder.commit(channel);
 
     // Challenges exist only from here on.
     let challenges = Challenges::draw(channel);
     let relation = &challenges.relation;
 
-    // The matmul check's running sums, for the layers that use it.
+    // The matmul check's running columns, for the layers that use it.
     let checks: Vec<Option<CheckTrace>> = model
         .ops
         .iter()
         .zip(&traces.layers)
-        .zip(&pre.layers)
         .enumerate()
-        .map(|(k, ((op, layer), lp))| {
-            (op.matmul == Matmul::Check).then(|| {
-                let inputs = CheckInputs::new(op, lp, layer, challenges.matmul);
-                let mut check = inputs.honest();
-                alter_check(k, &inputs, &mut check);
-                assert_eq!(check.matmul_sum.len(), layer.check_x.len());
-                assert_eq!(check.rescale_sum.len(), layer.rescale.acc.len());
-                check
-            })
+        .map(|(k, (op, layer))| {
+            let op = op.as_linear().filter(|op| op.matmul == Matmul::Check)?;
+            let inputs = CheckInputs::new(
+                op,
+                &pre.tables[first[k]],
+                &pre.tables[first[k] + 1],
+                layer,
+                challenges.matmul,
+            );
+            let mut check = inputs.honest();
+            alter_check(k, &inputs, &mut check);
+            assert_eq!(check.matmul_sum.len(), layer.check_x[0].len());
+            assert_eq!(check.rescale_sum.len(), layer.rescale.acc.len());
+            Some(check)
         })
         .collect();
 
-    // Tree 2: interaction trace. Each list mirrors, entry for entry, what the
-    // table's constraints declare.
-    let mut per_table: Vec<Vec<Entry>> = vec![vec![
-        Entry::new(
-            read(&pre.input_is_real),
-            bus::PUBLIC_INPUT,
-            &pre.input_idx,
-            &traces.input_value,
-        ),
-        Entry::new(
-            emit(&pre.input_read_count),
-            bus::tensor(0),
-            &pre.input_idx,
-            &traces.input_value,
-        ),
-    ]];
-    for (k, ((op, layer), lp)) in model
-        .ops
-        .iter()
-        .zip(&traces.layers)
-        .zip(&pre.layers)
-        .enumerate()
-    {
-        let op_id = k as u32;
-        let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
-        let rs = &layer.rescale;
-        let mut rescale_entries = Vec::new();
-        match op.matmul {
-            Matmul::Rows => {
-                per_table.push(vec![
-                    Entry::new(
-                        read(&lp.mac_is_real),
-                        bus::tensor(op_id),
-                        &lp.mac_in_idx,
-                        &layer.mac_x,
-                    ),
-                    Entry::new(
-                        emit(&lp.mac_is_last),
-                        bus::accumulator(op_id),
-                        &lp.mac_out_idx,
-                        &layer.mac_acc,
-                    ),
-                ]);
-                rescale_entries.push(Entry::new(
-                    read(&lp.rescale_is_real),
-                    bus::accumulator(op_id),
-                    &lp.rescale_out_idx,
-                    &rs.acc,
-                ));
-            }
-            // The accumulators do not cross the bus: the claim links them.
-            Matmul::Check => per_table.push(vec![Entry::new(
-                read(&lp.check_is_real),
-                bus::tensor(op_id),
-                &lp.check_in_idx,
-                &layer.check_x,
-            )]),
-        }
-        rescale_entries.extend(
-            rs.range_lookups(r_plan, q_plan)
-                .iter()
-                .map(|values| Entry::range(values)),
-        );
-        rescale_entries.push(Entry::new(
-            Num::One,
-            bus::activation(op_id),
-            &rs.y_sat,
-            &rs.y,
-        ));
-        rescale_entries.push(Entry::new(
-            emit(&lp.rescale_read_count),
-            bus::tensor(op_id + 1),
-            &lp.rescale_out_idx,
-            &rs.y,
-        ));
-        per_table.push(rescale_entries);
-        per_table.push(vec![Entry::new(
-            emit(&layer.activation_mult),
-            bus::activation(op_id),
-            &lp.activation_x,
-            &lp.activation_y,
-        )]);
-    }
-    per_table.push(vec![Entry {
-        num: emit(&traces.range_mult),
-        id: bus::RANGE8,
-        a: Val::Col(column(&pre.range_value)),
-        b: Val::Const(M31::zero()),
-    }]);
-    assert_eq!(per_table.len(), tables.len());
-    debug_assert_eq!(bus::tensor(n_ops as u32), output_tensor_id(n_ops as u32));
-
-    // Within a table the running sum comes first and the LogUp columns
-    // after, which is the order the constraints ask for them.
+    // Tree 2: interaction trace. Within a table the running columns come
+    // first and the LogUp columns after, which is the order the constraints
+    // ask for them.
     let mut interaction = Vec::new();
     let mut claimed_sums = Vec::new();
-    for (table, entries) in tables.iter().zip(&per_table) {
+    for (spec, table_pre) in tables.iter().zip(&pre.tables) {
         let check = |op: u32| checks[op as usize].as_ref().expect("a checked layer");
-        match *table {
+        match *spec {
             TableSpec::MatmulCheck { op, .. } => {
-                interaction.extend(extension_evaluations(&check(op).matmul_sum));
+                let check = check(op);
+                if !spec.check_shape().expect("a check table").single_row() {
+                    interaction.extend(extension_evaluations(&check.group_weights));
+                    interaction.extend(extension_evaluations(&check.group_values));
+                }
+                interaction.extend(extension_evaluations(&check.matmul_sum));
             }
             TableSpec::Rescale {
                 op,
@@ -1012,10 +1362,12 @@ fn prove_with(
             } => interaction.extend(extension_evaluations(&check(op).rescale_sum)),
             _ => {}
         }
-        let (columns, sum) = logup_in_pairs(table.log_size(), entries, relation);
+        let entries = bus_entries(spec, model, table_pre, traces);
+        let (columns, sum) = logup_in_pairs(spec.log_size(), &entries, relation);
         interaction.extend(columns);
         claimed_sums.push(sum);
     }
+    debug_assert_eq!(bus::tensor(n_ops as u32), output_tensor_id(n_ops as u32));
     let matmul_claims: Vec<SecureField> = checks.iter().flatten().map(|c| c.claim).collect();
     channel.mix_felts(&claimed_sums);
     channel.mix_felts(&matmul_claims);
@@ -1146,7 +1498,7 @@ mod tests {
         fn with_matmul(mut self, modes: &[Matmul]) -> Self {
             assert_eq!(modes.len(), self.model.ops.len());
             for (op, &matmul) in self.model.ops.iter_mut().zip(modes) {
-                op.matmul = matmul;
+                op.linear_mut().matmul = matmul;
             }
             self.commitment = setup(&self.model, PARAMETERS_INSECURE_TEST).unwrap();
             self.traces = build_traces(&self.model, &self.witness).unwrap();
@@ -1154,7 +1506,11 @@ mod tests {
         }
 
         fn modes(&self) -> Vec<Matmul> {
-            self.model.ops.iter().map(|op| op.matmul).collect()
+            self.model
+                .ops
+                .iter()
+                .filter_map(|op| Some(op.as_linear()?.matmul))
+                .collect()
         }
 
         fn checked(&self) -> bool {
@@ -1174,7 +1530,7 @@ mod tests {
         }
 
         fn op(&self) -> &LinearOp {
-            &self.model.ops[0]
+            self.model.ops[0].linear()
         }
 
         fn prove(&self, io: &PublicIo, traces: &Traces) -> Result<Proof, ProvingError> {
@@ -1436,6 +1792,14 @@ mod tests {
         for matmul in Matmul::ALL {
             no_single_bit_flip_is_accepted(fixture(5, 5, 3, 4).with_matmul(&[matmul]));
         }
+        // A convolution with several rows to a group, and an add.
+        let shape = conv_shape(1, [3, 3], 2, [2, 2], [1, 1], [1, 1]);
+        let layout = CheckLayout {
+            w_cols: 1,
+            x_cols: 8,
+        };
+        no_single_bit_flip_is_accepted(conv_fixture(9, shape, 7, Some(layout)));
+        no_single_bit_flip_is_accepted(doubling());
     }
 
     fn no_single_bit_flip_is_accepted(f: Fixture) {
@@ -2274,7 +2638,7 @@ mod tests {
         let mut witness = f.witness.clone();
         let mut current: Vec<i8> = input.iter().map(|&v| v as i8).collect();
         for k in from..f.model.ops.len() {
-            witness.layers[k] = LayerWitness::honest(&f.model.ops[k], &current);
+            witness.layers[k] = LayerWitness::honest(&f.model.ops[k], &[&current]);
             current = witness.layers[k].y.iter().map(|&v| v as i8).collect();
         }
         witness
@@ -2329,7 +2693,7 @@ mod tests {
             assert_eq!(f.commitment.public_output.name, "t3");
             assert_eq!(f.commitment.public_output.len, 5);
             // Each layer reads the previous layer's output.
-            assert_eq!(f.witness.input_of(2), f.witness.layers[1].y.as_slice());
+            assert_eq!(f.witness.tensor(2), f.witness.layers[1].y.as_slice());
             assert!(matches!(f.attempt(&f.io, &f.traces), Accepted));
         }
     }
@@ -2452,7 +2816,7 @@ mod tests {
     fn a_layer_cannot_use_another_layers_activation_table() {
         for f in mlp_all() {
             eprintln!("fixture: {:?}", f.modes());
-            let (op0, op1) = (&f.model.ops[0], &f.model.ops[1]);
+            let (op0, op1) = (f.model.ops[0].linear(), f.model.ops[1].linear());
             let j = (0..op0.n_out)
                 .find(|&j| {
                     let pre = f.witness.layers[0].pre[j] as i8;
@@ -2492,7 +2856,7 @@ mod tests {
             ];
             for (k, what, edit) in edits {
                 let mut ops = f.model.ops.clone();
-                edit(&mut ops[k]);
+                edit(ops[k].linear_mut());
                 let model = Model::new(ops).unwrap();
                 let witness = ModelWitness::honest(&model, &f.x);
                 let io = witness.public_io();
@@ -2546,6 +2910,7 @@ mod tests {
             rows.commitment.tables[1],
             TableSpec::Mac {
                 op: 0,
+                input: 0,
                 log_size: log_table_size(n_in * n_out)
             }
         );
@@ -2553,8 +2918,12 @@ mod tests {
             check.commitment.tables[1],
             TableSpec::MatmulCheck {
                 op: 0,
+                input: 0,
                 log_size: log_table_size(n_in),
-                n_out: n_out as u32
+                c_out: n_out as u32,
+                positions: 1,
+                w_cols: n_out as u32,
+                x_cols: 1,
             }
         );
         assert_eq!(
@@ -2774,8 +3143,8 @@ mod tests {
     fn padding_of_the_check_table_can_hold_anything() {
         let f = checked();
         let outcome = f.attempt_traces(|t| {
-            for row in f.op().n_in..t.layers[0].check_x.len() {
-                t.layers[0].check_x[row] = m31(1000 + row as u32);
+            for row in f.op().n_in..t.layers[0].check_x[0].len() {
+                t.layers[0].check_x[0][row] = m31(1000 + row as u32);
             }
         });
         assert!(matches!(outcome, Accepted), "{outcome:?}");
@@ -2787,7 +3156,7 @@ mod tests {
     fn an_altered_value_in_the_check_table_is_refused() {
         let f = checked();
         for row in [0, 3, 6] {
-            let outcome = f.attempt_traces(|t| t.layers[0].check_x[row] += m31(1));
+            let outcome = f.attempt_traces(|t| t.layers[0].check_x[0][row] += m31(1));
             assert!(matches!(outcome, Refused), "row {row}: {outcome:?}");
         }
     }
@@ -2846,8 +3215,8 @@ mod tests {
         // check table is built from the weights alone. The same reordering
         // that changes a commitment by rows leaves this one as it is.
         let mut model = f.model.clone();
-        model.ops[0].wiring.input_index.swap(0, 1);
-        model.ops[0].wiring.weight_index.swap(0, 1);
+        model.ops[0].linear_mut().wiring.input_index.swap(0, 1);
+        model.ops[0].linear_mut().wiring.weight_index.swap(0, 1);
         assert_eq!(
             setup(&model, PARAMETERS_INSECURE_TEST).unwrap(),
             f.commitment
@@ -2858,24 +3227,40 @@ mod tests {
     fn commitment_with_other_check_table_parameters_is_refused() {
         let f = checked();
         type Edit = fn(&mut Commitment);
-        let edits: [(&str, Edit); 6] = [
+        let edits: [(&str, Edit); 8] = [
             ("check table height", |c| {
                 if let TableSpec::MatmulCheck { log_size, .. } = &mut c.tables[1] {
                     *log_size += 1
                 }
             }),
             ("one output fewer", |c| {
-                if let TableSpec::MatmulCheck { n_out, .. } = &mut c.tables[1] {
-                    *n_out -= 1
+                if let TableSpec::MatmulCheck { c_out, w_cols, .. } = &mut c.tables[1] {
+                    *c_out -= 1;
+                    *w_cols -= 1;
                 }
             }),
             ("one output more", |c| {
-                if let TableSpec::MatmulCheck { n_out, .. } = &mut c.tables[1] {
-                    *n_out += 1
+                if let TableSpec::MatmulCheck { c_out, w_cols, .. } = &mut c.tables[1] {
+                    *c_out += 1;
+                    *w_cols += 1;
+                }
+            }),
+            ("one weight column fewer", |c| {
+                if let TableSpec::MatmulCheck { w_cols, .. } = &mut c.tables[1] {
+                    *w_cols -= 1
+                }
+            }),
+            ("another tensor read", |c| {
+                if let TableSpec::MatmulCheck { input, .. } = &mut c.tables[1] {
+                    *input += 1
                 }
             }),
             ("a multiply table in the check table's place", |c| {
-                c.tables[1] = TableSpec::Mac { op: 0, log_size: 6 }
+                c.tables[1] = TableSpec::Mac {
+                    op: 0,
+                    input: 0,
+                    log_size: 6,
+                }
             }),
             ("a rescale table that reads the bus", |c| {
                 if let TableSpec::Rescale { matmul, .. } = &mut c.tables[2] {
@@ -2883,7 +3268,11 @@ mod tests {
                 }
             }),
             ("both tables by rows", |c| {
-                c.tables[1] = TableSpec::Mac { op: 0, log_size: 6 };
+                c.tables[1] = TableSpec::Mac {
+                    op: 0,
+                    input: 0,
+                    log_size: 6,
+                };
                 if let TableSpec::Rescale { matmul, .. } = &mut c.tables[2] {
                     *matmul = Matmul::Rows
                 }
@@ -2913,7 +3302,7 @@ mod tests {
         assert_eq!(sums[2], (SecureField::from(a) * r + b) * r + c);
         assert_eq!(sums[3], SecureField::from(terms[3]));
         // ...which is the powers of `matmul_powers`, in its order.
-        let powers = matmul_powers(r, 3);
+        let powers = crate::air::matmul_powers(r, 3);
         assert_eq!(powers[2], SecureField::one());
         assert_eq!(powers[0], r * r);
         assert_eq!(sums[2], powers[0] * a + powers[1] * b + powers[2] * c);
@@ -2933,10 +3322,1159 @@ mod tests {
         );
     }
 
+    // ---- convolution -------------------------------------------------------
+
+    use crate::model::{AddOp, CheckLayout, ConvShape, Op};
+
+    /// One convolution, with random weights and input.
+    fn conv_fixture(
+        seed: u64,
+        shape: ConvShape,
+        shift: u32,
+        layout: Option<CheckLayout>,
+    ) -> Fixture {
+        let mut rng = Lcg(seed);
+        let weight: Vec<i8> = (0..shape.c_out * shape.groups())
+            .map(|_| rng.int8())
+            .collect();
+        let bias: Vec<i32> = (0..shape.c_out)
+            .map(|_| (rng.next() % 4001) as i32 - 2000)
+            .collect();
+        let x: Vec<i8> = (0..shape.c_in * shape.h * shape.w)
+            .map(|_| rng.int8())
+            .collect();
+        let mut op =
+            LinearOp::conv("conv", "x", "y", shape, shift, weight, bias, relu_table()).unwrap();
+        if let Some(layout) = layout {
+            op.layout = layout;
+        }
+        fixture_of(Model::single(op), x)
+    }
+
+    fn fixture_of(model: Model, x: Vec<i8>) -> Fixture {
+        let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
+        let witness = ModelWitness::honest(&model, &x);
+        let io = witness.public_io();
+        let traces = build_traces(&model, &witness).unwrap();
+        Fixture {
+            model,
+            commitment,
+            x,
+            witness,
+            io,
+            traces,
+        }
+    }
+
+    const fn conv_shape(
+        c_in: usize,
+        hw: [usize; 2],
+        c_out: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> ConvShape {
+        ConvShape {
+            c_in,
+            h: hw[0],
+            w: hw[1],
+            c_out,
+            kernel,
+            stride,
+            padding,
+        }
+    }
+
+    /// 2 channels of 6 by 6, to 3 channels, 3 by 3 kernel, padding 1: 36
+    /// positions, so the default layout has 3 rows to a group, and every
+    /// border window reads padding.
+    fn conv() -> Fixture {
+        (1..200)
+            .map(|seed| {
+                conv_fixture(
+                    seed,
+                    conv_shape(2, [6, 6], 3, [3, 3], [1, 1], [1, 1]),
+                    9,
+                    None,
+                )
+            })
+            .find(|f| {
+                let w = &f.witness.layers[0];
+                w.q.iter().any(|&q| q >= 140)
+                    && w.q.iter().any(|&q| q <= -140)
+                    && w.q.iter().any(|&q| (2..100).contains(&q))
+            })
+            .expect("some seed covers every branch")
+    }
+
+    #[test]
+    fn honest_convolutions_verify_across_shapes() {
+        // (shape, shift, layout). The layouts cover one row to a group and
+        // several, with and without spare slots in each kind of column.
+        let layout = |w_cols, x_cols| Some(CheckLayout { w_cols, x_cols });
+        let cases = [
+            (conv_shape(2, [6, 6], 3, [3, 3], [1, 1], [1, 1]), 9, None),
+            (conv_shape(1, [5, 5], 2, [3, 3], [1, 1], [0, 0]), 8, None),
+            (conv_shape(3, [7, 6], 4, [3, 2], [2, 1], [0, 1]), 9, None),
+            (conv_shape(2, [8, 8], 3, [3, 3], [2, 2], [1, 1]), 9, None),
+            (conv_shape(2, [4, 4], 1, [1, 1], [1, 1], [0, 0]), 6, None),
+            (conv_shape(1, [3, 3], 2, [3, 3], [1, 1], [2, 2]), 8, None),
+            (conv_shape(1, [9, 9], 5, [3, 3], [1, 1], [1, 1]), 8, None),
+            // 9 positions: every position in one row, a weight per row.
+            (
+                conv_shape(2, [3, 3], 4, [3, 3], [1, 1], [1, 1]),
+                9,
+                layout(1, 9),
+            ),
+            // Spare weight slots: 3 outputs in 2 rows of 2.
+            (
+                conv_shape(2, [3, 3], 3, [3, 3], [1, 1], [1, 1]),
+                9,
+                layout(2, 5),
+            ),
+            // Spare value slots: 16 positions in 3 rows of 7.
+            (
+                conv_shape(2, [4, 4], 3, [3, 3], [1, 1], [1, 1]),
+                9,
+                layout(1, 7),
+            ),
+            // More rows than either side needs alone would be refused; the
+            // widest and the narrowest that fit.
+            (
+                conv_shape(2, [4, 4], 3, [3, 3], [1, 1], [1, 1]),
+                9,
+                layout(3, 16),
+            ),
+            (
+                conv_shape(2, [4, 4], 3, [3, 3], [1, 1], [1, 1]),
+                9,
+                layout(1, 1),
+            ),
+        ];
+        for (i, (shape, shift, layout)) in cases.into_iter().enumerate() {
+            let f = conv_fixture(300 + i as u64, shape, shift, layout);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(
+                matches!(outcome, Accepted),
+                "{shape:?}, {layout:?}: {outcome:?}"
+            );
+            // A convolution is always checked, and carries a claim.
+            assert_eq!(f.modes(), vec![Matmul::Check]);
+        }
+    }
+
+    /// The last real row of a checked layer's rescale table.
+    fn end_row(inputs: &CheckInputs) -> usize {
+        inputs
+            .step
+            .iter()
+            .rposition(|&step| step == m31(1))
+            .expect("a layer with more than one output")
+    }
+
+    #[test]
+    fn a_convolution_is_laid_out_in_groups_of_rows() {
+        let f = conv();
+        let op = f.op();
+        assert_eq!((op.c_out, op.groups, op.positions), (3, 18, 36));
+        assert_eq!((op.n_in, op.n_out), (72, 108));
+        // 36 positions at 16 to a row is 3 rows to a group, 12 values each;
+        // the 3 weights then take one column.
+        assert_eq!(
+            f.commitment.tables[1],
+            TableSpec::MatmulCheck {
+                op: 0,
+                input: 0,
+                log_size: log_table_size(18 * 3),
+                c_out: 3,
+                positions: 36,
+                w_cols: 1,
+                x_cols: 12,
+            }
+        );
+        // Each input element is read once for every window it is in: 9 in
+        // the interior, 4 in a corner.
+        let counts = f.model.read_counts(0);
+        assert_eq!(counts[0], 4);
+        assert_eq!(counts[7], 9);
+        assert_eq!(counts.iter().sum::<u32>(), 2 * (16 * 9 + 16 * 6 + 4 * 4));
+        // Rows are not an option for a convolution.
+        let mut by_rows = f.model.clone();
+        by_rows.ops[0].linear_mut().matmul = Matmul::Rows;
+        assert!(setup(&by_rows, PARAMETERS_INSECURE_TEST).is_err());
+        assert!(build_traces(&by_rows, &f.witness).is_err());
+        assert!(matches!(f.attempt(&f.io, &f.traces), Accepted));
+    }
+
+    #[test]
+    fn a_false_product_in_a_convolution_is_refused() {
+        let f = conv();
+        let (io, traces) = false_product(&f);
+        let outcome = f.attempt(&io, &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// The forgeries of the dense case, for a table with several rows to a
+    /// group, and two more that work on the running columns a group has.
+    #[test]
+    fn no_choice_of_claim_or_running_columns_rescues_a_false_convolution() {
+        let f = conv();
+        let (io, traces) = false_product(&f);
+        type Forgery = fn(usize, &CheckInputs, &mut CheckTrace);
+        let forgeries: [(&str, Forgery); 6] = [
+            ("claim taken from the rescale side", |_, inputs, check| {
+                check.claim = check.rescale_sum[end_row(inputs)];
+                check.matmul_sum = matmul_sum_column(&inputs.products, check.claim);
+            }),
+            ("claim swapped alone", |_, inputs, check| {
+                check.claim = check.rescale_sum[end_row(inputs)];
+            }),
+            ("rescale sum's end overwritten", |_, inputs, check| {
+                check.rescale_sum[end_row(inputs)] = check.claim;
+            }),
+            ("rescale sum shifted by a constant", |_, inputs, check| {
+                let end = end_row(inputs);
+                let deficit = check.claim - check.rescale_sum[end];
+                for value in &mut check.rescale_sum[..=end] {
+                    *value += deficit;
+                }
+            }),
+            // The first group's running weights are altered on its last row
+            // by just enough for the products to add up to the rescale
+            // side's sum. Everything after follows honestly from that.
+            ("a group's running weights forged", |_, inputs, check| {
+                use stwo::core::fields::FieldExpOps;
+                let last = inputs.last.iter().position(|&l| l == m31(1)).unwrap();
+                let wanted = check.rescale_sum[end_row(inputs)];
+                let deficit = wanted - check.claim;
+                check.group_weights[last] += deficit * check.group_values[last].inverse();
+                let products = inputs.products_of(&check.group_weights, &check.group_values);
+                check.claim = wanted;
+                check.matmul_sum = matmul_sum_column(&products, wanted);
+            }),
+            ("a group's running values forged", |_, inputs, check| {
+                use stwo::core::fields::FieldExpOps;
+                let last = inputs.last.iter().position(|&l| l == m31(1)).unwrap();
+                let wanted = check.rescale_sum[end_row(inputs)];
+                let deficit = wanted - check.claim;
+                check.group_values[last] += deficit * check.group_weights[last].inverse();
+                let products = inputs.products_of(&check.group_weights, &check.group_values);
+                check.claim = wanted;
+                check.matmul_sum = matmul_sum_column(&products, wanted);
+            }),
+        ];
+        for (what, forgery) in forgeries {
+            let outcome = f.attempt_check(&io, &traces, forgery);
+            assert!(matches!(outcome, Refused), "{what}: {outcome:?}");
+            let honest = f.attempt_check(&f.io, &f.traces, forgery);
+            assert!(
+                matches!(honest, Accepted),
+                "{what}, honest trace: {honest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_altered_running_column_of_a_group_is_refused() {
+        let f = conv();
+        let one = SecureField::one();
+        // A group is rows 3k to 3k + 2; the table has 54 real rows of 64.
+        for row in [0, 1, 2, 3, 53, 54, 63] {
+            let outcome = f.attempt_check(&f.io, &f.traces, |_, _, check| {
+                check.group_weights[row] += one;
+            });
+            assert!(
+                matches!(outcome, Refused),
+                "weights, row {row}: {outcome:?}"
+            );
+            let outcome = f.attempt_check(&f.io, &f.traces, |_, _, check| {
+                check.group_values[row] += one;
+            });
+            assert!(matches!(outcome, Refused), "values, row {row}: {outcome:?}");
+            let outcome = f.attempt_check(&f.io, &f.traces, |_, _, check| {
+                check.matmul_sum[row] += one;
+            });
+            assert!(matches!(outcome, Refused), "sum, row {row}: {outcome:?}");
+        }
+    }
+
+    /// Where a value column reads nothing, for padding or because the slot
+    /// is spare, what the prover writes there is ignored: padding reads as
+    /// zero because it is not read at all.
+    #[test]
+    fn cells_that_read_nothing_do_not_count() {
+        let f = conv();
+        let op = f.op();
+        let shape = check_shape(op);
+        let rows = shape.rows_per_group();
+        let mut ignored = 0;
+        let outcome = f.attempt_traces(|t| {
+            for (column, values) in t.layers[0].check_x.iter_mut().enumerate() {
+                for (row, value) in values.iter_mut().enumerate() {
+                    let (k, c) = (row / rows, row % rows);
+                    let read = (k < op.groups)
+                        .then(|| shape.position_of_slot(c * shape.x_cols + column))
+                        .flatten()
+                        .and_then(|p| op.read_at(k, p));
+                    if read.is_none() {
+                        *value = m31(77 + row as u32);
+                        ignored += 1;
+                    }
+                }
+            }
+        });
+        assert!(ignored > 100, "the fixture has padding and spare rows");
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+
+        // A cell that does read an element is another matter.
+        let reading: Vec<(usize, usize)> = (0..op.groups * rows)
+            .flat_map(|row| (0..shape.x_cols).map(move |column| (column, row)))
+            .filter(|&(column, row)| {
+                shape
+                    .position_of_slot((row % rows) * shape.x_cols + column)
+                    .and_then(|p| op.read_at(row / rows, p))
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(
+            reading.len() as u32,
+            f.model.read_counts(0).iter().sum::<u32>()
+        );
+        for &(column, row) in [0, reading.len() / 3, reading.len() / 2, reading.len() - 1]
+            .iter()
+            .map(|&i| &reading[i])
+        {
+            let outcome = f.attempt_traces(|t| t.layers[0].check_x[column][row] += m31(1));
+            assert!(
+                matches!(outcome, Refused),
+                "column {column}, row {row}: {outcome:?}"
+            );
+        }
+    }
+
+    /// The accumulators are those the convolution would have if its padding
+    /// were 3 instead of 0, the rescale rows are right for them, the false
+    /// output is claimed, and the prover writes 3 into every cell of the
+    /// check table that stands for padding. If those cells counted, the
+    /// check would be satisfied.
+    #[test]
+    fn padding_cannot_be_given_a_value() {
+        let f = conv();
+        let op = f.op().clone();
+        let shape = op.conv.unwrap();
+        // The same weights over the input with a border of 3s and no
+        // padding: exactly the convolution with its padding set to 3.
+        let (h, w) = (shape.h + 2, shape.w + 2);
+        let bordered_shape = ConvShape {
+            h,
+            w,
+            padding: [0, 0],
+            ..shape
+        };
+        let mut bordered_x = vec![3i8; shape.c_in * h * w];
+        for c in 0..shape.c_in {
+            for y in 0..shape.h {
+                for x in 0..shape.w {
+                    bordered_x[c * h * w + (y + 1) * w + x + 1] =
+                        f.x[c * shape.h * shape.w + y * shape.w + x];
+                }
+            }
+        }
+        let bordered = LinearOp::conv(
+            "conv",
+            "x",
+            "y",
+            bordered_shape,
+            op.shift,
+            op.weight.clone(),
+            op.bias.clone(),
+            op.table.clone(),
+        )
+        .unwrap();
+        assert_eq!(bordered.n_out, op.n_out);
+        let forged_layer = LayerWitness::honest(&bordered.into(), &[&bordered_x]);
+        assert_ne!(forged_layer.acc, f.witness.layers[0].acc);
+        let mut witness = f.witness.clone();
+        witness.layers[0] = forged_layer;
+        let io = witness.public_io();
+        assert_ne!(io.output, f.io.output, "the claim under test must be false");
+
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        let check = check_shape(&op);
+        let rows = check.rows_per_group();
+        for (column, values) in traces.layers[0].check_x.iter_mut().enumerate() {
+            for (row, value) in values.iter_mut().enumerate().take(op.groups * rows) {
+                let position = check.position_of_slot((row % rows) * check.x_cols + column);
+                if position.is_some_and(|p| op.read_at(row / rows, p).is_none()) {
+                    *value = m31(3);
+                }
+            }
+        }
+        let outcome = f.attempt(&io, &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// The convolution is run, honestly and completely, on an input other
+    /// than the public one. Its matmul check is satisfied. Only its reads of
+    /// the tensor find values that were never emitted.
+    #[test]
+    fn a_convolution_run_on_a_different_input_is_rejected() {
+        let f = conv();
+        type Edit = fn(&mut Vec<i8>);
+        let edits: [(&str, Edit); 2] = [
+            ("one element altered", |x| x[8] = x[8].wrapping_add(1)),
+            ("two elements exchanged", |x| x.swap(7, 8)),
+        ];
+        for (what, edit) in edits {
+            let mut other = f.x.clone();
+            edit(&mut other);
+            assert_ne!(other, f.x, "{what}");
+            let forged = ModelWitness::honest(&f.model, &other);
+            let mut traces = build_traces(&f.model, &forged).unwrap();
+            traces.input_value = f.traces.input_value.clone();
+            let io = PublicIo {
+                input: f.x.clone(),
+                output: forged.public_io().output,
+            };
+            assert_ne!(io.output, f.io.output, "{what}: the claim must be false");
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{what}: {outcome:?}");
+        }
+    }
+
+    /// Two accumulators of one output channel, at different positions, are
+    /// wrong by amounts that cancel. Positions, like channels, are weighted
+    /// by different powers of the challenge.
+    #[test]
+    fn errors_that_cancel_across_positions_are_refused() {
+        let f = conv();
+        let w0 = &f.witness.layers[0];
+        let positions = f.op().positions;
+        // An in-range positive output and a saturated one in one channel.
+        let (up, down) = (0..f.op().n_out)
+            .flat_map(|a| (0..f.op().n_out).map(move |b| (a, b)))
+            .find(|&(a, b)| {
+                a / positions == b / positions && (2..100).contains(&w0.q[a]) && w0.q[b] >= 140
+            })
+            .expect("the fixture has such a pair");
+        let step = 1i64 << f.op().shift;
+        let mut witness = f.witness.clone();
+        let w = &mut witness.layers[0];
+        w.acc[up] += step;
+        w.q[up] += 1;
+        w.pre[up] += 1;
+        w.y[up] = f.op().activate(w.pre[up] as i8) as i64;
+        w.acc[down] -= step;
+        w.q[down] -= 1;
+        w.d[down] -= 1;
+        let io = witness.public_io();
+        assert_ne!(io.output, f.io.output, "the claim under test must be false");
+        let traces = build_traces(&f.model, &witness).unwrap();
+        let outcome = f.attempt(&io, &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    #[test]
+    fn proof_for_an_altered_convolution_fails_against_the_original_commitment() {
+        let f = conv();
+        type Edit = fn(&mut LinearOp);
+        let edits: [(&str, Edit); 3] = [
+            ("weight", |op| op.weight[11] = op.weight[11].wrapping_add(1)),
+            ("bias", |op| op.bias[2] += 1),
+            ("activation table entry", |op| {
+                op.table[200] = op.table[200].wrapping_add(1)
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut op = f.op().clone();
+            edit(&mut op);
+            let other = fixture_of(Model::single(op), f.x.clone());
+            let proof = other.prove_honest();
+            verify(&other.commitment, &other.io, proof.clone()).unwrap();
+            let result = verify(&f.commitment, &other.io, proof);
+            assert!(
+                matches!(result, Err(VerifyError::RootMismatch)),
+                "{what}: {result:?}"
+            );
+        }
+        // Another stride or padding is another wiring, under the same root
+        // or not: the proof is for other tables.
+        for (what, shape) in [
+            ("padding", conv_shape(2, [6, 6], 3, [3, 3], [1, 1], [0, 0])),
+            ("stride", conv_shape(2, [6, 6], 3, [3, 3], [2, 2], [1, 1])),
+            ("kernel", conv_shape(2, [6, 6], 3, [1, 1], [1, 1], [0, 0])),
+        ] {
+            let k = shape.groups();
+            let op = LinearOp::conv(
+                "conv",
+                "x",
+                "y",
+                shape,
+                9,
+                f.op().weight[..3 * k].to_vec(),
+                f.op().bias.clone(),
+                relu_table(),
+            )
+            .unwrap();
+            let other = fixture_of(Model::single(op), f.x.clone());
+            let proof = other.prove_honest();
+            verify(&other.commitment, &other.io, proof.clone()).unwrap();
+            assert!(
+                verify(&f.commitment, &other.io, proof).is_err() || other.io.output.len() != 108,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn commitment_with_other_convolution_parameters_is_refused() {
+        let f = conv();
+        type Edit = fn(&mut TableSpec);
+        let edits: [(&str, Edit); 6] = [
+            ("positions", |t| {
+                if let TableSpec::MatmulCheck { positions, .. } = t {
+                    *positions -= 1
+                }
+            }),
+            ("values per row", |t| {
+                if let TableSpec::MatmulCheck { x_cols, .. } = t {
+                    *x_cols += 1
+                }
+            }),
+            ("fewer values per row", |t| {
+                if let TableSpec::MatmulCheck { x_cols, .. } = t {
+                    *x_cols -= 1
+                }
+            }),
+            ("outputs", |t| {
+                if let TableSpec::MatmulCheck { c_out, .. } = t {
+                    *c_out -= 1
+                }
+            }),
+            ("weights per row", |t| {
+                if let TableSpec::MatmulCheck { w_cols, .. } = t {
+                    *w_cols += 1
+                }
+            }),
+            ("height", |t| {
+                if let TableSpec::MatmulCheck { log_size, .. } = t {
+                    *log_size += 1
+                }
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment.tables[1]);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            assert!(
+                verify(&commitment, &f.io, f.prove_honest()).is_err(),
+                "{what} was accepted"
+            );
+        }
+    }
+
+    // ---- add ---------------------------------------------------------------------
+
+    /// One add of the input to itself, with the identity table, on an input
+    /// chosen to cover every branch: sums in range, past each bound, at each
+    /// bound, and one equal to 126, which is where a selector that is not a
+    /// bit could do the most.
+    fn doubling_with(table: Vec<i8>) -> Fixture {
+        let x: Vec<i8> = vec![63, 100, -100, 5, -7, 127, -128, 0, 64, -65, 1, 50, -64];
+        let add = AddOp::new("add", "x", "x", "y", x.len(), table).unwrap();
+        fixture_of(Model::new(vec![add]).unwrap(), x)
+    }
+
+    fn doubling() -> Fixture {
+        doubling_with(identity_table())
+    }
+
+    /// A dense layer, then its output added to its input: the smallest model
+    /// in which an add reads two different tensors and a tensor has two
+    /// readers.
+    fn residual(matmul: Matmul) -> Fixture {
+        (1..400)
+            .map(|seed| {
+                let mut rng = Lcg(seed);
+                let n = 9;
+                let weight: Vec<i8> = (0..n * n).map(|_| rng.int8()).collect();
+                let bias: Vec<i32> = (0..n).map(|_| (rng.next() % 2001) as i32 - 1000).collect();
+                let x: Vec<i8> = (0..n).map(|_| rng.int8()).collect();
+                let wiring = crate::model::MacWiring::dense(n, n);
+                let mut dense = LinearOp::new(
+                    "fc",
+                    "t0",
+                    "t1",
+                    n,
+                    n,
+                    8,
+                    weight,
+                    bias,
+                    wiring,
+                    identity_table(),
+                )
+                .unwrap();
+                dense.matmul = matmul;
+                let add = AddOp::new("add", "t1", "t0", "t2", n, relu_table()).unwrap();
+                let ops: Vec<Op> = vec![dense.into(), add.into()];
+                fixture_of(Model::new(ops).unwrap(), x)
+            })
+            .find(|f| {
+                let (t0, t1) = (f.witness.tensor(0), f.witness.tensor(1));
+                let sums: Vec<i64> = t0.iter().zip(t1).map(|(a, b)| a + b).collect();
+                sums.iter().any(|&q| q > 127)
+                    && sums.iter().any(|&q| q < -128)
+                    && sums.iter().any(|&q| (2..100).contains(&q))
+                    && t0 != t1
+                    && t0[0] != t0[1]
+                    && t1[0] != t1[1]
+            })
+            .expect("some seed covers every branch")
+    }
+
+    #[test]
+    fn honest_adds_verify() {
+        let f = doubling();
+        let w = &f.witness.layers[0];
+        assert!(w.acc.is_empty() && w.q.is_empty() && w.r.is_empty());
+        assert_eq!(
+            w.pre,
+            vec![126, 127, -128, 10, -14, 127, -128, 0, 127, -128, 2, 100, -128]
+        );
+        assert_eq!(w.b_hi, vec![0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(w.b_lo, vec![0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(w.d, vec![0, 72, 71, 0, 0, 126, 127, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(
+            f.commitment.tables,
+            vec![
+                TableSpec::Input { log_size: 4 },
+                TableSpec::Add {
+                    op: 0,
+                    a: 0,
+                    b: 0,
+                    log_size: 4
+                },
+                TableSpec::Activation { op: 0 },
+                TableSpec::Range {},
+            ]
+        );
+        // The input is read twice by the add, element by element.
+        assert_eq!(f.model.read_counts(0), vec![2; 13]);
+        for table in [identity_table(), relu_table(), random_table(5)] {
+            let f = doubling_with(table);
+            assert!(matches!(f.attempt(&f.io, &f.traces), Accepted));
+            assert_eq!(f.prove_honest().matmul_claims.len(), 0);
+        }
+        for matmul in Matmul::ALL {
+            let f = residual(matmul);
+            assert_eq!(
+                f.model.read_counts(0).iter().max(),
+                Some(&match matmul {
+                    Matmul::Rows => 10,
+                    Matmul::Check => 2,
+                })
+            );
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{matmul:?}: {outcome:?}");
+        }
+    }
+
+    #[test]
+    fn padding_rows_of_an_add_are_constrained_only_within_themselves() {
+        let f = doubling();
+        // Two other addends on a padding row, with everything following: the
+        // row reads nothing and emits nothing, so this is accepted.
+        let outcome = f.attempt_traces(|t| {
+            let add = &mut t.layers[0].add;
+            add.a[14] = m31(3);
+            add.b[14] = m31(4);
+            add.y_sat[14] = m31(7);
+            add.y[14] = m31(7);
+            t.recount_multiplicities(&f.model);
+        });
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        // A padding row whose output is not its sum is still refused.
+        let outcome = f.attempt_traces(|t| {
+            t.layers[0].add.y_sat[14] = m31(7);
+            t.layers[0].add.y[14] = m31(7);
+            t.recount_multiplicities(&f.model);
+        });
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    #[test]
+    fn any_altered_value_of_an_add_is_not_accepted() {
+        let f = doubling();
+        type Edit = fn(&mut LayerWitness);
+        let edits: [(&str, Edit); 5] = [
+            ("b_lo", |w| w.b_lo[3] ^= 1),
+            ("b_hi", |w| w.b_hi[3] ^= 1),
+            ("d", |w| w.d[3] += 1),
+            ("pre", |w| w.pre[3] += 1),
+            ("y", |w| w.y[3] += 1),
+        ];
+        for (what, edit) in edits {
+            let outcome = f.attempt_edit(|w, _| edit(w));
+            assert!(!matches!(outcome, Accepted), "{what}: {outcome:?}");
+        }
+        // An altered addend in the table, with the sum left as it was.
+        for column in 0..2 {
+            let outcome = f.attempt_traces(|t| {
+                let add = &mut t.layers[0].add;
+                [&mut add.a, &mut add.b][column][3] += m31(1);
+            });
+            assert!(!matches!(outcome, Accepted), "addend {column}: {outcome:?}");
+        }
+    }
+
+    /// A sum that is not what the addends give, with everything after it
+    /// consistent and the false output claimed.
+    #[test]
+    fn a_false_sum_is_rejected() {
+        let f = doubling();
+        // Row 3 is 5 + 5 = 10. Claim 11, with both addends as they are.
+        let outcome = f.attempt_edit(|w, io| {
+            w.pre[3] = 11;
+            w.y[3] = 11;
+            io.output[3] = 11;
+        });
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // The same with one addend altered to make the sum come out: the
+        // table is right in itself, and its read of the tensor is not.
+        let mut witness = f.witness.clone();
+        witness.layers[0].pre[3] = 11;
+        witness.layers[0].y[3] = 11;
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        traces.layers[0].add.b[3] = m31(6);
+        let io = witness.public_io();
+        let outcome = f.attempt(&io, &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn an_add_must_saturate_as_the_spec_says() {
+        let f = doubling();
+        // Row 3 is in range (10). Row 1 is past the upper bound (200).
+        type Edit = fn(&mut LayerWitness, &mut PublicIo);
+        let edits: [(&str, Edit); 5] = [
+            // Claiming saturation that did not happen: the distance would
+            // be negative.
+            ("high bit set while in range", |w, io| {
+                w.b_hi[3] = 1;
+                w.d[3] = 10 - 128;
+                w.pre[3] = 127;
+                w.y[3] = 127;
+                io.output[3] = 127;
+            }),
+            ("low bit set while in range", |w, io| {
+                w.b_lo[3] = 1;
+                w.d[3] = -129 - 10;
+                w.pre[3] = -128;
+                w.y[3] = -128;
+                io.output[3] = -128;
+            }),
+            // Not saturating a sum that is out of range: 200 is not an
+            // input of any activation table.
+            ("bits clear while out of range", |w, _| {
+                w.b_hi[1] = 0;
+                w.d[1] = 0;
+                w.pre[1] = 200;
+            }),
+            ("both bits set", |w, _| {
+                w.b_lo[1] = 1;
+                w.d[1] = -257;
+                w.pre[1] = 200 - 2 * 200 + 127 - 128;
+            }),
+            ("distance one too large", |w, _| w.d[1] += 1),
+        ];
+        for (what, edit) in edits {
+            let outcome = f.attempt_edit(edit);
+            assert!(!matches!(outcome, Accepted), "{what}: {outcome:?}");
+        }
+        // The first three leave every constraint satisfied; a lookup is
+        // what fails.
+        for (what, edit) in &edits[..3] {
+            let outcome = f.attempt_edit(*edit);
+            assert!(sum_check_rejects(&outcome), "{what}: {outcome:?}");
+        }
+    }
+
+    /// Row 0 is 63 + 63 = 126. With the upper selector set to -26 instead of
+    /// a bit, the saturated value comes out as 100 and the distance as 52,
+    /// which is a byte. Every lookup is satisfied and the output 100 is
+    /// claimed. Only the constraint that the selector is a bit objects.
+    #[test]
+    fn an_adds_selector_that_is_not_a_bit_is_refused() {
+        let f = doubling();
+        assert_eq!(f.witness.tensor(0)[0] * 2, 126);
+        let outcome = f.attempt_edit(|w, io| {
+            w.b_hi[0] = -26;
+            w.d[0] = -26 * (126 - 128);
+            // q + b_hi * (127 - q), with q = 126.
+            w.pre[0] = 126 - 26;
+            w.y[0] = 100;
+            io.output[0] = 100;
+        });
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // The forgery is otherwise sound: with the selector's square in
+        // place of the selector it would be a bit, and nothing else in it
+        // is out of place.
+        let mut witness = f.witness.clone();
+        witness.layers[0].d[0] = 52;
+        let traces = build_traces(&f.model, &witness).unwrap();
+        assert_eq!(traces.layers[0].add.d[0], m31(52));
+        assert!(traces.range_mult[52] != m31(0));
+    }
+
+    #[test]
+    fn an_add_reads_each_of_its_tensors_where_it_says() {
+        for matmul in Matmul::ALL {
+            let f = residual(matmul);
+            // The two addends exchanged between the columns. The sum, and
+            // so the output, is the same and true; each column reads the
+            // wrong tensor.
+            let outcome = f.attempt_traces(|t| {
+                let add = &mut t.layers[1].add;
+                std::mem::swap(&mut add.a, &mut add.b);
+            });
+            assert!(
+                sum_check_rejects(&outcome),
+                "{matmul:?}, exchanged: {outcome:?}"
+            );
+            // Two elements exchanged within one addend, and the add run on
+            // that: every value was emitted, at another index.
+            let outcome = f.attempt_traces(|t| t.layers[1].add.a.swap(0, 1));
+            assert!(
+                !matches!(outcome, Accepted),
+                "{matmul:?}, reordered: {outcome:?}"
+            );
+        }
+    }
+
+    /// The dense layer is honest. The add is run, honestly and completely,
+    /// on a tensor that differs from the dense layer's output in one
+    /// element, and its output is claimed.
+    #[test]
+    fn an_add_run_on_a_different_tensor_is_rejected() {
+        for matmul in Matmul::ALL {
+            let f = residual(matmul);
+            let mut first = f.witness.layers[0].clone();
+            // An element whose sum is in range and positive, so that the
+            // change reaches the output.
+            let j = (0..first.y.len())
+                .find(|&j| (2..100).contains(&(first.y[j] + f.witness.x[j])))
+                .expect("the fixture has such an element");
+            first.y[j] += 1;
+            let forged = ModelWitness::honest_from(&f.model, &f.x, 1, &[first]);
+            assert_ne!(forged.public_io().output, f.io.output);
+            let mut traces = build_traces(&f.model, &forged).unwrap();
+            traces.layers[0] = f.traces.layers[0].clone();
+            traces.recount_multiplicities(&f.model);
+            let io = forged.public_io();
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{matmul:?}: {outcome:?}");
+        }
+    }
+
+    // ---- a small network with a residual connection --------------------------
+
+    fn random_conv(
+        rng: &mut Lcg,
+        name: &str,
+        tensors: (&str, &str),
+        shape: ConvShape,
+        shift: u32,
+        table: Vec<i8>,
+    ) -> LinearOp {
+        let weight: Vec<i8> = (0..shape.c_out * shape.groups())
+            .map(|_| rng.int8())
+            .collect();
+        let bias: Vec<i32> = (0..shape.c_out)
+            .map(|_| (rng.next() % 2001) as i32 - 1000)
+            .collect();
+        LinearOp::conv(
+            name, tensors.0, tensors.1, shape, shift, weight, bias, table,
+        )
+        .unwrap()
+    }
+
+    /// Five operations on a 1 by 6 by 6 input: a convolution; a second
+    /// convolution whose output is added to the first one's (the residual);
+    /// a strided convolution; and a dense layer. The first convolution's
+    /// output is read twice.
+    fn cnn(dense: Matmul) -> Fixture {
+        let mut rng = Lcg(2026);
+        let same = |c_in, c_out| conv_shape(c_in, [6, 6], c_out, [3, 3], [1, 1], [1, 1]);
+        let down = conv_shape(3, [6, 6], 4, [3, 3], [2, 2], [1, 1]);
+        let conv0 = random_conv(&mut rng, "op0", ("t0", "t1"), same(1, 3), 8, relu_table());
+        let conv1 = random_conv(
+            &mut rng,
+            "op1",
+            ("t1", "t2"),
+            same(3, 3),
+            10,
+            identity_table(),
+        );
+        let add = AddOp::new("op2", "t2", "t1", "t3", 108, relu_table()).unwrap();
+        let conv3 = random_conv(&mut rng, "op3", ("t3", "t4"), down, 10, relu_table());
+        let weight: Vec<i8> = (0..36 * 5).map(|_| rng.int8()).collect();
+        let bias: Vec<i32> = (0..5).map(|_| (rng.next() % 2001) as i32 - 1000).collect();
+        let mut fc = LinearOp::new(
+            "op4",
+            "t4",
+            "t5",
+            36,
+            5,
+            10,
+            weight,
+            bias,
+            crate::model::MacWiring::dense(36, 5),
+            identity_table(),
+        )
+        .unwrap();
+        fc.matmul = dense;
+        let x: Vec<i8> = (0..36).map(|_| rng.int8()).collect();
+        let ops: Vec<Op> = vec![
+            conv0.into(),
+            conv1.into(),
+            add.into(),
+            conv3.into(),
+            fc.into(),
+        ];
+        fixture_of(Model::new(ops).unwrap(), x)
+    }
+
+    #[test]
+    fn a_small_cnn_with_a_residual_connection_proves_and_verifies() {
+        for dense in Matmul::ALL {
+            let f = cnn(dense);
+            assert_eq!(f.commitment.tables.len(), 2 + 3 * 4 + 2);
+            assert_eq!(crate::commitment::n_ops(&f.commitment.tables), Ok(5));
+            assert_eq!(f.model.inputs(2), &[2, 1]);
+            // The first convolution's output is read by the second
+            // convolution, up to nine times an element, and once by the add.
+            assert_eq!(f.model.read_counts(1).iter().max(), Some(&10));
+            assert_eq!(f.model.read_counts(1).iter().min(), Some(&5));
+            // The fixture is worth proving: the add saturates and passes
+            // values through, and the strided convolution has one row to a
+            // group while the others have several.
+            let add = &f.witness.layers[2];
+            assert!(add.b_hi.contains(&1) && add.pre.iter().any(|&v| (1..127).contains(&v)));
+            let single: Vec<bool> = f
+                .commitment
+                .tables
+                .iter()
+                .filter_map(|t| Some(t.check_shape()?.single_row()))
+                .collect();
+            assert_eq!(single[..3], [false, false, true]);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{dense:?}: {outcome:?}");
+            let claims = f.prove_honest().matmul_claims.len();
+            assert_eq!(claims, 3 + (dense == Matmul::Check) as usize);
+        }
+    }
+
+    #[test]
+    fn any_altered_value_in_any_operation_of_the_cnn_is_not_accepted() {
+        let f = cnn(Matmul::Check);
+        type Edit = fn(&mut LayerWitness);
+        let edits: [(&str, Edit); 8] = [
+            ("acc", |w| w.acc[1] += 1),
+            ("q", |w| w.q[1] += 1),
+            ("r", |w| w.r[1] ^= 1),
+            ("b_lo", |w| w.b_lo[1] ^= 1),
+            ("b_hi", |w| w.b_hi[1] ^= 1),
+            ("d", |w| w.d[1] += 1),
+            ("pre", |w| {
+                w.pre[1] = if w.pre[1] < 100 {
+                    w.pre[1] + 1
+                } else {
+                    w.pre[1] - 1
+                }
+            }),
+            ("y", |w| {
+                w.y[1] = if w.y[1] < 100 { w.y[1] + 1 } else { w.y[1] - 1 }
+            }),
+        ];
+        for k in 0..5 {
+            for (what, edit) in edits {
+                // An add has no accumulator, quotient or remainder.
+                if f.witness.layers[k].acc.is_empty() && matches!(what, "acc" | "q" | "r") {
+                    continue;
+                }
+                let outcome = f.attempt_model_edit(|w, _| edit(&mut w.layers[k]));
+                assert!(
+                    !matches!(outcome, Accepted),
+                    "operation {k}, {what}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// Everything from one operation on is run, honestly and completely, on
+    /// a tensor that differs in one element from the one before it, and the
+    /// result is claimed. The operations before stay exactly honest.
+    #[test]
+    fn the_rest_of_the_cnn_run_on_a_different_tensor_is_rejected() {
+        let f = cnn(Matmul::Check);
+        for from in 1..5 {
+            let mut given = f.witness.layers[..from].to_vec();
+            let y = &mut given[from - 1].y;
+            let j = (0..y.len())
+                .find(|&j| y[j] != 0)
+                .expect("a nonzero element");
+            y[j] = if y[j] < 100 { y[j] + 1 } else { y[j] - 1 };
+            let forged = ModelWitness::honest_from(&f.model, &f.x, from, &given);
+            let mut traces = build_traces(&f.model, &forged).unwrap();
+            for k in 0..from {
+                traces.layers[k] = f.traces.layers[k].clone();
+            }
+            traces.recount_multiplicities(&f.model);
+            let io = forged.public_io();
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "from {from}: {outcome:?}");
+        }
+    }
+
+    /// The first convolution's output has two readers. The second
+    /// convolution is run on an altered copy of it while the add reads the
+    /// true one, and everything after follows.
+    #[test]
+    fn two_readers_of_a_tensor_must_read_the_same_tensor() {
+        let f = cnn(Matmul::Check);
+        let int8 = |values: &[i64]| -> Vec<i8> { values.iter().map(|&v| v as i8).collect() };
+        let t1 = int8(f.witness.tensor(1));
+        let mut other = t1.clone();
+        let j = (0..other.len()).find(|&j| other[j] != 0).unwrap();
+        other[j] = if other[j] < 100 {
+            other[j] + 1
+        } else {
+            other[j] - 1
+        };
+
+        let mut forged = f.witness.clone();
+        forged.layers[1] = LayerWitness::honest(&f.model.ops[1], &[&other]);
+        let t2 = int8(&forged.layers[1].y);
+        forged.layers[2] = LayerWitness::honest(&f.model.ops[2], &[&t2, &t1]);
+        let given = forged.layers[..3].to_vec();
+        let forged = ModelWitness::honest_from(&f.model, &f.x, 3, &given);
+
+        // The second convolution's table must hold the altered copy, which
+        // the witness's own first layer does not: lay it out by hand.
+        let mut second = forged.clone();
+        second.layers[0].y = other.iter().map(|&v| v as i64).collect();
+        let altered = build_traces(&f.model, &second).unwrap();
+        let mut traces = build_traces(&f.model, &forged).unwrap();
+        traces.layers[1].check_x = altered.layers[1].check_x.clone();
+        traces.recount_multiplicities(&f.model);
+        let io = forged.public_io();
+        let outcome = f.attempt(&io, &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn proof_for_an_altered_operation_of_the_cnn_fails_against_the_original_commitment() {
+        let f = cnn(Matmul::Check);
+        type Edit = fn(&mut Op);
+        let edits: [(usize, &str, Edit); 5] = [
+            (0, "convolution weight", |op| {
+                let op = op.linear_mut();
+                op.weight[5] = op.weight[5].wrapping_add(1)
+            }),
+            (1, "convolution bias", |op| op.linear_mut().bias[1] += 1),
+            (2, "the add's table", |op| {
+                if let Op::Add(add) = op {
+                    add.table[140] = add.table[140].wrapping_add(1)
+                }
+            }),
+            (3, "strided convolution weight", |op| {
+                let op = op.linear_mut();
+                op.weight[70] = op.weight[70].wrapping_add(1)
+            }),
+            (4, "dense bias", |op| op.linear_mut().bias[3] += 1),
+        ];
+        for (k, what, edit) in edits {
+            let mut ops = f.model.ops.clone();
+            edit(&mut ops[k]);
+            assert_ne!(ops, f.model.ops, "{what}");
+            let other = fixture_of(Model::new(ops).unwrap(), f.x.clone());
+            let proof = other.prove_honest();
+            verify(&other.commitment, &other.io, proof.clone()).unwrap();
+            let result = verify(&f.commitment, &other.io, proof);
+            assert!(
+                matches!(result, Err(VerifyError::RootMismatch)),
+                "{what}: {result:?}"
+            );
+        }
+        // The same operations wired differently: the add reading the first
+        // convolution's output twice. The weights are the same, the read
+        // counts and the table list are not.
+        let mut ops = f.model.ops.clone();
+        if let Op::Add(add) = &mut ops[2] {
+            add.a = "t1".into();
+        }
+        // The second convolution's output is then read by nothing.
+        assert!(Model::new(ops).is_err());
+    }
+
+    #[test]
+    fn commitment_with_another_wiring_of_the_graph_is_refused() {
+        let f = cnn(Matmul::Check);
+        let add = f
+            .commitment
+            .tables
+            .iter()
+            .position(|t| matches!(t, TableSpec::Add { .. }))
+            .unwrap();
+        type Edit = fn(&mut TableSpec);
+        let edits: [(&str, Edit); 4] = [
+            ("the add's first tensor", |t| {
+                if let TableSpec::Add { a, .. } = t {
+                    *a = 1
+                }
+            }),
+            ("the add's second tensor", |t| {
+                if let TableSpec::Add { b, .. } = t {
+                    *b = 0
+                }
+            }),
+            ("the add's tensors exchanged", |t| {
+                if let TableSpec::Add { a, b, .. } = t {
+                    std::mem::swap(a, b)
+                }
+            }),
+            ("the add's height", |t| {
+                if let TableSpec::Add { log_size, .. } = t {
+                    *log_size += 1
+                }
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment.tables[add]);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            assert!(
+                verify(&commitment, &f.io, f.prove_honest()).is_err(),
+                "{what} was accepted"
+            );
+        }
+        // A convolution told to read another tensor.
+        let mut commitment = f.commitment.clone();
+        let second = commitment
+            .tables
+            .iter()
+            .position(|t| matches!(t, TableSpec::MatmulCheck { op: 1, .. }))
+            .unwrap();
+        if let TableSpec::MatmulCheck { input, .. } = &mut commitment.tables[second] {
+            *input = 0;
+        }
+        assert!(verify(&commitment, &f.io, f.prove_honest()).is_err());
+    }
+
     // ---- the description -------------------------------------------------------
 
     fn proof_for_altered_model(f: &Fixture, edit: impl FnOnce(&mut LinearOp)) -> (PublicIo, Proof) {
-        let mut op = f.model.ops[0].clone();
+        let mut op = f.model.ops[0].linear().clone();
         edit(&mut op);
         // Re-validate, as loading from disk would.
         let op = LinearOp::new(
@@ -2944,7 +4482,7 @@ mod tests {
             op.wiring, op.table,
         )
         .unwrap();
-        let model = Model::single(op).with_matmul(f.model.ops[0].matmul);
+        let model = Model::single(op).with_matmul(f.op().matmul);
         let witness = ModelWitness::honest(&model, &f.x);
         let io = witness.public_io();
         let traces = build_traces(&model, &witness).unwrap();
@@ -3039,7 +4577,11 @@ mod tests {
             let edits: [(usize, &str, Edit); 5] = [
                 (0, "input height", |t| *t = TableSpec::Input { log_size: 5 }),
                 (1, "mac height", |t| {
-                    *t = TableSpec::Mac { op: 0, log_size: 7 }
+                    *t = TableSpec::Mac {
+                        op: 0,
+                        input: 0,
+                        log_size: 7,
+                    }
                 }),
                 (2, "rescale height", |t| {
                     if let TableSpec::Rescale { log_size, .. } = t {

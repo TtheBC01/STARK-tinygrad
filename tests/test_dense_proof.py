@@ -242,8 +242,17 @@ def test_setup_is_deterministic_and_describes_the_layer(case):
     # 7 inputs and 9 outputs: 63 multiplies by rows, 7 rows and 9 weight
     # columns with the check.
     first_table = {
-        "rows": {"kind": "mac", "op": 0, "log_size": 6},
-        "check": {"kind": "matmul_check", "op": 0, "log_size": 4, "n_out": 9},
+        "rows": {"kind": "mac", "op": 0, "input": 0, "log_size": 6},
+        "check": {
+            "kind": "matmul_check",
+            "op": 0,
+            "input": 0,
+            "log_size": 4,
+            "c_out": 9,
+            "positions": 1,
+            "w_cols": 9,
+            "x_cols": 1,
+        },
     }[case.matmul]
     assert commitment["tables"] == [
         {"kind": "input", "log_size": 4},

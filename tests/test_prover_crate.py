@@ -13,7 +13,7 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 100, f"expected at least 100 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 150, f"expected at least 150 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
@@ -30,6 +30,11 @@ def test_rust_tests_pass(cargo):
         "prove::tests::a_false_product_is_rejected",
         "prove::tests::no_choice_of_claim_or_running_sums_rescues_a_false_product",
         "prove::tests::a_tampered_matmul_claim_is_rejected",
+        "prove::tests::honest_convolutions_verify_across_shapes",
+        "prove::tests::no_choice_of_claim_or_running_columns_rescues_a_false_convolution",
+        "prove::tests::an_adds_selector_that_is_not_a_bit_is_refused",
+        "prove::tests::a_small_cnn_with_a_residual_connection_proves_and_verifies",
+        "prove::tests::two_readers_of_a_tensor_must_read_the_same_tensor",
         "a_proof_that_makes_the_library_panic_is_rejected_not_crashed_on",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"

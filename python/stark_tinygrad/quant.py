@@ -149,6 +149,82 @@ class LinearParams:
         return self.weight.shape[0]
 
 
+def _pair(value, what: str, minimum: int) -> tuple[int, int]:
+    """A (height, width) pair of integers, each at least ``minimum``."""
+    pair = (value, value) if isinstance(value, (int, np.integer)) else tuple(value)
+    if len(pair) != 2 or any(
+        not isinstance(v, (int, np.integer)) or isinstance(v, bool) or v < minimum for v in pair
+    ):
+        raise QuantError(f"{what} must be one or two integers of at least {minimum}, got {value!r}")
+    return (int(pair[0]), int(pair[1]))
+
+
+@dataclass(frozen=True)
+class ConvParams:
+    """One 2-D convolution over a (channels, height, width) tensor, with
+    zero padding. No dilation and no groups in version 0.
+
+    A convolution is a linear layer applied at every output position: each
+    output element is ``b + sum w_i * x_i`` over one window of the input. The
+    accumulator bound is therefore the linear layer's, taken over the kernel
+    of each output channel. Padding only removes terms, so it holds at the
+    borders too.
+    """
+
+    #: int8, shape (c_out, c_in, kernel height, kernel width).
+    weight: np.ndarray
+    #: int32, shape (c_out,), at scale f_w + f_x.
+    bias: np.ndarray
+    #: The rescale shift s = f_w + f_x - f_y, at least 1.
+    shift: int
+    stride: tuple[int, int] = (1, 1)
+    #: Zero padding added to both sides of the height and of the width.
+    padding: tuple[int, int] = (0, 0)
+    bound: AccumulatorBound = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        weight = self.weight
+        if not isinstance(weight, np.ndarray) or weight.dtype != np.int8 or weight.ndim != 4:
+            raise QuantError("a convolution's weight must be a 4-D int8 numpy array")
+        if 0 in weight.shape:
+            raise QuantError("a convolution's weight must have no empty dimension")
+        object.__setattr__(self, "stride", _pair(self.stride, "stride", 1))
+        object.__setattr__(self, "padding", _pair(self.padding, "padding", 0))
+        object.__setattr__(self, "bound", accumulator_bound(self.matrix, self.bias, self.shift))
+
+    @property
+    def c_out(self) -> int:
+        return self.weight.shape[0]
+
+    @property
+    def c_in(self) -> int:
+        return self.weight.shape[1]
+
+    @property
+    def kernel(self) -> tuple[int, int]:
+        return (self.weight.shape[2], self.weight.shape[3])
+
+    @property
+    def matrix(self) -> np.ndarray:
+        """The weights as a (c_out, c_in * kh * kw) matrix: one row per output
+        channel, one column per element of a window."""
+        return self.weight.reshape(self.c_out, -1)
+
+    def output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, int, int]:
+        """The shape of the output for an input of shape (c_in, h, w)."""
+        if len(input_shape) != 3 or input_shape[0] != self.c_in:
+            raise QuantError(
+                f"a convolution with {self.c_in} input channels cannot read a tensor of "
+                f"shape {tuple(input_shape)}"
+            )
+        spatial = []
+        for size, k, s, p in zip(input_shape[1:], self.kernel, self.stride, self.padding):
+            if size + 2 * p < k:
+                raise QuantError("the kernel is larger than the padded input")
+            spatial.append((size + 2 * p - k) // s + 1)
+        return (self.c_out, spatial[0], spatial[1])
+
+
 def _check_scale(name: str, f: int) -> None:
     if not isinstance(f, int) or isinstance(f, bool) or f < 0:
         raise QuantError(f"{name} must be a non-negative integer, got {f!r}")
@@ -234,6 +310,33 @@ def linear_accumulate_ref(x: np.ndarray, params: LinearParams) -> np.ndarray:
     x64 = x.astype(np.int64)
     w64 = params.weight.astype(np.int64)
     return x64 @ w64.T + params.bias.astype(np.int64)
+
+
+def conv_accumulate_ref(x: np.ndarray, params: ConvParams) -> np.ndarray:
+    """acc = b + sum w * window, for every output channel and position.
+    Input int8 of shape (c_in, h, w); output int64 of shape (c_out, oh, ow).
+
+    Written as the definition: a loop over output positions, each taking its
+    window from the zero-padded input. It shares nothing with the unfold the
+    tinygrad implementation and the exporter use.
+    """
+    _check_int8_array(x, "x")
+    c_out, oh, ow = params.output_shape(x.shape)
+    (kh, kw), (sh, sw), (ph, pw) = params.kernel, params.stride, params.padding
+    padded = np.zeros((x.shape[0], x.shape[1] + 2 * ph, x.shape[2] + 2 * pw), dtype=np.int64)
+    padded[:, ph : ph + x.shape[1], pw : pw + x.shape[2]] = x
+    w64 = params.weight.astype(np.int64)
+    acc = np.empty((c_out, oh, ow), dtype=np.int64)
+    for oy in range(oh):
+        for ox in range(ow):
+            window = padded[:, oy * sh : oy * sh + kh, ox * sw : ox * sw + kw]
+            acc[:, oy, ox] = (w64 * window).sum(axis=(1, 2, 3))
+    return acc + params.bias.astype(np.int64)[:, None, None]
+
+
+def conv2d_ref(x: np.ndarray, params: ConvParams) -> np.ndarray:
+    """Convolution, rescale and saturate."""
+    return saturate_ref(rescale_ref(conv_accumulate_ref(x, params), params.shift))
 
 
 def rescale_ref(acc: np.ndarray, shift: int) -> np.ndarray:
@@ -345,6 +448,51 @@ def linear_accumulate(x: Tensor, params: LinearParams) -> Tensor:
     return (grid * weight).sum(axis=-1) + bias
 
 
+def conv_unfold(
+    t: Tensor,
+    kernel: tuple[int, int],
+    stride: tuple[int, int],
+    padding: tuple[int, int],
+    pad_value: int,
+) -> Tensor:
+    """Lays a (c, h, w) input out as the (c * kh * kw, oh * ow) grid a
+    convolution multiplies: column ``p`` holds the window of output position
+    ``p``, and row ``k`` holds what element ``k`` of the kernel reads at
+    every position.
+
+    Movement only, like :func:`dense_unfold`. The values go through it padded
+    with 0; at export a tensor of element indices goes through it padded with
+    -1, and what comes out is the layer's wiring.
+
+    The windows come from tinygrad's own pooling helper, the one its
+    ``conv2d`` uses. It is private, so tests pin its behaviour.
+    """
+    if len(t.shape) != 3:
+        raise QuantError(f"a convolution reads a (channels, height, width) tensor, got {t.shape}")
+    (kh, kw), (ph, pw) = kernel, padding
+    padded = t.pad(((0, 0), (ph, ph), (pw, pw)), value=pad_value)
+    windows = padded._pool(kernel, stride)  # (c, oh, ow, kh, kw)
+    c, oh, ow = windows.shape[:3]
+    return windows.permute(0, 3, 4, 1, 2).reshape(c * kh * kw, oh * ow)
+
+
+def conv_accumulate(x: Tensor, params: ConvParams) -> Tensor:
+    """acc = b + sum w * window, as int32 of shape (c_out, oh, ow)."""
+    _require_dtype(x, dtypes.int8, "x")
+    c_out, oh, ow = params.output_shape(tuple(x.shape))
+    grid = conv_unfold(x.cast(dtypes.int32), params.kernel, params.stride, params.padding, 0)
+    weight = Tensor(params.matrix, device=x.device).cast(dtypes.int32)
+    bias = Tensor(params.bias, device=x.device)
+    # (c_out, k, 1) * (1, k, positions), summed over k.
+    acc = (weight.unsqueeze(-1) * grid.unsqueeze(0)).sum(axis=1) + bias.unsqueeze(-1)
+    return acc.reshape(c_out, oh, ow)
+
+
+def conv2d(x: Tensor, params: ConvParams) -> Tensor:
+    """Convolution, rescale and saturate."""
+    return saturate(rescale(conv_accumulate(x, params), params.shift))
+
+
 def rescale(acc: Tensor, shift: int) -> Tensor:
     """q = floor((acc + 2**(s-1)) / 2**s), as int32. On signed integers ``>>``
     is an arithmetic shift, which floors."""
@@ -371,13 +519,18 @@ def activation(x: Tensor, table: np.ndarray) -> Tensor:
     return Tensor(table, device=x.device)[x.cast(dtypes.int32) + INT8_ABS_MAX]
 
 
-def add(a: Tensor, b: Tensor) -> Tensor:
-    """Elementwise add of two tensors at the same scale, saturated."""
+def add_sum(a: Tensor, b: Tensor) -> Tensor:
+    """a + b as int32, before saturation."""
     _require_dtype(a, dtypes.int8, "a")
     _require_dtype(b, dtypes.int8, "b")
     if a.shape != b.shape:
         raise QuantError(f"add needs equal shapes in v0, got {a.shape} and {b.shape}")
-    return saturate(a.cast(dtypes.int32) + b.cast(dtypes.int32))
+    return a.cast(dtypes.int32) + b.cast(dtypes.int32)
+
+
+def add(a: Tensor, b: Tensor) -> Tensor:
+    """Elementwise add of two tensors at the same scale, saturated."""
+    return saturate(add_sum(a, b))
 
 
 # --------------------------------------------------------------------------
@@ -391,6 +544,30 @@ class DenseLayer:
 
     linear: LinearParams
     #: int8 table of 256 entries, or None for no activation.
+    table: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class ConvLayer:
+    """A convolution followed by an optional table activation."""
+
+    conv: ConvParams
+    table: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class AddLayer:
+    """An elementwise add of two tensors, saturated, followed by an optional
+    table activation."""
+
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:

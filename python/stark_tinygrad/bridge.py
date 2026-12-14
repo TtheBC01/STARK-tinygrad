@@ -4,20 +4,27 @@ Arrays go into uncompressed ``.npz`` archives. The prover reads only stored
 members, so they must be written with ``numpy.savez``, never
 ``savez_compressed``. Each archive holds exactly the arrays listed.
 
-    <model dir>/model.json      the description, including activation tables
-    <model dir>/weights.npz     <op>.weight        int8   (n_out, n_in)
-                                <op>.bias          int32  (n_out,)
-    <model dir>/wiring.npz      <op>.weight_index  int64  (n_out * n_in,)
+    <model dir>/model.json      the description: tensors, operations, activation tables
+    <model dir>/weights.npz     <op>.weight        int8   dense (n_out, n_in);
+                                                          convolution (c_out, c_in, kh, kw)
+                                <op>.bias          int32  one per output or output channel
+    <model dir>/wiring.npz      dense layer:
+                                <op>.weight_index  int64  (n_out * n_in,)
                                 <op>.input_index   int64  (n_out * n_in,)
                                 <op>.reset         uint8  (n_out * n_in,)
+                                convolution:
+                                <op>.unfold_index  int64  (window elements * positions,)
+                                                          the input element read, -1 for padding
     <model dir>/commitment.json written by `setup`
-    <run dir>/witness.npz       <model input>      int8   (n_in,)
-                                <op's output>      int8   (n_out,)  one per operation
-                                <op>.pre           int8   (n_out,)  saturated, before the activation
-                                <op>.acc           int64  (n_out,)
-                                <op>.q, .r         int64  (n_out,)  rescale hints
-                                <op>.b_lo, .b_hi, .d  int64 (n_out,)  saturate hints
-    <run dir>/io.npz            <model input>      int8             the public statement
+    <run dir>/witness.npz       <model input>      int8   every tensor is one dimension:
+                                <op's output>      int8   its elements in row-major order
+                                <op>.pre           int8   saturated, before the activation
+                                dense layer and convolution:
+                                <op>.acc           int64  accumulators
+                                <op>.q, .r         int64  rescale hints
+                                every operation, an add included:
+                                <op>.b_lo, .b_hi, .d  int64  saturate hints
+    <run dir>/io.npz            <model input>      int8   the public statement
                                 <model output>     int8
     <run dir>/proof.bin         written by `prove`
 
@@ -277,8 +284,9 @@ def verify(
     """
     names = json.loads(Path(commitment).read_text())
     arrays = {
-        names["public_input"]["name"]: np.asarray(public_input),
-        names["public_output"]["name"]: np.asarray(public_output),
+        # A tensor is stated as its elements in row-major order.
+        names["public_input"]["name"]: np.asarray(public_input).reshape(-1),
+        names["public_output"]["name"]: np.asarray(public_output).reshape(-1),
     }
     with tempfile.TemporaryDirectory() as tmp:
         io_path = Path(tmp) / "io.npz"

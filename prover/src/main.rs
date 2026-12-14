@@ -38,9 +38,10 @@ usage:
 proof parameters:
   insecure-test   for tests only; provides no meaningful security
 
-how a layer's products are proved (default: check):
-  check           the randomized matmul check, one row per input element
-  rows            one row per scalar multiply";
+how a dense layer's products are proved (default: check):
+  check           the randomized matmul check
+  rows            one row per scalar multiply
+a convolution is always proved with the matmul check";
 
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
@@ -131,7 +132,7 @@ fn cmd_setup(args: &Args) -> ExitCode {
 #[cfg(feature = "prover")]
 fn cmd_prove(args: &Args) -> ExitCode {
     use stark_tinygrad_prover::commitment::matmul_choices;
-    use stark_tinygrad_prover::model::{Model, ModelWitness};
+    use stark_tinygrad_prover::model::{Matmul, Model, ModelWitness};
     use stark_tinygrad_prover::prove::{build_traces, prove, setup};
 
     const MISMATCH_FLAG: &str = "--allow-commitment-mismatch";
@@ -163,7 +164,13 @@ fn cmd_prove(args: &Args) -> ExitCode {
     match matmul_choices(&commitment.tables) {
         Ok(choices) if choices.len() == model.ops.len() => {
             for (op, matmul) in model.ops.iter_mut().zip(choices) {
-                op.matmul = matmul;
+                match (op.as_linear_mut(), matmul) {
+                    (Some(op), Some(matmul)) if op.conv.is_none() || matmul == Matmul::Check => {
+                        op.matmul = matmul
+                    }
+                    (None, None) => {}
+                    _ => return fail("commitment.json is for a model with other operations"),
+                }
             }
         }
         Ok(_) => return fail("commitment.json is for a model with another number of layers"),

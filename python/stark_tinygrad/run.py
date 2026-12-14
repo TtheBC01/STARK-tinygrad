@@ -10,19 +10,27 @@ from pathlib import Path
 import numpy as np
 from tinygrad import Tensor
 
-from .export import HINT_PARTS, LayerValues, ModelDescription, layer_values
+from .export import (
+    HINT_PARTS,
+    HINT_PARTS_BY_KIND,
+    AddValues,
+    LayerValues,
+    ModelDescription,
+    add_values,
+    layer_values,
+)
 from .quant import QuantError
-from .trace import record
+from .trace import ADD, CONV2D, record
 
 
 @dataclass
 class Witness:
-    """What one inference supplies: the model's input and every layer's
+    """What one inference supplies: the model's input and every operation's
     values. The accumulators, quotients, saturated values and outputs are
     tinygrad's own execution; the remaining hints are derived from them."""
 
     x: np.ndarray
-    layers: list[LayerValues]
+    layers: list[LayerValues | AddValues]
 
     @property
     def output(self) -> np.ndarray:
@@ -30,36 +38,49 @@ class Witness:
 
     def write(self, run_dir: Path, description: ModelDescription) -> None:
         """Writes ``witness.npz``, and ``io.npz`` with the public input and
-        output taken from the witness."""
+        output taken from the witness. Every array is one dimension: a
+        tensor's elements in row-major order."""
         if len(self.layers) != len(description.ops):
             raise QuantError("the witness and the description have different layer counts")
         run_dir = Path(run_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
-        arrays = {description.input_name: self.x}
+        x = self.x.reshape(-1)
+        arrays = {description.input_name: x}
         for op, layer in zip(description.ops, self.layers):
             arrays[op.output] = layer.y
             arrays[f"{op.name}.pre"] = layer.pre
-            for part in HINT_PARTS:
+            for part in HINT_PARTS_BY_KIND[op.kind]:
                 arrays[f"{op.name}.{part}"] = getattr(layer, part)
         for key, array in arrays.items():
             expected = np.int64 if key.rsplit(".", 1)[-1] in HINT_PARTS else np.int8
             if array.dtype != expected:
                 raise QuantError(f"witness array {key} must be {np.dtype(expected).name}")
+            if array.ndim != 1:
+                raise QuantError(f"witness array {key} must have one dimension")
         np.savez(run_dir / "witness.npz", **arrays)
         np.savez(
             run_dir / "io.npz",
-            **{description.input_name: self.x, description.output_name: self.output},
+            **{description.input_name: x, description.output_name: self.output},
         )
 
 
-def _same_layer(recorded, op) -> bool:
-    """Whether a recorded layer has the parameters and table of a described one."""
-    a, b = recorded.params, op.layer.linear
-    if a is not b and not (
-        a.shift == b.shift
-        and np.array_equal(a.weight, b.weight)
-        and np.array_equal(a.bias, b.bias)
-    ):
+def _same_params(a, b, kind: str) -> bool:
+    if a is b:
+        return True
+    same = a.shift == b.shift and np.array_equal(a.weight, b.weight) and np.array_equal(a.bias, b.bias)
+    if kind == CONV2D:
+        same = same and a.stride == b.stride and a.padding == b.padding
+    return same
+
+
+def _same_layer(recorded, op, tensor_index: dict[str, int]) -> bool:
+    """Whether a recorded layer is the described one: the same kind, reading
+    the same tensors, with the same parameters and table."""
+    if recorded.kind != op.kind:
+        return False
+    if recorded.inputs != tuple(tensor_index[name] for name in op.inputs):
+        return False
+    if op.kind != ADD and not _same_params(recorded.params, op.params, op.kind):
         return False
     ta, tb = recorded.table, op.layer.table
     if ta is None or tb is None:
@@ -75,21 +96,27 @@ def run(
 
     The run must apply the layers the description was exported from.
     """
+    if tuple(x.shape) != description.input_shape:
+        raise QuantError(
+            f"the model was exported for an input of shape {description.input_shape}, "
+            f"not {tuple(x.shape)}"
+        )
     recorded = record(model, x)
     if len(recorded.ops) != len(description.ops):
         raise QuantError("the model applied a different number of layers than its description has")
+    tensor_index = {name: i for i, name in enumerate(description.shapes)}
     layers = []
     for got, op in zip(recorded.ops, description.ops):
-        if not _same_layer(got, op):
-            raise QuantError(f"layer {op.name} ran with parameters other than the exported ones")
-        values = layer_values(
-            op,
-            got.input.numpy(),
-            got.acc.numpy().astype(np.int64),
-            got.q.numpy().astype(np.int64),
-        )
+        if not _same_layer(got, op, tensor_index):
+            raise QuantError(f"layer {op.name} ran differently from the exported one")
+        q = got.q.numpy().astype(np.int64)
+        inputs = [t.numpy() for t in got.input_tensors]
+        if op.kind == ADD:
+            values = add_values(op, inputs[0], inputs[1], q)
+        else:
+            values = layer_values(op, inputs[0], got.acc.numpy().astype(np.int64), q)
         # The saturated value and the output are tinygrad's, not derived.
-        values.pre = got.pre.numpy()
-        values.y = got.output.numpy()
+        values.pre = got.pre.numpy().reshape(-1)
+        values.y = got.output.numpy().reshape(-1)
         layers.append(values)
-    return recorded.output, Witness(x=x.numpy(), layers=layers)
+    return recorded.result, Witness(x=x.numpy(), layers=layers)

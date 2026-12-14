@@ -366,12 +366,129 @@ The script is not in the repository, as before.
 - **Convolution**, and the two-sided form of the check it needs. That is milestone 6.
 - **Any security level, and any cost at real parameters.** As before.
 
+## Milestone 6: convolution, add, and models that are graphs
+
+### What was built
+
+- **Convolution in the quantization module** (`quant.py`): `ConvParams`, a reference written as a loop over output positions, and a tinygrad implementation built on an explicit unfold. The accumulator bound is the dense layer's, over one window.
+- **A recorder for graphs** (`trace.py`): `st.conv2d`, `st.add` and `st.flatten` beside `st.linear` and `st.activation`. A tensor may be read more than once.
+- **The exporter and run mode for graphs** (`export.py`, `run.py`): operations of three kinds, tensor shapes, a convolution's wiring from index tensors, and an add's values.
+- **In the prover:**
+  - *The model* is a list of operations, each a dense layer, a convolution or an add, with the tensors each reads.
+  - *One matmul check table* proves a dense layer or a convolution. It has a group of rows per column of the weight matrix, a few weights and a few input values to a row. DESIGN.md has the argument under "Matrix multiplication: two strategies".
+  - *An add table* reads two tensors and applies the saturate gadget and the activation to their sum.
+  - *The table list* names the tensors each table reads, so the graph is part of the commitment.
+- **`examples/residual_cnn.py`** proves a CNN with a residual connection from a script.
+
+### The exit test
+
+"A small CNN with a residual connection is proved end to end."
+
+- `test_residual_cnn_is_proved_from_a_script` runs the example: a 1 × 16 × 16 image through a convolution, a residual block (a second convolution whose output is added to the first one's), a strided convolution and a dense layer, about 250,000 multiplies. Nothing is hand-written. The proof is accepted; the numpy re-evaluation from the files on disk matches tinygrad at every value of every operation; a false output is not accepted.
+- `a_small_cnn_with_a_residual_connection_proves_and_verifies` is the same shape in Rust, on a 6 × 6 image, with the dense layer proved each way.
+
+### Results
+
+Run on the development machine, with the insecure test parameters; best of a few runs (`cargo run --release --example compare_matmul`).
+
+| Model | Multiplies | Preprocessed cells | Main cells | Interaction cells | Columns | Setup | Prove | Verify | Proof |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CNN, 1 × 16 × 16 image, 8 channels | 249,856 | 147,792 | 116,656 | 299,456 | 551 | 1.9 ms | 31 ms | 1.4 ms | 31,774 B |
+| CNN, 1 × 32 × 32 image, 16 channels | 3,768,320 | 1,114,960 | 903,856 | 2,300,288 | 545 | 11 ms | 153 ms | 1.6 ms | 35,612 B |
+| dense 1024 → 1024, check | 1,048,576 | 1,073,920 | 16,896 | 100,352 | 342 | 10 ms | 36 ms | 1.5 ms | 24,415 B |
+| dense 1024 → 1024, rows | 1,048,576 | 7,346,944 | 2,109,952 | 4,225,024 | 72 | 170 ms | 1,246 ms | 0.9 ms | 27,560 B |
+| MLP 784 → 128 → 64 → 10, check | 109,184 | 148,240 | 5,552 | 23,744 | 402 | 1.9 ms | 12 ms | 1.4 ms | 24,091 B |
+
+- **The larger CNN is 0.85 committed cells and 0.3 preprocessed cells per multiply.** A row per multiply would be 6 and 7.
+- **A convolution's cost is its unfold, not its weights.** Each input element is read once for every window it is in, and each read is a committed cell and a lookup. The weights are a small part of the preprocessed columns; the indices and flags of the reads are most of it.
+- **The wide dense layer no longer pays.** With the weights split over rows, a 1024 → 1024 layer has 342 columns in place of 1,100, a proof smaller than by rows, and verification in 1.5 ms where it took 5.9.
+
+The Python example, through files and three runs of the binary, took 0.05 s to prove in one run. Its export took 2.2 s, nearly all of it tinygrad compiling kernels for the first time.
+
+### Facts established about tinygrad at the pin
+
+All **run** at v0.14.0, on `NV` and on the `PYTHON` emulator.
+
+- **`conv2d` is a pad, the pooling helper, and a multiply and sum.** Read in `tinygrad/mixin/op.py`. The pooling helper `_pool` is in `tinygrad/mixin/movement.py`; it is private.
+- **`t.pad(((0, 0), (ph, ph), (pw, pw)), value=v)` followed by `._pool(kernel, stride)`** gives shape (channels, out height, out width, kernel height, kernel width). Permuted and reshaped it is the convolution's unfold.
+- **The same two calls work on an int32 tensor of element indices padded with −1.** The result equals the convolution's wiring written out from its definition with plain loops, for every shape tested, on both backends. `test_convolution_wiring_from_index_tensors_is_the_definition` pins this.
+- **tinygrad's own `conv2d` on int32 operands agrees** with the reference. It is compared, not used.
+- **`reshape` returns a new object when the shape changes and the same object when it does not.** The recorder tells tensors apart by identity, so `st.flatten` registers whatever it gets back as the tensor it was given.
+
+### Things learned
+
+- **Rust derives the convolution's wiring independently and it matched the first time.** The exporter's array comes from tinygrad's movement operations; setup's comes from five nested loops over the declared shape. Requiring them equal is the strongest check on the exporter that exists so far.
+- **One challenge is enough for a two-sided check.** Weighting element (o, p) by a power of z that depends on o · P + p makes the weights of the outputs r = z^P apart, and the rescale table's Horner sum over its rows, in order, produces exactly those weights. No second challenge and no column of powers.
+- **Spare slots go first.** A group's rows have room for more weights and values than the layer has, unless the counts divide evenly. Putting the zeros before the real entries means Horner's rule ignores them; putting them after would multiply the sum by a power of the challenge.
+- **Padding needs no constraint.** The design had a flag forcing a padding cell to zero. Leaving the cell out of the sum, and out of the lookups, does the same with nothing to enforce. `padding_cannot_be_given_a_value` is the forgery this prevents: accumulators computed as if the padding were 3, with 3 written in every padding cell.
+- **A tensor with two readers needs nothing new.** Its producer's read count is the total over its readers, which is a preprocessed number. `two_readers_of_a_tensor_must_read_the_same_tensor` runs one reader on an altered copy.
+- **A tensor nothing reads has to be refused.** It would be emitted with a read count of zero and tied to nothing. The recorder, the description and the Rust model each refuse it.
+- **The add's selector must be a bit, and one sum shows it.** For 63 + 63 = 126, an upper selector of −26 gives a saturated value of 100 and a distance of 52, which is a byte. Every lookup is satisfied. `an_adds_selector_that_is_not_a_bit_is_refused` is that forgery.
+- **Rewriting the prover around a list of tables left the 135 existing tests passing but one**, which expected an old JSON string. Per-table preprocessed columns are now looked up by name, so a column built in the wrong order is an error and not a silent mismatch.
+
+### Checking that the tests bite
+
+Each constraint, lookup and check was removed in turn and the suite rerun. The list was rewritten for this milestone, because the prover was: 83 removals, of the constraints, the lookups, the verifier's checks, the commitment's and the model's validation, the command line, and the Python recorder, exporter, run mode and quantization code.
+
+**78 were caught on the first pass and 5 were not.** None of the five was a hole in a proof; each was a check that nothing tested directly:
+
+| Removed | Why nothing noticed | What was done |
+| --- | --- | --- |
+| Setup's rule that an add's two tensors have one shape | Every test's tensors differed in element count as well, which another check refuses | Added `test_setup_refuses_an_add_of_tensors_of_different_shapes`: equal counts, different shapes, with a control |
+| The recorder's refusal of a tensor it did not produce | A later check refused the same model, with a worse message | The test now requires the recorder's own message |
+| The recorder's refusal of an activation after its input was read | The export self-check caught the resulting description, because tinygrad had read the value before the activation and the description said after | The test now requires the recorder's own message |
+| The recorder's refusal of a dense layer reading an unflattened tensor | The test's model was wrong: its convolution had the wrong channel count and was refused for that. With that fixed, a lower-level check still refused it | The model was fixed and the test requires the recorder's own message |
+| The cast of the input to int32 before a convolution's multiply | Not a real weakening: the weights are int32 already, and tinygrad promotes | The removal was redefined to drop both casts, which is caught |
+
+All 83 are caught now.
+
+The new constraints and checks, and a test that fails when each is removed:
+
+| Removed or weakened | Caught by |
+| --- | --- |
+| A group's running weights, or its running values | `an_altered_running_column_of_a_group_is_refused`, `no_choice_of_claim_or_running_columns_rescues_a_false_convolution` |
+| The flag that leaves a cell that reads nothing out of the sum | `padding_cannot_be_given_a_value`, `cells_that_read_nothing_do_not_count` |
+| The check table's running-sum constraint | `a_false_product_in_a_convolution_is_refused` and the dense ones |
+| The challenge, fixed at one | `errors_that_cancel_across_positions_are_refused` and the dense ones |
+| One bus id for every tensor | `an_add_reads_each_of_its_tensors_where_it_says`, `claiming_an_intermediate_tensor_as_the_output_is_rejected` |
+| The element index in a tensor's tuple | `a_convolution_run_on_a_different_input_is_rejected` and four others |
+| The saturate gadget's four constraints, now shared | the rescale tests, and `an_add_must_saturate_as_the_spec_says`, `an_adds_selector_that_is_not_a_bit_is_refused`, `a_false_sum_is_rejected` |
+| The range lookup of an add's distance | `an_add_must_saturate_as_the_spec_says` |
+| Commitment: an operation reading a later tensor; the check table's column bounds; outputs beyond the rescale table | `table_lists_of_a_graph` |
+| Model: an unknown tensor, a mismatched element count, a tensor nothing reads | `a_model_is_a_graph_of_operations` |
+| Setup's comparison of a convolution's exported wiring with its own | `test_setup_refuses_a_convolution_whose_wiring_is_not_its_own` |
+| A convolution asked for by rows | `a_convolution_is_laid_out_in_groups_of_rows` |
+| The exporter's wiring reversed; its re-evaluation reading an element for padding; the self-check | the export tests, which fail at the self-check |
+| The convolution's pad value, its window order, its bias; the reference's stride | `test_convolution_matches_the_reference`, `test_convolution_agrees_with_tinygrads_own` |
+| The run mode's comparison of tensors read, and of stride and padding | `test_run_refuses_a_graph_other_than_the_one_exported` |
+
+Six changes break honest proofs and so are caught by many tests at once: a check table whose rows give nothing back of the claim, one whose every row adds its group's product, one that does not read its tensor, powers that do not separate outputs by position, a rescale sum without the bias, and padding that reads element 0.
+
+The bit-flip test now also runs on a convolution's proof and an add's.
+
+The script is not in the repository, as before.
+
+### Not covered
+
+- **Pooling, batch dimensions, dilation, groups and concatenation.** None is built.
+- **An add of one tensor under two shapes**, a flattened tensor and the same tensor unflattened, is refused by the exporter and by setup. The elements would line up; the rule that an add's tensors have one shape is applied to the shapes their layers gave them.
+- **An add of tensors at different scales.** The spec has both inputs at one scale.
+- **Dense layers proved by rows inside a larger graph** are covered by two fixtures only; the row-per-multiply table is otherwise tested on chains.
+- **The layout's two numbers** were not tuned.
+- **The `PYTHON` emulator runs the small convolution tests only.** The CNN end-to-end tests run on `NV`.
+- **That the challenge is drawn after the main trace is committed**, as at milestone 5.
+- **Any security level, and any cost at real parameters.**
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
 - **The matmul check did not replace multiply-accumulate; it joined it.** DESIGN.md said "replaces from milestone 5". Both are kept, chosen at setup, because the exit test needs both and the baseline is the simpler thing to trust. The check is the default.
 - **The matmul check has no column of powers.** The design and the milestone 0 probe expected one. The check table's combination is a fixed expression over preprocessed columns, and the rescale table uses Horner's rule, so the only committed challenge-dependent columns are two running sums per layer.
 - **The proof carries a value the design did not mention**, the claim that links a checked layer's two tables. This is the one format change since the freeze, agreed by the owner beforehand.
+- **Padding is not forced to zero.** DESIGN.md gave a padding row "a preprocessed flag that forces its input value to zero". As built the flag leaves the cell out of the sum and out of the lookups.
+- **The matmul check became two-sided with one challenge**, where the design's formula had two. The powers of one challenge do both jobs.
+- **"Elementwise add with rescale"** in the milestone table is not what the quantization spec says, and the spec was followed: no rescale.
+- **The model stopped being a chain** one milestone later than the exporter design implied: the design's description of layer functions already included `add`, which needs a graph.
 - **The verifier has one more duty than DESIGN.md listed:** binding the statement to the transcript before challenges are drawn. Added to the design's table.
 - **A verdict must survive a verifier panic.** Not in the design. Added as a milestone 2 requirement.
 - **`run` takes the description**, and `setup` and `prove` take directories, unlike the first API sketch. DESIGN.md now shows the API as built.
