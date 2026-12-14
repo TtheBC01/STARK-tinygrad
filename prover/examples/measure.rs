@@ -1,0 +1,616 @@
+//! Measures the prover against model size: time, peak memory and proof size.
+//!
+//! ```text
+//! cargo run --release --example measure -- --out measurements.jsonl
+//! cargo run --release --example measure -- --specs resnet:3:16:32 --params insecure-test
+//! ```
+//!
+//! `--raw POW:BLOWUP:QUERIES[:FOLD[:LAST]]` measures the prover with proof
+//! parameters given as numbers: grinding bits, log2 of the blowup, FRI
+//! queries, the FRI fold step and the log2 size of the last FRI layer. Only a
+//! named parameter set can be committed to, so such a run has no commitment
+//! and its proof is not verified. It is for comparing settings.
+//!
+//! Each measurement runs in a process of its own, so that its peak memory is
+//! its own. The parent starts this same program once per measurement with
+//! `--one`, and the child prints one line of JSON.
+//!
+//! A model is named by a spec:
+//!
+//! ```text
+//! dense:IN:OUT            one dense layer
+//! mlp                     784 -> 128 -> 64 -> 10
+//! cnn:SIZE:WIDTH          the shape of examples/residual_cnn.py
+//! resnet:BLOCKS:WIDTH:SIZE  a CIFAR-style residual network on a 3 x SIZE x SIZE
+//!                         image: a stem, three stages of BLOCKS residual
+//!                         blocks at WIDTH, 2 WIDTH and 4 WIDTH channels, and
+//!                         a dense layer. resnet:3:16:32 has the convolutions
+//!                         of ResNet-20.
+//! ```
+//!
+//! The weights are random. Nothing here is a trained model, and the networks
+//! have a dense layer where the originals pool, because there is no pooling.
+//!
+//! "inference" is this crate's own integer forward pass on one thread, which
+//! is what the witness is computed from. It is a yardstick, not a tuned
+//! inference engine.
+//!
+//! Memory is read from `/proc/self/status`, so the memory columns are empty
+//! anywhere but Linux.
+
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, TableSpec};
+use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
+use stark_tinygrad_prover::model::{
+    identity_table, relu_table, AddOp, ConvShape, LinearOp, MacWiring, Matmul, Model, ModelWitness,
+    Op,
+};
+use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ProveTimings};
+use stark_tinygrad_prover::verify::verify;
+use stwo::core::fri::FriConfig;
+use stwo::core::pcs::PcsConfig;
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    fn int8(&mut self) -> i8 {
+        (self.next() % 256) as u8 as i8
+    }
+
+    fn bias(&mut self) -> i32 {
+        (self.next() % 4097) as i32 - 2048
+    }
+}
+
+/// A shift that leaves a layer of random int8 weights with outputs spread
+/// over the int8 range, so the model is not a degenerate one.
+fn shift_for(fan_in: usize) -> u32 {
+    ((fan_in as f64).sqrt() * 85.0).log2().ceil().max(1.0) as u32
+}
+
+/// Builds a model one operation at a time, naming tensors `t0`, `t1`, ...
+struct Builder {
+    rng: Lcg,
+    ops: Vec<Op>,
+    multiplies: u64,
+    parameters: u64,
+}
+
+impl Builder {
+    fn new(seed: u64) -> Self {
+        Self {
+            rng: Lcg(seed),
+            ops: Vec::new(),
+            multiplies: 0,
+            parameters: 0,
+        }
+    }
+
+    fn tensor(t: usize) -> String {
+        format!("t{t}")
+    }
+
+    /// The number of the tensor the next operation writes.
+    fn next_tensor(&self) -> usize {
+        self.ops.len() + 1
+    }
+
+    fn count(&mut self, op: &LinearOp) {
+        self.multiplies += (op.c_out * op.groups * op.positions) as u64;
+        self.parameters += (op.weight.len() + op.bias.len()) as u64;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv(
+        &mut self,
+        input: usize,
+        channels: (usize, usize),
+        hw: usize,
+        kernel: usize,
+        stride: usize,
+        relu: bool,
+    ) -> usize {
+        let shape = ConvShape {
+            c_in: channels.0,
+            h: hw,
+            w: hw,
+            c_out: channels.1,
+            kernel: [kernel, kernel],
+            stride: [stride, stride],
+            padding: [kernel / 2, kernel / 2],
+        };
+        let output = self.next_tensor();
+        let weight = (0..shape.c_out * shape.groups())
+            .map(|_| self.rng.int8())
+            .collect();
+        let bias = (0..shape.c_out).map(|_| self.rng.bias()).collect();
+        let op = LinearOp::conv(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            shape,
+            shift_for(shape.groups()),
+            weight,
+            bias,
+            if relu { relu_table() } else { identity_table() },
+        )
+        .expect("a convolution within the accumulator bound");
+        self.count(&op);
+        self.ops.push(op.into());
+        output
+    }
+
+    fn dense(&mut self, input: usize, n_in: usize, n_out: usize, relu: bool) -> usize {
+        let output = self.next_tensor();
+        let weight = (0..n_in * n_out).map(|_| self.rng.int8()).collect();
+        let bias = (0..n_out).map(|_| self.rng.bias()).collect();
+        let mut op = LinearOp::new(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            n_in,
+            n_out,
+            shift_for(n_in),
+            weight,
+            bias,
+            MacWiring::dense(n_in, n_out),
+            if relu { relu_table() } else { identity_table() },
+        )
+        .expect("a dense layer within the accumulator bound");
+        op.matmul = Matmul::Check;
+        self.count(&op);
+        self.ops.push(op.into());
+        output
+    }
+
+    fn add(&mut self, a: usize, b: usize, n: usize) -> usize {
+        let output = self.next_tensor();
+        let op = AddOp::new(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(a),
+            &Self::tensor(b),
+            &Self::tensor(output),
+            n,
+            relu_table(),
+        )
+        .expect("an add");
+        self.ops.push(op.into());
+        output
+    }
+}
+
+struct Built {
+    model: Model,
+    input: Vec<i8>,
+    multiplies: u64,
+    parameters: u64,
+    describe: String,
+}
+
+fn build(spec: &str) -> Result<Built, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let number = |i: usize| -> Result<usize, String> {
+        parts
+            .get(i)
+            .and_then(|text| text.parse().ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("{spec:?}: expected a positive number in place {i}"))
+    };
+    let seed = spec.bytes().fold(17u64, |h, b| h * 31 + b as u64);
+    let mut b = Builder::new(seed);
+    let (n_in, describe) = match parts[0] {
+        "dense" => {
+            let (n_in, n_out) = (number(1)?, number(2)?);
+            b.dense(0, n_in, n_out, true);
+            (n_in, format!("dense layer {n_in} -> {n_out}"))
+        }
+        "mlp" => {
+            let widths = [784, 128, 64, 10];
+            for (k, pair) in widths.windows(2).enumerate() {
+                b.dense(k, pair[0], pair[1], k + 2 < widths.len());
+            }
+            (784, "MLP 784 -> 128 -> 64 -> 10".into())
+        }
+        "cnn" => {
+            let (hw, width) = (number(1)?, number(2)?);
+            let stem = b.conv(0, (1, width), hw, 3, 1, true);
+            let inner = b.conv(stem, (width, width), hw, 3, 1, false);
+            let sum = b.add(inner, stem, width * hw * hw);
+            let down = b.conv(sum, (width, 2 * width), hw, 3, 2, true);
+            let half = hw / 2;
+            b.dense(down, 2 * width * half * half, 10, false);
+            (
+                hw * hw,
+                format!("residual CNN, 1x{hw}x{hw} image, {width} channels"),
+            )
+        }
+        "resnet" => {
+            let (blocks, width, image) = (number(1)?, number(2)?, number(3)?);
+            if image % 4 != 0 {
+                return Err(format!("{spec:?}: the image side must be a multiple of 4"));
+            }
+            let mut at = b.conv(0, (3, width), image, 3, 1, true);
+            let (mut channels, mut hw) = (width, image);
+            for stage in 0..3 {
+                for block in 0..blocks {
+                    let shrink = stage > 0 && block == 0;
+                    let (out, stride) = if shrink {
+                        (2 * channels, 2)
+                    } else {
+                        (channels, 1)
+                    };
+                    let first = b.conv(at, (channels, out), hw, 3, stride, true);
+                    let out_hw = hw / stride;
+                    let second = b.conv(first, (out, out), out_hw, 3, 1, false);
+                    let shortcut = if shrink {
+                        b.conv(at, (channels, out), hw, 1, 2, false)
+                    } else {
+                        at
+                    };
+                    at = b.add(second, shortcut, out * out_hw * out_hw);
+                    (channels, hw) = (out, out_hw);
+                }
+            }
+            b.dense(at, channels * hw * hw, 10, false);
+            (
+                3 * image * image,
+                format!(
+                    "residual network, 3x{image}x{image} image, {blocks} blocks a stage, {width} channels"
+                ),
+            )
+        }
+        other => return Err(format!("unknown model family {other:?}")),
+    };
+    let input = (0..n_in).map(|_| b.rng.int8()).collect();
+    let model = Model::new(b.ops).map_err(|e| format!("{spec:?}: {e:?}"))?;
+    Ok(Built {
+        model,
+        input,
+        multiplies: b.multiplies,
+        parameters: b.parameters,
+        describe,
+    })
+}
+
+/// A field of `/proc/self/status` in kilobytes, or `None` off Linux.
+fn status_kb(field: &str) -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = text.lines().find(|line| line.starts_with(field))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Resets the kernel's record of this process's peak memory to its present
+/// memory, so that the next reading is the peak of what follows.
+fn reset_peak() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+fn peak_mb() -> Option<f64> {
+    status_kb("VmHWM:").map(|kb| kb as f64 / 1024.0)
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+fn kind(spec: &TableSpec) -> &'static str {
+    match spec {
+        TableSpec::Input { .. } => "input",
+        TableSpec::Mac { .. } => "mac",
+        TableSpec::MatmulCheck { .. } => "matmul_check",
+        TableSpec::Rescale { .. } => "rescale",
+        TableSpec::Add { .. } => "add",
+        TableSpec::Activation { .. } => "activation",
+        TableSpec::Range { .. } => "range",
+    }
+}
+
+/// Proof parameters from `POW:BLOWUP:QUERIES[:FOLD[:LAST]]`.
+fn raw_config(text: &str) -> Result<PcsConfig, String> {
+    let numbers: Vec<u32> = text
+        .split(':')
+        .map(|part| part.parse().map_err(|_| format!("{text:?}: not numbers")))
+        .collect::<Result<_, _>>()?;
+    let [pow_bits, log_blowup, n_queries, rest @ ..] = numbers.as_slice() else {
+        return Err(format!(
+            "{text:?}: expected POW:BLOWUP:QUERIES[:FOLD[:LAST]]"
+        ));
+    };
+    let fold_step = rest.first().copied().unwrap_or(1);
+    let log_last = rest.get(1).copied().unwrap_or(0);
+    if !(1..=16).contains(log_blowup) || log_last > 10 || fold_step == 0 {
+        return Err(format!("{text:?}: outside what the proof library accepts"));
+    }
+    Ok(PcsConfig {
+        pow_bits: *pow_bits,
+        fri_config: FriConfig::new(log_last, *log_blowup, *n_queries as usize, fold_step),
+        lifting_log_size: None,
+    })
+}
+
+/// One measurement, in this process. With `raw`, the proof parameters are
+/// those numbers, nothing is committed to and the proof is not verified.
+fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<Value, String> {
+    let config = match raw {
+        Some(text) => raw_config(text)?,
+        None => named_parameters(parameters)
+            .ok_or_else(|| format!("unknown parameters {parameters:?}"))?,
+    };
+    let built = build(spec)?;
+    let model = &built.model;
+
+    let start = Instant::now();
+    let witness = ModelWitness::honest(model, &built.input);
+    let inference = start.elapsed();
+    let io = witness.public_io();
+    let activations: usize = (0..=model.ops.len()).map(|t| model.tensor_len(t)).sum();
+
+    reset_peak();
+    let start = Instant::now();
+    // A raw run still needs the table list, which does not depend on the
+    // proof parameters; the test set stands in, and its timing is dropped.
+    let commitment = setup(
+        model,
+        if raw.is_some() {
+            PARAMETERS_INSECURE_TEST
+        } else {
+            parameters
+        },
+    )?;
+    let setup_time = raw.is_none().then(|| ms(start.elapsed()));
+    let setup_peak = if raw.is_some() { None } else { peak_mb() };
+
+    let start = Instant::now();
+    let traces = build_traces(model, &witness).map_err(|e| format!("{e:?}"))?;
+    let traces_time = start.elapsed();
+
+    let resident = status_kb("VmRSS:").map(|kb| kb as f64 / 1024.0);
+    let mut best: Option<(Duration, ProveTimings)> = None;
+    let mut proof = None;
+    let mut prove_peak = None;
+    for _ in 0..runs {
+        reset_peak();
+        let start = Instant::now();
+        let (p, timings) =
+            prove_timed(model, config, &io, &traces).map_err(|e| format!("{e:?}"))?;
+        let elapsed = start.elapsed();
+        prove_peak = peak_mb();
+        if best.as_ref().is_none_or(|(b, _)| elapsed < *b) {
+            best = Some((elapsed, timings));
+        }
+        proof = Some(p);
+    }
+    let (prove_time, timings) = best.expect("at least one run");
+    let proof = proof.expect("at least one run");
+    let bytes = proof.to_bytes().len();
+    // Every value opened at the out-of-domain point. The proof library
+    // combines them all with powers of one challenge before FRI.
+    let opened_values = proof
+        .stark_proof
+        .sampled_values
+        .iter()
+        .flatten()
+        .flatten()
+        .count();
+
+    let mut verify_time = None;
+    if raw.is_none() {
+        let mut best = Duration::MAX;
+        for _ in 0..runs.max(3) {
+            let candidate = proof.clone();
+            let start = Instant::now();
+            let verdict = verify(&commitment, &io, candidate);
+            best = best.min(start.elapsed());
+            if let Err(e) = verdict {
+                return Err(format!("the proof was not accepted: {e:?}"));
+            }
+        }
+        verify_time = Some(ms(best));
+    }
+
+    // Cells by kind of table, from the table list alone. A table's share is
+    // what the list gains when the table is appended to those before it.
+    let mut by_kind: std::collections::BTreeMap<&str, [u64; 3]> = Default::default();
+    let mut before = [0u64; 3];
+    for (i, table) in commitment.tables.iter().enumerate() {
+        let cells = size(&commitment.tables[..=i]).cells;
+        let entry = by_kind.entry(kind(table)).or_default();
+        for tree in 0..3 {
+            entry[tree] += cells[tree] - before[tree];
+        }
+        before = cells;
+    }
+    // The degree of each checked layer's polynomial in the matmul
+    // challenge, added up.
+    let matmul_degree: u64 = commitment
+        .tables
+        .iter()
+        .map(|table| match *table {
+            TableSpec::MatmulCheck {
+                c_out, positions, ..
+            } => (c_out * positions) as u64 - 1,
+            _ => 0,
+        })
+        .sum();
+    let total = size(&commitment.tables);
+    let by_kind_total: [u64; 3] =
+        std::array::from_fn(|tree| by_kind.values().map(|cells| cells[tree]).sum());
+    assert_eq!(by_kind_total, total.cells, "tables counted one by one");
+    let max_log = column_log_sizes(&commitment.tables)
+        .iter()
+        .flatten()
+        .copied()
+        .max()
+        .unwrap_or(0);
+
+    Ok(json!({
+        "spec": spec,
+        "model": built.describe,
+        "parameters_name": raw.map_or(parameters.to_string(), |text| format!("raw {text}")),
+        "verified": raw.is_none(),
+        "fold_step": config.fri_config.fold_step,
+        "log_last_layer": config.fri_config.log_last_layer_degree_bound,
+        "pow_bits": config.pow_bits,
+        "log_blowup": config.fri_config.log_blowup_factor,
+        "n_queries": config.fri_config.n_queries,
+        "threads": std::env::var("RAYON_NUM_THREADS").ok().and_then(|t| t.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
+        "ops": model.ops.len(),
+        "tables": commitment.tables.len(),
+        "weights_and_biases": built.parameters,
+        "multiplies": built.multiplies,
+        "tensor_elements": activations,
+        "max_log_size": max_log,
+        "columns": total.columns,
+        "cells": total.cells,
+        "cells_by_kind": by_kind,
+        "opened_values": opened_values,
+        "constraints": constraint_count(&commitment.tables),
+        "matmul_degree": matmul_degree,
+        "inference_ms": ms(inference),
+        "setup_ms": setup_time,
+        "traces_ms": ms(traces_time),
+        "prove_ms": ms(prove_time),
+        "prove_preprocessed_ms": ms(timings.preprocessed),
+        "prove_main_ms": ms(timings.main),
+        "prove_interaction_ms": ms(timings.interaction),
+        "prove_stark_ms": ms(timings.stark),
+        "verify_ms": verify_time,
+        "proof_bytes": bytes,
+        "setup_peak_mb": setup_peak,
+        "resident_before_prove_mb": resident,
+        "prove_peak_mb": prove_peak,
+        "runs": runs,
+    }))
+}
+
+fn field(value: &Value, name: &str) -> f64 {
+    value[name].as_f64().unwrap_or(f64::NAN)
+}
+
+fn print_header() {
+    println!(
+        "{:<18} {:<22} {:>3} {:>11} {:>12} {:>8} {:>9} {:>9} {:>8} {:>9} {:>9}",
+        "model",
+        "parameters",
+        "thr",
+        "multiplies",
+        "cells",
+        "infer",
+        "prove",
+        "verify",
+        "proof",
+        "peak",
+        "ratio"
+    );
+}
+
+fn print_row(value: &Value) {
+    let cells: f64 = value["cells"]
+        .as_array()
+        .map(|c| c.iter().filter_map(Value::as_f64).sum())
+        .unwrap_or(f64::NAN);
+    println!(
+        "{:<18} {:<22} {:>3} {:>11} {:>12} {:>6.1}ms {:>7.0}ms {:>7.1}ms {:>6.0}kB {:>7.0}MB {:>8.0}x",
+        value["spec"].as_str().unwrap_or("?"),
+        value["parameters_name"].as_str().unwrap_or("?"),
+        field(value, "threads"),
+        field(value, "multiplies"),
+        cells,
+        field(value, "inference_ms"),
+        field(value, "prove_ms"),
+        field(value, "verify_ms"),
+        field(value, "proof_bytes") / 1e3,
+        field(value, "prove_peak_mb"),
+        field(value, "prove_ms") / field(value, "inference_ms"),
+    );
+}
+
+const DEFAULT_SPECS: &str = "mlp,dense:1024:1024,dense:4096:4096,cnn:16:8,cnn:32:16,cnn:64:32,\
+                             resnet:1:16:32,resnet:3:16:32,resnet:5:16:32,resnet:3:32:32";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let option = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let runs: usize = option("--runs").and_then(|r| r.parse().ok()).unwrap_or(1);
+
+    if let Some(spec) = option("--one") {
+        let parameters = option("--params").unwrap_or_else(|| PARAMETERS_INSECURE_TEST.into());
+        match one(&spec, &parameters, option("--raw").as_deref(), runs) {
+            Ok(value) => println!("{value}"),
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let specs = option("--specs").unwrap_or_else(|| DEFAULT_SPECS.into());
+    // Named sets, then raw settings marked by a leading "raw=".
+    let mut settings: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(names) = option("--params") {
+        settings.extend(names.split(',').map(|name| (name.to_string(), None)));
+    }
+    if let Some(raws) = option("--raw") {
+        settings.extend(
+            raws.split(',')
+                .map(|raw| (format!("raw {raw}"), Some(raw.to_string()))),
+        );
+    }
+    if settings.is_empty() {
+        settings.push((PARAMETERS_INSECURE_TEST.into(), None));
+    }
+    let threads = option("--threads").unwrap_or_default();
+    let out = option("--out");
+    let program = std::env::current_exe().expect("this program's path");
+    let mut lines = Vec::new();
+    print_header();
+    for spec in specs.split(',') {
+        for (parameters, raw) in &settings {
+            for threads in threads.split(',') {
+                let mut child = std::process::Command::new(&program);
+                child.args(["--one", spec, "--runs"]);
+                child.arg(runs.to_string());
+                match raw {
+                    Some(raw) => child.args(["--raw", raw]),
+                    None => child.args(["--params", parameters]),
+                };
+                if !threads.is_empty() {
+                    child.env("RAYON_NUM_THREADS", threads);
+                }
+                let output = child.output().expect("starting a measurement");
+                let text = String::from_utf8_lossy(&output.stdout);
+                match serde_json::from_str::<Value>(text.trim()) {
+                    Ok(value) if output.status.success() => {
+                        print_row(&value);
+                        lines.push(value.to_string());
+                    }
+                    _ => println!(
+                        "{spec:<18} {parameters:<22} failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ),
+                }
+            }
+        }
+    }
+    if let Some(path) = out {
+        std::fs::write(&path, lines.join("\n") + "\n").expect("writing the results");
+        println!("wrote {path}");
+    }
+}

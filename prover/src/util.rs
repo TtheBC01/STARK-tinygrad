@@ -9,11 +9,28 @@ use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 /// Proof parameters for tests only.
 ///
 /// INSECURE: three FRI queries at blowup 2 give about 13 bits by Stwo's own
-/// (conjectured) accounting. Production parameters are chosen at milestone 7.
+/// (conjectured) accounting.
 pub fn insecure_test_pcs_config() -> PcsConfig {
     PcsConfig {
         pow_bits: 10,
         fri_config: FriConfig::new(0, 1, 3, 1),
+        lifting_log_size: None,
+    }
+}
+
+/// A first draft of real proof parameters. UNREVIEWED: no security level is
+/// claimed for it.
+///
+/// It is sized by arithmetic, in `tools/soundness_model.py`, on a published
+/// model of FRI soundness that nobody has checked against the proof library:
+/// 22 bits of proof of work and 116 queries at blowup 4 give the query round
+/// 100 bits under the proven unique-decoding bound. The other rounds give a
+/// proof of a wide or tall model less than that, and no setting here can
+/// raise them. See `docs/MEASUREMENTS.md`.
+pub fn unreviewed_draft_1_pcs_config() -> PcsConfig {
+    PcsConfig {
+        pow_bits: 22,
+        fri_config: FriConfig::new(0, 2, 116, 1),
         lifting_log_size: None,
     }
 }

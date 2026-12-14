@@ -479,6 +479,79 @@ The script is not in the repository, as before.
 - **That the challenge is drawn after the main trace is committed**, as at milestone 5.
 - **Any security level, and any cost at real parameters.**
 
+## Milestone 7: measure and decide
+
+The report is [`MEASUREMENTS.md`](MEASUREMENTS.md). These notes are what the report leaves out: what was built to make it, how it was checked, and what was learned about the library on the way.
+
+### What was built
+
+- **`prover/examples/measure.rs`.** Builds a model from a spec, proves it and prints one JSON object. The parent process starts one child per measurement so that each has its own peak memory, read from `/proc/self/status` after writing `5` to `/proc/self/clear_refs` to reset the kernel's record. Models: one dense layer, the MNIST-scale MLP, the residual CNN of milestone 6, and a CIFAR-style residual network of any depth and width.
+- **`prove_timed`** in `prover/src/prove.rs`: the prover, also reporting the time of its four parts. `prove` calls it and drops the timings, so there is one prover.
+- **`constraint_count`** in `prover/src/air.rs`.
+- **The parameter set `unreviewed-draft-1`**: 22 bits of proof of work, blowup 4, 116 queries. `PARAMETER_NAMES` lists both sets. The Python bridge has the name as `UNREVIEWED_DRAFT_1_PARAMETERS`. The default everywhere is still `insecure-test`.
+- **`tools/soundness_model.py`.** The arithmetic behind that set, in the standard library alone. It prints the bits each round of the protocol gives for each measured proof.
+- **`docs/measurements/m7.jsonl`.** 60 measurements in five groups: `sizes`, `threads`, `settings`, `native-cpu` and `native-cpu-and-threaded-lookups-experiment`. The last group is of code that is not in the repository.
+
+No constraint was added or changed, so the arithmetizer identifier and both file formats are as they were at milestone 6. A commitment's `parameters` field has one more value it can take.
+
+### The exit test
+
+"A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting." Written, in `MEASUREMENTS.md`, with the measurements each rests on. The owner confirmed them on Dec 14, 2026.
+
+The deliverable, "prover time, peak memory and proof size against model size", is the tables in that report and the data file behind them.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean.
+- `cargo test --release` and `cargo test`: 175 library tests and 3 integration tests pass. Five are new.
+- `cargo check --no-default-features --lib`: the verifier still builds without the prover.
+- `uv run pytest`: 505 passed, 7 skipped, all seven "too slow on the emulator". 25 are new: 10 in `tests/test_draft_parameters.py` and 15 in `tests/test_soundness_model.py`.
+
+### Things learned about the library
+
+- **`pow_bits` is checked once, after the FRI commit phase and before the queries.** Stwo 2.3.0 has no proof of work on any other challenge. Its SIMD backend refuses more than 32 bits.
+- **Grinding is slow and lumpy here.** The SIMD grinder searches in blocks, so 20 and 22 bits both take about 0.2 s, and 26 bits takes one to several seconds depending on the proof. Built with AVX2 it was about twice as fast in the one case measured.
+- **Every opened value is combined with powers of one challenge** (`core/pcs/quotients.rs`, `fri_answers`). That is where the factor of opened values in the batching round comes from.
+- **All polynomials are lifted to one domain**, the tallest table's height times the blowup, so FRI runs once at that size whatever the mix of table heights.
+- **`FriConfig::new` takes four arguments** at 2.3.0: last-layer log degree bound (0 to 10), log blowup (1 to 16), queries and fold step.
+- **The fold step and the last-layer size change the proof by a few percent at most.** The proof is the opened column values.
+- **The comment at the top of `core/pcs/mod.rs` says the scheme is not in the unique-decoding regime by design.** The draft parameters are sized as if it were, which is the conservative reading of the query round and says nothing about whether the rest of the model fits.
+- **The default release build does not use AVX2.** The library's SIMD types compile to whatever the target allows, and the default target is a generic x86-64.
+- **Stwo's own tracing spans would give a finer profile** than the four parts measured here, but reading them needs a subscriber crate, which is a new dependency. `perf` is disabled for unprivileged users on the development machine.
+
+### Things learned about this prover
+
+- **The lookup columns are computed one table after another on one thread.** That is most of the interaction tree's time, and the largest part of a convolutional network's proof on all cores.
+- **The preprocessed tree is rebuilt and recommitted by every proof.** Setup does the same work once more to get the root.
+- **A table list cannot be sized one table at a time**: a rescale table of a checked layer needs its check table before it. The measurement program sizes each prefix of the list and takes differences.
+- **The accumulator bound stops a dense layer at about 65,536 random int8 inputs**, which two of the planned measurement models ended in.
+- **64 operations is a low ceiling**: the shape of ResNet-56 needs 85.
+
+### Checking that the tests bite
+
+18 removals or alterations, each expected to fail a test (`mutate_m7.py`, kept outside the repository like its predecessors). All 18 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| The draft set with one query fewer, one bit less proof of work, or blowup 2 | The Rust test that pins its numbers, and the Python test that requires the fewest queries for 100 bits |
+| The draft name resolving to the test set's numbers | Rust: the sets must differ |
+| `validate` accepting a name with another set's numbers | Rust: the validate edits |
+| A near name accepted | Rust and Python: only exact names |
+| A part of the prove call not timed | Rust: no part may be zero |
+| The unique-decoding radius, the Johnson exponent, the field's size | The cross-check against soundcalc's published report |
+| Batching ignoring the number of opened values; proof of work counted in the batching round; folding rounds at the wrong size | The same cross-check |
+| `queries_for` rounding down | The fewest-queries test |
+| Lookup entries not counted | The test that halving them adds a bit |
+| The measurement program claiming a raw run was verified, or reporting a wrong count of opened values | The two tests that run it |
+
+One thing the cross-check does not pin: it compares whole bits, and the out-of-domain round of the published report lands exactly on a whole number at constraint degree 3, so a degree of 2 would pass too. That round is never the weakest here.
+
+### Not covered
+
+- Everything under "Not measured, not verified" in `MEASUREMENTS.md`.
+- The measurement program's memory readings on anything but Linux, where they are empty.
+- The timings test allows the four parts to be 90% of a call on any one of five attempts. A machine slow enough to fail that five times running would fail it without a bug.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
@@ -489,6 +562,9 @@ The script is not in the repository, as before.
 - **The matmul check became two-sided with one challenge**, where the design's formula had two. The powers of one challenge do both jobs.
 - **"Elementwise add with rescale"** in the milestone table is not what the quantization spec says, and the spec was followed: no rescale.
 - **The model stopped being a chain** one milestone later than the exporter design implied: the design's description of layer functions already included `add`, which needs a graph.
+- **"At least 100 bits, sized by the proven FRI bound" cannot be met by choosing parameters.** DESIGN.md treated the level as a property of the parameter set. Milestone 7 found two rounds whose level depends on the proof's size and the field's, and which no parameter of Stwo 2.3.0 moves. DESIGN.md now states the target as the query round's level and the cap separately.
+- **"Production parameters are chosen at milestone 7"** became a draft set and a finding. There is no production set.
+- **The cost risk was the wrong one to rank first** for the models built so far. The design feared an AIR too slow even with the randomized check. Measured, proving is seconds; proof size and the capped rounds are what the measurements turned up instead.
 - **The verifier has one more duty than DESIGN.md listed:** binding the statement to the transcript before challenges are drawn. Added to the design's table.
 - **A verdict must survive a verifier panic.** Not in the design. Added as a milestone 2 requirement.
 - **`run` takes the description**, and `setup` and `prove` take directories, unlike the first API sketch. DESIGN.md now shows the API as built.
@@ -584,5 +660,5 @@ DESIGN.md says the reference is normative. Writing it forced four choices the pr
 - Whether the verifier-only build compiles on stable Rust.
 - tinygrad's `CPU` backend, and any GPU backend other than `NV`.
 - The exporter's index-tensor technique and tinygrad's private pooling helper. Those are milestone 4.
-- Proof sizes and prover times. The probe tables are too small to mean anything.
-- Any security level. The test parameters are named `insecure_test_pcs_config` and give about 13 bits by Stwo's own conjectured accounting.
+- Proof sizes and prover times on any machine but the development one. Milestone 7 measured them there; see `MEASUREMENTS.md`.
+- Any security level. The test parameters are named `insecure_test_pcs_config` and give about 13 bits by Stwo's own conjectured accounting, 11 in the model milestone 7 used. The draft set `unreviewed-draft-1` is sized by that model, which has not been checked against the library, and is unreviewed.

@@ -13,7 +13,7 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 150, f"expected at least 150 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 175, f"expected at least 175 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
@@ -36,6 +36,11 @@ def test_rust_tests_pass(cargo):
         "prove::tests::a_small_cnn_with_a_residual_connection_proves_and_verifies",
         "prove::tests::two_readers_of_a_tensor_must_read_the_same_tensor",
         "a_proof_that_makes_the_library_panic_is_rejected_not_crashed_on",
+        "prove::tests::proofs_under_the_draft_parameters_verify",
+        "prove::tests::false_statements_are_rejected_under_the_draft_parameters",
+        "prove::tests::the_parameter_sets_do_not_stand_in_for_each_other",
+        "prove::tests::the_timed_prover_gives_the_same_proof_and_accounts_for_its_time",
+        "commitment::tests::every_parameter_set_has_a_name_and_no_two_are_the_same",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"
 
@@ -66,6 +71,8 @@ def test_cli_usage_errors_exit_with_status_2(prover_binary):
         ["setup", "a", "b"],
         ["setup", "a", "--params", "insecure-test", "--matmul"],
         ["setup", "a", "--params", "insecure-test", "--matmul", "sideways"],
+        ["setup", "a", "--params", "unreviewed-draft-1", "--matmul"],
+        ["setup", "a", "--params"],
         ["prove", "a", "b", "--matmul", "check"],
         ["verify", "a", "b", "c", "--matmul", "check"],
     ):

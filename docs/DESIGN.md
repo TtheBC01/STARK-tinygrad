@@ -66,7 +66,7 @@ The remaining sections of this document are the design reference for those steps
 - **Every constraint gets a negative test in the same change.**
 - **Never weaken, skip or delete a negative test to make a build pass.** A tampered input that still verifies is a soundness bug, and it is the most important kind of finding in this project.
 - **A range claim is always a lookup.** Never express "this value is below a bound" as an algebraic identity between witness columns. The nearest prior project did, and the identity was a tautology.
-- **Make no security claims.** Tests may use reduced proof parameters for speed. Name that configuration so it is obviously insecure. Production parameters are chosen at milestone 7.
+- **Make no security claims.** Tests may use reduced proof parameters for speed. Name that configuration so it is obviously insecure. Milestone 7 added a draft of real parameters, named `unreviewed-draft-1` for the same reason. There is no production set yet: see [Security parameters after milestone 7](#security-parameters-after-milestone-7).
 - **Keep the prover behind three entry points:** setup, prove and verify, each taking and producing files.
 - **Record every decision and deviation** in `docs/DECISIONS.md`, one dated line each.
 - **Stop and ask** before: adding a dependency beyond those listed, changing the quantization spec, changing a file format after milestone 4, or switching prover library or library version.
@@ -107,6 +107,7 @@ stark-tinygrad/
     rust-toolchain.toml
     tests/            # tests that run the built binary
     examples/         # compare_matmul.rs: the same models proved both ways, measured
+                      # measure.rs: time, peak memory and proof size against model size
   examples/
     mnist_scale_mlp.py  # a 784-128-64-10 model proved end to end, both ways
     residual_cnn.py     # a small CNN with a residual connection proved end to end
@@ -115,6 +116,10 @@ stark-tinygrad/
     DESIGN.md         # this document
     NOTES.md          # findings from reading library and tinygrad source
     DECISIONS.md      # dated decisions and deviations
+    MEASUREMENTS.md   # milestone 7: the measurements and the four decisions
+    measurements/     # the measured numbers, one JSON object per line
+  tools/
+    soundness_model.py  # the arithmetic behind the draft proof parameters
   pyproject.toml      # tinygrad pinned to an exact commit
   LICENSE-APACHE
   LICENSE-MIT
@@ -660,7 +665,7 @@ stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 ```
 
 - **How a dense layer's products are proved is chosen at setup.** `check` is the randomized matmul check and the default; `rows` is one row per multiply. A convolution is always proved with the check. The choice is recorded in the commitment's table list and `prove` reads it from there. It is not in `model.json`: the two choices are two commitments to the same model, and a proof made under one is not accepted under the other.
-- **Proof parameters are chosen by name.** The only set so far is `insecure-test`. A commitment cannot carry parameters as bare numbers.
+- **Proof parameters are chosen by name.** There are two sets: `insecure-test`, and since milestone 7 `unreviewed-draft-1`. A commitment cannot carry parameters as bare numbers, and its name and numbers must agree.
 - **The statement is `io.npz`, separately from the witness.** `prove` reads both. If they disagree it still runs, and the proof does not verify.
 - **The public values' range check is their element type.** `io.npz` must hold int8 arrays of the committed lengths, under the tensor names the commitment gives.
 - **`prove` checks that the model files still match `commitment.json`** and stops if they do not. `--allow-commitment-mismatch` skips that check; it exists so tests can make the proof a dishonest prover would.
@@ -682,7 +687,7 @@ Each decision below has a chosen default for v1 and the main alternative. The de
 | Python to Rust bridge | Files and a command-line prover | PyO3 binding | Debuggability while formats are still changing. |
 | Proof encoding | postcard, behind a versioned header | JSON; a hand-written fixed-width format | About 3.5 times smaller than JSON. Serde-based, so there is no hand-written code to keep in step with Stwo's proof type. Works without the standard library. |
 | Hash function | Blake2s | Poseidon252 | Faster on CPU. An algebraic hash only pays off once proofs are verified in Cairo. |
-| Security parameters | At least 100 bits, sized by the proven FRI bound | Conjectured-bound parameters | The strongest form of the conjecture behind the more aggressive parameters was disproved in November 2025. Stwo's own accounting is the conjectured formula, so this project must do its own sizing at milestone 7. |
+| Security parameters | The query round sized to 100 bits by the proven unique-decoding bound. The level of a whole proof is that or the cap its size sets, whichever is lower. | Conjectured-bound parameters | The strongest form of the conjecture behind the more aggressive parameters was disproved in November 2025, and Stwo's own accounting is the conjectured formula. The original default here was "at least 100 bits"; milestone 7 found that out of reach for larger models. See [below](#security-parameters-after-milestone-7). |
 
 ### Why Stwo
 
@@ -729,7 +734,7 @@ Three design rules keep the route open at no cost now:
 
 ### Decisions that are deliberately reversible
 
-- **AIR versus sum-check.** Current zkML systems such as DeepProve and Jolt Atlas use sum-check with lookups, which proves a matrix product without one row per multiply, and they prove 0.1 to 0.5 billion parameter transformers in seconds to minutes on CPU. This project starts with AIR because it is the better-understood path. If cost is still the bottleneck after the randomized check, the model description, quantization scheme and witness pipeline all carry over to a sum-check back end. Stwo contains GKR, sum-check and multilinear code, but it is experimental and the main prover does not call it. Keep the prover behind a narrow interface so this stays cheap.
+- **AIR versus sum-check.** *Milestone 7 decided to stay with the AIR: for dense and convolutional models cost is not the bottleneck, and no open-source sum-check stack fits this field. The conditions for looking again are in [`MEASUREMENTS.md`](MEASUREMENTS.md#decision-1-air-or-sum-check).* Current zkML systems such as DeepProve and Jolt Atlas use sum-check with lookups, which proves a matrix product without one row per multiply, and they prove 0.1 to 0.5 billion parameter transformers in seconds to minutes on CPU. This project starts with AIR because it is the better-understood path. If cost is still the bottleneck after the randomized check, the model description, quantization scheme and witness pipeline all carry over to a sum-check back end. Stwo contains GKR, sum-check and multilinear code, but it is experimental and the main prover does not call it. Keep the prover behind a narrow interface so this stays cheap.
 - **Prover library.** If milestone 0 shows Stwo cannot host the randomized check, the alternative is Plonky3 with a forked multi-table prover. Everything on the Python side and every file format except the proof carries over.
 
 ## Publishing model commitments
@@ -792,7 +797,19 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 4 (done) | Exporter | Layer functions that record the description and derive wiring from index tensors; a run mode that retains intermediates and computes hints | An MNIST-scale MLP is proved from a Python script with no hand-written files, and the numpy re-evaluation of the exported description matches tinygrad |
 | 5 (done) | Randomized matmul check | The check built with challenge-dependent columns, for a dense layer | Same layer proved both ways; measured cells and prover time for each; a false product is rejected |
 | 6 (done) | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
-| 7 | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
+| 7 (done) | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
+
+Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proves in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
+
+### Security parameters after milestone 7
+
+The original default was at least 100 bits by the proven FRI bound. Milestone 7 did the sizing and found that the parameters control only part of it.
+
+- **The parameters set the query round.** `unreviewed-draft-1` is 22 bits of proof of work, blowup 4 and 116 queries, which is the fewest queries that give that round 100 bits under the proven unique-decoding bound. Stwo's own formula calls the same set 254 bits.
+- **The rounds before the queries are capped by the 124-bit challenge field.** Stwo combines every opened value with powers of one challenge, and the lookup argument has one challenge for every entry. In the published model used for the sizing, the weaker of the two is about 122 bits less the base-2 log of a proof's committed cells. More queries, more blowup and more proof of work do not move it.
+- **So the level depends on the model.** The model gives a small network 100 bits, the ResNet-20 shape 97 and the largest network measured 94.
+- **Lifting the cap needs the library**: proof of work on the batching and out-of-domain challenges, batching with independent coefficients, or a larger field. Stwo 2.3.0 has none of these. Proof of work before the lookup challenges can be added here with the library's own grinding; it lifts that round only, and it changes `proof.bin`.
+- **None of this is a security claim.** The model is of Reed–Solomon codes and a textbook protocol, and has not been checked against Stwo's circle codes and commitment layout. The arithmetic is in `tools/soundness_model.py` and has had no outside review.
 
 ### What a proof states
 
@@ -821,6 +838,8 @@ An accepted proof is a statement about an inference: the committed model, on the
 Milestone 2 left five of these unbound and marked its proofs as partial. The three `known_gap_m2_...` tests that recorded those gaps became rejection tests at milestone 3.
 
 ### Deferred until after milestone 7
+
+Milestone 7 proposes an order for what comes next, in [`MEASUREMENTS.md`](MEASUREMENTS.md#what-to-do-next): use the CPU fully, share tables between layers, decide on proof of work before the lookup challenges, then the operations a first real model needs. The list below is the original one and is still deferred.
 
 - Softmax, layer normalization and attention, built from exp lookups, sums, the quotient-and-remainder hint, and a square-root hint.
 - Dynamic activation scales, which transformers need.
@@ -851,7 +870,9 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 
 | Risk | Why it matters | Mitigation |
 | --- | --- | --- |
-| Cost | The nearest precedent is thirty to a thousand times slower than inference on a data-centre GPU, and rescaling dominates its cells | Randomized matmul check early; measure at milestone 7; a sum-check back end behind the same interface |
+| Cost | The nearest precedent is thirty to a thousand times slower than inference on a data-centre GPU, and rescaling dominates its cells | Randomized matmul check early; measure at milestone 7; a sum-check back end behind the same interface. Measured at milestone 7: seconds for convolutional networks of up to 650 million multiplies. Transformers are not measured, because they cannot be built yet. |
+| The security level is capped by the field | In the model used for sizing, a proof gets about 122 bits less the base-2 log of its committed cells, whatever the parameters. A large model falls below 100. | State the level per model, never per parameter set; follow the library for proof of work on more rounds; outside review |
+| Proof size | Megabytes at real parameters: every query opens every column, and every operation has columns of its own | Share tables between layers; recursion if proofs must be small |
 | Under-constrained gadgets | A missing constraint lets a false statement be proved, with no visible symptom. The nearest prior project has exactly this fault in its range checks. | Negative tests per gadget; range claims only by lookup; keep the gadget set small; outside review before any security claim |
 | Verifier-side checks | The library leaves the root, the table list, the sum check and the parameters to the caller | One negative test per check |
 | Wraparound | The field is 31 bits. A value reaching it silently breaks soundness, and the precedent reports zero bits of margin at long context. | Static bound on every accumulator from the actual weights, checked at export; refuse layers that fail |
@@ -874,10 +895,15 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] Should a real MNIST classifier be trained and quantized now? Milestone 4's model has the shape of one and random weights. A real one needs the dataset downloaded and a float-to-int8 quantizer written; neither exists yet.
 - [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
-- [ ] Is on-chain verification a requirement or an option? If a requirement, the Cairo verifier work moves ahead of milestone 7.
+- [ ] Is on-chain verification a requirement or an option? Milestone 7 decided not to start the Starknet route. If on-chain verification becomes a requirement, that decision has to be looked at again.
+- [ ] Is the proposed order of work right: CPU use, shared tables, proof of work before the lookup challenges, then new operations?
+- [ ] Should the prover do proof of work before the lookup challenges? It lifts one of the two capped rounds, and it adds a nonce to `proof.bin`, which is a format change.
+- [ ] Should the default build target the host CPU? It makes the prover 1.4 to 1.8 times faster on the development machine, and the binary then runs only on processors like the one it was built on.
+- [ ] Who reviews the constraints and the parameter arithmetic before anything is called secure?
 
 Answered by the review, and recorded here so they are not reopened without cause:
 
+- *Are milestone 7's four decisions accepted?* Yes: stay with the AIR; no production parameter set, with `unreviewed-draft-1` kept as a draft and the security target restated; no GPU prover now; do not start the Starknet route. Confirmed by the project owner on Dec 14, 2026.
 - *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
 - *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.
 - *Does the proof carry its own PCS configuration?* Yes, and Stwo's examples trust it. The verifier compares it with the commitment's before anything else.
@@ -933,6 +959,8 @@ Read on Dec 13, 2026 from raw repository files. Nothing was cloned, built or run
 | `sg-ai-safety-hub/zk-inference-prover` | main, last commit Oct 19, 2026, with its companion results repository |
 
 Since then, milestone 0 built and ran Stwo 2.3.0 from crates.io, and read `docs/statement.md` and `prover/src/gadgets/freivalds/mod.rs` of zk-inference-prover. `docs/NOTES.md` separates what was run from what was only read.
+
+For milestone 7, on Dec 14, 2026: the source of the Ethereum Foundation's soundness calculator and Stwo 2.3.0's FRI and commitment code were read directly. The proximity-gap papers, the Stwo GPU forks and the sum-check systems were read in a research pass. [`MEASUREMENTS.md`](MEASUREMENTS.md#sources) lists them, and what could not be read.
 
 Limits of this reading:
 

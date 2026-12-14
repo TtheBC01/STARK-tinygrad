@@ -9,7 +9,7 @@ use crate::model::{
     Matmul, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_RESCALE_BITS, QUANTIZATION,
     SCHEMA_VERSION,
 };
-use crate::util::insecure_test_pcs_config;
+use crate::util::{insecure_test_pcs_config, unreviewed_draft_1_pcs_config};
 
 pub const HASH: &str = "blake2s";
 
@@ -17,14 +17,22 @@ pub const HASH: &str = "blake2s";
 /// produces the public output.
 pub const STATEMENT: &str = "inference";
 
-/// The only proof parameters that exist so far. INSECURE: for tests.
+/// INSECURE: for tests.
 pub const PARAMETERS_INSECURE_TEST: &str = "insecure-test";
+
+/// A first draft of real parameters. UNREVIEWED: sized by arithmetic nobody
+/// has checked, and claimed to give no particular security level.
+pub const PARAMETERS_UNREVIEWED_DRAFT_1: &str = "unreviewed-draft-1";
+
+/// Every parameter set, by name.
+pub const PARAMETER_NAMES: [&str; 2] = [PARAMETERS_INSECURE_TEST, PARAMETERS_UNREVIEWED_DRAFT_1];
 
 /// Proof parameters are chosen by name, never supplied as numbers, so a
 /// commitment cannot carry parameters nobody reviewed.
 pub fn named_parameters(name: &str) -> Option<PcsConfig> {
     match name {
         PARAMETERS_INSECURE_TEST => Some(insecure_test_pcs_config()),
+        PARAMETERS_UNREVIEWED_DRAFT_1 => Some(unreviewed_draft_1_pcs_config()),
         _ => None,
     }
 }
@@ -407,6 +415,9 @@ mod tests {
             Box::new(|c| c.quantization = "other".into()),
             Box::new(|c| c.statement = "partial-m2".into()),
             Box::new(|c| c.parameters = "production".into()),
+            // One set's name with another set's numbers, each way round.
+            Box::new(|c| c.parameters = PARAMETERS_UNREVIEWED_DRAFT_1.into()),
+            Box::new(|c| c.config = unreviewed_draft_1_pcs_config()),
             Box::new(|c| c.config.pow_bits = 0),
             Box::new(|c| c.config.fri_config.n_queries = 1),
             Box::new(|c| c.public_input.len = 0),
@@ -445,6 +456,43 @@ mod tests {
         // The limit itself is fine.
         let mut c = sample();
         set_rescale(&mut c, 3, 27);
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn every_parameter_set_has_a_name_and_no_two_are_the_same() {
+        let configs: Vec<PcsConfig> = PARAMETER_NAMES
+            .iter()
+            .map(|name| named_parameters(name).expect("a listed name"))
+            .collect();
+        for (i, a) in configs.iter().enumerate() {
+            for b in &configs[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // Names are exact: nothing near a name is a name.
+        for near in [
+            "",
+            "insecure",
+            "Insecure-Test",
+            "unreviewed-draft",
+            "unreviewed-draft-2",
+        ] {
+            assert!(named_parameters(near).is_none(), "{near:?}");
+        }
+        // The draft set, number by number, so a change to it is a change to
+        // this test and to the arithmetic in docs/MEASUREMENTS.md.
+        let draft = named_parameters(PARAMETERS_UNREVIEWED_DRAFT_1).unwrap();
+        assert_eq!(draft.pow_bits, 22);
+        assert_eq!(draft.fri_config.log_blowup_factor, 2);
+        assert_eq!(draft.fri_config.n_queries, 116);
+        assert_eq!(draft.fri_config.fold_step, 1);
+        assert_eq!(draft.fri_config.log_last_layer_degree_bound, 0);
+        assert_eq!(draft.lifting_log_size, None);
+        // A commitment under it is one this verifier reads.
+        let mut c = sample();
+        c.parameters = PARAMETERS_UNREVIEWED_DRAFT_1.into();
+        c.config = draft;
         c.validate().unwrap();
     }
 

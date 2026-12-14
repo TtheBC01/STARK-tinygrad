@@ -1,5 +1,7 @@
 //! Setup and proving. Only built with the `prover` feature.
 
+use std::time::{Duration, Instant};
+
 use num_traits::{One, Zero};
 use stwo::core::channel::{Blake2sChannel, Channel};
 use stwo::core::fields::m31::M31;
@@ -1265,7 +1267,36 @@ pub fn prove(
     io: &PublicIo,
     traces: &Traces,
 ) -> Result<Proof, ProvingError> {
-    prove_with(model, config, io, traces, &mut |_, _, _| {})
+    prove_timed(model, config, io, traces).map(|(proof, _)| proof)
+}
+
+/// Where the time of one [`prove`] call went. The four parts are everything
+/// the call does, in order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProveTimings {
+    /// Building and committing the preprocessed columns. Every proof repeats
+    /// this, although the columns depend on the model alone.
+    pub preprocessed: Duration,
+    /// Building and committing the main trace.
+    pub main: Duration,
+    /// Building and committing the interaction trace: the lookup columns and
+    /// the matmul check's running columns.
+    pub interaction: Duration,
+    /// The proof library's own `prove`: evaluating the constraints, the
+    /// out-of-domain openings, FRI, proof of work and the query openings.
+    pub stark: Duration,
+}
+
+/// [`prove`], also reporting where the time went. For measurement.
+pub fn prove_timed(
+    model: &Model,
+    config: PcsConfig,
+    io: &PublicIo,
+    traces: &Traces,
+) -> Result<(Proof, ProveTimings), ProvingError> {
+    let mut timings = ProveTimings::default();
+    let proof = prove_with(model, config, io, traces, &mut |_, _, _| {}, &mut timings)?;
+    Ok((proof, timings))
 }
 
 /// [`prove`], with a hook that is handed each checked layer's
@@ -1278,7 +1309,16 @@ fn prove_with(
     io: &PublicIo,
     traces: &Traces,
     alter_check: &mut dyn FnMut(usize, &CheckInputs, &mut CheckTrace),
+    timings: &mut ProveTimings,
 ) -> Result<Proof, ProvingError> {
+    let mut clock = Instant::now();
+    // The time since the last call, which becomes the next part's start.
+    let mut lap = move || {
+        let now = Instant::now();
+        let elapsed = now - clock;
+        clock = now;
+        elapsed
+    };
     check_provable(model).expect("a model this prover can lay out");
     let tables = table_specs(model);
     let first = first_tables(&tables);
@@ -1297,6 +1337,7 @@ fn prove_with(
     let mut tree_builder = commitment_scheme.tree_builder();
     tree_builder.extend_evals(pre.evaluations());
     tree_builder.commit(channel);
+    timings.preprocessed = lap();
 
     mix_statement(channel, &tables, io);
 
@@ -1311,6 +1352,7 @@ fn prove_with(
     let mut tree_builder = commitment_scheme.tree_builder();
     tree_builder.extend_evals(main);
     tree_builder.commit(channel);
+    timings.main = lap();
 
     // Challenges exist only from here on.
     let challenges = Challenges::draw(channel);
@@ -1374,10 +1416,12 @@ fn prove_with(
     let mut tree_builder = commitment_scheme.tree_builder();
     tree_builder.extend_evals(interaction);
     tree_builder.commit(channel);
+    timings.interaction = lap();
 
     let built = components(&tables, &challenges, &claimed_sums, &matmul_claims);
     let provers: Vec<_> = built.iter().map(|c| c.as_prover()).collect();
     let stark_proof = stwo_prove(&provers, channel, commitment_scheme)?;
+    timings.stark = lap();
     Ok(Proof {
         claimed_sums,
         matmul_claims,
@@ -1388,7 +1432,7 @@ fn prove_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commitment::PARAMETERS_INSECURE_TEST;
+    use crate::commitment::{PARAMETERS_INSECURE_TEST, PARAMETERS_UNREVIEWED_DRAFT_1};
     use crate::model::{identity_table, relu_table, LayerWitness};
     use crate::verify::{verify, VerifyError};
 
@@ -1545,7 +1589,14 @@ mod tests {
             traces: &Traces,
             mut alter: impl FnMut(usize, &CheckInputs, &mut CheckTrace),
         ) -> Outcome {
-            match prove_with(&self.model, self.commitment.config, io, traces, &mut alter) {
+            match prove_with(
+                &self.model,
+                self.commitment.config,
+                io,
+                traces,
+                &mut alter,
+                &mut ProveTimings::default(),
+            ) {
                 Err(ProvingError::ConstraintsNotSatisfied) => Refused,
                 Ok(proof) => match verify(&self.commitment, io, proof) {
                     Ok(()) => Accepted,
@@ -1645,6 +1696,37 @@ mod tests {
                     "({n_in}, {n_out}, {shift}), {matmul:?}: {outcome:?}"
                 );
             }
+        }
+    }
+
+    /// The measured entry point is the same prover: it gives the proof
+    /// `prove` gives, and its four parts are all of the call.
+    #[test]
+    fn the_timed_prover_gives_the_same_proof_and_accounts_for_its_time() {
+        for f in standard_both() {
+            let plain = prove(&f.model, f.commitment.config, &f.io, &f.traces).unwrap();
+            // A machine busy with other tests can stall this thread between
+            // two clock readings, so the last check gets a few attempts.
+            let mut accounted = false;
+            for _ in 0..5 {
+                let start = Instant::now();
+                let (timed, timings) =
+                    prove_timed(&f.model, f.commitment.config, &f.io, &f.traces).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(timed.to_bytes(), plain.to_bytes());
+                let parts = [
+                    timings.preprocessed,
+                    timings.main,
+                    timings.interaction,
+                    timings.stark,
+                ];
+                assert!(parts.iter().all(|part| !part.is_zero()), "{timings:?}");
+                let total: Duration = parts.iter().sum();
+                assert!(total <= elapsed, "{timings:?} against {elapsed:?}");
+                // Nothing sizeable happens outside the four parts.
+                accounted |= total * 10 >= elapsed * 9;
+            }
+            assert!(accounted, "the four parts never came to 90% of a call");
         }
     }
 
@@ -4553,6 +4635,81 @@ mod tests {
                 verify(&f.commitment, &f.io, proof),
                 Err(VerifyError::ConfigMismatch)
             ));
+        }
+    }
+
+    // ---- the draft parameters -------------------------------------------
+
+    /// The standard fixture, each way, committed under the draft parameters.
+    fn standard_under_draft() -> [Fixture; 2] {
+        standard_both().map(|mut f| {
+            f.commitment = setup(&f.model, PARAMETERS_UNREVIEWED_DRAFT_1).unwrap();
+            f
+        })
+    }
+
+    #[test]
+    fn proofs_under_the_draft_parameters_verify() {
+        for f in standard_under_draft() {
+            eprintln!("fixture: {:?}", f.modes());
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{outcome:?}");
+            // The proof carries the draft set's numbers and no others.
+            let proof = f.prove_honest();
+            assert_eq!(proof.stark_proof.config, f.commitment.config);
+        }
+    }
+
+    #[test]
+    fn false_statements_are_rejected_under_the_draft_parameters() {
+        for f in standard_under_draft() {
+            eprintln!("fixture: {:?}", f.modes());
+            // A false output.
+            let mut io = f.io.clone();
+            io.output[0] = io.output[0].wrapping_add(1);
+            assert!(!matches!(f.attempt(&io, &f.traces), Accepted));
+            // A false input.
+            let mut io = f.io.clone();
+            io.input[0] = io.input[0].wrapping_add(1);
+            assert!(!matches!(f.attempt(&io, &f.traces), Accepted));
+            // A witness with one altered output element.
+            let outcome = f.attempt_model_edit(|witness, io| {
+                let y = &mut witness.layers[0].y[0];
+                *y = if *y == 127 { 126 } else { *y + 1 };
+                io.output[0] = *y as i8;
+            });
+            assert!(!matches!(outcome, Accepted), "{outcome:?}");
+        }
+    }
+
+    /// A proof made under one parameter set is refused under a commitment
+    /// to the other, whichever way round, before anything else is looked at.
+    #[test]
+    fn the_parameter_sets_do_not_stand_in_for_each_other() {
+        for (test, draft) in standard_both().into_iter().zip(standard_under_draft()) {
+            assert_ne!(test.commitment.config, draft.commitment.config);
+            // The blowup differs, so the two commit to different roots.
+            assert_ne!(
+                test.commitment.preprocessed_root,
+                draft.commitment.preprocessed_root
+            );
+            assert!(matches!(
+                verify(&draft.commitment, &draft.io, test.prove_honest()),
+                Err(VerifyError::ConfigMismatch)
+            ));
+            assert!(matches!(
+                verify(&test.commitment, &test.io, draft.prove_honest()),
+                Err(VerifyError::ConfigMismatch)
+            ));
+            // Nor does a draft commitment relabelled as the test set, or
+            // carrying the test set's numbers, pass as either.
+            let mut relabelled = draft.commitment.clone();
+            relabelled.parameters = PARAMETERS_INSECURE_TEST.into();
+            assert!(verify(&relabelled, &draft.io, draft.prove_honest()).is_err());
+            let mut renumbered = draft.commitment.clone();
+            renumbered.config = test.commitment.config;
+            assert!(verify(&renumbered, &draft.io, draft.prove_honest()).is_err());
+            assert!(verify(&renumbered, &test.io, test.prove_honest()).is_err());
         }
     }
 

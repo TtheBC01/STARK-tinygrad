@@ -1192,6 +1192,16 @@ pub fn column_log_sizes(tables: &[TableSpec]) -> TreeVec<Vec<u32>> {
     sizes
 }
 
+/// The number of constraints over all tables.
+pub fn constraint_count(tables: &[TableSpec]) -> usize {
+    let zeros = vec![SecureField::zero(); tables.len()];
+    let claims = vec![SecureField::zero(); checked_ops(tables).len()];
+    components(tables, &Challenges::dummy(), &zeros, &claims)
+        .iter()
+        .map(|c| c.as_component().n_constraints())
+        .sum()
+}
+
 /// What a table list commits to, tree by tree: preprocessed, main trace,
 /// interaction trace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

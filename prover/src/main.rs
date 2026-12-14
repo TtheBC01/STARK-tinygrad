@@ -36,7 +36,9 @@ usage:
   stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 
 proof parameters:
-  insecure-test   for tests only; provides no meaningful security
+  insecure-test        for tests only; provides no meaningful security
+  unreviewed-draft-1   a first draft of real parameters; not reviewed, and
+                       no security level is claimed for it
 
 how a dense layer's products are proved (default: check):
   check           the randomized matmul check

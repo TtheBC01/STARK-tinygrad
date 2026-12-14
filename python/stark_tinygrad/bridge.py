@@ -61,7 +61,11 @@ from .export import (  # noqa: F401 - re-exported
 from .quant import DenseLayer, QuantError
 from .run import Witness
 
+# Proof parameters are chosen by name. Neither set is claimed to give any
+# security level: the first is for tests, and the second is a first draft of
+# real parameters that nobody has reviewed. See docs/MEASUREMENTS.md.
 INSECURE_TEST_PARAMETERS = "insecure-test"
+UNREVIEWED_DRAFT_1_PARAMETERS = "unreviewed-draft-1"
 
 # How a linear layer's products are proved. This is a choice of the proof
 # system, made at setup and recorded in the commitment; it is not part of the
