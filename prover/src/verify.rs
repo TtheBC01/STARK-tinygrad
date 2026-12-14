@@ -28,6 +28,109 @@ pub struct Proof {
     pub stark_proof: StarkProof<Blake2sMerkleHasher>,
 }
 
+/// The first bytes of a `proof.bin`.
+pub const PROOF_MAGIC: [u8; 4] = *b"STGP";
+/// Bumped whenever the bytes after the header change meaning, which includes
+/// any Stwo upgrade that changes its proof type.
+pub const PROOF_FORMAT_VERSION: u8 = 1;
+const PROOF_HEADER_LEN: usize = PROOF_MAGIC.len() + 1;
+/// The largest `proof.bin` the decoder will look at.
+pub const MAX_PROOF_BYTES: usize = 1 << 30;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProofDecodeError {
+    TooShort,
+    TooLarge,
+    BadMagic,
+    UnsupportedVersion(u8),
+    Malformed(String),
+    TrailingBytes(usize),
+}
+
+impl fmt::Display for ProofDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProofDecodeError::TooShort => f.write_str("file is too short to be a proof"),
+            ProofDecodeError::TooLarge => f.write_str("file is too large to be a proof"),
+            ProofDecodeError::BadMagic => f.write_str("file does not start with the proof marker"),
+            ProofDecodeError::UnsupportedVersion(v) => write!(
+                f,
+                "proof format version {v} is not supported (this build reads {PROOF_FORMAT_VERSION})"
+            ),
+            ProofDecodeError::Malformed(why) => write!(f, "proof does not decode: {why}"),
+            ProofDecodeError::TrailingBytes(n) => write!(f, "{n} unexpected bytes after the proof"),
+        }
+    }
+}
+
+impl Proof {
+    /// The contents of a `proof.bin`: the marker, a version byte, then the
+    /// postcard encoding of the proof.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = PROOF_MAGIC.to_vec();
+        bytes.push(PROOF_FORMAT_VERSION);
+        bytes.extend(postcard::to_allocvec(self).expect("a proof serializes"));
+        bytes
+    }
+
+    /// Decodes a `proof.bin`. The bytes come from an untrusted prover: every
+    /// failure is an error, and nothing after the proof is tolerated.
+    ///
+    /// Decoding does not validate the proof's contents. In particular a
+    /// decoded field element may be out of range; [`verify`] checks that.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProofDecodeError> {
+        if bytes.len() < PROOF_HEADER_LEN {
+            return Err(ProofDecodeError::TooShort);
+        }
+        if bytes.len() > MAX_PROOF_BYTES {
+            return Err(ProofDecodeError::TooLarge);
+        }
+        if bytes[..PROOF_MAGIC.len()] != PROOF_MAGIC {
+            return Err(ProofDecodeError::BadMagic);
+        }
+        let version = bytes[PROOF_MAGIC.len()];
+        if version != PROOF_FORMAT_VERSION {
+            return Err(ProofDecodeError::UnsupportedVersion(version));
+        }
+        let (proof, rest) = postcard::take_from_bytes::<Proof>(&bytes[PROOF_HEADER_LEN..])
+            .map_err(|e| ProofDecodeError::Malformed(e.to_string()))?;
+        if !rest.is_empty() {
+            return Err(ProofDecodeError::TrailingBytes(rest.len()));
+        }
+        Ok(proof)
+    }
+}
+
+/// The M31 modulus.
+const P: u64 = (1 << 31) - 1;
+
+/// Whether every field element in the proof is in canonical form, below `P`.
+///
+/// Stwo's field type deserializes any 32-bit value, and its arithmetic assumes
+/// reduced inputs. A proof carrying `v + P` in place of `v` is a different
+/// byte string for the same element, and unreduced inputs make the arithmetic
+/// wrap. Neither belongs in a proof, so such a proof is refused outright.
+///
+/// The walk goes through the proof's serialized form so that it cannot miss a
+/// field if Stwo's proof type changes. Every number in a proof is a field
+/// element coordinate, a hash byte or a small parameter, all below `P`,
+/// except the proof-of-work nonce, which is a full 64-bit value.
+fn field_elements_are_canonical(proof: &Proof) -> bool {
+    fn walk(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Number(n) => n.as_u64().is_some_and(|v| v < P),
+            serde_json::Value::Array(items) => items.iter().all(walk),
+            serde_json::Value::Object(fields) => fields
+                .iter()
+                .all(|(key, v)| key == "proof_of_work" || walk(v)),
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
+                true
+            }
+        }
+    }
+    serde_json::to_value(proof).is_ok_and(|value| walk(&value))
+}
+
 #[derive(Debug)]
 pub enum VerifyError {
     /// The commitment is not one this verifier can interpret.
@@ -38,6 +141,8 @@ pub enum VerifyError {
     MalformedProof,
     /// The proof's preprocessed root is not the commitment's.
     RootMismatch,
+    /// A field element in the proof is not in canonical form.
+    NonCanonicalFieldElement,
     /// The tables' claimed sums do not add to zero.
     LogupSumNonZero,
     Stark(VerificationError),
@@ -55,6 +160,9 @@ impl fmt::Display for VerifyError {
             VerifyError::MalformedProof => f.write_str("proof has the wrong shape"),
             VerifyError::RootMismatch => {
                 f.write_str("proof is for different preprocessed columns than the commitment's")
+            }
+            VerifyError::NonCanonicalFieldElement => {
+                f.write_str("proof holds a field element that is not in canonical form")
             }
             VerifyError::LogupSumNonZero => f.write_str("the tables' lookup sums do not cancel"),
             VerifyError::Stark(e) => write!(f, "STARK verification failed: {e}"),
@@ -121,6 +229,9 @@ fn verify_checked(commitment: &Commitment, proof: Proof) -> Result<(), VerifyErr
     }
     if proof.stark_proof.commitments[0] != commitment.preprocessed_root {
         return Err(VerifyError::RootMismatch);
+    }
+    if !field_elements_are_canonical(&proof) {
+        return Err(VerifyError::NonCanonicalFieldElement);
     }
 
     let tables = &commitment.tables;

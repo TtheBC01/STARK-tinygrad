@@ -29,9 +29,14 @@ stwo-constraint-framework = { version = "=2.3.0", default-features = false, feat
 num-traits = "0.2.19"
 itertools = "0.12"
 serde = { version = "1.0", features = ["derive"] }
-# Byte format for proofs and JSON files. Stwo ships serde derives but no format
-# of its own. Recorded in docs/DECISIONS.md as awaiting owner confirmation.
+# model.json and commitment.json.
 serde_json = "1.0"
+# The byte encoding of proof.bin. Stable wire format, works without std.
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
+# Reads the .npz archives numpy writes. Compression is switched off: the
+# Python side writes stored (uncompressed) archives, and the verifier reads one
+# from an untrusted party, so the less parsing code the better.
+zip = { version = "=9.9.0", default-features = false }
 
 [profile.dev]
 opt-level = 1

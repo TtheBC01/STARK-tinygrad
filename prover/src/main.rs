@@ -5,8 +5,8 @@
 //! stark-tinygrad-prover setup   <model dir> --params <name>
 //!     writes <model dir>/commitment.json
 //! stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
-//!     writes <run dir>/proof.json
-//! stark-tinygrad-prover verify  <commitment.json> <proof.json> --unsound-partial-statement
+//!     writes <run dir>/proof.bin
+//! stark-tinygrad-prover verify  <commitment.json> <proof.bin> --unsound-partial-statement
 //!     exit status 0: accepted.  1: not accepted.  2: usage error.
 //! ```
 //!
@@ -37,7 +37,7 @@ const USAGE: &str = "\
 usage:
   stark-tinygrad-prover setup   <model dir> --params <name>
   stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
-  stark-tinygrad-prover verify  <commitment.json> <proof.json> --unsound-partial-statement
+  stark-tinygrad-prover verify  <commitment.json> <proof.bin> --unsound-partial-statement
 
 proof parameters:
   insecure-test   for tests only; provides no meaningful security";
@@ -165,9 +165,8 @@ fn cmd_prove(args: &Args) -> ExitCode {
         Ok(proof) => proof,
         Err(e) => return fail(format!("the witness does not satisfy the constraints: {e}")),
     };
-    let path = run_dir.join("proof.json");
-    let json = serde_json::to_vec(&proof).expect("a proof serializes");
-    if let Err(e) = std::fs::write(&path, json) {
+    let path = run_dir.join("proof.bin");
+    if let Err(e) = std::fs::write(&path, proof.to_bytes()) {
         return fail(format!("{}: {e}", path.display()));
     }
     ExitCode::from(EXIT_OK)
@@ -211,9 +210,9 @@ fn cmd_verify(args: &Args) -> ExitCode {
         Ok(commitment) => commitment,
         Err(e) => return reject(format!("unreadable commitment: {e}")),
     };
-    let proof: Proof = match std::fs::read(proof_path)
+    let proof = match std::fs::read(proof_path)
         .map_err(|e| e.to_string())
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+        .and_then(|bytes| Proof::from_bytes(&bytes).map_err(|e| e.to_string()))
     {
         Ok(proof) => proof,
         Err(e) => return reject(format!("unreadable proof: {e}")),

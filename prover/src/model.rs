@@ -4,21 +4,21 @@
 //! the quantization spec's accumulator bound and has wiring that really is a
 //! dense layer's, so the tables built from it mean what `model.json` says.
 //!
-//! The directory layout is an interim one (formats may change freely until
-//! milestone 4): one `.npy` file per array instead of `.npz` archives, which
-//! would need a zip dependency.
+//! Arrays live in uncompressed `.npz` archives, as `numpy.savez` writes them.
+//! Each archive must hold exactly the arrays listed; an extra or missing
+//! array is an error.
 //!
 //! ```text
 //! <model dir>/model.json
-//! <model dir>/weights/<op>.weight.npy        int8   (n_out, n_in)
-//! <model dir>/weights/<op>.bias.npy          int32  (n_out,)
-//! <model dir>/wiring/<op>.weight_index.npy   int64  (n_out * n_in,)
-//! <model dir>/wiring/<op>.input_index.npy    int64  (n_out * n_in,)
-//! <model dir>/wiring/<op>.reset.npy          uint8  (n_out * n_in,)
-//! <run dir>/witness/<input tensor>.npy       int8   (n_in,)
-//! <run dir>/witness/<op>.acc.npy             int64  (n_out,)
-//! <run dir>/witness/<op>.q.npy               int64  (n_out,)
-//! <run dir>/witness/<op>.r.npy               int64  (n_out,)
+//! <model dir>/weights.npz    <op>.weight        int8   (n_out, n_in)
+//!                            <op>.bias          int32  (n_out,)
+//! <model dir>/wiring.npz     <op>.weight_index  int64  (n_out * n_in,)
+//!                            <op>.input_index   int64  (n_out * n_in,)
+//!                            <op>.reset         uint8  (n_out * n_in,)
+//! <run dir>/witness.npz      <input tensor>     int8   (n_in,)
+//!                            <op>.acc           int64  (n_out,)
+//!                            <op>.q             int64  (n_out,)
+//!                            <op>.r             int64  (n_out,)
 //! ```
 
 use std::fmt;
@@ -26,7 +26,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::npy::{self, DType};
+use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
@@ -379,17 +379,17 @@ impl Model {
         }
         check_name("operation", &op.name)?;
 
-        let weight = npy::read(
-            &dir.join(format!("weights/{}.weight.npy", op.name)),
-            DType::I8,
-        )?;
+        check_name("tensor", &op.input)?;
+        check_name("tensor", &op.output)?;
+        let key = |part: &str| format!("{}.{part}", op.name);
+
+        let mut weights = Npz::open(&dir.join("weights.npz"))?;
+        weights.require_keys(&[key("weight"), key("bias")])?;
+        let weight = weights.array(&key("weight"), DType::I8)?;
         let [n_out, n_in] = weight.shape[..] else {
             return err("weight must have shape (n_out, n_in)");
         };
-        let bias = npy::read(
-            &dir.join(format!("weights/{}.bias.npy", op.name)),
-            DType::I32,
-        )?;
+        let bias = weights.array(&key("bias"), DType::I32)?;
         if bias.shape != [n_out] {
             return err("bias must have shape (n_out,)");
         }
@@ -397,8 +397,10 @@ impl Model {
             .checked_mul(n_out)
             .ok_or_else(|| ModelError("layer is too large".into()))?;
 
-        let read_wiring = |part: &str, dtype| -> Result<Vec<i64>, ModelError> {
-            let array = npy::read(&dir.join(format!("wiring/{}.{part}.npy", op.name)), dtype)?;
+        let mut wiring = Npz::open(&dir.join("wiring.npz"))?;
+        wiring.require_keys(&[key("weight_index"), key("input_index"), key("reset")])?;
+        let mut read_wiring = |part: &str, dtype| -> Result<Vec<i64>, ModelError> {
+            let array = wiring.array(&key(part), dtype)?;
             if array.shape != [rows] {
                 return err(format!("wiring {part} must have shape ({rows},)"));
             }
@@ -498,18 +500,21 @@ impl LinearWitness {
     }
 
     pub fn load(dir: &Path, op: &LinearOp) -> Result<Self, ModelError> {
-        let read = |file: String, dtype, len: usize| -> Result<Vec<i64>, ModelError> {
-            let array = npy::read(&dir.join("witness").join(&file), dtype)?;
+        let key = |part: &str| format!("{}.{part}", op.name);
+        let mut witness = Npz::open(&dir.join("witness.npz"))?;
+        witness.require_keys(&[op.input.clone(), key("acc"), key("q"), key("r")])?;
+        let mut read = |key: String, dtype, len: usize| -> Result<Vec<i64>, ModelError> {
+            let array = witness.array(&key, dtype)?;
             if array.shape != [len] {
-                return err(format!("{file} must have shape ({len},)"));
+                return err(format!("witness array {key:?} must have shape ({len},)"));
             }
             Ok(array.data)
         };
         Ok(Self {
-            x: read(format!("{}.npy", op.input), DType::I8, op.n_in)?,
-            acc: read(format!("{}.acc.npy", op.name), DType::I64, op.n_out)?,
-            q: read(format!("{}.q.npy", op.name), DType::I64, op.n_out)?,
-            r: read(format!("{}.r.npy", op.name), DType::I64, op.n_out)?,
+            x: read(op.input.clone(), DType::I8, op.n_in)?,
+            acc: read(key("acc"), DType::I64, op.n_out)?,
+            q: read(key("q"), DType::I64, op.n_out)?,
+            r: read(key("r"), DType::I64, op.n_out)?,
         })
     }
 }

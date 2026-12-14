@@ -1,11 +1,18 @@
-//! A minimal reader for numpy `.npy` files.
+//! A minimal reader for numpy `.npy` arrays and the `.npz` archives that hold
+//! them.
 //!
 //! Only what the file formats need: little-endian or single-byte integers, in
-//! C order. Everything else is an error. A file's element type is never
-//! converted: each caller states the type it expects and a file of any other
-//! type is refused.
+//! C order. Everything else is an error. An array's element type is never
+//! converted: each caller states the type it expects and an array of any
+//! other type is refused.
+//!
+//! An `.npz` archive is a zip file with one `<key>.npy` member per array.
+//! Only stored (uncompressed) members are read, which is what `numpy.savez`
+//! writes. `numpy.savez_compressed` archives are refused.
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,19 +132,81 @@ pub fn parse(bytes: &[u8]) -> Result<Array, NpyError> {
     Ok(Array { dtype, shape, data })
 }
 
-/// Reads a file and requires its element type to be exactly `expected`.
-pub fn read(path: &Path, expected: DType) -> Result<Array, NpyError> {
-    let bytes = std::fs::read(path).map_err(|e| NpyError(format!("{}: {e}", path.display())))?;
-    let array = parse(&bytes).map_err(|e| NpyError(format!("{}: {e}", path.display())))?;
-    if array.dtype != expected {
-        return err(format!(
-            "{}: element type is {:?}, expected {:?}",
-            path.display(),
-            array.dtype,
-            expected
-        ));
+/// An open `.npz` archive.
+pub struct Npz {
+    archive: zip::ZipArchive<Cursor<Vec<u8>>>,
+    /// For error messages.
+    name: String,
+}
+
+impl Npz {
+    pub fn open(path: &Path) -> Result<Self, NpyError> {
+        let name = path.display().to_string();
+        let bytes = std::fs::read(path).map_err(|e| NpyError(format!("{name}: {e}")))?;
+        Self::from_bytes(bytes, name)
     }
-    Ok(array)
+
+    pub fn from_bytes(bytes: Vec<u8>, name: String) -> Result<Self, NpyError> {
+        let archive = zip::ZipArchive::new(Cursor::new(bytes))
+            .map_err(|e| NpyError(format!("{name}: not a readable .npz archive: {e}")))?;
+        Ok(Self { archive, name })
+    }
+
+    /// The array keys in the archive: member names without `.npy`.
+    pub fn keys(&self) -> Result<BTreeSet<String>, NpyError> {
+        self.archive
+            .file_names()
+            .map(|member| {
+                let member = member
+                    .map_err(|e| NpyError(format!("{}: unreadable member name: {e}", self.name)))?;
+                Ok(member.strip_suffix(".npy").unwrap_or(&member).to_string())
+            })
+            .collect()
+    }
+
+    /// Requires the archive to hold exactly these arrays. An archive with a
+    /// missing array is unusable; one with an extra array usually means a
+    /// misspelled key, so that is refused too.
+    pub fn require_keys(&self, expected: &[String]) -> Result<(), NpyError> {
+        let expected: BTreeSet<String> = expected.iter().cloned().collect();
+        let found = self.keys()?;
+        if found != expected {
+            return err(format!(
+                "{}: expected arrays {expected:?}, found {found:?}",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads one array and requires its element type to be exactly `expected`.
+    pub fn array(&mut self, key: &str, expected: DType) -> Result<Array, NpyError> {
+        let name = &self.name;
+        let mut member = self
+            .archive
+            .by_name(&format!("{key}.npy"))
+            .map_err(|e| NpyError(format!("{name}: array {key:?}: {e}")))?;
+        if member.compression() != zip::CompressionMethod::Stored {
+            return err(format!(
+                "{name}: array {key:?} is compressed; write the archive with numpy.savez, \
+                 not savez_compressed"
+            ));
+        }
+        // A stored member is as long as it says; the archive is already in
+        // memory, so this cannot read more than the file held.
+        let mut bytes = Vec::new();
+        member
+            .read_to_end(&mut bytes)
+            .map_err(|e| NpyError(format!("{name}: array {key:?}: {e}")))?;
+        let array = parse(&bytes).map_err(|e| NpyError(format!("{name}: array {key:?}: {e}")))?;
+        if array.dtype != expected {
+            return err(format!(
+                "{name}: array {key:?} has element type {:?}, expected {expected:?}",
+                array.dtype
+            ));
+        }
+        Ok(array)
+    }
 }
 
 /// The text after `'key':` in the header dictionary.
@@ -220,6 +289,18 @@ pub(crate) mod testing {
         out
     }
 
+    /// Builds an `.npz` archive in memory from `(key, .npy bytes)` pairs.
+    pub fn encode_npz(members: &[(&str, Vec<u8>)], method: zip::CompressionMethod) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        for (key, bytes) in members {
+            writer.start_file(format!("{key}.npy"), options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
     pub fn encode_ints(dtype: DType, shape: &[usize], values: &[i64]) -> Vec<u8> {
         let (descr, body): (&str, Vec<u8>) = match dtype {
             DType::I8 => ("|i1", values.iter().map(|&v| v as i8 as u8).collect()),
@@ -242,8 +323,84 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{encode, encode_ints};
+    use super::testing::{encode, encode_ints, encode_npz};
     use super::*;
+
+    fn sample_npz() -> Npz {
+        let bytes = encode_npz(
+            &[
+                (
+                    "fc0.weight",
+                    encode_ints(DType::I8, &[2, 2], &[1, -2, 3, -4]),
+                ),
+                ("fc0.bias", encode_ints(DType::I32, &[2], &[70000, -70000])),
+            ],
+            zip::CompressionMethod::Stored,
+        );
+        Npz::from_bytes(bytes, "sample.npz".into()).unwrap()
+    }
+
+    #[test]
+    fn npz_reads_arrays_by_key() {
+        let mut npz = sample_npz();
+        assert_eq!(
+            npz.keys().unwrap().into_iter().collect::<Vec<_>>(),
+            vec!["fc0.bias".to_string(), "fc0.weight".to_string()]
+        );
+        let weight = npz.array("fc0.weight", DType::I8).unwrap();
+        assert_eq!(
+            (weight.shape, weight.data),
+            (vec![2, 2], vec![1, -2, 3, -4])
+        );
+        assert_eq!(
+            npz.array("fc0.bias", DType::I32).unwrap().data,
+            vec![70000, -70000]
+        );
+    }
+
+    #[test]
+    fn npz_refuses_the_wrong_type_and_missing_arrays() {
+        let mut npz = sample_npz();
+        assert!(npz.array("fc0.weight", DType::I32).is_err());
+        assert!(npz.array("fc0.bias", DType::I64).is_err());
+        assert!(npz.array("fc0.missing", DType::I8).is_err());
+    }
+
+    #[test]
+    fn npz_require_keys_refuses_missing_and_extra_arrays() {
+        let npz = sample_npz();
+        let keys = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        npz.require_keys(&keys(&["fc0.weight", "fc0.bias"]))
+            .unwrap();
+        assert!(npz.require_keys(&keys(&["fc0.weight"])).is_err());
+        assert!(npz
+            .require_keys(&keys(&["fc0.weight", "fc0.bias", "fc0.extra"]))
+            .is_err());
+    }
+
+    #[test]
+    fn npz_refuses_garbage_without_panicking() {
+        for bytes in [
+            Vec::new(),
+            b"not a zip".to_vec(),
+            encode_ints(DType::I8, &[2], &[1, 2]), // a bare .npy is not an .npz
+        ] {
+            assert!(Npz::from_bytes(bytes, "bad.npz".into()).is_err());
+        }
+        let mut truncated = encode_npz(
+            &[("a", encode_ints(DType::I8, &[4], &[1, 2, 3, 4]))],
+            zip::CompressionMethod::Stored,
+        );
+        truncated.truncate(truncated.len() - 10);
+        assert!(Npz::from_bytes(truncated, "bad.npz".into()).is_err());
+        // A member that is not a valid .npy.
+        let mut npz = Npz::from_bytes(
+            encode_npz(&[("a", b"junk".to_vec())], zip::CompressionMethod::Stored),
+            "bad.npz".into(),
+        )
+        .unwrap();
+        assert!(npz.array("a", DType::I8).is_err());
+    }
 
     #[test]
     fn reads_each_supported_type() {
@@ -318,20 +475,5 @@ mod tests {
         // A shape whose element count overflows.
         let huge = encode("|i1", &[usize::MAX, 2], &[]);
         assert!(parse(&huge).is_err());
-    }
-
-    #[test]
-    fn read_refuses_a_file_of_the_wrong_type() {
-        let path = std::env::temp_dir().join(format!(
-            "stark-tinygrad-npy-{}-{:?}.npy",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::write(&path, encode_ints(DType::I32, &[2], &[1, 2])).unwrap();
-        assert!(read(&path, DType::I32).is_ok());
-        assert!(read(&path, DType::I8).is_err());
-        assert!(read(&path, DType::I64).is_err());
-        std::fs::remove_file(&path).unwrap();
-        assert!(read(&path, DType::I32).is_err());
     }
 }

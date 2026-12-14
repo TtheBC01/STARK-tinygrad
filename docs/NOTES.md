@@ -107,14 +107,35 @@ The script that did this is not in the repository. It edits source by text patte
 
 ### What was built
 
-- `prover/src/npy.rs`: a small reader for `.npy` files. Integers only, element type checked and never converted.
+- `prover/src/npy.rs`: a small reader for `.npy` arrays and the uncompressed `.npz` archives that hold them. Integers only, element type checked and never converted.
 - `prover/src/model.rs`: loads and validates the description and the witness. It holds the second implementation of the accumulator bound, and a check that wiring arrays describe a dense layer.
 - `prover/src/air.rs`: the multiply-accumulate and rescale tables and the accumulator relation between them.
 - `prover/src/commitment.rs`, `verify.rs`, `prove.rs`, `main.rs`: the commitment, the verifier, setup and proving, and the three subcommands.
 - `python/stark_tinygrad/bridge.py`: writes the files and calls the binary.
 - `tests/test_linear_proof.py`: 44 end-to-end tests. The crate has 80 tests of its own.
 
-No dependency was added.
+Milestone 2 itself added no dependency. Afterwards the owner chose `.npz` archives over one `.npy` file per array, which added the `zip` crate with compression switched off, and postcard for the proof file, which added the `postcard` crate.
+
+### The proof file's size
+
+Measured on proofs from this milestone, with the insecure test parameters:
+
+| Layer | `proof.json` | `proof.bin` (postcard) | Ratio |
+| --- | --- | --- | --- |
+| 7 × 5 | 17,168 bytes | 5,104 bytes | 3.4 |
+| 784 × 16 | 55,476 bytes | 15,640 bytes | 3.5 |
+| 2000 × 32 | 66,578 bytes | 18,679 bytes | 3.6 |
+
+- Merkle hashes are most of a proof: 13,600 of the 15,640 bytes for the middle layer.
+- Before choosing, the binary sizes were estimated by counting the JSON's contents; the estimates were 4% to 6% above what postcard produced.
+- These proofs use three FRI queries. Real parameters will make every proof much larger; how the ratio moves was not measured.
+
+### Field elements out of range
+
+- **Read:** Stwo's `M31` derives `Deserialize`, so a proof can decode with a 32-bit value at or above the modulus. Its arithmetic assumes reduced values.
+- **Run:** with this project's canonical-form check switched off, five such proofs were tried (an aliased sampled value, queried value, claimed sum and FRI witness, and the value `P` itself). Stwo rejected all five, each for an incidental reason: the altered bytes change the transcript or a hash.
+- That covers altering an honest proof. It does not cover a prover that builds a proof from scratch around unreduced values, which was not attempted. `verify` therefore refuses any proof with an out-of-range element before Stwo sees it.
+- The check walks the proof's serialized form, so it cannot miss a field if Stwo's proof type changes. It exempts the proof-of-work nonce, which is a 64-bit integer.
 
 ### Results
 

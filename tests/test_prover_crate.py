@@ -23,6 +23,8 @@ def test_rust_tests_pass(cargo):
         "prove::tests::honest_proofs_verify_across_shapes",
         "prove::tests::altered_quotient_is_refused",
         "prove::tests::rescale_of_a_different_accumulator_is_caught_by_the_sum_check",
+        "prove::tests::non_canonical_field_elements_are_refused",
+        "a_proof_that_makes_the_library_panic_is_rejected_not_crashed_on",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"
 

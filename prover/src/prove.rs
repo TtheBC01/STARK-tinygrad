@@ -497,11 +497,126 @@ mod tests {
     }
 
     #[test]
-    fn proof_round_trips_through_json() {
+    fn proof_round_trips_through_bytes() {
         let f = standard();
-        let bytes = serde_json::to_vec(&f.prove_honest()).unwrap();
-        let restored: Proof = serde_json::from_slice(&bytes).unwrap();
+        let bytes = f.prove_honest().to_bytes();
+        assert_eq!(&bytes[..4], b"STGP");
+        assert_eq!(bytes[4], crate::verify::PROOF_FORMAT_VERSION);
+        let restored = Proof::from_bytes(&bytes).unwrap();
+        assert_eq!(restored.to_bytes(), bytes);
         verify(&f.commitment, restored).unwrap();
+    }
+
+    #[test]
+    fn undecodable_proof_bytes_are_errors_not_panics() {
+        use crate::verify::ProofDecodeError as E;
+        let f = standard();
+        let good = f.prove_honest().to_bytes();
+
+        assert_eq!(Proof::from_bytes(b"").unwrap_err(), E::TooShort);
+        assert_eq!(Proof::from_bytes(b"STGP").unwrap_err(), E::TooShort);
+        assert_eq!(Proof::from_bytes(b"NOPE\x01rest").unwrap_err(), E::BadMagic);
+
+        let mut other_version = good.clone();
+        other_version[4] = 2;
+        assert_eq!(
+            Proof::from_bytes(&other_version).unwrap_err(),
+            E::UnsupportedVersion(2)
+        );
+
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(
+            Proof::from_bytes(&trailing).unwrap_err(),
+            E::TrailingBytes(1)
+        );
+
+        // Every proper prefix is an error.
+        for len in 0..good.len() {
+            assert!(
+                Proof::from_bytes(&good[..len]).is_err(),
+                "prefix of {len} bytes decoded"
+            );
+        }
+    }
+
+    /// Flips one bit at a time through a whole proof. Whatever decodes must
+    /// not be accepted, and nothing may panic out of `verify`.
+    #[test]
+    fn no_single_bit_flip_of_a_proof_is_accepted() {
+        let f = standard();
+        let good = f.prove_honest().to_bytes();
+        let mut decoded = 0;
+        for position in 0..good.len() {
+            let mut bytes = good.clone();
+            bytes[position] ^= 1 << (position % 8);
+            if let Ok(proof) = Proof::from_bytes(&bytes) {
+                decoded += 1;
+                assert!(
+                    verify(&f.commitment, proof).is_err(),
+                    "flipping a bit of byte {position} gave an accepted proof"
+                );
+            }
+        }
+        assert!(decoded > good.len() / 2, "most flips should still decode");
+    }
+
+    // ---- field elements in canonical form -----------------------------------
+
+    const P: u32 = (1 << 31) - 1;
+
+    /// The same field element written as `v + P`. Stwo's field type decodes
+    /// it without complaint.
+    fn alias(v: &mut M31) {
+        v.0 += P;
+    }
+
+    #[test]
+    fn non_canonical_field_elements_are_refused() {
+        let f = standard();
+        type Edit = fn(&mut Proof);
+        let edits: [(&str, Edit); 5] = [
+            ("sampled value", |p| {
+                alias(&mut p.stark_proof.0.sampled_values[1][0][0].0 .0)
+            }),
+            ("queried value", |p| {
+                alias(&mut p.stark_proof.0.queried_values[1][0][0])
+            }),
+            ("claimed sum", |p| alias(&mut p.claimed_sums[0].1 .1)),
+            ("fri witness", |p| {
+                let layer = &mut p.stark_proof.0.fri_proof.first_layer;
+                alias(&mut layer.fri_witness[0].0 .0)
+            }),
+            ("exactly P, an alias of zero", |p| {
+                p.stark_proof.0.sampled_values[1][0][0].0 .0 = M31(P)
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut proof = f.prove_honest();
+            edit(&mut proof);
+            let result = verify(&f.commitment, proof);
+            assert!(
+                matches!(result, Err(VerifyError::NonCanonicalFieldElement)),
+                "{what}: got {result:?}"
+            );
+        }
+        // The check does not reject honest proofs, whose largest elements are P - 1.
+        verify(&f.commitment, f.prove_honest()).unwrap();
+    }
+
+    /// The proof-of-work nonce is a 64-bit integer, not a field element, and
+    /// may exceed P. The canonical-form check must not trip on it.
+    #[test]
+    fn a_large_proof_of_work_nonce_is_not_mistaken_for_a_field_element() {
+        let f = standard();
+        let mut proof = f.prove_honest();
+        proof.stark_proof.0.proof_of_work = u64::MAX;
+        let result = verify(&f.commitment, proof);
+        assert!(
+            !matches!(result, Err(VerifyError::NonCanonicalFieldElement)),
+            "got {result:?}"
+        );
+        assert!(result.is_err(), "a wrong nonce must still be rejected");
     }
 
     #[test]

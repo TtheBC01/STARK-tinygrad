@@ -27,7 +27,13 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-13. Milestone 2: the rescale shift lives in preprocessed columns (2^s and 2^(s−1)), not in a verifier parameter. The commitment carries only table heights.
 - 2026-12-13. Milestone 2: a proof is marked `partial-m2`, and `verify` refuses to run without `--unsound-partial-statement`. Both go away when milestone 3 binds the public input and output.
 - 2026-12-13. Milestone 2: each edge the proof leaves unbound has a `known_gap_m2_...` test asserting a false claim is accepted. Milestone 3 must invert them.
-- 2026-12-13. Milestone 2, deviation: arrays are one `.npy` file each, not `.npz` archives, and the proof is `proof.json`. This avoids adding a zip dependency. Formats may change until milestone 4; the choice is listed as an open question.
+- 2026-12-13. Milestone 2, deviation, **superseded** by the next entry: arrays were one `.npy` file each, not `.npz` archives, to avoid adding a zip dependency. The proof was `proof.json`; that is superseded too, further down.
+- 2026-12-13. Arrays are in `.npz` archives, as DESIGN.md first planned. Owner. This adds the `zip` crate, pinned to 9.9.0 with default features off, so the prover holds no decompression code: archives must be written with `numpy.savez`, and a compressed one is refused. On Linux it brings three further crates into the build: `crc32fast`, `getrandom` and `typed-path`.
+- 2026-12-13. Each `.npz` archive must hold exactly the expected arrays; extra and missing arrays are both errors.
+- 2026-12-13. The proof file is `proof.bin`: the marker `STGP`, a format-version byte, then the postcard encoding. Owner, on the implementer's recommendation. This adds the `postcard` crate, pinned to 1.2.0 with only its `alloc` feature, which brings in `cobs` and `embedded-io`.
+- 2026-12-13. The proof decoder refuses trailing bytes, an unknown version and a wrong marker. The version byte must be bumped on any Stwo upgrade that changes its proof type.
+- 2026-12-13. `verify` refuses a proof holding a field element that is not below the modulus. Stwo rejected every such proof tried even without this check, so it is defence in depth.
+- 2026-12-13. Tests that need a proof altered in a chosen way, including the one that makes Stwo panic, build it through the library in `prover/tests/cli_verdicts.rs` and run the real binary on it. The Python tests corrupt the bytes of `proof.bin` instead of editing JSON.
 - 2026-12-13. Milestone 2: proof parameters are selected by name (`insecure-test` only, so far), never given as numbers.
 - 2026-12-13. Milestone 2: `setup` enforces the accumulator bound and the dense-wiring check in Rust, duplicating the Python checks, because anyone recomputing a commitment relies on it.
 - 2026-12-13. Milestone 2: `prove` stops if the model files do not match `commitment.json`, unless `--allow-commitment-mismatch` is passed.

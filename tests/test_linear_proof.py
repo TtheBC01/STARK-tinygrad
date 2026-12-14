@@ -23,6 +23,28 @@ from stark_tinygrad.quant import LinearParams
 # --------------------------------------------------------------------------
 
 
+def load_npz(path):
+    with np.load(path) as archive:
+        return {key: archive[key] for key in archive.files}
+
+
+def rewrite_npz(path, key, make):
+    """Replaces one array of an .npz archive with make(array)."""
+    arrays = load_npz(path)
+    arrays[key] = make(arrays[key])
+    np.savez(path, **arrays)
+
+
+def in_place(edit):
+    """Turns a function that mutates an array into one that returns it."""
+
+    def make(array):
+        edit(array)
+        return array
+
+    return make
+
+
 def random_layer(rng, n_in, n_out, shift):
     weight = rng.integers(-128, 128, size=(n_out, n_in), dtype=np.int64)
     weight[rng.random(weight.shape) < 0.1] = -128
@@ -58,7 +80,7 @@ class Case:
         self.commitment = self.model_dir / "commitment.json"
         self.witness = bridge.linear_witness_ref(self.params, self.x)
         bridge.write_linear_run(self.run_dir, self.witness)
-        self.proof = self.run_dir / "proof.json"
+        self.proof = self.run_dir / "proof.bin"
 
     def prove(self, **kwargs):
         return self.prover.prove(self.model_dir, self.run_dir, **kwargs)
@@ -75,11 +97,8 @@ class Case:
 
     def rewrite_witness(self, part, edit):
         """Alters one witness array on disk."""
-        name = "x" if part == "x" else f"fc0.{part}"
-        path = self.run_dir / "witness" / f"{name}.npy"
-        array = np.load(path)
-        edit(array)
-        np.save(path, array)
+        key = "x" if part == "x" else f"fc0.{part}"
+        rewrite_npz(self.run_dir / "witness.npz", key, in_place(edit))
 
     def outcome(self):
         """'accepted', 'refused by prover' or 'rejected by verifier'."""
@@ -147,7 +166,7 @@ def test_layer_at_the_accumulator_bound_proves_and_verifies(prover, tmp_path):
     bridge.write_linear_run(run_dir, witness)
     assert prover.prove(model_dir, run_dir).returncode == 0
     result = prover.verify(
-        model_dir / "commitment.json", run_dir / "proof.json", unsound_partial_statement=True
+        model_dir / "commitment.json", run_dir / "proof.bin", unsound_partial_statement=True
     )
     assert result.returncode == ACCEPTED
 
@@ -195,12 +214,9 @@ def test_commitment_changes_with_any_part_of_the_description(prover, tmp_path):
         assert prover.setup(c.model_dir).returncode == 0
         return json.loads(c.commitment.read_text())["preprocessed_root"]
 
-    def edit_array(relative, change):
+    def edit_array(archive, key, change):
         def edit(c):
-            path = c.model_dir / relative
-            array = np.load(path)
-            change(array)
-            np.save(path, array)
+            rewrite_npz(c.model_dir / archive, key, in_place(change))
 
         return edit
 
@@ -217,8 +233,8 @@ def test_commitment_changes_with_any_part_of_the_description(prover, tmp_path):
         path.write_text(json.dumps(description))
 
     assert root_after("same", lambda c: None) == root
-    assert root_after("weight", edit_array("weights/fc0.weight.npy", bump_weight)) != root
-    assert root_after("bias", edit_array("weights/fc0.bias.npy", bump_bias)) != root
+    assert root_after("weight", edit_array("weights.npz", "fc0.weight", bump_weight)) != root
+    assert root_after("bias", edit_array("weights.npz", "fc0.bias", bump_bias)) != root
     assert root_after("shift", bump_shift) != root
 
 
@@ -284,12 +300,30 @@ def test_unaltered_witness_is_accepted(case):
     ],
 )
 def test_malformed_witness_files_are_refused(case, part, make):
-    name = "x" if part == "x" else f"fc0.{part}"
-    path = case.run_dir / "witness" / f"{name}.npy"
-    np.save(path, make(np.load(path)))
+    key = "x" if part == "x" else f"fc0.{part}"
+    rewrite_npz(case.run_dir / "witness.npz", key, make)
     result = case.prove()
     assert result.returncode == 1 and not case.proof.exists()
     assert "panicked" not in result.stderr
+
+
+def test_witness_archive_with_an_extra_or_missing_array_is_refused(case):
+    path = case.run_dir / "witness.npz"
+    good = load_npz(path)
+
+    np.savez(path, **good, extra=np.zeros(1, dtype=np.int8))
+    assert case.prove().returncode == 1 and not case.proof.exists()
+
+    without_r = {key: array for key, array in good.items() if key != "fc0.r"}
+    np.savez(path, **without_r)
+    assert case.prove().returncode == 1 and not case.proof.exists()
+
+    np.savez_compressed(path, **good)
+    refused = case.prove()
+    assert refused.returncode == 1 and "panicked" not in refused.stderr
+
+    np.savez(path, **good)
+    assert case.prove().returncode == 0
 
 
 # --------------------------------------------------------------------------
@@ -298,17 +332,17 @@ def test_malformed_witness_files_are_refused(case, part, make):
 
 
 def alter_weight(c):
-    path = c.model_dir / "weights" / "fc0.weight.npy"
-    array = np.load(path)
-    array[1, 2] += 1 if array[1, 2] < 127 else -1
-    np.save(path, array)
+    def edit(array):
+        array[1, 2] += 1 if array[1, 2] < 127 else -1
+
+    rewrite_npz(c.model_dir / "weights.npz", "fc0.weight", in_place(edit))
 
 
 def alter_bias(c):
-    path = c.model_dir / "weights" / "fc0.bias.npy"
-    array = np.load(path)
-    array[3] += 1
-    np.save(path, array)
+    def edit(array):
+        array[3] += 1
+
+    rewrite_npz(c.model_dir / "weights.npz", "fc0.bias", in_place(edit))
 
 
 def alter_shift(c):
@@ -321,11 +355,11 @@ def alter_shift(c):
 def alter_wiring(c):
     """Swap the order in which output 0 reads inputs 0 and 1. Still a dense
     layer computing the same function, but a different table."""
-    for part in ("weight_index", "input_index"):
-        path = c.model_dir / "wiring" / f"fc0.{part}.npy"
-        array = np.load(path)
+    def swap(array):
         array[[0, 1]] = array[[1, 0]]
-        np.save(path, array)
+
+    for part in ("weight_index", "input_index"):
+        rewrite_npz(c.model_dir / "wiring.npz", f"fc0.{part}", in_place(swap))
 
 
 @pytest.mark.parametrize("alter", [alter_weight, alter_bias, alter_shift, alter_wiring])
@@ -334,14 +368,11 @@ def test_proof_for_an_altered_description_fails_against_the_original_commitment(
     alter(case)
     # The witness is honest for the altered model.
     params = case.params
+    weights = load_npz(case.model_dir / "weights.npz")
     if alter is alter_weight:
-        params = LinearParams(
-            np.load(case.model_dir / "weights" / "fc0.weight.npy"), params.bias, params.shift
-        )
+        params = LinearParams(weights["fc0.weight"], params.bias, params.shift)
     elif alter is alter_bias:
-        params = LinearParams(
-            params.weight, np.load(case.model_dir / "weights" / "fc0.bias.npy"), params.shift
-        )
+        params = LinearParams(params.weight, weights["fc0.bias"], params.shift)
     elif alter is alter_shift:
         params = LinearParams(params.weight, params.bias, params.shift + 1)
     shutil.rmtree(case.run_dir)
@@ -383,69 +414,59 @@ def test_verify_refuses_to_run_without_the_partial_statement_flag(case):
 def test_unreadable_proofs_are_rejected_not_crashed_on(case):
     assert case.prove().returncode == 0
     good = case.proof.read_bytes()
+    assert good[:4] == b"STGP" and good[4] == 1
     assert case.verify().returncode == ACCEPTED
 
     candidates = {
         "empty": b"",
-        "not json": b"\x00\x01\x02 this is not a proof",
+        "marker only": b"STGP",
+        "not a proof": b"\x00\x01\x02 this is not a proof",
+        "json": b'{"claimed_sums": [], "stark_proof": 5}',
+        "wrong marker": b"XXXX" + good[4:],
+        "future version": good[:4] + b"\x02" + good[5:],
         "truncated": good[: len(good) // 2],
-        "wrong json": b'{"claimed_sums": [], "stark_proof": 5}',
-        "extra field": good[:-1] + b', "extra": 1}',
+        "one byte short": good[:-1],
+        "trailing byte": good + b"\x00",
+        "doubled": good + good,
     }
     for name, content in candidates.items():
-        bad = case.run_dir / "bad.json"
+        bad = case.run_dir / "bad.bin"
         bad.write_bytes(content)
         result = case.verify(proof=bad)
         assert result.returncode == NOT_ACCEPTED, name
         assert result.stdout.startswith("REJECTED"), name
 
-    missing = case.verify(proof=case.run_dir / "no-such-file.json")
+    missing = case.verify(proof=case.run_dir / "no-such-file.bin")
     assert missing.returncode == NOT_ACCEPTED
 
 
-def test_structurally_damaged_proofs_are_rejected(case):
-    """Valid JSON of the right type, altered. One of these makes the proof
-    library panic; the exit status must still be 1."""
+def test_no_corrupted_proof_is_accepted_or_crashes_the_verifier(case):
+    """Corrupts a real proof many ways. The exit status must always be 1:
+    never 0, and never a crash, which would show up as another status.
+
+    Random corruption does not reliably reach the code in the proof library
+    that panics. That case is built deliberately in the Rust crate's
+    `tests/cli_verdicts.rs`, which runs this same binary."""
     assert case.prove().returncode == 0
-    good = json.loads(case.proof.read_text())
+    good = bytearray(case.proof.read_bytes())
+    rng = np.random.default_rng(99)
+    bad = case.run_dir / "corrupt.bin"
 
-    def damaged(edit):
-        proof = json.loads(json.dumps(good))
-        edit(proof)
-        path = case.run_dir / "damaged.json"
-        path.write_text(json.dumps(proof))
-        return case.verify(proof=path)
-
-    inner = lambda proof: proof["stark_proof"]  # noqa: E731
-
-    def drop_decommitment(proof):
-        inner(proof)["decommitments"].pop()
-
-    def drop_commitment(proof):
-        inner(proof)["commitments"].pop()
-
-    def drop_claimed_sum(proof):
-        proof["claimed_sums"].pop()
-
-    def weaken_config(proof):
-        inner(proof)["config"]["pow_bits"] = 0
-
-    def change_proof_of_work(proof):
-        inner(proof)["proof_of_work"] += 1
-
-    def swap_claimed_sums(proof):
-        proof["claimed_sums"].reverse()
-
-    panicked = damaged(drop_decommitment)
-    assert panicked.returncode == NOT_ACCEPTED
-    assert "panicked" in panicked.stdout
-
-    for edit in (drop_commitment, drop_claimed_sum, weaken_config, change_proof_of_work, swap_claimed_sums):
-        result = damaged(edit)
-        assert result.returncode == NOT_ACCEPTED, edit.__name__
-        assert result.stdout.startswith("REJECTED"), edit.__name__
-
-    assert damaged(lambda proof: None).returncode == ACCEPTED
+    positions = sorted(set(rng.integers(5, len(good), size=150).tolist()) | {5, 6, len(good) - 1})
+    for position in positions:
+        for flip in (0x01, 0x80, 0xFF):
+            corrupted = bytearray(good)
+            corrupted[position] ^= flip
+            bad.write_bytes(corrupted)
+            result = case.verify(proof=bad)
+            assert result.returncode == NOT_ACCEPTED, (position, flip, result.stderr[-300:])
+            assert result.stdout.startswith("REJECTED"), (position, flip)
+    # Deleting or inserting a byte shifts everything after it.
+    for position in positions[::10]:
+        for corrupted in (good[:position] + good[position + 1 :], good[:position] + b"\x07" + good[position:]):
+            bad.write_bytes(corrupted)
+            result = case.verify(proof=bad)
+            assert result.returncode == NOT_ACCEPTED, position
 
 
 def test_altered_commitments_are_rejected(case):
@@ -498,7 +519,9 @@ def test_setup_refuses_a_layer_that_violates_the_accumulator_bound(prover, tmp_p
     bridge.write_linear_model(model_dir, ok)
     assert prover.setup(model_dir).returncode == 0
 
-    np.save(model_dir / "weights" / "fc0.weight.npy", np.full((1, n_in), 127, dtype=np.int8))
+    rewrite_npz(
+        model_dir / "weights.npz", "fc0.weight", lambda a: np.full((1, n_in), 127, dtype=np.int8)
+    )
     result = prover.setup(model_dir)
     assert result.returncode == 1
     assert "cannot be proved" in result.stderr
@@ -515,12 +538,31 @@ def test_setup_refuses_malformed_descriptions(prover, tmp_path):
         assert "panicked" not in result.stderr, name
         assert not (c_dir / "commitment.json").exists(), name
 
-    def resave(relative, make):
+    def resave(archive, key, make):
         def edit(model_dir):
-            path = model_dir / relative
-            np.save(path, make(np.load(path)))
+            rewrite_npz(model_dir / archive, key, make)
 
         return edit
+
+    def compress(model_dir):
+        np.savez_compressed(model_dir / "weights.npz", **load_npz(model_dir / "weights.npz"))
+
+    def add_array(archive):
+        def edit(model_dir):
+            arrays = load_npz(model_dir / archive)
+            np.savez(model_dir / archive, **arrays, extra=np.zeros(1, dtype=np.int8))
+
+        return edit
+
+    def drop_array(model_dir):
+        arrays = load_npz(model_dir / "weights.npz")
+        del arrays["fc0.bias"]
+        np.savez(model_dir / "weights.npz", **arrays)
+
+    def bare_npy(model_dir):
+        """A lone .npy array where an archive is expected."""
+        with open(model_dir / "weights.npz", "wb") as f:
+            np.save(f, np.zeros(3, dtype=np.int8))
 
     def edit_json(change):
         def edit(model_dir):
@@ -539,16 +581,22 @@ def test_setup_refuses_malformed_descriptions(prover, tmp_path):
         a[1] = 1
         return a
 
-    attempt("weight int16", resave("weights/fc0.weight.npy", lambda a: a.astype(np.int16)))
-    attempt("bias int64", resave("weights/fc0.bias.npy", lambda a: a.astype(np.int64)))
-    attempt("bias length", resave("weights/fc0.bias.npy", lambda a: a[:-1]))
-    attempt("index dtype", resave("wiring/fc0.input_index.npy", lambda a: a.astype(np.int32)))
-    attempt("reads twice", resave("wiring/fc0.input_index.npy", reads_twice))
-    attempt("extra reset", resave("wiring/fc0.reset.npy", bad_reset))
-    attempt("reset value", resave("wiring/fc0.reset.npy", lambda a: a * 2))
-    attempt("index range", resave("wiring/fc0.weight_index.npy", lambda a: a + 1))
-    attempt("negative index", resave("wiring/fc0.weight_index.npy", lambda a: a - 1))
-    attempt("missing weights", lambda d: (d / "weights" / "fc0.weight.npy").unlink())
+    attempt("weight int16", resave("weights.npz", "fc0.weight", lambda a: a.astype(np.int16)))
+    attempt("bias int64", resave("weights.npz", "fc0.bias", lambda a: a.astype(np.int64)))
+    attempt("bias length", resave("weights.npz", "fc0.bias", lambda a: a[:-1]))
+    attempt("index dtype", resave("wiring.npz", "fc0.input_index", lambda a: a.astype(np.int32)))
+    attempt("reads twice", resave("wiring.npz", "fc0.input_index", reads_twice))
+    attempt("extra reset", resave("wiring.npz", "fc0.reset", bad_reset))
+    attempt("reset value", resave("wiring.npz", "fc0.reset", lambda a: a * 2))
+    attempt("index range", resave("wiring.npz", "fc0.weight_index", lambda a: a + 1))
+    attempt("negative index", resave("wiring.npz", "fc0.weight_index", lambda a: a - 1))
+    attempt("missing archive", lambda d: (d / "weights.npz").unlink())
+    attempt("compressed archive", compress)
+    attempt("extra wiring array", add_array("wiring.npz"))
+    attempt("extra weights array", add_array("weights.npz"))
+    attempt("missing array", drop_array)
+    attempt("bare npy", bare_npy)
+    attempt("not a zip", lambda d: (d / "wiring.npz").write_bytes(b"not an archive"))
     attempt("shift zero", edit_json(lambda j: j["operations"][0].__setitem__("shift", 0)))
     attempt("op type", edit_json(lambda j: j["operations"][0].__setitem__("type", "conv")))
     attempt("op name", edit_json(lambda j: j["operations"][0].__setitem__("name", "../evil")))

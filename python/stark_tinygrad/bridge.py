@@ -1,20 +1,21 @@
 """Writes the files the prover reads, and invokes the prover binary.
 
-The layout is an interim one and may change freely until milestone 4: one
-``.npy`` file per array, where DESIGN.md plans ``.npz`` archives.
+Arrays go into uncompressed ``.npz`` archives. The prover reads only stored
+members, so they must be written with ``numpy.savez``, never
+``savez_compressed``. Each archive holds exactly the arrays listed.
 
     <model dir>/model.json
-    <model dir>/weights/<op>.weight.npy        int8   (n_out, n_in)
-    <model dir>/weights/<op>.bias.npy          int32  (n_out,)
-    <model dir>/wiring/<op>.weight_index.npy   int64  (n_out * n_in,)
-    <model dir>/wiring/<op>.input_index.npy    int64  (n_out * n_in,)
-    <model dir>/wiring/<op>.reset.npy          uint8  (n_out * n_in,)
-    <model dir>/commitment.json                written by `setup`
-    <run dir>/witness/<input tensor>.npy       int8   (n_in,)
-    <run dir>/witness/<op>.acc.npy             int64  (n_out,)
-    <run dir>/witness/<op>.q.npy               int64  (n_out,)
-    <run dir>/witness/<op>.r.npy               int64  (n_out,)
-    <run dir>/proof.json                       written by `prove`
+    <model dir>/weights.npz     <op>.weight        int8   (n_out, n_in)
+                                <op>.bias          int32  (n_out,)
+    <model dir>/wiring.npz      <op>.weight_index  int64  (n_out * n_in,)
+                                <op>.input_index   int64  (n_out * n_in,)
+                                <op>.reset         uint8  (n_out * n_in,)
+    <model dir>/commitment.json written by `setup`
+    <run dir>/witness.npz       <input tensor>     int8   (n_in,)
+                                <op>.acc           int64  (n_out,)
+                                <op>.q             int64  (n_out,)
+                                <op>.r             int64  (n_out,)
+    <run dir>/proof.bin         written by `prove`
 """
 
 from __future__ import annotations
@@ -71,8 +72,7 @@ def write_linear_model(
 ) -> None:
     """Writes the description of a model that is one linear layer."""
     model_dir = Path(model_dir)
-    (model_dir / "weights").mkdir(parents=True, exist_ok=True)
-    (model_dir / "wiring").mkdir(parents=True, exist_ok=True)
+    model_dir.mkdir(parents=True, exist_ok=True)
     description = {
         "schema_version": SCHEMA_VERSION,
         "arithmetizer": ARITHMETIZER,
@@ -93,10 +93,12 @@ def write_linear_model(
         ],
     }
     (model_dir / "model.json").write_text(json.dumps(description, indent=2) + "\n")
-    np.save(model_dir / "weights" / f"{name}.weight.npy", params.weight)
-    np.save(model_dir / "weights" / f"{name}.bias.npy", params.bias)
-    for part, array in dense_wiring(params.n_in, params.n_out).items():
-        np.save(model_dir / "wiring" / f"{name}.{part}.npy", array)
+    np.savez(
+        model_dir / "weights.npz",
+        **{f"{name}.weight": params.weight, f"{name}.bias": params.bias},
+    )
+    wiring = dense_wiring(params.n_in, params.n_out)
+    np.savez(model_dir / "wiring.npz", **{f"{name}.{part}": a for part, a in wiring.items()})
 
 
 # --------------------------------------------------------------------------
@@ -144,16 +146,17 @@ def write_linear_run(
     run_dir: Path, witness: LinearWitness, *, name: str = "fc0", input_name: str = "x"
 ) -> None:
     """Writes one inference's witness."""
-    witness_dir = Path(run_dir) / "witness"
-    witness_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
     if witness.x.dtype != np.int8:
         raise QuantError("the input must be int8")
-    np.save(witness_dir / f"{input_name}.npy", witness.x)
+    arrays = {input_name: witness.x}
     for part in ("acc", "q", "r"):
         array = getattr(witness, part)
         if array.dtype != np.int64:
             raise QuantError(f"{part} must be int64")
-        np.save(witness_dir / f"{name}.{part}.npy", array)
+        arrays[f"{name}.{part}"] = array
+    np.savez(run_dir / "witness.npz", **arrays)
 
 
 # --------------------------------------------------------------------------
@@ -191,7 +194,7 @@ class Prover:
     def prove(
         self, model_dir: Path, run_dir: Path, *, allow_commitment_mismatch: bool = False
     ) -> subprocess.CompletedProcess:
-        """Writes ``<run dir>/proof.json``."""
+        """Writes ``<run dir>/proof.bin``."""
         flags = ["--allow-commitment-mismatch"] if allow_commitment_mismatch else []
         return self._run("prove", str(model_dir), str(run_dir), *flags)
 

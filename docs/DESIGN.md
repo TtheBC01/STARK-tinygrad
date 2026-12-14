@@ -402,6 +402,7 @@ Stwo's `verify` checks that the committed columns satisfy the constraints. It do
 | Public input and output values are in int8 range | An out-of-range input breaks the accumulator bound |
 | The public input and output are mixed into the transcript before any challenge is drawn | The prover looks at the lookup challenges and then searches for an output whose terms balance |
 | A panic inside the library's verifier is reported as a rejection | A malformed proof crashes the verifier, and a caller that treats "did not fail cleanly" loosely accepts it |
+| Every field element in the proof is in canonical form, below the modulus | Stwo's field type deserializes any 32-bit value and its arithmetic assumes reduced inputs. No accepted proof was found without this check; it is a second guard, not a known hole. |
 
 ### Matrix multiplication: two strategies
 
@@ -498,7 +499,15 @@ The saturate gadget has been checked on paper and by that test on the Python sid
 
 The formats are internal and may change freely until milestone 4. Each file carries a `schema_version` so the prover can reject a mismatch.
 
-**As built at milestone 2** the layout differs from the table below in two ways, both interim. Arrays are one `.npy` file each, in `weights/`, `wiring/` and `witness/` directories, because reading `.npz` archives in Rust needs a zip dependency and reading `.npy` does not. The proof is `proof.json`. The exact layout is in the module documentation of `python/stark_tinygrad/bridge.py`. Every array's element type is checked on read and never converted.
+**As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
+
+- **Archives are uncompressed.** They must be written with `numpy.savez`. The prover is built without any decompression code and refuses a `savez_compressed` archive. The verifier will read an archive from an untrusted party from milestone 3, so the less parsing code it carries the better.
+- **Each archive holds exactly the arrays expected.** A missing array is unusable; an extra one usually means a misspelled key, so it is refused too.
+- **Every array's element type is checked on read and never converted.**
+
+Array keys are `<operation>.weight`, `<operation>.bias`, `<operation>.weight_index`, `<operation>.input_index`, `<operation>.reset`, the input tensor's name, and `<operation>.acc`, `.q` and `.r`.
+
+The proof file's version byte is bumped whenever the bytes after it change meaning, which includes any Stwo upgrade that changes its proof type. The decoder refuses an unknown version, a wrong marker, and any bytes after the proof.
 
 | File | Format | Written by | Contents |
 | --- | --- | --- | --- |
@@ -508,7 +517,7 @@ The formats are internal and may change freely until milestone 4. Each file carr
 | `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name, plus the hints q, r, b\_lo, b\_hi and d for each rescale |
 | `io.npz` | numpy archive | Python run | The public input and output tensors |
 | `commitment.json` | JSON | Rust setup | The preprocessed root in hex, the list of tables with their heights, the proof parameters, and the field, hash and versions they depend on |
-| `proof.bin` | A serde encoding of the library's proof type. Stwo provides serde derives and no byte format of its own, so the encoding is this project's choice and is still open. | Rust prove | The proof |
+| `proof.bin` | Four marker bytes `STGP`, one format-version byte, then the postcard encoding of the proof. Stwo provides serde derives and no byte format of its own, so the encoding is this project's. | Rust prove | The proof |
 
 Explicit index arrays in `wiring.npz` are large but leave nothing to interpret. Setup derives read counts by counting how often each index appears. A compact symbolic form can replace the arrays once the exporter exists.
 
@@ -527,7 +536,7 @@ As built at milestone 2:
 ```
 stark-tinygrad-prover setup   <model dir> --params <name>
 stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
-stark-tinygrad-prover verify  <commitment.json> <proof.json> --unsound-partial-statement
+stark-tinygrad-prover verify  <commitment.json> <proof.bin> --unsound-partial-statement
 ```
 
 - **Proof parameters are chosen by name.** The only set so far is `insecure-test`. A commitment cannot carry parameters as bare numbers.
@@ -548,6 +557,7 @@ Each decision below has a chosen default for v1 and the main alternative. The de
 | Export level | This package's quantized layer functions | Walking tinygrad's graph | Uses only public Tensor methods. The graph route depends on internals that changed within four months. |
 | Model commitment | One preprocessed root, with weight-file hashes published beside it | Separate roots for weights and wiring | Stwo and its downstream verifiers assume a single preprocessed tree. |
 | Python to Rust bridge | Files and a command-line prover | PyO3 binding | Debuggability while formats are still changing. |
+| Proof encoding | postcard, behind a versioned header | JSON; a hand-written fixed-width format | About 3.5 times smaller than JSON. Serde-based, so there is no hand-written code to keep in step with Stwo's proof type. Works without the standard library. |
 | Hash function | Blake2s | Poseidon252 | Faster on CPU. An algebraic hash only pays off once proofs are verified in Cairo. |
 | Security parameters | At least 100 bits, sized by the proven FRI bound | Conjectured-bound parameters | The strongest form of the conjecture behind the more aggressive parameters was disproved in November 2025. Stwo's own accounting is the conjectured formula, so this project must do its own sizing at milestone 7. |
 
@@ -725,8 +735,6 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 
 ### Open questions
 
-- [ ] Which serde encoding should `proof.bin` use? JSON works and is large. The milestone 2 proof file is `proof.json`.
-- [ ] Should the files stay as one `.npy` per array, or move to `.npz` archives as first planned? The archives need a zip dependency in Rust. Decide before the formats freeze at milestone 4.
 - [ ] Should clang be installed so that tinygrad's CPU backend can be tested? Only the NVIDIA backend and the Python emulator work on the development machine.
 - [ ] Should dense layers be wired by random-evaluation claims instead of per-element lookups? Decide at milestone 3.
 - [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
@@ -739,6 +747,8 @@ Answered by the review, and recorded here so they are not reopened without cause
 - *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
 - *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.
 - *Does the proof carry its own PCS configuration?* Yes, and Stwo's examples trust it. The verifier compares it with the commitment's before anything else.
+- *Which encoding should `proof.bin` use?* postcard, behind a marker and a version byte. Decided by the project owner on Dec 13, 2026.
+- *One `.npy` per array, or `.npz` archives?* `.npz` archives, uncompressed. Decided by the project owner on Dec 13, 2026.
 - *Do the tinygrad integer rules hold at the pinned release?* Yes, all of them. Confirmed by test at milestone 1.
 - *Which tinygrad version is pinned?* The v0.14.0 release, not a master commit. Decided by the project owner on Dec 13, 2026.
 - *Where should the exporter hook into tinygrad?* Nowhere. It records this package's own layer calls.
