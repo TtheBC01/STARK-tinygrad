@@ -29,6 +29,10 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 def load_example(name):
+    # One copy for all the test files: the examples import one another, and a
+    # test that replaces something in a module must replace it in theirs.
+    if name in sys.modules:
+        return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, EXAMPLES / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -37,6 +41,7 @@ def load_example(name):
 
 
 lenet = load_example("lenet5_mnist")
+import hand_conversion as hand  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -249,22 +254,22 @@ def test_an_image_is_read_as_halved_bytes():
 
 
 def test_the_batch_evaluation_is_the_reference(layers):
-    """Accuracy is measured with `forward_batch`, thousands of images at a
-    time. It must be the spec's arithmetic: here it is held against the
+    """Accuracy is measured a batch at a time, here with the hand-written
+    evaluation. It must be the spec's arithmetic: here it is held against the
     numpy reference, a layer at a time, image by image."""
     x = lenet.preprocess(made_up_images(3, 40))
     # Extremes too: all dark, all bright, and int8 values an image never has.
     x[0], x[1] = 0, 127
     x[2] = np.random.default_rng(4).integers(-128, 128, size=(1, 28, 28)).astype(np.int8)
-    scores = lenet.forward_batch(layers, x)
+    scores = hand.lenet_forward_batch(layers, x)
     assert scores.dtype == np.int8 and scores.shape == (40, 10)
     for k in range(40):
         assert np.array_equal(scores[k], reference_scores(layers, x[k])), k
     assert len({tuple(row) for row in scores.tolist()}) > 30
     with pytest.raises(ValueError):
-        lenet.forward_batch(layers, x.astype(np.int16))
+        hand.lenet_forward_batch(layers, x.astype(np.int16))
     with pytest.raises(ValueError):
-        lenet.forward_batch(layers, x.reshape(40, 28, 28))
+        hand.lenet_forward_batch(layers, x.reshape(40, 28, 28))
 
 
 def test_the_batch_evaluation_saturates_as_the_reference_does():
@@ -290,7 +295,7 @@ def test_the_batch_evaluation_saturates_as_the_reference_does():
     # Both ways, at the first layer and at the last.
     first = Q.rescale_ref(Q.conv_accumulate_ref(x[0], loud["conv1"]), 5)
     assert first.max() > 127 and first.min() < -128
-    scores = lenet.forward_batch(loud, x)
+    scores = hand.lenet_forward_batch(loud, x)
     assert (scores == 127).any() and (scores == -128).any()
     for k in range(12):
         assert np.array_equal(scores[k], reference_scores(loud, x[k])), k
@@ -301,7 +306,7 @@ def test_the_batch_evaluation_is_the_model_tinygrad_runs(layers, device):
         pytest.skip("too slow on the emulator")
     model = lenet.make_model(layers)
     x = lenet.preprocess(made_up_images(5, 4))
-    scores = lenet.forward_batch(layers, x)
+    scores = hand.lenet_forward_batch(layers, x)
     for k in range(4):
         assert np.array_equal(model(Tensor(x[k], device=device)).numpy(), scores[k])
 
@@ -388,7 +393,7 @@ def test_the_stored_model_has_the_accuracy_recorded_for_it(layers, facts, mnist)
     """The whole test set, in the integer arithmetic the proofs are about.
     This is exact: the model and the data are fixed, so the count of right
     answers is one number."""
-    scores = lenet.forward_batch(layers, lenet.preprocess(mnist["test_images"]))
+    scores = hand.lenet_forward_batch(layers, lenet.preprocess(mnist["test_images"]))
     predicted = scores.argmax(axis=1)
     correct = int((predicted == mnist["test_labels"]).sum())
     assert correct == facts["int8_test_correct"] == 9888
@@ -398,7 +403,7 @@ def test_the_stored_model_has_the_accuracy_recorded_for_it(layers, facts, mnist)
         of_label = mnist["test_labels"] == label
         assert (predicted[of_label] == label).mean() > 0.97, label
     # The held-out part of the training set, likewise.
-    held = lenet.forward_batch(layers, lenet.preprocess(mnist["train_images"][-5000:]))
+    held = hand.lenet_forward_batch(layers, lenet.preprocess(mnist["train_images"][-5000:]))
     held_accuracy = float((held.argmax(axis=1) == mnist["train_labels"][-5000:]).mean())
     assert held_accuracy == pytest.approx(facts["int8_held_out_accuracy"], abs=1e-9)
 
@@ -412,7 +417,7 @@ def check_proved(result, layers, images):
     count = len(images)
     assert result["accepted"] == [True] * count
     x = lenet.preprocess(images)
-    scores = lenet.forward_batch(layers, x)
+    scores = hand.lenet_forward_batch(layers, x)
     for k in range(count):
         # What was proved is the model's scores for this image.
         assert np.array_equal(result["outputs"][k], scores[k])
@@ -480,7 +485,7 @@ def test_a_digit_the_model_gets_wrong_is_proved_like_any_other(
     first test digit the model misnames is proved, and the proved scores
     name the wrong digit."""
     monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
-    scores = lenet.forward_batch(layers, lenet.preprocess(mnist["test_images"][:2000]))
+    scores = hand.lenet_forward_batch(layers, lenet.preprocess(mnist["test_images"][:2000]))
     wrong = np.flatnonzero(scores.argmax(axis=1) != mnist["test_labels"][:2000])
     assert len(wrong) > 0
     k = int(wrong[0])

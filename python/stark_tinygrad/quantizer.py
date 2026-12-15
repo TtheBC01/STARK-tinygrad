@@ -1,0 +1,543 @@
+"""From a trained model in real numbers to an int8 one that can be proved.
+
+    quantized = st.quantize(model, samples)
+
+``model`` is written with `stark_tinygrad.real`, and ``samples`` are some of
+the inputs it will see. The steps:
+
+1. Record the model's layers on one batch of the samples, with batch normalizations
+   folded into the layers before them.
+2. Check the record: run from its own weights, it must give the model's
+   outputs. A mistake in recording or folding stops here.
+3. Run all the samples and note how large each tensor gets.
+4. Choose a power-of-two scale for each tensor and round the weights, with
+   the rules of `ptq`.
+5. Build the int8 model from the package's layer functions, and export it.
+
+Nothing here is part of what a proof certifies. A proof is about the int8
+model, whatever the real model it came from. How well the one follows the
+other is a matter of accuracy: it is measured, with `Quantized.report` and
+`Quantized.evaluate`, and not proved.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+from tinygrad import Tensor
+from tinygrad.helpers import TRAINING
+
+from . import ptq, quant, real
+from .evaluate import Batched, Step, evaluate_batch, evaluate_steps, model_from_steps, steps_of
+from .export import ModelDescription, export, read_layers
+from .quant import (
+    INT8_MAX,
+    INT8_MIN,
+    AddLayer,
+    ConvLayer,
+    ConvParams,
+    DenseLayer,
+    LinearParams,
+    MaxPoolLayer,
+    MaxPoolParams,
+    QuantError,
+)
+from .real import ADD, AVG_POOL2D, CONV2D, LINEAR, MAX_POOL2D, RealOp
+
+#: The version of ``quantized.json``.
+QUANTIZED_SCHEMA_VERSION = 1
+QUANTIZED_FILE = "quantized.json"
+#: How large a tensor "gets", unless the caller says otherwise: this
+#: percentile of its magnitudes on the samples.
+DEFAULT_PERCENTILE = 99.9
+#: How far the recorded model may be from the original, as a share of the
+#: largest output. Folding and float32 rounding give about a millionth.
+CHECK_TOLERANCE = 1e-3
+
+
+# --------------------------------------------------------------------------
+# The result
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TensorReport:
+    """One layer of the int8 model: the scales it was given, and how its
+    output on the samples compares with the real model's."""
+
+    #: The tensor the layer writes, and the layer's kind, as in the exported
+    #: description but for an average pooling, which is exported as a
+    #: convolution.
+    tensor: str
+    kind: str
+    #: The scale of the layer's weights; None if it has none, or if they
+    #: were not chosen here.
+    weight_scale: int | None
+    #: The rescale shift; 0 if there is no rescale.
+    shift: int
+    #: The scale of the value before the activation, and of the output.
+    pre_scale: int
+    scale: int
+    #: How large the value before the activation was taken to get.
+    size: float
+    #: The share of values, over all samples, past the int8 range and cut to it.
+    saturated: float
+    #: The root mean square of the difference from the real model's output,
+    #: and of that output itself.
+    error: float
+    magnitude: float
+
+
+@dataclass(frozen=True)
+class Report:
+    """How a model was quantized, and how closely it follows the real one on
+    the samples."""
+
+    samples: int
+    percentile: float
+    #: The score of each percentile tried, if a score was given.
+    scores: dict[float, float]
+    tensors: tuple[TensorReport, ...]
+
+    def __str__(self) -> str:
+        lines = [f"{self.samples} samples, sizes at percentile {self.percentile:g}"]
+        for percentile, score in self.scores.items():
+            chosen = "  (chosen)" if percentile == self.percentile else ""
+            lines.append(f"  percentile {percentile:g}: score {score:.4f}{chosen}")
+        lines.append(f"{'tensor':<8}{'layer':<12}{'scale':>6}{'shift':>6}{'saturated':>11}{'error':>8}")
+        for t in self.tensors:
+            error = f"{t.error / t.magnitude:.1%}" if t.magnitude else "-"
+            lines.append(
+                f"{t.tensor:<8}{t.kind:<12}{t.scale:>6}{t.shift:>6}{t.saturated:>11.3%}{error:>8}"
+            )
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class Quantized:
+    """An int8 model, and what its integers stand for."""
+
+    #: What `st.setup` and `st.run` take.
+    description: ModelDescription
+    #: For each tensor of the description its number of fractional bits: an
+    #: integer ``v`` stands for ``v * 2**-scale``.
+    scales: dict[str, int]
+    report: Report
+    #: The int8 model, as a function made of the package's layer functions.
+    model: Callable[[Tensor], Tensor] = field(init=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if list(self.scales) != list(self.description.shapes):
+            raise QuantError("there must be one scale for each tensor of the model, in order")
+        for name, f in self.scales.items():
+            if not isinstance(f, int) or isinstance(f, bool) or f < 0:
+                raise QuantError(f"the scale of {name} must be a non-negative integer, got {f!r}")
+        steps = steps_of(self.description.ops, self.description.input_name)
+        object.__setattr__(self, "model", model_from_steps(steps))
+
+    @property
+    def input_scale(self) -> int:
+        return self.scales[self.description.input_name]
+
+    @property
+    def output_scale(self) -> int:
+        return self.scales[self.description.output_name]
+
+    def to_input(self, x: np.ndarray | Tensor) -> np.ndarray:
+        """Real inputs, one or a batch, as the int8 the model reads: rounded
+        to nearest, and cut to the int8 range."""
+        x = x.numpy() if isinstance(x, Tensor) else np.asarray(x)
+        if x.dtype.kind != "f":
+            raise QuantError(f"to_input takes real numbers, got {x.dtype}")
+        return ptq.quantize_values(x, self.input_scale)
+
+    def to_real(self, y: np.ndarray | Tensor) -> np.ndarray:
+        """int8 outputs, one or a batch, as the real numbers they stand for."""
+        y = y.numpy() if isinstance(y, Tensor) else np.asarray(y)
+        if y.dtype != np.int8:
+            raise QuantError(f"to_real takes int8 outputs, got {y.dtype}")
+        return ptq.dequantize(y, self.output_scale)
+
+    def evaluate(self, x: np.ndarray, *, batch: int = 100, device: str | None = None) -> np.ndarray:
+        """The int8 outputs for a batch of int8 inputs: see
+        `st.evaluate_batch`."""
+        return evaluate_batch(self.description, x, batch=batch, device=device)
+
+    def save(self, directory: Path) -> None:
+        """Writes ``model.json`` and ``weights.npz``, as `st.setup` does, and
+        beside them ``quantized.json`` with the scales and the report.
+
+        The prover never reads ``quantized.json``, and the commitment does
+        not cover it. The wiring is not written: it is many times larger
+        than the rest, and `load_quantized` derives it again.
+        """
+        directory = Path(directory)
+        self.description.write_layers(directory)
+        report = asdict(self.report)
+        # JSON has no keys but strings.
+        report["scores"] = [[p, s] for p, s in self.report.scores.items()]
+        contents = {
+            "schema_version": QUANTIZED_SCHEMA_VERSION,
+            "scales": self.scales,
+            "report": report,
+        }
+        (directory / QUANTIZED_FILE).write_text(json.dumps(contents, indent=2) + "\n")
+
+
+def load_quantized(directory: Path, *, device: str | None = None) -> Quantized:
+    """Reads what `Quantized.save` wrote. The layers are checked against the
+    spec, and the model is exported again, which derives its wiring and
+    checks it against what tinygrad computes."""
+    directory = Path(directory)
+    contents = json.loads((directory / QUANTIZED_FILE).read_text())
+    version = contents.get("schema_version")
+    if version != QUANTIZED_SCHEMA_VERSION:
+        raise QuantError(f"{QUANTIZED_FILE} has version {version!r}, not {QUANTIZED_SCHEMA_VERSION}")
+    input_shape, entries = read_layers(directory)
+    index, steps = {"t0": 0}, []
+    for k, entry in enumerate(entries):
+        unknown = [name for name in entry["inputs"] if name not in index]
+        if unknown or (entry["name"], entry["output"]) != (f"op{k}", f"t{k + 1}"):
+            raise QuantError(f"{directory} does not hold a model written by this package")
+        steps.append((entry["layer"], tuple(index[name] for name in entry["inputs"])))
+        index[entry["output"]] = k + 1
+    description = export(model_from_steps(steps), input_shape, device=device)
+    report = dict(contents["report"])
+    report["scores"] = {float(p): float(s) for p, s in report["scores"]}
+    report["tensors"] = tuple(TensorReport(**t) for t in report["tensors"])
+    return Quantized(description=description, scales=contents["scales"], report=Report(**report))
+
+
+# --------------------------------------------------------------------------
+# Measuring
+# --------------------------------------------------------------------------
+
+
+class _Largest:
+    """The largest of a stream of magnitudes: enough of them to read exact
+    percentiles from, without holding them all."""
+
+    def __init__(self, total: int, lowest_percentile: float) -> None:
+        self.total = total
+        self.keep = total - math.floor(lowest_percentile / 100 * (total - 1))
+        self.values = np.zeros(0, dtype=np.float32)
+
+    def add(self, values: np.ndarray) -> None:
+        values = np.abs(values).reshape(-1)
+        if len(self.values) == self.keep:
+            # Most are smaller than all that are kept, and are dropped here.
+            values = values[values > self.values.min()]
+        values = np.concatenate([self.values, values])
+        if len(values) > self.keep:
+            values = np.partition(values, len(values) - self.keep)[-self.keep :]
+        self.values = values
+
+    def percentile(self, p: float) -> float:
+        """As ``np.percentile`` has it: linear between the two nearest."""
+        values = np.sort(self.values)
+        position = p / 100 * (self.total - 1) - (self.total - len(values))
+        low = math.floor(position)
+        high = min(low + 1, len(values) - 1)
+        a, b = float(values[low]), float(values[high])
+        return a + (b - a) * (position - low)
+
+
+def _measure(
+    ops: list[RealOp], run: Batched, samples: np.ndarray, percentiles: Sequence[float], device
+) -> dict[float, list[tuple[float, float]]]:
+    """For each percentile, how large each layer's value gets before its
+    activation and after."""
+    trackers = None
+    for start in range(0, len(samples), run.batch):
+        values = run(samples[start : start + run.batch], device)
+        if trackers is None:
+            each = [math.prod(pre.shape[1:]) * len(samples) for pre, _ in values]
+            trackers = [tuple(_Largest(n, min(percentiles)) for _ in range(2)) for n in each]
+        for k, (op, (pre, post), pair) in enumerate(zip(ops, values, trackers)):
+            for tensor, tracker in zip((pre, post), pair):
+                array = tensor.numpy()
+                if not np.isfinite(array).all():
+                    raise QuantError(f"{_name(k, op)} gives a value that is not finite on the samples")
+                tracker.add(array)
+                if op.activation is None:
+                    pair[1].values = pair[0].values
+                    break
+    return {p: [(a.percentile(p), b.percentile(p)) for a, b in trackers] for p in percentiles}
+
+
+def _name(k: int, op: RealOp) -> str:
+    return f"layer {k} ({op.kind})"
+
+
+# --------------------------------------------------------------------------
+# Choosing scales
+# --------------------------------------------------------------------------
+
+
+def _input_scale(samples: np.ndarray) -> int:
+    """The largest scale that holds every sample. Unlike `ptq.scale_for` it
+    uses that int8 reaches one further down than up, so that bytes less 128,
+    over 128, are held exactly."""
+    low, high = float(samples.min()), float(samples.max())
+    f = 0
+    while f < ptq.MAX_SCALE:
+        step = 2.0 ** (f + 1)
+        if np.rint(high * step) > INT8_MAX or np.rint(low * step) < INT8_MIN:
+            break
+        f += 1
+    return f
+
+
+def _table(op: RealOp, f_in: int, size_out: float) -> tuple[np.ndarray | None, int]:
+    """The activation table of a layer whose value is at scale ``f_in``, and
+    the scale of what it gives."""
+    if op.activation is None:
+        return None, f_in
+    if op.activation is real._relu:
+        # max(x, 0) at any scale, so the scale stays.
+        return quant.relu_table(), f_in
+    points = np.arange(INT8_MIN, INT8_MAX + 1) * 2.0**-f_in
+
+    def values(x: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+        out = op.activation(Tensor(x.astype(np.float32).reshape(shape)))
+        return out.numpy().astype(np.float64).reshape(-1)
+
+    given = values(points, (1, 256))
+    # In parts, in another order and shape, an element has other neighbours
+    # and must give the same. The parts matter: all 256 points have one mean
+    # in any order.
+    order = np.random.default_rng(0).permutation(256)
+    again = np.empty(256)
+    for part, shape in ((order[:96], (2, 3, 4, 4)), (order[96:], (32, 5))):
+        again[part] = values(points[part], shape)
+    if not np.isfinite(given).all():
+        raise QuantError("its activation is not finite everywhere on the int8 range")
+    if not np.allclose(given, again, rtol=1e-4, atol=1e-6):
+        raise QuantError("its activation is not a function of one value at a time")
+    f_out = ptq.scale_for(size_out)
+    by_point = dict(zip(points.tolist(), given.tolist()))
+    return quant.table_from_function(lambda v: by_point[v], f_in, f_out), f_out
+
+
+@dataclass(frozen=True)
+class _Choice:
+    """The int8 layer a real one became, and the scales chosen for it."""
+
+    step: Step
+    weight_scale: int | None
+    shift: int
+    pre_scale: int
+    scale: int
+
+
+def _choose(ops: list[RealOp], sizes: list[tuple[float, float]], input_scale: int) -> list[_Choice]:
+    scales, choices = [input_scale], []
+    for k, (op, (size, size_out)) in enumerate(zip(ops, sizes)):
+        f_x = scales[op.inputs[0]]
+        f_w, shift = None, 0
+        try:
+            if op.kind in (CONV2D, LINEAR):
+                q = ptq.quantize_layer(op.weight, op.bias, f_x, size)
+                f_w, shift, f_pre = q.f_w, q.shift, q.f_y
+                table, f_y = _table(op, f_pre, size_out)
+                if op.kind == LINEAR:
+                    layer = DenseLayer(LinearParams(q.weight, q.bias, q.shift), table)
+                else:
+                    params = ConvParams(
+                        q.weight, q.bias, q.shift, op.stride, op.padding, op.groups
+                    )
+                    layer = ConvLayer(params, table)
+            elif op.kind == ADD:
+                f_pre = ptq.scale_for(size)
+                input_shifts, shift = ptq.add_shifts(f_x, scales[op.inputs[1]], f_pre)
+                table, f_y = _table(op, f_pre, size_out)
+                layer = AddLayer(table, input_shifts, shift)
+            else:
+                # A pooling leaves the scale as it is.
+                f_pre = f_x
+                table, f_y = _table(op, f_pre, size_out)
+                if op.kind == MAX_POOL2D:
+                    layer = MaxPoolLayer(MaxPoolParams(op.kernel, op.stride, op.padding), table)
+                else:
+                    assert op.kind == AVG_POOL2D
+                    params = quant.avg_pool_params(op.channels, op.kernel, op.stride, op.padding)
+                    layer, shift = ConvLayer(params, table), params.shift
+        except QuantError as error:
+            raise QuantError(f"{_name(k, op)} cannot be quantized: {error}") from error
+        scales.append(f_y)
+        choices.append(_Choice((layer, op.inputs), f_w, shift, f_pre, f_y))
+    return choices
+
+
+# --------------------------------------------------------------------------
+# The report
+# --------------------------------------------------------------------------
+
+
+def _compare(ops, run, choices, sizes, samples, input_scale, device) -> tuple[TensorReport, ...]:
+    """Runs both models on the samples and compares them, tensor by tensor."""
+    steps = [choice.step for choice in choices]
+    run_int8 = Batched(lambda x: evaluate_steps(steps, x), run.batch)
+    counts = np.zeros(len(ops))
+    saturated, squares, magnitudes = (np.zeros(len(ops)) for _ in range(3))
+    for start in range(0, len(samples), run.batch):
+        part = samples[start : start + run.batch]
+        reals = run(part, device)
+        integers = run_int8(ptq.quantize_values(part, input_scale), device)
+        for k, ((_, want), (q, got), choice) in enumerate(zip(reals, integers, choices)):
+            q = q.numpy()
+            want = want.numpy().astype(np.float64)
+            got = ptq.dequantize(got.numpy(), choice.scale).reshape(want.shape)
+            counts[k] += q.size
+            saturated[k] += np.count_nonzero((q < INT8_MIN) | (q > INT8_MAX))
+            squares[k] += np.square(got - want).sum()
+            magnitudes[k] += np.square(want).sum()
+    return tuple(
+        TensorReport(
+            tensor=f"t{k + 1}",
+            kind=op.kind,
+            weight_scale=choice.weight_scale,
+            shift=choice.shift,
+            pre_scale=choice.pre_scale,
+            scale=choice.scale,
+            size=size,
+            saturated=float(saturated[k] / counts[k]),
+            error=float(np.sqrt(squares[k] / counts[k])),
+            magnitude=float(np.sqrt(magnitudes[k] / counts[k])),
+        )
+        for k, (op, choice, (size, _)) in enumerate(zip(ops, choices, sizes))
+    )
+
+
+# --------------------------------------------------------------------------
+# Quantizing
+# --------------------------------------------------------------------------
+
+
+def _checked_samples(samples) -> np.ndarray:
+    samples = samples.numpy() if isinstance(samples, Tensor) else np.asarray(samples)
+    if samples.dtype.kind != "f":
+        raise QuantError(f"samples must be real numbers, as the model reads them, got {samples.dtype}")
+    if samples.ndim not in (2, 4) or 0 in samples.shape:
+        raise QuantError(
+            "samples must be a batch, of shape (n, features) or (n, channels, height, width), "
+            f"got {samples.shape}"
+        )
+    samples = samples.astype(np.float32)
+    if not np.isfinite(samples).all():
+        raise QuantError("samples must be finite")
+    return samples
+
+
+def _checked_percentiles(percentile) -> tuple[float, ...]:
+    given = percentile if isinstance(percentile, (tuple, list)) else (percentile,)
+    try:
+        chosen = tuple(float(p) for p in given)
+    except (TypeError, ValueError):
+        chosen = ()
+    if not chosen or len(set(chosen)) != len(chosen) or any(not 0 < p <= 100 for p in chosen):
+        raise QuantError(f"percentile must be above 0 and at most 100, or several, got {percentile!r}")
+    return chosen
+
+
+def _check_record(got: np.ndarray, want: np.ndarray) -> None:
+    """The recorded layers must give what the model gave."""
+    got, want = got.astype(np.float64).reshape(want.shape), want.astype(np.float64)
+    if not np.isfinite(want).all():
+        raise QuantError("the model gives outputs that are not finite on the samples")
+    allowed = CHECK_TOLERANCE * np.abs(want).max()
+    difference = np.abs(got - want).max()
+    # Written so that a difference that is not a number fails too.
+    if not difference <= allowed:
+        raise QuantError(
+            "the recorded layers do not give the model's outputs: they differ by up to "
+            f"{difference:.3g}, where {allowed:.3g} is allowed"
+        )
+
+
+def quantize(
+    model: Callable[[Tensor], Tensor],
+    samples: np.ndarray | Tensor,
+    *,
+    percentile: float | Sequence[float] = DEFAULT_PERCENTILE,
+    score: Callable[[Quantized], float] | None = None,
+    input_scale: int | None = None,
+    batch: int = 100,
+    device: str | None = None,
+) -> Quantized:
+    """Quantizes a trained model written with `stark_tinygrad.real`.
+
+    ``samples`` is a batch of real inputs like those the model will see; a
+    few hundred is usual. They decide the scales, and no label is needed.
+
+    ``percentile`` says how large a tensor is taken to get: that percentile
+    of its magnitudes on the samples. 100 is the largest of all. Below it a
+    few outliers are cut to the int8 range and everything else is held more
+    finely. Give several, with a ``score`` that takes a `Quantized` and
+    returns a number, to keep the one that scores highest; the first, if
+    several do. Score on data that is neither in the samples nor what the
+    final accuracy is measured on.
+
+    ``input_scale`` is the input's number of fractional bits: an int8 ``v``
+    stands for ``v * 2**-input_scale``. By default it is the largest that
+    holds every sample. Give it where the range of the input is known.
+
+    ``batch`` is how many samples are run at once.
+    """
+    if TRAINING:
+        raise QuantError(
+            "tinygrad is in training mode, in which a batch normalization uses the batch's own "
+            "statistics; quantize outside of Context(TRAINING=1)"
+        )
+    samples = _checked_samples(samples)
+    percentiles = _checked_percentiles(percentile)
+    if len(percentiles) > 1 and score is None:
+        raise QuantError("to choose among several percentiles, give a score")
+    if batch < 1:
+        raise QuantError("batch must be at least 1")
+    if input_scale is None:
+        input_scale = _input_scale(samples)
+    elif not isinstance(input_scale, int) or not 0 <= input_scale <= ptq.MAX_SCALE:
+        raise QuantError(f"input_scale must be an integer from 0 to {ptq.MAX_SCALE}")
+
+    batch = min(batch, len(samples))
+    ops, output = real.record_real(model, Tensor(samples[:batch], device=device))
+    run = Batched(lambda x: real.run_ops(ops, x), batch)
+    _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
+
+    sizes = _measure(ops, run, samples, percentiles, device)
+    shape = tuple(samples.shape[1:])
+    best, best_score, scores = None, None, {}
+    for p in percentiles:
+        choices = _choose(ops, sizes[p], input_scale)
+        description = export(model_from_steps([c.step for c in choices]), shape, device=device)
+        scales = dict(zip(description.shapes, [input_scale] + [c.scale for c in choices]))
+        candidate = Quantized(description, scales, Report(len(samples), p, {}, ()))
+        if score is not None:
+            value = float(score(candidate))
+            if math.isnan(value):
+                raise QuantError(f"the score of percentile {p:g} is not a number")
+            scores[p] = value
+            if best is not None and value <= best_score:
+                continue
+            best_score = value
+        best = (candidate, choices)
+    candidate, choices = best
+    p = candidate.report.percentile
+    tensors = _compare(ops, run, choices, sizes[p], samples, input_scale, device)
+    return Quantized(candidate.description, candidate.scales, Report(len(samples), p, scores, tensors))
+
+
+__all__ = [
+    "DEFAULT_PERCENTILE",
+    "Quantized",
+    "Report",
+    "TensorReport",
+    "load_quantized",
+    "quantize",
+]

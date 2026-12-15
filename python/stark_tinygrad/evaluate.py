@@ -1,0 +1,176 @@
+"""Evaluating an int8 model on a batch, to measure its accuracy.
+
+Running a model for a proof takes one input at a time and keeps every value.
+Measuring accuracy takes thousands of inputs and needs the outputs alone.
+:func:`evaluate_batch` is the same integer arithmetic, a batch at a time,
+for any model that can be exported. Tests hold it against the spec's numpy
+reference.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+
+import numpy as np
+from tinygrad import Tensor, TinyJit, dtypes
+
+from . import quant
+from .export import Layer, ModelDescription
+from .quant import AddLayer, ConvLayer, DenseLayer, QuantError
+from .trace import activation, add, conv2d, flatten, linear, max_pool2d
+
+#: An operation as the functions here read it: its layer, and the tensors it
+#: reads as indices. 0 is the model's input and ``k + 1`` the output of
+#: operation ``k``.
+Step = tuple[Layer, tuple[int, ...]]
+
+
+def steps_of(ops: Sequence, input_name: str) -> list[Step]:
+    """Operations that name their tensors, as steps."""
+    index = {input_name: 0}
+    steps = []
+    for k, op in enumerate(ops):
+        steps.append((op.layer, tuple(index[name] for name in op.inputs)))
+        index[op.output] = k + 1
+    return steps
+
+
+def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
+    """The model as a function made of the package's int8 layer functions,
+    which `export` and `run` take like one written by hand."""
+    identity = quant.identity_table()
+
+    def model(x: Tensor) -> Tensor:
+        values = [x]
+        for layer, inputs in steps:
+            h = values[inputs[0]]
+            if isinstance(layer, DenseLayer):
+                y = linear(h if len(h.shape) == 1 else flatten(h), layer.linear)
+            elif isinstance(layer, ConvLayer):
+                y = conv2d(h, layer.conv)
+            elif isinstance(layer, AddLayer):
+                other = values[inputs[1]]
+                y = add(h, other, input_shifts=layer.input_shifts, shift=layer.shift)
+            else:
+                pool = layer.pool
+                y = max_pool2d(h, pool.kernel, pool.stride, pool.padding)
+            if layer.table is not None and not np.array_equal(layer.table, identity):
+                y = activation(y, layer.table)
+            values.append(y)
+        return values[-1]
+
+    return model
+
+
+def _windows(x: Tensor, kernel, stride, padding, pad_value: int) -> Tensor:
+    """(n, c, h, w) to (n, c, oh, ow, kh, kw), by the pooling helper that
+    `quant.conv_unfold` uses."""
+    (ph, pw) = padding
+    padded = x.pad(((0, 0), (0, 0), (ph, ph), (pw, pw)), value=pad_value)
+    return padded._pool(kernel, stride)
+
+
+def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
+    """What a layer rescales, or for a layer with no rescale saturates, as
+    int32."""
+    h = inputs[0].cast(dtypes.int32)
+    n = h.shape[0]
+
+    def int32(a: np.ndarray) -> Tensor:
+        return Tensor(a, device=h.device).cast(dtypes.int32)
+
+    if isinstance(layer, DenseLayer):
+        # (n, 1, k) * (outputs, k), summed over k.
+        products = h.reshape(n, 1, layer.linear.n_in) * int32(layer.linear.weight)
+        return products.sum(axis=2) + int32(layer.linear.bias)
+    if isinstance(layer, ConvLayer):
+        conv = layer.conv
+        kh, kw = conv.kernel
+        windows = _windows(h, conv.kernel, conv.stride, conv.padding, 0)
+        oh, ow = windows.shape[2:4]
+        groups, c_in, c_out = conv.groups, conv.weight.shape[1], conv.c_out // conv.groups
+        windows = windows.reshape(n, groups, 1, c_in, oh, ow, kh, kw)
+        weight = int32(conv.weight).reshape(1, groups, c_out, c_in, 1, 1, kh, kw)
+        acc = (windows * weight).sum(axis=(3, 6, 7)).reshape(n, conv.c_out, oh, ow)
+        return acc + int32(conv.bias).reshape(1, conv.c_out, 1, 1)
+    if isinstance(layer, AddLayer):
+        return quant.add_sum(inputs[0], inputs[1], layer.input_shifts)
+    pool = layer.pool
+    return _windows(h, pool.kernel, pool.stride, pool.padding, quant.INT8_MIN).max(axis=(4, 5))
+
+
+def _shift(layer: Layer) -> int:
+    if isinstance(layer, DenseLayer):
+        return layer.linear.shift
+    if isinstance(layer, ConvLayer):
+        return layer.conv.shift
+    return layer.shift if isinstance(layer, AddLayer) else 0
+
+
+def _activate(pre: Tensor, table: np.ndarray | None) -> Tensor:
+    if table is None or np.array_equal(table, quant.identity_table()):
+        return pre
+    if np.array_equal(table, quant.relu_table()):
+        return pre.maximum(0)
+    return quant.activation(pre, table)
+
+
+def evaluate_steps(steps: Sequence[Step], x: Tensor) -> list[tuple[Tensor, Tensor]]:
+    """Every operation on the int8 batch ``x``: the value it saturates, and
+    its output."""
+    values, out = [x], []
+    for layer, inputs in steps:
+        q = _accumulate(layer, [values[i] for i in inputs])
+        shift = _shift(layer)
+        q = (quant.rescale(q, shift) if shift else q).realize()
+        y = _activate(quant.saturate(q), layer.table).realize()
+        if y.dtype != dtypes.int8:
+            raise QuantError(f"a layer gave {y.dtype} where int8 was expected")
+        out.append((q, y))
+        values.append(y)
+    return out
+
+
+class Batched:
+    """A function of a batch, compiled once for full batches. A smaller one,
+    as the last may be, runs as it is.
+
+    What a compiled call returns is overwritten by the next call, so it must
+    be read before then.
+    """
+
+    def __init__(self, fn: Callable, batch: int) -> None:
+        self.fn, self.batch, self.compiled = fn, batch, TinyJit(fn)
+
+    def __call__(self, x: np.ndarray, device: str | None = None):
+        part = Tensor(x, device=device).realize()
+        return (self.compiled if part.shape[0] == self.batch else self.fn)(part)
+
+
+def evaluate_batch(
+    description: ModelDescription,
+    x: np.ndarray,
+    *,
+    batch: int = 100,
+    device: str | None = None,
+) -> np.ndarray:
+    """The int8 outputs of a model for a batch of int8 inputs, of shape
+    (n, *input shape). ``batch`` is how many go through at once.
+
+    This is for measuring a model. It proves nothing and keeps nothing: use
+    `run` and `prove` for that. The outputs are the ones `run` gives.
+    """
+    if not isinstance(x, np.ndarray) or x.dtype != np.int8:
+        raise QuantError("a batch of inputs must be an int8 numpy array")
+    if x.shape[1:] != description.input_shape or len(x) == 0:
+        raise QuantError(
+            f"a batch of inputs must have shape (n, {', '.join(map(str, description.input_shape))}), "
+            f"got {x.shape}"
+        )
+    if batch < 1:
+        raise QuantError("batch must be at least 1")
+    steps = steps_of(description.ops, description.input_name)
+
+    outputs = Batched(lambda part: evaluate_steps(steps, part)[-1][1], batch)
+    parts = (x[start : start + batch] for start in range(0, len(x), batch))
+    return np.concatenate([outputs(part, device).numpy() for part in parts])

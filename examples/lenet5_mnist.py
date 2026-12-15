@@ -175,53 +175,6 @@ def make_model(layers: dict):
     return model
 
 
-def forward_batch(layers: dict, x: np.ndarray) -> np.ndarray:
-    """The model's ten scores for a batch of inputs, in numpy integers.
-
-    This is for measuring accuracy over thousands of images, where running
-    the model one image at a time would take minutes. It is a separate
-    implementation of the same integer arithmetic, a batch at a time, and a
-    test holds it against the model itself, image by image.
-
-    ``x`` is int8 of shape (n, 1, 28, 28); the result is int8 of shape
-    (n, 10).
-    """
-    if x.dtype != np.int8 or x.shape[1:] != INPUT_SHAPE:
-        raise ValueError("a batch is int8 of shape (n, 1, 28, 28)")
-
-    def rescale(acc, shift):
-        # On signed integers >> is an arithmetic shift, which floors.
-        return np.clip((acc + (1 << (shift - 1))) >> shift, -128, 127)
-
-    def conv(h, params):
-        pad = params.padding[0]
-        h = np.pad(h, ((0, 0), (0, 0), (pad, pad), (pad, pad)))
-        windows = np.lib.stride_tricks.sliding_window_view(h, params.kernel, axis=(2, 3))
-        # Every window against every output channel's kernel: sum over the
-        # windows' channel and their two kernel axes.
-        acc = np.tensordot(windows, params.weight.astype(np.int64), axes=([1, 4, 5], [1, 2, 3]))
-        acc = acc.transpose(0, 3, 1, 2) + params.bias.astype(np.int64)[None, :, None, None]
-        return rescale(acc, params.shift)
-
-    def pool(h):
-        n, c, height, width = h.shape
-        return h.reshape(n, c, height // 2, 2, width // 2, 2).max(axis=(3, 5))
-
-    def dense(h, params):
-        acc = h @ params.weight.astype(np.int64).T + params.bias.astype(np.int64)
-        return rescale(acc, params.shift)
-
-    out = []
-    for start in range(0, len(x), 1000):
-        h = x[start : start + 1000].astype(np.int64)
-        h = pool(np.maximum(conv(h, layers["conv1"]), 0))
-        h = pool(np.maximum(conv(h, layers["conv2"]), 0))
-        h = np.maximum(dense(h.reshape(len(h), -1), layers["fc1"]), 0)
-        h = np.maximum(dense(h, layers["fc2"]), 0)
-        out.append(dense(h, layers["fc3"]))
-    return np.concatenate(out).astype(np.int8)
-
-
 def digit(scores: np.ndarray) -> int:
     """The digit a vector of ten scores names: the first largest."""
     return int(np.argmax(scores))

@@ -5,11 +5,11 @@ writes the model `examples/lenet5_mnist.py` proves.
 
 1. Train the real-valued network on MNIST's training set, less its last
    5,000 images, which are kept aside.
-2. Run it on 2,000 training images and note the largest magnitude each
-   layer's output takes. Those choose the scales.
-3. Round the weights to int8 at power-of-two scales, as the quantization
-   spec has them (`stark_tinygrad.ptq`).
-4. Measure the int8 model on the 5,000 images kept aside and on the test
+2. Quantize it (`st.quantize`): run it on 2,000 training images, let the
+   largest magnitude each tensor takes choose the scales, and round the
+   weights to int8 at power-of-two scales, as the quantization spec has
+   them.
+3. Measure the int8 model on the 5,000 images kept aside and on the test
    set, with the integer arithmetic the proofs are about.
 
 Without `--write` it only reports. With it, the quantized weights go to
@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lenet5_mnist as lenet  # noqa: E402
 
 import stark_tinygrad as st  # noqa: E402  (lenet5_mnist has put it on the path)
-from stark_tinygrad import ptq  # noqa: E402
+from stark_tinygrad import ptq, real  # noqa: E402
 
 SEED = 0
 STEPS = 3000
@@ -50,7 +50,8 @@ CALIBRATION = 2000
 
 
 class FloatLeNet:
-    """The real-valued network: the layers of `lenet5_mnist.make_model`."""
+    """The real-valued network: the layers of `lenet5_mnist.make_model`,
+    written with the functions `st.quantize` can follow."""
 
     def __init__(self) -> None:
         self.conv1 = nn.Conv2d(1, 6, 5, padding=2)
@@ -59,17 +60,12 @@ class FloatLeNet:
         self.fc2 = nn.Linear(120, 84)
         self.fc3 = nn.Linear(84, 10)
 
-    def activations(self, x: Tensor) -> list[Tensor]:
-        """Each layer's output before its ReLU, in the order of
-        `lenet5_mnist.LAYERS`."""
-        a1 = self.conv1(x)
-        a2 = self.conv2(a1.relu().max_pool2d())
-        a3 = self.fc1(a2.relu().max_pool2d().flatten(1))
-        a4 = self.fc2(a3.relu())
-        return [a1, a2, a3, a4, self.fc3(a4.relu())]
-
     def __call__(self, x: Tensor) -> Tensor:
-        return self.activations(x)[-1]
+        h = real.max_pool2d(real.relu(real.conv2d(x, self.conv1)), 2)
+        h = real.max_pool2d(real.relu(real.conv2d(h, self.conv2)), 2)
+        h = real.relu(real.linear(real.flatten(h), self.fc1))
+        h = real.relu(real.linear(h, self.fc2))
+        return real.linear(h, self.fc3)
 
 
 def real_input(pixels: np.ndarray) -> np.ndarray:
@@ -106,25 +102,18 @@ def float_scores(net: FloatLeNet, images: np.ndarray) -> np.ndarray:
     )
 
 
-def quantize(net: FloatLeNet, calibration: np.ndarray) -> tuple[dict, dict]:
-    """The int8 model, and the scales chosen for it."""
-    outputs = [a.numpy() for a in net.activations(Tensor(real_input(calibration)))]
-    layers, scales = {}, {"input": lenet.INPUT_SCALE}
-    f_x = lenet.INPUT_SCALE
-    for name, output in zip(lenet.LAYERS, outputs):
-        layer = getattr(net, name)
-        q = ptq.quantize_layer(
-            layer.weight.numpy(), layer.bias.numpy(), f_x, float(np.abs(output).max())
-        )
-        if name == "conv1":
-            layers[name] = st.ConvParams(q.weight, q.bias, q.shift, padding=2)
-        elif name == "conv2":
-            layers[name] = st.ConvParams(q.weight, q.bias, q.shift)
-        else:
-            layers[name] = st.LinearParams(q.weight, q.bias, q.shift)
-        scales[name] = {"weight": q.f_w, "output": q.f_y, "shift": q.shift}
-        # ReLU and max pooling leave the scale as it is.
-        f_x = q.f_y
+def named_layers(quantized: st.Quantized) -> tuple[dict, dict]:
+    """The quantized layers by the names `lenet5_mnist` gives them, and the
+    scales chosen for them."""
+    ops = [
+        (op, t)
+        for op, t in zip(quantized.description.ops, quantized.report.tensors)
+        if t.kind != "max_pool2d"
+    ]
+    layers, scales = {}, {"input": quantized.input_scale}
+    for name, (op, t) in zip(lenet.LAYERS, ops, strict=True):
+        layers[name] = op.params
+        scales[name] = {"weight": t.weight_scale, "output": t.scale, "shift": t.shift}
     return layers, scales
 
 
@@ -143,10 +132,16 @@ def main(*, download: bool = False, write: bool = False) -> dict | None:
 
     print(f"training on {Device.DEFAULT}, {STEPS} steps of {BATCH} images")
     net = train(train_images[:-HELD_OUT], train_labels[:-HELD_OUT])
-    layers, scales = quantize(net, train_images[:CALIBRATION])
+    quantized = st.quantize(
+        net,
+        real_input(train_images[:CALIBRATION]),
+        percentile=100,
+        input_scale=lenet.INPUT_SCALE,
+    )
+    layers, scales = named_layers(quantized)
 
     float_test = float_scores(net, test_images)
-    int8_test = lenet.forward_batch(layers, lenet.preprocess(test_images))
+    int8_test = quantized.evaluate(lenet.preprocess(test_images))
     facts = {
         "model": "LeNet-5 with max pooling and ReLU, on 1 x 28 x 28 images with padding 2",
         "dataset": "MNIST",
@@ -170,7 +165,7 @@ def main(*, download: bool = False, write: bool = False) -> dict | None:
         },
         "float_held_out_accuracy": accuracy(float_scores(net, held_images), held_labels),
         "int8_held_out_accuracy": accuracy(
-            lenet.forward_batch(layers, lenet.preprocess(held_images)), held_labels
+            quantized.evaluate(lenet.preprocess(held_images)), held_labels
         ),
         "float_test_accuracy": accuracy(float_test, test_labels),
         "int8_test_accuracy": accuracy(int8_test, test_labels),

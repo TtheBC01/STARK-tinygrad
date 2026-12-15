@@ -33,6 +33,10 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 def load_example(name):
+    # One copy for all the test files: the examples import one another, and a
+    # test that replaces something in a module must replace it in theirs.
+    if name in sys.modules:
+        return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, EXAMPLES / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -41,6 +45,7 @@ def load_example(name):
 
 
 resnet = load_example("resnet20_cifar10")
+import hand_conversion as hand  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -221,19 +226,19 @@ def test_an_image_is_read_as_bytes_less_128():
 
 
 def test_the_batch_evaluation_is_the_reference(layers):
-    """Accuracy is measured with `forward_batch`, thousands of images at a
-    time, in float64. It must be the spec's integer arithmetic: here it is
+    """Accuracy is measured a batch at a time, here with the hand-written
+    evaluation, in float64. It must be the spec's integer arithmetic: here it is
     held against the numpy reference, a layer at a time, image by image."""
     x = resnet.preprocess(made_up_images(3, 6))
     x[0], x[1] = -128, 127
-    scores = resnet.forward_batch(layers, x)
+    scores = hand.resnet_forward_batch(layers, x)
     assert scores.dtype == np.int8 and scores.shape == (6, 10)
     for k in range(6):
         assert np.array_equal(scores[k], reference_scores(layers, x[k])), k
     with pytest.raises(ValueError):
-        resnet.forward_batch(layers, x.astype(np.int16))
+        hand.resnet_forward_batch(layers, x.astype(np.int16))
     with pytest.raises(ValueError):
-        resnet.forward_batch(layers, x[:, :, :, :16])
+        hand.resnet_forward_batch(layers, x[:, :, :, :16])
 
 
 def test_the_batch_evaluation_saturates_and_shifts_as_the_reference_does():
@@ -245,7 +250,7 @@ def test_the_batch_evaluation_saturates_and_shifts_as_the_reference_does():
         x = resnet.preprocess(made_up_images(seed + 10, 3))
         first = Q.rescale_ref(Q.conv_accumulate_ref(x[0], loud["stem"]), loud["stem"].shift)
         assert first.max() > 127 and first.min() < -128
-        scores = resnet.forward_batch(loud, x)
+        scores = hand.resnet_forward_batch(loud, x)
         for k in range(3):
             assert np.array_equal(scores[k], reference_scores(loud, x[k])), (seed, k)
         assert len(set(scores.reshape(-1).tolist())) > 5
@@ -256,7 +261,7 @@ def test_the_batch_evaluation_is_the_model_tinygrad_runs(layers, device):
         pytest.skip("too slow on the emulator")
     model = resnet.make_model(layers)
     x = resnet.preprocess(made_up_images(5, 2))
-    scores = resnet.forward_batch(layers, x)
+    scores = hand.resnet_forward_batch(layers, x)
     for k in range(2):
         assert np.array_equal(model(Tensor(x[k], device=device)).numpy(), scores[k])
 
@@ -357,7 +362,8 @@ def test_the_stored_model_has_the_accuracy_recorded_for_it(layers, facts, cifar)
     """The whole test set, in the integer arithmetic the proofs are about.
     This is exact: the model and the data are fixed, so the count of right
     answers is one number."""
-    scores = resnet.forward_batch(layers, resnet.preprocess(cifar["test_images"]))
+    description = st.export(resnet.make_model(layers), resnet.INPUT_SHAPE)
+    scores = st.evaluate_batch(description, resnet.preprocess(cifar["test_images"]))
     predicted = scores.argmax(axis=1)
     correct = int((predicted == cifar["test_labels"]).sum())
     assert correct == facts["int8_test_correct"]
@@ -377,7 +383,7 @@ def check_proved(result, layers, images):
     count = len(images)
     assert result["accepted"] == [True] * count
     x = resnet.preprocess(images)
-    scores = resnet.forward_batch(layers, x)
+    scores = hand.resnet_forward_batch(layers, x)
     for k in range(count):
         # What was proved is the model's scores for this image.
         assert np.array_equal(result["outputs"][k], scores[k])
@@ -443,7 +449,7 @@ def test_an_image_the_model_gets_wrong_is_proved_like_any_other(
 ):
     """A proof says what the model computed, not that it was right."""
     monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
-    scores = resnet.forward_batch(layers, resnet.preprocess(cifar["test_images"][:200]))
+    scores = hand.resnet_forward_batch(layers, resnet.preprocess(cifar["test_images"][:200]))
     wrong = np.flatnonzero(scores.argmax(axis=1) != cifar["test_labels"][:200])
     assert len(wrong) > 0
     k = int(wrong[0])
@@ -480,7 +486,7 @@ def test_folding_a_batch_normalization_gives_the_same_convolution(trainer):
         part.bn.bias.assign(Tensor(rng.normal(0, 1, 6).astype(np.float32))).realize()
         x = rng.normal(0, 1, (2, 4, 8, 8)).astype(np.float32)
         want = part(Tensor(x)).numpy()
-        weight, bias = part.folded()
+        weight, bias = hand.folded(part)
         assert weight.shape == (6, 4, kernel, kernel) and bias.shape == (6,)
         got = (
             Tensor(x)
@@ -544,11 +550,11 @@ def test_an_untrained_network_quantizes_to_a_model_the_spec_accepts(trainer):
     Tensor.manual_seed(5)
     net = trainer.FloatResNet()
     images = made_up_images(2, 24)
-    sizes = trainer.magnitudes(net, images, 100.0)
+    sizes = hand.resnet_magnitudes(net, images, 100.0)
     assert set(sizes) == set(resnet.layer_names()) | {f"block{k}.add" for k in range(9)}
-    smaller = trainer.magnitudes(net, images, 99.0)
+    smaller = hand.resnet_magnitudes(net, images, 99.0)
     assert all(smaller[name] <= sizes[name] for name in sizes)
-    layers, scales = trainer.quantize(net, sizes)
+    layers, scales = hand.resnet_quantize(net, sizes)
     f = scales["stem"]["output"]
     for k in range(resnet.BLOCKS):
         recorded = scales[f"block{k}.add"]
@@ -570,7 +576,7 @@ def test_an_untrained_network_quantizes_to_a_model_the_spec_accepts(trainer):
     # network's: close, on images it was calibrated on.
     real = net(Tensor(trainer.real_input(images))).numpy()
     got = ptq.dequantize(
-        resnet.forward_batch(layers, resnet.preprocess(images)), scales["fc"]["output"]
+        hand.resnet_forward_batch(layers, resnet.preprocess(images)), scales["fc"]["output"]
     )
     spread = real.max() - real.min()
     assert np.abs(got - real).max() < 0.25 * spread
@@ -601,7 +607,9 @@ def test_the_training_script_trains_quantizes_and_measures(trainer, monkeypatch,
         "test_labels": data["test_labels"][:300],
     }
     monkeypatch.setattr(resnet, "load_cifar10", lambda download=False: small)
-    monkeypatch.setattr(trainer, "EPOCHS", 3)
+    # Three epochs were too few: whether the int8 model then followed the real
+    # one closely enough turned on how the training happened to round.
+    monkeypatch.setattr(trainer, "EPOCHS", 6)
     monkeypatch.setattr(trainer, "HELD_OUT", 300)
     monkeypatch.setattr(trainer, "CALIBRATION", 200)
     monkeypatch.setattr(trainer, "PERCENTILES", (100.0, 99.9))

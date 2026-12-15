@@ -50,6 +50,35 @@ wrong[0] ^= 1
 assert not st.verify(commitment, public_input=x.numpy(), public_output=wrong, proof=proof)
 ```
 
+### From a trained model
+
+`st.quantize` turns a trained model in real numbers into an int8 one like the model above. Write the network once, with the functions of `stark_tinygrad.real` around tinygrad's own `nn` layers, and train it as usual:
+
+```python
+import numpy as np
+from tinygrad import Tensor, nn
+import stark_tinygrad as st
+from stark_tinygrad import real
+
+conv, norm, last = nn.Conv2d(3, 8, 3, bias=False), nn.BatchNorm(8), nn.Linear(8, 10)
+
+def network(x):  # real numbers, a batch at a time: (n, 3, 16, 16)
+    h = real.relu(real.batch_norm(real.conv2d(x, conv), norm))
+    return real.linear(real.flatten(real.avg_pool2d(h, 14)), last)
+
+# ... train it here ...
+
+samples = np.random.default_rng(0).normal(size=(64, 3, 16, 16)).astype(np.float32)
+quantized = st.quantize(network, samples)
+print(quantized.report)
+
+description = st.export(quantized.model, input_shape=(3, 16, 16))
+x = Tensor(quantized.to_input(samples[0]))
+y, witness = st.run(quantized.model, x, description)
+```
+
+`samples` are inputs like those the model will see; they decide the scales, and need no labels. `quantized.evaluate` gives the int8 outputs of a whole batch, to measure accuracy with. A proof is about the int8 model. How closely that follows the original is measured, not proved.
+
 ## Getting started
 
 You need:
@@ -91,14 +120,15 @@ Feed-forward int8 models with public weights, built from:
 
 Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, attention, softmax and layer normalization, batches, and tinygrad operations of your own between layers.
 
-Two trained models are in the repository, with the scripts that trained and quantized them:
+Three trained models are in the repository, with the scripts that trained and quantized them:
 
 | Model | Accuracy in int8 (before quantization) | Prove | Verify | Proof |
 | --- | --- | --- | --- | --- |
 | [LeNet-5 on MNIST](examples/lenet5_mnist.py) | 98.88% (98.89%) | 0.13 s | 17 ms | 650 kB |
 | [ResNet-20 on CIFAR-10](examples/resnet20_cifar10.py) | 90.26% (90.47%) | 0.39 s | 25 ms | 1.06 MB |
+| [A small MobileNet on CIFAR-10](examples/mobilenet_cifar10.py) | 89.47% (89.62%) | 1.27 s | 40 ms | 1.91 MB |
 
-Times are for one image out of sixteen proved in one call, with the `unreviewed-draft-1` parameters, on a 16-thread desktop processor. They are single runs. Both scripts read their dataset from tinygrad's download cache, and fetch it only if you pass `--download`.
+Times are for one image out of sixteen proved in one call, with the `unreviewed-draft-1` parameters, on a 16-thread desktop processor. They are single runs. The scripts read their dataset from tinygrad's download cache, and fetch it only if you pass `--download`.
 
 ## Tests
 
@@ -118,6 +148,7 @@ Much of the suite is negative tests: each plays a dishonest prover and checks th
 | [`prover/`](prover) | The Rust prover and verifier |
 | [`examples/`](examples) | Models proved end to end, and the trained weights |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | The design: what is proved, the constraints, the file formats, open questions |
+| [`docs/QUANTIZER.md`](docs/QUANTIZER.md) | How a trained model becomes an int8 one |
 | [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md) | Cost against model size, and the security arithmetic |
 | [`docs/NOTES.md`](docs/NOTES.md) | What each milestone built, checked and did not cover |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decisions, dated |

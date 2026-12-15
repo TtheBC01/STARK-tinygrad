@@ -1301,6 +1301,83 @@ Added after milestone 15 at the owner's request: `README.md`, `.github/workflows
 
 **What it found.** `test_the_training_script_trains_quantizes_and_measures` failed. It is written to make up its data where CIFAR-10 is not cached, but the script it runs also records the digest of the dataset's file, which was not there. The test was added at milestone 15 and had only ever run with the dataset present. It now gives the script a stand-in file. Every other test passed, or was skipped for want of a dataset or on the emulator.
 
+## Milestone 16: the quantizer
+
+`st.quantize` takes a trained model in real numbers, written once with the functions of `stark_tinygrad.real`, and gives an int8 model that the package exports, runs and proves. The design, and what differs from it as built, is in [`QUANTIZER.md`](QUANTIZER.md).
+
+### What was built
+
+- **`real.py`**: the layer functions in real numbers, the recorder behind them, and their refusals.
+- **`quantizer.py`**: recording, checking the record, measuring, choosing scales, the report, and saving and loading.
+- **`evaluate.py`**: `st.evaluate_batch`, an exported model's int8 outputs for a batch.
+- **`examples/train_mobilenet_cifar10.py`**, **`examples/mobilenet_cifar10.py`** and the stored model: a small MobileNet, 271,882 weights and biases.
+- **The two earlier training scripts** now use the quantizer. Their own conversions and batch evaluations are in `tests/hand_conversion.py`.
+
+Nothing changed in the prover, the constraints, the quantization spec or the existing file formats. No dependency was added.
+
+### The exit test
+
+- **The same conversions.** From the same weights the quantizer gives the weights, biases, shifts and scales of the hand-written conversions exactly. Tests check it for an untrained LeNet-5 and ResNet-20, the second at two percentiles. It was also checked once, by hand, on trained ones, with the prototype the design came from.
+- **A MobileNet with no conversion code of its own.** It is 89.47% right on CIFAR-10's test set in int8 against 89.62% before: 15 images in ten thousand, where a point was allowed. Its inferences on the first four test images are proved under both parameter sets.
+
+### Results
+
+On the 5,000 images kept out of training:
+
+| Taken as the largest | int8 accuracy on the images kept aside |
+| --- | --- |
+| The maximum | 90.78% |
+| The 99.999th percentile | 90.50% |
+| The 99.99th percentile | 90.42% |
+| The 99.9th percentile | 90.76% |
+
+The real-valued network has 90.90% there. All four are within half a point, so the choice mattered little here.
+
+**Proving** (`docs/measurements/m16.jsonl`), through the Python API:
+
+| Parameters | Images | Prove an image | Verify an image | Proof |
+| --- | --- | --- | --- | --- |
+| `insecure-test` | 16 in one call | 0.88 s | 11 ms | 120 kB |
+| `unreviewed-draft-1` | 1 | 1.78 s | 41 ms | 1.91 MB |
+| `unreviewed-draft-1` | 16 in one call | 1.27 s | 40 ms | 1.91 MB |
+
+- It costs three times what the ResNet-20 does, with as many weights. It has more values to prove: about 1.06 million elements over all its tensors, up to 384 channels wide, against about 0.29 million.
+- Loading the stored model exports it: 9.6 s the first time in a process, most of it tinygrad compiling kernels, and 0.8 s after.
+- Quantizing it from 1,000 samples took about 40 s, and evaluating it on 10,000 images under 2 s. The hand-written numpy evaluation of ResNet-20 takes 50 s; `evaluate_batch` takes 1.
+
+**Checks**
+
+- `uv run pytest`: 1,066 passed, 14 skipped, all fourteen "too slow on the emulator", in eight minutes. 48 of the passes are new. The check of the ResNet-20's recorded accuracy was afterwards moved to `st.evaluate_batch`, which took it from 50 seconds to 14, and run again on its own.
+- Without either dataset, the five test files this milestone touches: 82 passed, 16 skipped, 14 of them for want of a dataset.
+- The seven example scripts are accepted. No Rust source changed.
+
+### Things learned
+
+- **Depthwise convolutions were not the problem they were expected to be**, on this one network. By the report, a depthwise layer's output is off by 15.9% of its size on average, and another convolution's by 15.3%.
+- **An activation's check needed parts of the range, not only another order.** The first version gave a function all 256 points twice, the second time shuffled. Subtracting the mean passed it: the mean of all the points is the same in any order. A test found it.
+- **A test had passed by luck.** The short run of the ResNet training script asks that the int8 model agree with the real one on more than half of 300 images. The new script takes its global average by a pooling where the old one took a mean. The two give the same outputs, but their gradients round differently, and after three epochs on 1,700 images the networks were not alike: 198 agreed before, 139 after. On the new network the quantizer and the hand-written conversion agree with the real one on the same 139, so the conversion was not the cause; and with the old mean put back, training gives the old network exactly. The test now trains for six epochs, with the same threshold.
+- **Each test file had its own copy of the example modules.** With two files loading the same example, a stand-in for the dataset was put into one copy and the script read the other. They now share one.
+
+### Checking that the tests bite
+
+36 alterations of the new code (`mutate_m16.py`, outside the repository), run on `tests/test_quantizer.py` without its slowest tests. Two of them change no result, and were expected to pass. Of the other 34, 28 were caught on the first run. The six that were not, and the tests that now catch them:
+
+| Altered | Why it was missed |
+| --- | --- |
+| A normalization that does not scale the layer's own bias | Every layer ahead of a normalization had no bias |
+| Padding recorded width first | No test recorded padding that differed between the two |
+| The scale after an activation taken as the one before it, in two ways | The two were equal in the test's network |
+| The report leaving out values cut off at the low end | None were |
+| A layer nothing reads accepted by the recorder | Export refused it later, with the same words |
+
+### Not covered
+
+- Any other dataset, and any network larger than these. Activations other than ReLU are proved on a small untrained network only.
+- The real-valued weights of the stored MobileNet were not kept, so its real-valued accuracy cannot be rechecked.
+- A model that mutates a tensor in place between layers. The check of the record would catch one that changes the outputs.
+- `quantized.json` is not bound to the weights beside it: scales edited by hand, or from another model of the same shape, are believed.
+- A layer whose shift the spec has no room for is refused. Choosing a coarser weight scale would let some of them through.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

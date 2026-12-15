@@ -6,18 +6,16 @@ and writes the model `examples/resnet20_cifar10.py` proves.
 1. Train the real-valued network, with batch normalization after every
    convolution, on CIFAR-10's training set less its last 5,000 images, which
    are kept aside. Random crops and flips, as is usual.
-2. Fold each batch normalization into the convolution before it: the
-   network that is quantized has convolutions with biases and nothing else.
-3. Run it on 1,000 training images and note how large each tensor gets.
-   Those magnitudes choose the scales. A residual add's two inputs come out
-   at different scales, and the add gets the shifts that bring them
-   together (`stark_tinygrad.ptq.add_shifts`).
-4. Round the weights to int8 at power-of-two scales, as the quantization
-   spec has them (`stark_tinygrad.ptq`).
-5. Measure the int8 model on the 5,000 images kept aside and on the test
+2. Quantize it (`st.quantize`): fold each batch normalization into the
+   convolution before it, run the network on 1,000 training images, let how
+   large each tensor gets choose the scales, and round the weights to int8
+   at power-of-two scales, as the quantization spec has them. A residual
+   add's two inputs come out at different scales, and the add gets the
+   shifts that bring them together.
+3. Measure the int8 model on the 5,000 images kept aside and on the test
    set, with the integer arithmetic the proofs are about.
 
-How large "gets" is in step 3 is a choice: the largest magnitude seen, or a
+How large "gets" is in step 2 is a choice: the largest magnitude seen, or a
 high percentile, which lets a few outliers saturate and gives everything
 else another bit. Each is tried and the one that does best on the images
 kept aside is taken. The test set is not looked at to choose.
@@ -49,7 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resnet20_cifar10 as resnet  # noqa: E402
 
 import stark_tinygrad as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
-from stark_tinygrad import ptq  # noqa: E402
+from stark_tinygrad import ptq, real  # noqa: E402
 
 SEED = 0
 EPOCHS = 40
@@ -70,26 +68,15 @@ class ConvBn:
     def __init__(self, c_in: int, c_out: int, kernel: int, stride: int = 1) -> None:
         self.conv = nn.Conv2d(c_in, c_out, kernel, stride=stride, padding=kernel // 2, bias=False)
         self.bn = nn.BatchNorm(c_out)
-        self.stride = stride
 
     def __call__(self, x: Tensor) -> Tensor:
-        return self.bn(self.conv(x))
-
-    def folded(self) -> tuple[np.ndarray, np.ndarray]:
-        """The weight and bias of the one convolution that computes this,
-        with the batch normalization's running statistics."""
-        bn = self.bn
-        scale = bn.weight.numpy().astype(np.float64) / np.sqrt(
-            bn.running_var.numpy().astype(np.float64) + bn.eps
-        )
-        weight = self.conv.weight.numpy().astype(np.float64) * scale[:, None, None, None]
-        bias = bn.bias.numpy().astype(np.float64) - bn.running_mean.numpy() * scale
-        return weight, bias
+        return real.batch_norm(real.conv2d(x, self.conv), self.bn)
 
 
 class FloatResNet:
     """The real-valued network: the layers of `resnet20_cifar10.make_model`,
-    with batch normalization."""
+    with batch normalization, written with the functions `st.quantize` can
+    follow."""
 
     def __init__(self) -> None:
         self.stem = ConvBn(3, resnet.WIDTHS[0], 3)
@@ -101,32 +88,15 @@ class FloatResNet:
             self.blocks.append(block)
         self.fc = nn.Linear(resnet.WIDTHS[-1], len(resnet.CLASSES))
 
-    def activations(self, x: Tensor) -> dict[str, Tensor]:
-        """Every tensor the quantized model has, before any ReLU, by the
-        name of the layer that makes it."""
-        out = {"stem": self.stem(x)}
-        h = out["stem"].relu()
-        for k, block in enumerate(self.blocks):
-            first = block["first"](h)
-            second = block["second"](first.relu())
-            if "shortcut" in block:
-                h = block["shortcut"](h)
-                out[f"block{k}.shortcut"] = h
-            total = second + h
-            out[f"block{k}.first"], out[f"block{k}.second"] = first, second
-            out[f"block{k}.add"] = total
-            h = total.relu()
-        out["fc"] = self.fc(h.mean(axis=(2, 3)))
-        return out
-
     def __call__(self, x: Tensor) -> Tensor:
-        return self.activations(x)["fc"]
-
-    def layer(self, name: str):
-        if name in ("stem", "fc"):
-            return getattr(self, name)
-        block, part = name.split(".")
-        return self.blocks[int(block.removeprefix("block"))][part]
+        h = real.relu(self.stem(x))
+        for block in self.blocks:
+            r = block["second"](real.relu(block["first"](h)))
+            shortcut = block["shortcut"](h) if "shortcut" in block else h
+            h = real.relu(real.add(r, shortcut))
+        # Global average pooling: the kernel is the whole feature map.
+        h = real.avg_pool2d(h, (int(h.shape[2]), int(h.shape[3])))
+        return real.linear(real.flatten(h), self.fc)
 
 
 def real_input(pixels: np.ndarray) -> np.ndarray:
@@ -158,16 +128,15 @@ def learning_rate(step: int, steps_an_epoch: int, total: int) -> float:
     return PEAK_LEARNING_RATE * 0.5 * (1 + np.cos(np.pi * (step - warm) / (total - warm)))
 
 
-def train(images: np.ndarray, labels: np.ndarray) -> FloatResNet:
-    Tensor.manual_seed(SEED)
+def fit(net, images: np.ndarray, labels: np.ndarray, *, epochs: int, weight_decay: float) -> None:
+    """Trains ``net`` on images of bytes, in place."""
     rng = np.random.default_rng(SEED)
-    net = FloatResNet()
     optimizer = nn.optim.SGD(
         nn.state.get_parameters(net),
         lr=PEAK_LEARNING_RATE,
         momentum=0.9,
         nesterov=True,
-        weight_decay=WEIGHT_DECAY,
+        weight_decay=weight_decay,
     )
     labels = labels.astype(np.int32)
 
@@ -181,8 +150,8 @@ def train(images: np.ndarray, labels: np.ndarray) -> FloatResNet:
         return loss.realize()
 
     steps_an_epoch = len(images) // BATCH
-    total, done = EPOCHS * steps_an_epoch, 0
-    for epoch in range(EPOCHS):
+    total, done = epochs * steps_an_epoch, 0
+    for epoch in range(epochs):
         order = rng.permutation(len(images))
         with Context(TRAINING=1):
             for k in range(steps_an_epoch):
@@ -190,8 +159,14 @@ def train(images: np.ndarray, labels: np.ndarray) -> FloatResNet:
                 rate = Tensor([learning_rate(done, steps_an_epoch, total)], dtype="float32")
                 loss = step(Tensor(real_input(augment(rng, images[batch]))), Tensor(labels[batch]), rate)
                 done += 1
-        if epoch % 5 == 4 or epoch == EPOCHS - 1:
+        if epoch % 5 == 4 or epoch == epochs - 1:
             print(f"  epoch {epoch + 1:>3}: loss {loss.item():.4f}", flush=True)
+
+
+def train(images: np.ndarray, labels: np.ndarray) -> FloatResNet:
+    Tensor.manual_seed(SEED)
+    net = FloatResNet()
+    fit(net, images, labels, epochs=EPOCHS, weight_decay=WEIGHT_DECAY)
     return net
 
 
@@ -201,49 +176,32 @@ def float_scores(net: FloatResNet, images: np.ndarray) -> np.ndarray:
     )
 
 
-def magnitudes(net: FloatResNet, calibration: np.ndarray, percentile: float) -> dict[str, float]:
-    """How large each tensor gets on the calibration images: the given
-    percentile of its magnitudes, the largest of all for 100."""
-    activations = net.activations(Tensor(real_input(calibration)))
-    return {
-        name: float(np.percentile(np.abs(tensor.numpy()), percentile))
-        for name, tensor in activations.items()
-    }
-
-
-def quantize(net: FloatResNet, sizes: dict[str, float]) -> tuple[dict, dict]:
-    """The int8 model, and the scales chosen for it, from how large each
-    tensor gets."""
-    layers, scales = {}, {"input": resnet.INPUT_SCALE}
-
-    def conv(name: str, f_x: int) -> int:
-        part = net.layer(name)
-        q = ptq.quantize_layer(*part.folded(), f_x, sizes[name])
-        kernel = q.weight.shape[2]
-        layers[name] = st.ConvParams(q.weight, q.bias, q.shift, stride=part.stride, padding=kernel // 2)
-        scales[name] = {"weight": q.f_w, "output": q.f_y, "shift": q.shift}
-        return q.f_y
-
-    f = conv("stem", resnet.INPUT_SCALE)
-    for k, block in enumerate(net.blocks):
-        f_second = conv(f"block{k}.second", conv(f"block{k}.first", f))
-        # The shortcut is the block's input, or a convolution of it.
-        f_shortcut = conv(f"block{k}.shortcut", f) if "shortcut" in block else f
-        # The sum's own scale, and the shifts that bring the two inputs,
-        # each at its own scale, to it.
-        f = ptq.scale_for(sizes[f"block{k}.add"])
-        input_shifts, shift = ptq.add_shifts(f_second, f_shortcut, f)
-        layers[f"block{k}.add"] = st.AddParams(input_shifts, shift)
-        scales[f"block{k}.add"] = {
-            "inputs": [f_second, f_shortcut],
-            "output": f,
-            "input_shifts": list(input_shifts),
-            "shift": shift,
-        }
-    # The average pooling leaves the scale as it is.
-    q = ptq.quantize_layer(net.fc.weight.numpy(), net.fc.bias.numpy(), f, sizes["fc"])
-    layers["fc"] = st.LinearParams(q.weight, q.bias, q.shift)
-    scales["fc"] = {"weight": q.f_w, "output": q.f_y, "shift": q.shift}
+def named_layers(quantized: st.Quantized) -> tuple[dict, dict]:
+    """The quantized layers by the names `resnet20_cifar10` gives them, and
+    the scales chosen for them."""
+    names = ["stem"]
+    for k, (c_in, c_out, stride) in enumerate(resnet.block_plan()):
+        names += [f"block{k}.first", f"block{k}.second"]
+        if stride != 1 or c_in != c_out:
+            names.append(f"block{k}.shortcut")
+        names.append(f"block{k}.add")
+    names += ["pool", "fc"]
+    layers, scales = {}, {"input": quantized.input_scale}
+    rows = zip(names, quantized.description.ops, quantized.report.tensors, strict=True)
+    for name, op, t in rows:
+        if name == "pool":  # its weights are constants, not the model's
+            continue
+        if t.kind == "add":
+            layers[name] = op.layer.params
+            scales[name] = {
+                "inputs": [quantized.scales[i] for i in op.inputs],
+                "output": t.scale,
+                "input_shifts": list(op.layer.input_shifts),
+                "shift": t.shift,
+            }
+        else:
+            layers[name] = op.params
+            scales[name] = {"weight": t.weight_scale, "output": t.scale, "shift": t.shift}
     return layers, scales
 
 
@@ -265,17 +223,24 @@ def main(*, download: bool = False, write: bool = False) -> dict | None:
 
     # Choose how to measure a tensor's size on the images kept aside.
     held_input = resnet.preprocess(held_images)
-    tried = {}
-    for percentile in PERCENTILES:
-        layers, scales = quantize(net, magnitudes(net, train_images[:CALIBRATION], percentile))
-        held = accuracy(resnet.forward_batch(layers, held_input), held_labels)
-        tried[percentile] = (held, layers, scales)
-        print(f"  percentile {percentile}: int8 accuracy {held:.4f} on the images kept aside", flush=True)
-    percentile = max(tried, key=lambda p: tried[p][0])
-    held_accuracy, layers, scales = tried[percentile]
+
+    def held_out_accuracy(candidate: st.Quantized) -> float:
+        return accuracy(candidate.evaluate(held_input), held_labels)
+
+    quantized = st.quantize(
+        net,
+        real_input(train_images[:CALIBRATION]),
+        percentile=PERCENTILES,
+        score=held_out_accuracy,
+        input_scale=resnet.INPUT_SCALE,
+    )
+    tried, percentile = quantized.report.scores, quantized.report.percentile
+    for p, held in tried.items():
+        print(f"  percentile {p}: int8 accuracy {held:.4f} on the images kept aside", flush=True)
+    layers, scales = named_layers(quantized)
 
     float_test = float_scores(net, test_images)
-    int8_test = resnet.forward_batch(layers, resnet.preprocess(test_images))
+    int8_test = quantized.evaluate(resnet.preprocess(test_images))
     weights = sum(layers[name].weight.size + layers[name].bias.size for name in resnet.layer_names())
     facts = {
         "model": "ResNet-20, with a 1 x 1 convolution on the shortcut where a stage changes shape",
@@ -298,11 +263,11 @@ def main(*, download: bool = False, write: bool = False) -> dict | None:
             "method": "one power-of-two scale a tensor, from how large it gets; round to nearest",
             "calibration_images": CALIBRATION,
             "percentile": percentile,
-            "held_out_accuracy_by_percentile": {str(p): tried[p][0] for p in PERCENTILES},
+            "held_out_accuracy_by_percentile": {str(p): held for p, held in tried.items()},
             "scales": scales,
         },
         "float_held_out_accuracy": accuracy(float_scores(net, held_images), held_labels),
-        "int8_held_out_accuracy": held_accuracy,
+        "int8_held_out_accuracy": tried[percentile],
         "float_test_accuracy": accuracy(float_test, test_labels),
         "int8_test_accuracy": accuracy(int8_test, test_labels),
         "int8_test_correct": int((int8_test.argmax(axis=1) == test_labels).sum()),

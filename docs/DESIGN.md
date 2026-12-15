@@ -105,7 +105,10 @@ stark-tinygrad/
     trace.py          # the layer functions a model is written with, and the recorder
     export.py         # recorded layer calls -> model description and wiring; self-check
     run.py            # forward pass keeping intermediates, hints
-    ptq.py            # post-training quantization: scales and rounding for a trained model
+    ptq.py            # post-training quantization: the rules for scales and rounding
+    real.py           # the layer functions in real numbers, for a model to be quantized
+    quantizer.py      # a trained model in real numbers -> an int8 one; saving and loading
+    evaluate.py       # an exported model on a batch, for measuring accuracy
     bridge.py         # invokes the prover binary; setup / prove / verify workflow
   prover/             # Rust crate: tables, constraints, setup / prove / verify CLI
     rust-toolchain.toml
@@ -120,15 +123,17 @@ stark-tinygrad/
     lenet5.py           # the layers of LeNet-5, with its max poolings, proved end to end
     train_lenet5_mnist.py  # trains LeNet-5 on MNIST with tinygrad and quantizes it
     lenet5_mnist.py     # the trained model proved on MNIST digits
-    train_resnet20_cifar10.py  # trains ResNet-20 on CIFAR-10, folds its batch
-                        # normalization and quantizes it
+    train_resnet20_cifar10.py  # trains ResNet-20 on CIFAR-10 and quantizes it
     resnet20_cifar10.py # the trained ResNet-20 proved on CIFAR-10 images
+    train_mobilenet_cifar10.py  # trains a small MobileNet on CIFAR-10 and quantizes it
+    mobilenet_cifar10.py  # the trained MobileNet proved on CIFAR-10 images
     models/             # the trained, quantized models and what was measured of them
   tests/              # differential and negative tests, driven from Python
   docs/
     DESIGN.md         # this document
     NOTES.md          # findings from reading library and tinygrad source
     DECISIONS.md      # dated decisions and deviations
+    QUANTIZER.md      # milestone 16: how a trained model becomes an int8 one
     MEASUREMENTS.md   # milestone 7: the measurements and the four decisions
     measurements/     # the measured numbers, one JSON object per line
   tools/
@@ -948,6 +953,7 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 13 (done) | A trained model | A LeNet-5 trained on MNIST with tinygrad; post-training quantization to the spec; the quantized model stored with what was measured of it; its accuracy measured in the integer arithmetic the proofs are about | Inferences of the trained model on digits of MNIST's test set are proved, and the digit each proved output names is the image's label |
 | 14 (done) | An add at two scales | An add with two input shifts and a rescale, in the spec, the model and the package; a scaled add table that hands its sums to a rescale table; the shifts three scales call for | A network with residual adds at two scales is proved from Python, and a false sum with everything after it consistent is not accepted |
 | 15 (done) | A trained residual network | A ResNet-20 trained on CIFAR-10 with tinygrad; batch normalization folded into the convolutions; scales chosen for residual adds at two scales; the quantized model stored with what was measured of it | Inferences of the trained ResNet-20 on images of CIFAR-10's test set are proved, and what each proved output names is what the model names |
+| 16 (done) | A quantizer | `st.quantize`, which turns a trained model in real numbers, written once, into an int8 one; real-valued layer functions and their recorder; batch evaluation of any exported model; a trained MobileNet. Its design is in [`QUANTIZER.md`](QUANTIZER.md) | The quantizer gives exactly the hand-written conversions of LeNet-5 and ResNet-20 from the same trained weights; a trained MobileNet is quantized with no conversion code of its own, loses at most one point of accuracy, and its inferences are proved from Python |
 
 Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. Milestone 11 added max pooling: the layers of LeNet-5 prove in 0.13 s with a 0.65 MB proof, and a VGG-style network of 153 million multiplies in 0.48 s. Milestone 12 added groups: a depthwise-separable network of 24 million multiplies proves in 0.58 s, and the ResNet-20 layers hold 276 thousand weights where the pooled head alone had taken them to 534 thousand. Milestone 13 trained a real model: a LeNet-5 that is 98.88% right on MNIST's test set in int8, one image in ten thousand fewer than before quantization, with each inference proved in 0.13 s. Milestone 14 let an add take tensors at different scales: with such an add on every residual connection the ResNet-20 layers prove in 0.44 s with a 1.0 MB proof. Milestone 15 trained a residual network: a ResNet-20 that is 90.26% right on CIFAR-10's test set in int8, two tenths of a point below its accuracy before quantization, with six of its nine residual adds at two scales. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` to `m15.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
 
@@ -1036,7 +1042,7 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 
 ### Open questions
 
-- [ ] Should clang be installed so that tinygrad's CPU backend can be tested? The NV, CUDA and CL backends and the Python emulator work on the development machine; until it was restarted during milestone 10 only NV and the emulator did.
+- [x] Should clang be installed so that tinygrad's CPU backend can be tested? Not on the development machine: CI tests the CPU backend, with clang 18, since December 15, 2026. The GPU backends are tested on the development machine alone, and will not be in CI: the project owner does not want to pay for GPU runners.
 - [ ] Should the range table have 16-bit entries? Byte limbs cost up to five lookups per range-checked value. A 65,536-row table would cut that to three, at the price of a large table in every proof.
 - [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
 - [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
@@ -1046,7 +1052,7 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [x] Should a real MNIST classifier be trained and quantized now? Yes: decided by the project owner on Dec 14, 2026, and done at milestone 13. A LeNet-5 trained with tinygrad is 98.88% right on MNIST's test set in int8, against 98.89% before quantization, and its inferences are proved. The dataset was already in tinygrad's download cache, so nothing was fetched.
 - [ ] Should a few MNIST digits be kept in the repository, so that the test of proofs on real digits runs on a machine without the dataset? It is skipped there now, and a test on made-up images runs in its place. MNIST's licence is not this project's.
 - [x] Does a trained model need more of the quantizer than milestone 13 had? For ResNet-20, a little: decided by building it at milestone 15. Batch normalization is folded into the convolutions; each residual add gets shifts from the scales of its two inputs and of its sum; and how large a tensor gets is a high percentile of its magnitudes, chosen on images kept out of training. With that the int8 network is 90.26% right on CIFAR-10's test set against 90.47% before quantization.
-- [ ] Would training that knows about the quantization, or scales for each channel, be worth their cost? Post-training quantization with one power-of-two scale a tensor cost ResNet-20 two tenths of a point. A network with depthwise convolutions, whose folded weights differ more from channel to channel, is the likely place for it to cost more, and none has been trained.
+- [ ] Would training that knows about the quantization, or scales for each channel, be worth their cost? Not on the evidence so far. One power-of-two scale a tensor cost the trained ResNet-20 two tenths of a point, and at milestone 16 a trained MobileNet, whose depthwise convolutions were the likely place for it to cost more, 0.15. Both are small networks on CIFAR-10.
 - [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
 - [ ] Is on-chain verification a requirement or an option? Milestone 7 decided not to start the Starknet route. If on-chain verification becomes a requirement, that decision has to be looked at again.

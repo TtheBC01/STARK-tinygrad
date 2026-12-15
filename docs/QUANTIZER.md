@@ -1,0 +1,132 @@
+# Quantizer: the design of milestone 16
+
+**Status: built.** The owner approved the design on December 15, 2026, with its three recommendations. [What differs as built](#what-differs-as-built) is at the end; the rest is the design as approved.
+
+## The goal
+
+Give the package a trained real-valued model and some sample inputs, and get back an int8 model that can be exported, run and proved.
+
+Today every new model needs conversion code of its own. `examples/train_resnet20_cifar10.py` folds its normalizations, measures its tensors, picks its scales and works out its adds' shifts, and `examples/resnet20_cifar10.py` writes the same network out a second time in int8 and a third time to measure its accuracy. Each copy can disagree with the others.
+
+## What it looks like
+
+The network is written once, with layer functions that take tinygrad's own `nn` layers:
+
+```python
+import stark_tinygrad as st
+from stark_tinygrad import real
+
+def model(x):                              # real numbers, a batch at a time
+    h = real.relu(real.batch_norm(real.conv2d(x, net.conv), net.bn))
+    h = real.avg_pool2d(h, 8)
+    return real.linear(real.flatten(h), net.fc)
+
+# Train with `model` as with any tinygrad function. Then:
+quantized = st.quantize(model, samples)
+
+description = st.export(quantized.model, input_shape=(3, 32, 32))
+commitment = st.setup(description, "work/model")
+y, witness = st.run(quantized.model, Tensor(quantized.to_input(image)), description)
+```
+
+Everything from `st.export` on is as it is now.
+
+| Part of the result | What it is |
+| --- | --- |
+| `quantized.model` | The int8 model, as a function made of the existing `st` layer functions |
+| `quantized.to_input(x)`, `.to_real(y)` | Real inputs to int8, and int8 outputs back to real numbers |
+| `quantized.evaluate(batch)` | The int8 outputs for a whole batch, for measuring accuracy |
+| `quantized.report` | For each tensor: its scale, how many sample values saturate, and its error against the real model |
+| `quantized.save(dir)`, `st.load_quantized(dir)` | The model on disk |
+
+## How it works
+
+1. **Record.** Run `model` once on a few samples and note the layers and what each one reads. This is how `st.export` already works, and nothing looks inside tinygrad. Each layer's weights are copied, and a batch normalization is folded into the layer before it.
+2. **Check the record.** Run the folded record on the samples and require the original model's outputs, to within float32 rounding. A mistake in recording or folding stops here.
+3. **Measure.** Run the samples in batches and note how large each tensor gets.
+4. **Choose scales and round**, with the rules in `ptq.py` as they are: one power-of-two scale for each tensor, and shifts for each add from its three scales.
+5. **Build the int8 model** by replaying the record with the `st` layer functions. Their checks apply, so a layer outside the spec's bounds is refused.
+
+## What it accepts
+
+| Function | Takes |
+| --- | --- |
+| `real.conv2d`, `real.linear` | An `nn.Conv2d` or `nn.Linear`, with or without a bias |
+| `real.batch_norm` | An `nn.BatchNorm`, directly after a convolution or dense layer |
+| `real.relu`, `real.activation` | ReLU, or any tinygrad function of one value, such as `Tensor.relu6`, which becomes a table. Only ReLU was in the trial |
+| `real.add` | Two tensors of one shape |
+| `real.max_pool2d`, `real.avg_pool2d`, `real.flatten` | As the `st` functions of those names |
+
+It refuses, and says which layer and why:
+
+- a tensor that went through any other tinygrad operation, as `st.export` does;
+- dilation, padding that differs between two sides, and normalization that does not directly follow a layer;
+- an activation on a tensor something else also reads, which the spec has no place for;
+- a normalization that keeps no running statistics;
+- samples that are not finite, and quantizing with tinygrad's training mode on, where normalization would use the batch's statistics.
+
+## What was tried first
+
+A throwaway prototype, outside the repository, was run on three trained networks on December 15, 2026. Accuracy is on the 10,000 test images.
+
+| Network | Real | int8 | Against the hand-written conversion |
+| --- | --- | --- | --- |
+| LeNet-5, MNIST | 98.89% | 98.88% | The same weights, biases and shifts |
+| ResNet-20, CIFAR-10 | 90.47% | 90.26% | The same in all 31 operations, at both percentiles compared |
+| A small MobileNetV2, CIFAR-10 | 89.62% | 89.58% | There is none |
+
+int8 is with the plain method this document proposes, at the 99.9th percentile, except LeNet-5's, which is at the maximum, as its script has it. One image was proved and verified for each network, with the test parameters, on the variant of the method that scored best in the trial.
+
+What it settled:
+
+- **Depthwise convolutions do not need a richer scheme, on this evidence.** They were expected to be the weak point of one scale for each tensor. The MobileNet has eleven, and lost at most 0.25 points at any of the five ways of measuring size that were tried, from the 99.5th percentile to the maximum. It is one small network, trained once, with ReLU in place of MobileNetV2's ReLU6.
+- **Three refinements are left out.** They are balancing the weights of neighbouring layers, correcting each bias for the average rounding error, and ignoring negative values ahead of a ReLU. At the 99.9th percentile none of them, nor the first two together, moved test accuracy by more than a quarter of a point on any network, and not always upwards. Correcting biases did help ResNet-20 by 0.3 points where size was the maximum, which choosing a percentile does better. They can be added later without changing the interface.
+- **Samples must be measured in batches.** Holding every activation of the MobileNet for 1,000 images took more than 3.9 GB and ran out of memory, on a GPU that was also training another network. Keeping only the largest values of each tensor gives the exact percentile in little memory.
+
+## Choosing the percentile
+
+How large a tensor "gets" is a high percentile of its magnitudes. Which value was best differed between the three networks, by little except that the maximum cost ResNet-20 0.6 points. So:
+
+- the default is 99.9, and any other can be given;
+- or the caller gives several, with a `score` function that takes a quantized model and returns a number, and the best is kept. This is what the ResNet script does, with accuracy on images kept out of training.
+
+Choosing without labels, by how close the outputs come to the real model's, was tried and is not proposed. It did well on ResNet-20. On the MobileNet it picked the percentile that did worst of the five on both the held-out and the test images, about a third of a point below the best.
+
+## What does not change
+
+- **No constraint, no Rust, no change to the quantization spec, and no new dependency.** The statement proved is the same.
+- **A proof says nothing about the quantizer.** It is about the int8 model. How well that follows the real one is measured, not proved, and the documentation will say so wherever the quantizer appears.
+
+## Decisions for the owner
+
+1. **One new file on disk.** `quantized.save(dir)` would write the three model files `st.setup` already writes, and beside them `quantized.json` with the scales, which those files do not record. The prover never reads it and the commitment does not cover it. *Recommended.* Without it, a saved model loses what its inputs and outputs mean in real numbers.
+2. **A separate module for the real-valued functions**, `stark_tinygrad.real`. *Recommended* over letting `st.conv2d` take both kinds of layer, because the int8 functions now refuse anything that is not int8, and that is worth keeping.
+3. **A trained MobileNet as a third example**, with its weights in the repository (about 0.3 MB), trained on the CIFAR-10 already on this machine. *Recommended*: it would be the first trained depthwise network proved.
+
+## Building it
+
+| Step | Work |
+| --- | --- |
+| 1 | `real.py`: the functions and the recorder, with a test for each refusal |
+| 2 | `quantize.py`: the five steps above, the report, saving and loading |
+| 3 | Batch evaluation of any exported model, held to the spec's reference |
+| 4 | Both training scripts rewritten to use it. Their present conversion code moves to the tests, as the answer to check against |
+| 5 | The MobileNet example, the README and the notes |
+
+**Exit test.** From the same trained weights, the quantizer gives exactly the hand-written conversions of LeNet-5 and ResNet-20. A trained MobileNet is quantized with no conversion code of its own, loses at most one point of accuracy on CIFAR-10's test set, and its inferences are proved from Python.
+
+## What differs as built
+
+- **The wiring is not saved.** The design had `save` write all three files `st.setup` writes. The MobileNet's `wiring.npz` is 31 MB, beside 0.3 MB of weights, and it follows from the rest. `save` leaves it out, and `st.load_quantized` derives it by exporting the model again, which also checks it against tinygrad. What `st.setup` writes has not changed.
+- **`quantized.json` also holds the report**, so that a saved model says how it was made.
+- **The input's scale has an option**, `input_scale`. The samples may not reach the ends of the input's range, and where the range is known it is better stated. Left out, it is the largest that holds every sample.
+- **The functions of `real` refuse a layer when the model is first called**, not only when it is quantized, so that a network that cannot be quantized is found out before it is trained.
+- **An activation is tried on parts of the int8 range, in another order and shape**, and refused if an element's result depends on its neighbours.
+- **`st.evaluate_batch`** evaluates any exported model, not only one the quantizer made.
+- **The stored MobileNet uses the maximum, not the 99.9th percentile.** The script tries four, as the ResNet's does, and the maximum did best on the images kept out of training, by 0.02 points. It is 89.47% right in int8 against 89.62%.
+
+## Not in this milestone
+
+- Reading a model written in plain tinygrad, or an ONNX file. The first would depend on tinygrad's internals, which change.
+- A scale for each channel, and training that knows about the quantization.
+- Anything for transformers.

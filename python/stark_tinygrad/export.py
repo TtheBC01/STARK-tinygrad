@@ -52,6 +52,7 @@ WIRING_PARTS_BY_KIND = {
 }
 
 Layer = DenseLayer | ConvLayer | AddLayer | MaxPoolLayer
+KIND_OF_LAYER = {DenseLayer: LINEAR, ConvLayer: CONV2D, AddLayer: ADD, MaxPoolLayer: MAX_POOL2D}
 
 
 @dataclass(frozen=True)
@@ -89,12 +90,7 @@ class OpDescription:
 
     @property
     def kind(self) -> str:
-        return {
-            DenseLayer: LINEAR,
-            ConvLayer: CONV2D,
-            AddLayer: ADD,
-            MaxPoolLayer: MAX_POOL2D,
-        }[type(self.layer)]
+        return KIND_OF_LAYER[type(self.layer)]
 
     @property
     def params(self) -> LinearParams | ConvParams | MaxPoolParams | None:
@@ -188,9 +184,20 @@ class ModelDescription:
 
     def write(self, model_dir: Path) -> None:
         """Writes ``model.json``, ``weights.npz`` and ``wiring.npz``."""
+        self.write_layers(model_dir)
+        wiring = {
+            f"{op.name}.{part}": op.wiring[part]
+            for op in self.ops
+            for part in WIRING_PARTS_BY_KIND[op.kind]
+        }
+        np.savez(Path(model_dir) / "wiring.npz", **wiring)
+
+    def write_layers(self, model_dir: Path) -> None:
+        """Writes ``model.json`` and ``weights.npz``: the model without its
+        wiring, which is far larger than the rest and follows from it."""
         model_dir = Path(model_dir)
         model_dir.mkdir(parents=True, exist_ok=True)
-        operations, weights, wiring = [], {}, {}
+        operations, weights = [], {}
         for op in self.ops:
             entry = {"name": op.name, "type": op.kind}
             if op.kind == ADD:
@@ -216,8 +223,6 @@ class ModelDescription:
             if op.kind == CONV2D:
                 entry["groups"] = int(op.params.groups)
             operations.append(entry)
-            for part in WIRING_PARTS_BY_KIND[op.kind]:
-                wiring[f"{op.name}.{part}"] = op.wiring[part]
         description = {
             "schema_version": SCHEMA_VERSION,
             "arithmetizer": ARITHMETIZER,
@@ -231,69 +236,77 @@ class ModelDescription:
         }
         (model_dir / "model.json").write_text(json.dumps(description, indent=2) + "\n")
         np.savez(model_dir / "weights.npz", **weights)
-        np.savez(model_dir / "wiring.npz", **wiring)
 
     @classmethod
     def read(cls, model_dir: Path) -> ModelDescription:
         """Reads back what :meth:`write` wrote."""
         model_dir = Path(model_dir)
-        description = json.loads((model_dir / "model.json").read_text())
-        ops = []
-        with np.load(model_dir / "weights.npz") as weights, np.load(
-            model_dir / "wiring.npz"
-        ) as wiring:
-            for op in description["operations"]:
-                name, kind = op["name"], op["type"]
-                table = np.array(op["table"], dtype=np.int8)
-                if kind == ADD:
-                    layer = AddLayer(
-                        table=table, input_shifts=tuple(op["input_shifts"]), shift=op["shift"]
-                    )
-                elif kind == MAX_POOL2D:
-                    layer = MaxPoolLayer(
-                        pool=MaxPoolParams(
-                            kernel=tuple(op["kernel"]),
-                            stride=tuple(op["stride"]),
-                            padding=tuple(op["padding"]),
-                        ),
-                        table=table,
-                    )
-                elif kind == CONV2D:
-                    layer = ConvLayer(
-                        conv=ConvParams(
-                            weight=weights[f"{name}.weight"],
-                            bias=weights[f"{name}.bias"],
-                            shift=op["shift"],
-                            stride=tuple(op["stride"]),
-                            padding=tuple(op["padding"]),
-                            groups=op["groups"],
-                        ),
-                        table=table,
-                    )
-                elif kind == LINEAR:
-                    layer = DenseLayer(
-                        linear=LinearParams(
-                            weight=weights[f"{name}.weight"],
-                            bias=weights[f"{name}.bias"],
-                            shift=op["shift"],
-                        ),
-                        table=table,
-                    )
-                else:
-                    raise QuantError(f"unknown operation type {kind!r}")
-                ops.append(
-                    OpDescription(
-                        name=name,
-                        output=op["output"],
-                        layer=layer,
-                        wiring={
-                            part: wiring[f"{name}.{part}"] for part in WIRING_PARTS_BY_KIND[kind]
-                        },
-                        inputs=tuple(op["inputs"]) if kind == ADD else (op["input"],),
-                    )
+        input_shape, entries = read_layers(model_dir)
+        with np.load(model_dir / "wiring.npz") as wiring:
+            ops = tuple(
+                OpDescription(
+                    wiring={
+                        part: wiring[f"{entry['name']}.{part}"]
+                        for part in WIRING_PARTS_BY_KIND[KIND_OF_LAYER[type(entry["layer"])]]
+                    },
+                    **entry,
                 )
-        input_shape = tuple(description["tensors"][0]["shape"])
-        return cls(ops=tuple(ops), input_shape=input_shape)
+                for entry in entries
+            )
+        return cls(ops=ops, input_shape=input_shape)
+
+
+def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
+    """Reads what :meth:`ModelDescription.write_layers` wrote: the shape of
+    the model's input, and for each operation its ``name``, ``inputs``,
+    ``output`` and ``layer``. Building the layers checks them against the
+    spec."""
+    model_dir = Path(model_dir)
+    description = json.loads((model_dir / "model.json").read_text())
+    entries = []
+    with np.load(model_dir / "weights.npz") as weights:
+        for op in description["operations"]:
+            name, kind = op["name"], op["type"]
+            table = np.array(op["table"], dtype=np.int8)
+            if kind == ADD:
+                layer = AddLayer(
+                    table=table, input_shifts=tuple(op["input_shifts"]), shift=op["shift"]
+                )
+            elif kind == MAX_POOL2D:
+                layer = MaxPoolLayer(
+                    pool=MaxPoolParams(
+                        kernel=tuple(op["kernel"]),
+                        stride=tuple(op["stride"]),
+                        padding=tuple(op["padding"]),
+                    ),
+                    table=table,
+                )
+            elif kind == CONV2D:
+                layer = ConvLayer(
+                    conv=ConvParams(
+                        weight=weights[f"{name}.weight"],
+                        bias=weights[f"{name}.bias"],
+                        shift=op["shift"],
+                        stride=tuple(op["stride"]),
+                        padding=tuple(op["padding"]),
+                        groups=op["groups"],
+                    ),
+                    table=table,
+                )
+            elif kind == LINEAR:
+                layer = DenseLayer(
+                    linear=LinearParams(
+                        weight=weights[f"{name}.weight"],
+                        bias=weights[f"{name}.bias"],
+                        shift=op["shift"],
+                    ),
+                    table=table,
+                )
+            else:
+                raise QuantError(f"unknown operation type {kind!r}")
+            inputs = tuple(op["inputs"]) if kind == ADD else (op["input"],)
+            entries.append(dict(name=name, inputs=inputs, output=op["output"], layer=layer))
+    return tuple(description["tensors"][0]["shape"]), entries
 
 
 def dense_wiring(n_in: int, n_out: int, device: str | None = None) -> dict[str, np.ndarray]:

@@ -248,69 +248,6 @@ def make_model(layers: dict):
     return model
 
 
-def forward_batch(layers: dict, x: np.ndarray) -> np.ndarray:
-    """The model's ten scores for a batch of inputs.
-
-    This is for measuring accuracy over thousands of images, where running
-    the model one image at a time would take hours. It is a separate
-    implementation of the same integer arithmetic, a batch at a time, and a
-    test holds it against the spec's reference, image by image.
-
-    Everything is computed in float64, where numpy can use a fast matrix
-    multiply, on several threads. That is exact: every value here is an
-    integer far below 2**53, so no product, sum, halving or floor is
-    rounded.
-
-    ``x`` is int8 of shape (n, 3, 32, 32); the result is int8 of shape
-    (n, 10).
-    """
-    if x.dtype != np.int8 or x.shape[1:] != INPUT_SHAPE:
-        raise ValueError("a batch is int8 of shape (n, 3, 32, 32)")
-
-    def rescale(acc, shift):
-        # Dividing by a power of two and flooring are exact in float64.
-        return np.clip(np.floor((acc + float(1 << (shift - 1))) * 2.0**-shift), -128.0, 127.0)
-
-    weights = {
-        name: (layers[name].weight.astype(np.float64), layers[name].bias.astype(np.float64))
-        for name in layer_names()
-    }
-
-    def conv(h, name):
-        params, (weight, bias) = layers[name], weights[name]
-        (pad, _), (stride, _) = params.padding, params.stride
-        h = np.pad(h, ((0, 0), (0, 0), (pad, pad), (pad, pad)))
-        windows = np.lib.stride_tricks.sliding_window_view(h, params.kernel, axis=(2, 3))
-        windows = windows[:, :, ::stride, ::stride]
-        # Every window against every output channel's kernel.
-        acc = np.tensordot(windows, weight, axes=([1, 4, 5], [1, 2, 3])).transpose(0, 3, 1, 2)
-        return rescale(acc + bias[None, :, None, None], params.shift)
-
-    def add(a, b, params):
-        s_a, s_b = params.input_shifts
-        total = a * float(1 << s_a) + b * float(1 << s_b)
-        return rescale(total, params.shift) if params.scaled else np.clip(total, -128.0, 127.0)
-
-    def scores(chunk):
-        h = np.maximum(conv(chunk.astype(np.float64), "stem"), 0.0)
-        for k in range(BLOCKS):
-            r = np.maximum(conv(h, f"block{k}.first"), 0.0)
-            r = conv(r, f"block{k}.second")
-            if f"block{k}.shortcut" in layers:
-                h = conv(h, f"block{k}.shortcut")
-            h = np.maximum(add(r, h, layers[f"block{k}.add"]), 0.0)
-        # The average over 64 elements, exactly: a shift of 6.
-        h = rescale(h.sum(axis=(2, 3)), 6)
-        weight, bias = weights["fc"]
-        return rescale(h @ weight.T + bias, layers["fc"].shift).astype(np.int8)
-
-    from concurrent.futures import ThreadPoolExecutor
-
-    chunks = [x[start : start + 100] for start in range(0, len(x), 100)]
-    with ThreadPoolExecutor(8) as pool:
-        return np.concatenate(list(pool.map(scores, chunks)))
-
-
 def named_class(scores: np.ndarray) -> int:
     """The class a vector of ten scores names: the first largest."""
     return int(np.argmax(scores))

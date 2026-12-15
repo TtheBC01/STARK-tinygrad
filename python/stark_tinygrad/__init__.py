@@ -15,11 +15,16 @@
     assert st.verify(commitment, public_input=x.numpy(),      # anywhere
                      public_output=y.numpy(), proof=proof)
 
+A trained model in real numbers is turned into one like that by `quantize`:
+it is written with the layer functions of `real` in place of the ones here.
+
 `quant` holds quantization spec v0: the normative numpy reference and the
 tinygrad implementation that must match it bit for bit. See docs/DESIGN.md.
 """
 
 from .bridge import MATMUL_CHECK, MATMUL_ROWS, Prover, ProverError, prove, setup, verify
+from . import real
+from .evaluate import evaluate_batch
 from .export import ModelDescription, evaluate_ref, export
 from .quant import (
     AddLayer,
@@ -36,6 +41,7 @@ from .quant import (
     relu_table,
     table_from_function,
 )
+from .quantizer import Quantized, load_quantized, quantize
 from .run import Witness, run
 from .trace import activation, add, avg_pool2d, conv2d, flatten, linear, max_pool2d
 
@@ -59,14 +65,19 @@ __all__ = [
     "Prover",
     "ProverError",
     "QuantError",
+    "Quantized",
     "Witness",
     "activation",
+    "evaluate_batch",
     "evaluate_ref",
     "export",
     "identity_table",
     "linear",
+    "load_quantized",
     "max_pool2d",
     "prove",
+    "quantize",
+    "real",
     "relu_table",
     "run",
     "setup",
