@@ -103,9 +103,13 @@ def test_setting_up_without_naming_the_parameters_warns(prover_binary, tmp_path)
     assert named.read_bytes() == unnamed
 
 
-def test_the_wheel_carries_the_licenses_of_what_is_compiled_into_the_prover(cargo, prover_binary):
+def test_the_wheel_carries_the_licenses_of_what_is_compiled_into_the_prover(
+    prover_binary, monkeypatch
+):
     """The file is written from what cargo says the prover links. A library
     added or updated without writing it again fails here."""
+    # As CI sets it. The colors once got into what the script read.
+    monkeypatch.setenv("CARGO_TERM_COLOR", "always")
     result = subprocess.run(
         [sys.executable, REPO_ROOT / "tools" / "third_party_licenses.py", "--check"],
         capture_output=True,

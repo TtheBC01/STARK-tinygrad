@@ -46,7 +46,9 @@ def linked_crates(cargo: str) -> list[tuple[str, str, Path]]:
     library the prover links."""
     result = subprocess.run(
         [cargo, "tree", "--manifest-path", "prover/Cargo.toml", "--locked", "--target", TARGET]
-        + ["--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}|{l}"],
+        + ["--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}|{l}"]
+        # Whatever CARGO_TERM_COLOR says: the output is read here, not shown.
+        + ["--color", "never"],
         cwd=ROOT,
         capture_output=True,
         text=True,
