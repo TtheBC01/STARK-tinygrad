@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m6";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m9";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -51,7 +51,7 @@ pub const MAX_RESCALE_BITS: u32 = 30;
 pub const MAX_LOG_TABLE_SIZE: u32 = 26;
 
 /// Most operations a model may have.
-pub const MAX_OPS: usize = 64;
+pub const MAX_OPS: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ModelError(pub String);

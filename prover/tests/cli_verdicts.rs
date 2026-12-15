@@ -126,10 +126,8 @@ fn an_honest_proof_is_accepted() {
         assert!(stdout.starts_with("ACCEPTED"), "{matmul:?}: {stdout}");
         assert_eq!(f.commitment.tables.len(), 5);
         assert_eq!(f.io.output.len(), 5);
-        assert_eq!(
-            f.proof.matmul_claims.len(),
-            (matmul == Matmul::Check) as usize
-        );
+        // One claimed sum for each table, and nothing else beside the proof.
+        assert_eq!(f.proof.claimed_sums.len(), 5);
     }
 }
 
@@ -151,17 +149,14 @@ fn a_proof_that_makes_the_library_panic_is_rejected_not_crashed_on() {
 fn structurally_altered_proofs_are_rejected() {
     type Edit = fn(&mut Proof);
     let edits: [(&str, Edit); 8] = [
-        // The number of matmul claims is fixed by the commitment: none for
-        // a layer proved by rows, one for a checked layer.
-        ("matmul claim added", |p| {
+        // The number of claimed sums is fixed by the commitment: one for
+        // each table.
+        ("claimed sum added", |p| {
             let extra = p.claimed_sums[0];
-            p.matmul_claims.push(extra);
+            p.claimed_sums.push(extra);
         }),
-        ("matmul claims replaced by another list", |p| {
-            p.matmul_claims = match p.matmul_claims.len() {
-                0 => vec![p.claimed_sums[0]],
-                _ => vec![],
-            }
+        ("claimed sums replaced by another list", |p| {
+            p.claimed_sums = vec![p.claimed_sums[0]];
         }),
         ("commitment removed", |p| {
             p.stark_proof.0.commitments.0.pop();
@@ -191,10 +186,11 @@ fn structurally_altered_proofs_are_rejected() {
             );
         }
     }
-    // A checked layer's claim, altered: the two tables no longer meet.
-    let f = Fixture::new("claim", Matmul::Check);
+    // A checked layer's two tables are linked by their sums on the bus. One
+    // of the two tables' claimed sums, altered: the bus no longer balances.
+    let f = Fixture::new("sum", Matmul::Check);
     let mut proof = f.proof.clone();
-    proof.matmul_claims[0] = proof.claimed_sums[0];
+    proof.claimed_sums[2] = proof.claimed_sums[1];
     let (status, stdout) = f.verify(&proof);
     assert_eq!(status, Some(1), "{stdout}");
     assert!(stdout.starts_with("REJECTED"), "{stdout}");

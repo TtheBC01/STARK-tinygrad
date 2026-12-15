@@ -475,8 +475,11 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         .iter()
         .map(|table| match *table {
             TableSpec::MatmulCheck {
-                c_out, positions, ..
-            } => (c_out * positions) as u64 - 1,
+                ref ops,
+                c_out,
+                positions,
+                ..
+            } => ops.len() as u64 * ((c_out * positions) as u64 - 1),
             _ => 0,
         })
         .sum();

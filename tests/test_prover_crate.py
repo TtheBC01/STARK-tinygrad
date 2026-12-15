@@ -13,7 +13,7 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 185, f"expected at least 185 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 200, f"expected at least 200 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
@@ -28,10 +28,23 @@ def test_rust_tests_pass(cargo):
         "prove::tests::claiming_a_false_output_is_rejected",
         "prove::tests::non_canonical_field_elements_are_refused",
         "prove::tests::a_false_product_is_rejected",
-        "prove::tests::no_choice_of_claim_or_running_sums_rescues_a_false_product",
-        "prove::tests::a_tampered_matmul_claim_is_rejected",
+        "prove::tests::no_forged_running_sum_rescues_a_false_product",
+        "prove::tests::a_layers_two_sums_must_meet_on_the_bus",
+        "prove::tests::sums_of_different_layers_cannot_be_exchanged",
         "prove::tests::honest_convolutions_verify_across_shapes",
-        "prove::tests::no_choice_of_claim_or_running_columns_rescues_a_false_convolution",
+        "prove::tests::no_forged_running_column_rescues_a_false_convolution",
+        "prove::tests::layers_and_adds_that_share_tables_prove_and_verify",
+        "prove::tests::errors_that_cancel_between_two_layers_of_a_table_are_rejected",
+        "prove::tests::two_layers_of_a_table_cannot_exchange_their_products",
+        "prove::tests::a_layers_sum_goes_on_the_bus_whole",
+        "prove::tests::taller_tables_are_taken_only_where_they_save_columns",
+        "prove::tests::commitment_with_other_operations_in_its_tables_is_refused",
+        "prove::tests::a_layer_of_a_shared_table_cannot_read_another_layers_tensor",
+        "prove::tests::an_add_of_a_shared_table_cannot_read_another_adds_tensors",
+        "prove::tests::an_operation_of_a_shared_table_cannot_use_another_operations_activation",
+        "prove::tests::a_table_that_would_grow_too_tall_is_split",
+        "prove::tests::a_proof_for_another_wiring_of_the_graph_is_refused",
+        "commitment::tests::table_lists_with_shared_tables",
         "prove::tests::an_adds_selector_that_is_not_a_bit_is_refused",
         "prove::tests::a_small_cnn_with_a_residual_connection_proves_and_verifies",
         "prove::tests::two_readers_of_a_tensor_must_read_the_same_tensor",

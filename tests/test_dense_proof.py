@@ -245,8 +245,7 @@ def test_setup_is_deterministic_and_describes_the_layer(case):
         "rows": {"kind": "mac", "op": 0, "input": 0, "log_size": 6},
         "check": {
             "kind": "matmul_check",
-            "op": 0,
-            "input": 0,
+            "ops": [0],
             "log_size": 4,
             "c_out": 9,
             "positions": 1,
@@ -259,13 +258,13 @@ def test_setup_is_deterministic_and_describes_the_layer(case):
         first_table,
         {
             "kind": "rescale",
-            "op": 0,
+            "ops": [0],
             "log_size": 4,
             "shift": 7,
             "q_bits": bound.q_bits,
             "matmul": case.matmul,
         },
-        {"kind": "activation", "op": 0},
+        {"kind": "activation", "id": 0},
         {"kind": "range"},
     ]
 
@@ -463,10 +462,10 @@ def test_false_product_with_everything_after_it_consistent_is_not_accepted(case)
         case.rewrite_witness(part, add(1))
     case.rewrite_io("y", add(1))
     # By rows the accumulator the multiply table computes is not the one the
-    # rescale table reads. With the check the two running sums disagree,
-    # which is a violated constraint.
-    expected = {"rows": "rejected by verifier", "check": "refused by prover"}
-    assert case.outcome() == expected[case.matmul]
+    # rescale table reads. With the check the layer's two running sums
+    # disagree where they meet on the bus. Either way the prover finishes,
+    # every constraint holding, and the verifier's sum check turns it down.
+    assert case.outcome() == "rejected by verifier"
 
 
 def test_the_same_layer_is_proved_both_ways(prover, tmp_path):
@@ -660,7 +659,7 @@ def test_usage_errors_are_not_verdicts(case):
 def test_unreadable_proofs_are_rejected_not_crashed_on(case):
     assert case.prove().returncode == 0
     good = case.proof.read_bytes()
-    assert good[:4] == b"STGP" and good[4] == 2
+    assert good[:4] == b"STGP" and good[4] == 3
     assert case.verify().returncode == ACCEPTED
 
     candidates = {
@@ -669,8 +668,9 @@ def test_unreadable_proofs_are_rejected_not_crashed_on(case):
         "not a proof": b"\x00\x01\x02 this is not a proof",
         "json": b'{"claimed_sums": [], "stark_proof": 5}',
         "wrong marker": b"XXXX" + good[4:],
-        "future version": good[:4] + b"\x03" + good[5:],
-        "previous version": good[:4] + b"\x01" + good[5:],
+        "future version": good[:4] + b"\x04" + good[5:],
+        "previous version": good[:4] + b"\x02" + good[5:],
+        "first version": good[:4] + b"\x01" + good[5:],
         "truncated": good[: len(good) // 2],
         "one byte short": good[:-1],
         "trailing byte": good + b"\x00",

@@ -178,17 +178,27 @@ def test_mnist_scale_mlp_is_proved_from_a_script(prover_binary, tmp_path, monkey
         "rows": ("mac", [17, 13, 10]),
         "check": ("matmul_check", [10, 7, 6]),
     }[matmul]
-    assert [t["kind"] for t in commitment["tables"]] == (
-        ["input"] + [first_table, "rescale", "activation"] * 3 + ["range"]
-    )
+    # Tables come kind by kind. The three layers have three shapes, so each
+    # has its own first table.
+    order = ["input", "mac", "matmul_check", "rescale", "add", "activation", "range"]
+    kinds = [t["kind"] for t in commitment["tables"]]
+    assert kinds == sorted(kinds, key=order.index)
+    assert set(kinds) == {"input", first_table, "rescale", "activation", "range"}
     first_tables = [t for t in commitment["tables"] if t["kind"] == first_table]
     assert [t["log_size"] for t in first_tables] == heights
     if matmul == "check":
         assert [t["c_out"] for t in first_tables] == [128, 64, 10]
         # A dense layer of up to 256 outputs has a row per input element.
         assert all(t["w_cols"] == t["c_out"] and t["positions"] == 1 for t in first_tables)
-    assert [t["input"] for t in first_tables] == [0, 1, 2]
-    assert all(t["matmul"] == matmul for t in commitment["tables"] if t["kind"] == "rescale")
+        assert [t["ops"] for t in first_tables] == [[0], [1], [2]]
+    else:
+        # A multiply table is one layer's own, and names the tensor it reads.
+        assert [(t["op"], t["input"]) for t in first_tables] == [(0, 0), (1, 1), (2, 2)]
+    rescales = [t for t in commitment["tables"] if t["kind"] == "rescale"]
+    assert all(t["matmul"] == matmul for t in rescales)
+    assert sorted(op for t in rescales for op in t["ops"]) == [0, 1, 2]
+    # ReLU twice and the identity: two activation tables for three layers.
+    assert [t["id"] for t in commitment["tables"] if t["kind"] == "activation"] == [0, 1]
     assert commitment["public_input"] == {"name": "t0", "len": 784}
     assert commitment["public_output"] == {"name": "t3", "len": 10}
     assert description.n_in == 784 and description.n_out == 10
@@ -258,7 +268,7 @@ def test_description_round_trips_through_its_files(tmp_path):
         for part in export_mod.WIRING_PARTS:
             assert np.array_equal(a.wiring[part], b.wiring[part])
     written = json.loads((tmp_path / "model.json").read_text())
-    assert written["arithmetizer"] == "stark-tinygrad-air/m6"
+    assert written["arithmetizer"] == "stark-tinygrad-air/m9"
     assert [t["name"] for t in written["tensors"]] == ["t0", "t1", "t2", "t3"]
     assert [t["shape"] for t in written["tensors"]] == [[12], [10], [10], [5]]
 

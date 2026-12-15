@@ -378,11 +378,11 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Table | Preprocessed columns | Witness columns |
 | --- | --- | --- |
 | Input | element index, real-row flag, read count | value |
-| Multiply-accumulate, one per linear layer | weight; `init` (the bias on an output's first row, else 0); `keep` (0 on an output's first row and on padding, else 1); last flag; output index; input index; real-row flag | input value, acc |
-| Matmul check, one per linear layer or convolution, in place of multiply-accumulate | weights, a few per row; for each value column the index of the input element it reads and a flag saying whether it reads one; with several rows to a group, two selectors marking a group's first and last row | input values, a few per row; in the interaction trace, a running sum, and with several rows to a group the group's running weights and running values |
-| Rescale, one per layer output (also holds saturate and activation columns) | output index, real-row flag, read count. The shift and quotient width are table parameters. With the matmul check: output index, read count, bias, and two selectors for the running sum. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value. With the matmul check, a running sum in the interaction trace. |
-| Add, one per elementwise add (also holds its saturate and activation columns) | element index, real-row flag, read count | both input values, b\_lo, b\_hi, d, saturated value, output value |
-| Activation function | input, output | multiplicity |
+| Multiply-accumulate, one for each dense layer proved by rows | weight; `init` (the bias on an output's first row, else 0); `keep` (0 on an output's first row and on padding, else 1); last flag; output index; input index; real-row flag | input value, acc |
+| Matmul check, in place of multiply-accumulate, shared by layers of one shape | weights, a few per row; for each value column the index of the input element it reads and a flag saying whether it reads one; with several rows to a group, two selectors marking a group's first and last row; the bus id of the tensor a row reads; flags for a layer's first and last row; the layer's key for its sum | input values, a few per row; in the interaction trace, a running sum, and with several rows to a group the group's running weights and running values |
+| Rescale, a row per layer output, shared by layers of one shift and quotient width (also holds saturate and activation columns) | output index, real-row flag, read count; the bus ids of the tensor a row writes, of the activation table it uses and of the multiply table its accumulator comes from. The shift and quotient width are table parameters. With the matmul check: output index, read count, bias, two selectors for the running sum, and the same two bus ids. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value. With the matmul check, a running sum in the interaction trace. |
+| Add, shared by adds (also holds their saturate and activation columns) | element index, real-row flag, read count; the bus ids of the two tensors a row reads, of the tensor it writes and of the activation table it uses | both input values, b\_lo, b\_hi, d, saturated value, output value |
+| Activation function, one for each different table of 256 entries | input, output | multiplicity |
 | Range | value | multiplicity |
 
 The Activation and Range multiplicities are witness columns because they depend on the data. That is safe: the table's values are preprocessed, so the prover can only choose how often each fixed entry is used.
@@ -393,11 +393,13 @@ Three choices here differ from the first draft:
 - **There are no separate tensor-value tables.** The row that produces a tensor element is the tensor's entry for that element.
 - **Read counts are preprocessed.** How many times each element is read is fixed by the wiring, so the prover does not get to choose it.
 
+**Tables are shared.** Since milestone 9, operations whose tables would have the same parameters share one table: each has a run of consecutive rows, in the order of the operations, and the rows after the last are padding. What differs from one operation to the next is in preprocessed columns, which now include the bus ids of the tensors a row reads and writes and of its activation table. The table list says which operations each table holds. See [Shared tables](#shared-tables) for how far tables are shared and what it costs.
+
 Every table is padded to a power-of-two height. Padding rows have every preprocessed column zero, and every constraint and lookup must be written so that a padding row contributes nothing. The constraints wrap from the last row to the first, so the first row's `keep = 0` is what isolates it from the padding.
 
 As built, the multiply-accumulate constraint is acc = keep · acc\_prev + init + w · x, which forces acc to zero on padding rows. A padding row of the rescale table is different: it is an honest rescale of a zero accumulator, with real range and activation lookups, and only its links to other tables switched off by the real-row flag and a zero read count. That needs no gating on the arithmetic.
 
-**One relation.** All lookups share a single LogUp relation, the bus, with tuples (id, a, b). The id says what the tuple is: the public input, a tensor, an operation's accumulators, an operation's activation table, or the byte range table. One relation means one pair of lookup challenges, which is one of the rules that keeps the Starknet route open.
+**One relation.** All lookups share a single LogUp relation, the bus, with tuples (id, a, b). The id says what the tuple is: the public input, a tensor, an operation's accumulators, an activation table, or the byte range table. One kind of tuple is longer: a checked layer's sum on its way from one table to the other, which is (id, key, and the four coordinates of an extension-field element). One relation means one pair of lookup challenges, which is one of the rules that keeps the Starknet route open.
 
 **Limbs.** A value of k bits is ⌈k/8⌉ byte limbs, least significant first, each looked up in the 256-row range table. When k is not a multiple of 8, the top limb times 2^(8 − k mod 8) is looked up as well, which holds only if that limb fits its share of the bits. The remainder, the shifted quotient and the saturation distance are not columns of their own; they are what their limbs add up to.
 
@@ -454,7 +456,7 @@ Stwo's `verify` checks that the committed columns satisfy the constraints. It do
 | The public input and output are mixed into the transcript before any challenge is drawn | The prover looks at the lookup challenges and then searches for an output whose terms balance |
 | A panic inside the library's verifier is reported as a rejection | A malformed proof crashes the verifier, and a caller that treats "did not fail cleanly" loosely accepts it |
 | Every field element in the proof is in canonical form, below the modulus | Stwo's field type deserializes any 32-bit value and its arithmetic assumes reduced inputs. No accepted proof was found without this check; it is a second guard, not a known hole. |
-| The proof carries exactly one matmul claim for each layer the commitment proves with the matmul check | A proof with too few makes the verifier panic; one with too many carries bytes that mean nothing. The claims themselves need no check by the verifier: each is a constant in the constraints of two tables, and those constraints are what tie the two tables together. |
+| The proof carries exactly one claimed sum for each table of the commitment | A proof with too few makes the verifier panic; one with too many carries bytes that mean nothing. Until milestone 9 the proof also carried a matmul claim for each checked layer, and their number was checked the same way. There are none now: a layer's two tables are linked by the bus. |
 | The last FRI polynomial's stored size matches its coefficient count | Stwo stores the size beside the coefficients and never compares them. In a release build a size off by a multiple of 64 changes no verdict, so one proof has several byte strings. Found when a bit-flipped proof was accepted. |
 
 ### Matrix multiplication: two strategies
@@ -532,6 +534,54 @@ Measured the same way (the second table's `rows` line is what the multiply table
 |  | rows | about 29 million | about 25 million |  |  |  |  |
 
 The CNN is the shape of `examples/residual_cnn.py`: a convolution, a residual block, a strided convolution and a dense layer. For the larger one that is 0.85 committed cells and 0.3 preprocessed cells per multiply.
+
+### Shared tables
+
+**As built at milestone 9.** Until then every operation had tables of its own, about 115 columns for each, and every query of a proof opens every column. A network with the convolutions of ResNet-20 had 3,525 columns and a 2.3 MB proof under the draft parameters, and a deeper one had more.
+
+Operations whose tables would have the same parameters now share a table:
+
+| Table | Shared by |
+| --- | --- |
+| Matmul check | Layers of one shape: the same output channels, positions and row layout |
+| Rescale | Layers of one shift and quotient width, proved the same way |
+| Add | Adds |
+| Activation | Operations that use the same 256 entries |
+| Multiply-accumulate | Nothing: a dense layer proved by rows keeps its own |
+
+- **An operation has a run of consecutive rows in each of its tables**, in the order of the operations. The table's padding follows the last one and is filled as that operation's padding.
+- **What differs between two operations of a table is preprocessed**: the weights and wiring as before, and now the bus ids of the tensors a row reads and writes and of the activation table it uses. Which tensors an operation reads is therefore under the root and no longer in the table list.
+- **A layer's two tables are linked by the bus, not by a claim.** Each table's running sum restarts on a layer's first row. On the layer's last row the matmul check table puts its sum on the bus, as the four coordinates of an extension-field element under the layer's key, and the rescale table reads its own sum under the same key. The key is the bus id of the layer's output tensor. The proof no longer carries a claim for each checked layer.
+- **A false product no longer stops the prover.** With every constraint satisfied, the two sums differ where they meet, the lookup sums do not cancel, and the verifier's sum check rejects the proof. That is how a layer proved by rows has always failed.
+- **The table list says which operations each table holds**, and the verifier requires every operation to be in the tables it should be: one multiply, matmul check or add table, and for a layer one rescale table that proves its products the same way.
+
+**How far tables are shared is the prover's choice, and it is limited.** Several steps of the proof library cost in proportion to the tallest table, whatever the total number of cells. One table for all the layers of a shape makes that table many times taller, and measured on the ResNet-20 shape it made the prover 70% slower and its memory 67% larger. So:
+
+- An operation joins the latest table with its parameters that has room, and starts another when none has.
+- A table has room up to the height of the tallest table any one operation would have on its own, or up to twice that where the taller tables have at most three quarters of the columns. A deep model gets the taller tables; a shallow one, which has little to share, does not.
+
+Both numbers, the doubling and the three quarters, were chosen from the measurements below and are not tuned further.
+
+Measured on the development machine with the draft parameters, milestone 8 against milestone 9 (`docs/measurements/m8.jsonl` and `m9.jsonl`):
+
+| Model | Operations | Tables | Columns | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `mlp` | 3 | 11 → 10 | 402 → 413 | 97 → 106 ms | 4.5 → 4.8 ms | 338 → 339 kB | 19 → 19 MB |
+| `dense:4096:4096` | 1 | 5 → 5 | 342 → 348 | 357 → 365 ms | 9.9 → 11.3 ms | 565 → 561 kB | 779 → 834 MB |
+| `cnn:64:16` | 5 | 16 → 12 | 544 → 460 | 391 → 400 ms | 10.0 → 9.4 ms | 670 → 618 kB | 632 → 685 MB |
+| `resnet:1:16:32` | 13 | 38 → 20 | 1,535 → 947 | 222 → 222 ms | 13.5 → 10.3 ms | 1,135 → 787 kB | 283 → 296 MB |
+| `resnet:3:16:32` | 31 | 86 → 22 | 3,525 → 1,019 | 390 → 394 ms | 25.4 → 11.7 ms | 2,281 → 897 kB | 643 → 718 MB |
+| `resnet:5:16:32` | 49 | 134 → 31 | 5,515 → 1,565 | 557 → 526 ms | 37.7 → 14.6 ms | 3,396 → 1,200 kB | 993 → 1,037 MB |
+| `resnet:9:16:32` | 85 | 45 | 2,393 | 796 ms | 19.4 ms | 1,678 kB | 1,660 MB |
+| `resnet:18:16:32` | 166 | 78 | 4,339 | 1,399 ms | 30.5 ms | 2,807 kB | 3,040 MB |
+| `resnet:3:64:32` | 31 | 86 → 23 | 3,903 → 1,119 | 1,246 → 1,386 ms | 30.6 → 14.6 ms | 2,594 → 1,058 kB | 2,613 → 2,825 MB |
+| `resnet:3:32:64` | 31 | 86 → 22 | 3,458 → 1,006 | 2,495 → 2,822 ms | 29.1 → 16.2 ms | 2,388 → 1,053 kB | 4,961 → 5,427 MB |
+
+- **Proofs of the networks of 31 operations and more are 56 to 65% smaller, and verification 1.8 to 2.6 times as fast.** A network of 13 operations gains 31% and one of five about a tenth: a shallow model has little to share.
+- **Proving is within 13% of what it was, and peak memory within 12%.** The three networks with the tallest tables are 11 to 13% slower; the others are within 9% either way.
+- **Depth is no longer limited to 64 operations.** The limit is 1,024. The shapes of ResNet-56 and ResNet-110, 85 and 166 operations, prove in 0.8 and 1.4 seconds.
+- **Columns still grow with depth, at about a quarter of the rate.** They would stop growing only with no limit on table height. That was measured too: the ResNet-20 shape then has 680 columns and an 807 kB proof, and takes 659 ms and 1,072 MB where the limit gives 394 ms and 718 MB.
+- **With no table taller than an operation's own**, the prover is as fast as with a table for every operation, and the ResNet-20 shape's proof is 1,326 kB.
 
 ## Quantization spec v0
 
@@ -618,12 +668,14 @@ Testing it changed the gadget in three ways from the first proposal:
 
 ## File formats v0
 
-The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 2 and arithmetizer `stark-tinygrad-air/m6`. Each file carries a `schema_version` so the prover can reject a mismatch.
+The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m9`. Each file carries a `schema_version` so the prover can reject a mismatch.
 
-Two changes have been agreed since the freeze:
+Three changes have been agreed since the freeze:
 
 - **Milestone 5.** The proof carries one matmul claim per checked layer, which took `proof.bin` from version 1 to 2; the commitment's table list gained the `matmul_check` table and a `matmul` field on the rescale table; and the arithmetizer name moved from `m4` to `m5`.
 - **Milestone 6, additions only.** `model.json` gained two operation types, `conv2d` (with `kernel`, `stride` and `padding`) and `add` (with `inputs`, two tensor names, in place of `input`, and no `shift`), and a tensor's shape may have three dimensions. `wiring.npz` gained one array per convolution, `<operation>.unfold_index`. `witness.npz` holds an add's `pre`, `b_lo`, `b_hi` and `d`, and no accumulator or rescale hints for it. The commitment's table list gained the `add` table; the `mac` and `matmul_check` tables name the tensor they read, and `matmul_check` has `c_out`, `positions`, `w_cols` and `x_cols` in place of `n_out`; each entry of `info` has a `kind`. The arithmetizer name moved to `m6`. `proof.bin` kept its layout and its version. What a dense-only model's files contain did not change, apart from the arithmetizer name.
+
+- **Milestone 9, shared tables.** In the commitment's table list a `matmul_check`, `rescale` or `add` entry has `ops`, the operations whose rows the table holds, in place of `op`; it no longer names the tensors read, which are in preprocessed columns; an `activation` entry has `id`, the number of an activation table, in place of `op`; and tables come kind by kind. The proof no longer carries matmul claims, which took `proof.bin` from version 2 to 3. The arithmetizer name moved from `m6` to `m9`. A commitment or proof made before does not verify, as after any change to the constraints.
 
 **As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
 
@@ -801,8 +853,9 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 6 (done) | Convolution and residuals | Convolution on the randomized check, with padding; elementwise add with rescale | A small CNN with a residual connection is proved end to end |
 | 7 (done) | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
 | 8 (done) | Use the CPU | This project's own column building on threads; the preprocessed tree built once for a model and reused; `prove` taking several runs; a build for the host CPU | Proofs byte for byte those of milestone 7; measured again on the same models |
+| 9 (done) | Shared tables | Operations with the same table parameters share a table; a layer's two tables linked by the bus; the limit of 64 operations raised | Proofs of the deeper networks 56 to 65% smaller with the prover within 13%; a layer of a shared table cannot use another's rows, tensors, sums or activation table |
 
-Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Its numbers are in `docs/NOTES.md` and `docs/measurements/m8.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
+Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` and `m9.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
 
 ### Security parameters after milestone 7
 
@@ -821,19 +874,20 @@ An accepted proof is a statement about an inference: the committed model, on the
 | Edge | How it is bound |
 | --- | --- |
 | Weights, biases, wiring indices, read counts and activation tables into the tables | Preprocessed columns under the committed root |
-| Each layer's shift and quotient width, and the list and order of tables | The commitment's table list |
+| Each rescale table's shift and quotient width, each matmul check table's shape, the list and order of tables, and which operations each table holds | The commitment's table list |
 | The public input into the Input table | The verifier puts each (index, value) on the bus; the Input table reads it |
-| A tensor into every operation that reads it: multiply rows, a matmul check table's cells, an add's two columns | The bus, with the tensor's number and the element index in the tuple, and on the side that emits it a preprocessed read count that is the total over all its readers |
-| Which tensors each operation reads | The commitment's table list, which names them by number |
+| A tensor into every operation that reads it: multiply rows, a matmul check table's cells, an add's two columns | The bus, with the tensor's id and the element index in the tuple, and on the side that emits it a preprocessed read count that is the total over all its readers |
+| Which tensors each operation reads and writes | Preprocessed columns of the operation's rows, which hold the tensors' bus ids. A multiply table, which is one operation's own, names its tensor in the table list. |
+| Which rows of a shared table are which operation's | Preprocessed columns: the bus ids differ from one operation's rows to the next, and flags mark where a layer's running sum starts and where it is handed over |
 | Which input element each multiply of a convolution reads, and which read nothing | Preprocessed columns of the check table. Setup requires them to be the wiring of the declared kernel, stride and padding. |
 | An add's sum | Constraint: the saturate gadget is applied to a + b directly, with both read from their tensors |
 | By rows: each accumulator step, acc = acc\_prev + w · x | Constraint |
 | By rows: each output's final accumulator into its rescale row | The bus, with the operation's id and the output index in the tuple |
-| With the matmul check: every accumulator of a layer or convolution at once | Running sums against powers of a challenge: in the check table over the input values and the weights, and in the rescale table over the accumulators and biases, each compared with the layer's claim. Sound up to (c\_out · P − 1)/\|QM31\| per layer. |
+| With the matmul check: every accumulator of a layer or convolution at once | Running sums against powers of a challenge, restarted for each layer: in the check table over the input values and the weights, and in the rescale table over the accumulators and biases. The two meet on the bus under the layer's key. Sound up to (c\_out · P − 1)/\|QM31\| per layer. |
 | Which way each layer is proved | The commitment's table list |
 | The rescale equation, and r and q in range | Constraint, and range lookups on the limbs |
 | Saturation | Constraints, and the range lookup on d |
-| The saturated value into the layer's output | Lookup in that operation's activation table, which has its own id |
+| The saturated value into the operation's output | Lookup in the operation's activation table. Which table that is, is a preprocessed column of the row. |
 | The last layer's output into the public output | The last rescale table puts each (index, value) on the bus under the output tensor's id; the verifier reads it |
 | The public values are int8 | The verifier reads them as int8 arrays |
 | The statement itself | Mixed into the transcript before any challenge is drawn |
@@ -875,7 +929,7 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 | --- | --- | --- |
 | Cost | The nearest precedent is thirty to a thousand times slower than inference on a data-centre GPU, and rescaling dominates its cells | Randomized matmul check early; measure at milestone 7; a sum-check back end behind the same interface. Measured at milestone 7: seconds for convolutional networks of up to 650 million multiplies. Transformers are not measured, because they cannot be built yet. |
 | The security level is capped by the field | In the model used for sizing, a proof gets about 122 bits less the base-2 log of its committed cells, whatever the parameters. A large model falls below 100. | State the level per model, never per parameter set; follow the library for proof of work on more rounds; outside review |
-| Proof size | Megabytes at real parameters: every query opens every column, and every operation has columns of its own | Share tables between layers; recursion if proofs must be small |
+| Proof size | Megabytes at real parameters: every query opens every column | Tables are shared between layers since milestone 9, which more than halved it for deep models. It still grows with depth, at about a quarter of the rate. Recursion if proofs must be small. |
 | Under-constrained gadgets | A missing constraint lets a false statement be proved, with no visible symptom. The nearest prior project has exactly this fault in its range checks. | Negative tests per gadget; range claims only by lookup; keep the gadget set small; outside review before any security claim |
 | Verifier-side checks | The library leaves the root, the table list, the sum check and the parameters to the caller | One negative test per check |
 | Wraparound | The field is 31 bits. A value reaching it silently breaks soundness, and the precedent reports zero bits of margin at long context. | Static bound on every accumulator from the actual weights, checked at export; refuse layers that fail |
@@ -899,7 +953,9 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
 - [ ] Is on-chain verification a requirement or an option? Milestone 7 decided not to start the Starknet route. If on-chain verification becomes a requirement, that decision has to be looked at again.
-- [ ] Is the rest of the proposed order of work right: shared tables, proof of work before the lookup challenges, then new operations? The first item, CPU use, was milestone 8.
+- [ ] Is the rest of the proposed order of work right: proof of work before the lookup challenges, then new operations? CPU use was milestone 8 and shared tables milestone 9.
+- [ ] How far should tables be shared? As built, a shared table may be as tall as the tallest table of one operation, or twice that where it cuts the columns by a quarter. With no limit, columns stop growing with depth altogether and the prover is about 70% slower. The two numbers are judgement and one set of measurements.
+- [ ] Should a rescale table's quotient width be rounded up so that more layers share one? Layers of one shift often differ by a bit of width, which comes from their weights, and then do not share. Rounding up is within the spec's bound and proves a looser range for the quotient.
 - [ ] Should the prover do proof of work before the lookup challenges? It lifts one of the two capped rounds, and it adds a nonce to `proof.bin`, which is a format change.
 - [ ] Who reviews the constraints and the parameter arithmetic before anything is called secure?
 

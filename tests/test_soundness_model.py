@@ -222,3 +222,37 @@ def test_the_milestone_8_measurements_record_one_proof_per_model_and_parameters(
     assert len(generic) == 6 and generic <= sizes
     # Different models have different proofs, so a checksum is not a constant.
     assert len({next(iter(seen)) for seen in checksums.values()}) == 26
+
+
+def test_the_milestone_9_measurements_are_of_shared_tables():
+    """docs/measurements/m9.jsonl is what docs/DESIGN.md and docs/NOTES.md
+    quote for milestone 9: far fewer columns for the deep models, and models
+    of more than 64 operations."""
+    path = REPO_ROOT / "docs" / "measurements" / "m9.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    before = {
+        (row["spec"], row["parameters_name"]): row
+        for line in (REPO_ROOT / "docs" / "measurements" / "m8.jsonl").read_text().splitlines()
+        for row in [json.loads(line)]
+        if row["group"] == "sizes"
+    }
+    sizes = [row for row in rows if row["group"] == "sizes"]
+    assert len(sizes) == 30 and all(row["verified"] for row in rows)
+    compared = 0
+    for row in sizes:
+        key = (row["spec"], row["parameters_name"])
+        assert row["tables"] <= 2 + 3 * row["ops"]
+        sm.round_bits(sm.shape_of(row), UNIQUE)
+        if key in before:
+            compared += 1
+            # The same model: the same operations and multiplies, in no more
+            # tables than it had.
+            assert (row["ops"], row["multiplies"]) == (before[key]["ops"], before[key]["multiplies"])
+            assert row["tables"] <= before[key]["tables"]
+            if row["ops"] >= 31:
+                assert sum(row["columns"]) < 0.4 * sum(before[key]["columns"])
+                assert row["proof_bytes"] < 0.5 * before[key]["proof_bytes"]
+    assert compared == 26
+    # Models that could not be built before: more than 64 operations.
+    deep = {row["spec"]: row["ops"] for row in sizes if row["ops"] > 64}
+    assert deep == {"resnet:9:16:32": 85, "resnet:18:16:32": 166}

@@ -660,6 +660,102 @@ The two that were not caught at first:
 - The command-line `prove` timed end to end against milestone 7's. The saving there is one whole preparation for a single run, by construction, and was not measured separately.
 - Thread counts above 16, and what happens when the proof library's pool and this crate's threads are both large on a machine with many cores.
 
+## Milestone 9: shared tables
+
+The second item of the work milestone 7 proposed. The owner agreed the two format changes before any were made: the table list of `commitment.json`, and `proof.bin` version 3 without matmul claims.
+
+### What was built
+
+- **Tables shared by operations.** A matmul check table for layers of one shape, a rescale table for layers of one shift and quotient width proved one way, an add table for adds, an activation table for each different table of entries. Each operation has a run of consecutive rows; the last operation of a table also has the table's padding. `TableSpec` lists a table's operations in `ops`.
+- **Ids in preprocessed columns.** What used to be a constant of a table is a column where the table is shared: the bus ids of the tensor a matmul check row reads (`src`), of the tensor a rescale or add row writes (`tensor`), of an add's two inputs (`a_tensor`, `b_tensor`), of the activation table a row uses (`act`), and by rows of the multiply table an accumulator comes from (`acc_bus`).
+- **A layer's two tables linked by the bus.** The relation has six elements where it had three. On a layer's last row the matmul check table emits `(CLAIM, key, s0, s1, s2, s3)`, its running sum as four coordinates, and the rescale table reads the same tuple for its own sum. Both running sums restart on a layer's first row, by preprocessed flags. The proof's `matmul_claims` are gone.
+- **A limit on how tall a shared table grows**, and a rule for when to allow twice as much, described in DESIGN.md.
+- **The limit of 64 operations raised to 1,024.**
+- **Columns named after a table's first operation**, as in `op3/rescale/bias`, so that two tables with the same parameters have different column names.
+
+The quantization spec, the model files, the witness and the public values are as they were. Nothing in the Python package changed but the arithmetizer identifier.
+
+### The exit test
+
+Proofs smaller for deep models without a slower prover, and no way for an operation of a shared table to use what belongs to another.
+
+- Under the draft parameters the proofs of the networks of 31 operations and more are 56 to 65% smaller, verification is 1.8 to 2.6 times as fast, and proving is between 5% faster and 13% slower. The table is in DESIGN.md.
+- The shapes of ResNet-56 and ResNet-110, which have 85 and 166 operations and could not be built before, prove in 0.80 s and 1.40 s with proofs of 1.7 MB and 2.8 MB.
+- The negative tests for shared tables are listed under "Checking that the tests bite".
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean.
+- `cargo test --release` and `cargo test`: 199 library tests and 3 integration tests pass. Thirteen more than at milestone 8.
+- `cargo check --no-default-features --lib`, and with only the `prover` feature: both build.
+- `uv run pytest`: 552 passed, 7 skipped, all seven "too slow on the emulator". 32 are new: 31 in `tests/test_shared_tables.py` and one that checks the recorded measurements.
+- `examples/residual_cnn.py` and `examples/mnist_scale_mlp.py`: accepted.
+
+### What changed for the existing tests
+
+No negative test was removed. These had to change because the mechanism they test changed, and each is recorded here so the change can be checked.
+
+- **A false product is now rejected by the verifier, not refused by the prover.** With the claim a constant of two tables, a false product broke a constraint. With the two sums meeting on the bus, every constraint holds and the lookup sums do not cancel. Seven tests expected a refusal and now expect the verifier's sum check to fail: the false product in a dense layer and in a convolution, errors that cancel in a plain sum and across positions, an altered value in the check table, cells that read nothing, and padding given a value. The Python test of a false product expects "rejected by verifier" both ways.
+- **The tests that forged the claim forge the running sums.** `no_choice_of_claim_or_running_sums_rescues_a_false_product` is `no_forged_running_sum_rescues_a_false_product`, with six forgeries where it had five; the convolution's has seven where it had six. Each still ends with the two sums agreeing and a broken constraint, and each is still a no-op on an honest trace. Two of the convolution's are checked to really make the sums meet.
+- **`a_tampered_matmul_claim_is_rejected` is `a_layers_two_sums_must_meet_on_the_bus`.** There is no claim in the proof to tamper with. The test shows the proof of a false product is made and rejected for its sums, that copying the honest proof's claimed sums over it does not help, and that the number of claimed sums is fixed.
+- **`claims_of_different_layers_cannot_be_exchanged` is `sums_of_different_layers_cannot_be_exchanged`**, on two layers that share a table.
+- **A running sum is no longer free up to a constant.** `an_altered_running_sum_is_refused` ended by showing that the matmul side's sum could be shifted as a whole and still be accepted. Each sum now starts from nothing on a layer's first row, and the shift is refused.
+- **Tests that altered tensor numbers in the table list.** Which tensors a matmul check table or an add reads is no longer in the list. `commitment_with_another_wiring_of_the_graph_is_refused` became two tests: a proof for another wiring of the graph is refused for its root, and a commitment that lists other operations in its tables is refused. The table-list test in `commitment.rs` lost its three cases about tensors a check table or an add reads, and has 24 malformed lists where it had 14.
+- **The non-canonical field element test** no longer has a matmul claim to alias.
+- **Tests that counted tables** count them by a rule of their own, or give bounds.
+
+### Things learned about the library
+
+- **Several steps cost in proportion to the tallest table, not to the cells.** With every layer of a shape in one table, the tallest table of the ResNet-20 shape went from 2^14 to 2^17 rows and the library's part of a proof took 1.6 times as long on one thread, for the same cells. Its quotients are accumulated per sample point at the size of the tallest table, and a table of each height adds sample points. Memory rose for the same reason.
+- **The cost is not in the Merkle trees.** The lifted commitment hashes each column at its own height.
+- **A relation combines as many values as it is given**, up to its size. An ordinary tuple of three and a sum's tuple of six use the same relation and the same challenges.
+- **An extension-field column can be read as its four coordinates** with four base-column masks, which is how a sum is put on the bus.
+- **`perf` being unavailable cost time here.** The cause was found by comparing one-thread timings and reading the library.
+
+### Things learned about this design
+
+- **Sharing has to be limited.** With no limit the ResNet-20 shape has 680 columns and an 807 kB proof, and takes 659 ms and 1,072 MB. With a table no taller than twice an operation's own it has 1,019 columns and an 897 kB proof, and takes 394 ms and 718 MB.
+- **A shallow model should not be given taller tables.** A network of five operations got a proof 2% smaller and a prover 37% slower with them. The rule takes them only where they leave at most three quarters of the columns.
+- **Rescale tables share less than matmul check tables.** A layer's quotient width comes from its weights, so layers of one shape and shift often differ by a bit and do not share. The residual networks have four shapes of matmul check and six or seven rescale settings.
+- **The verifier checks less about the graph than it did.** It used to refuse a table list in which a matmul check table or an add read a later tensor. Those numbers are now preprocessed columns, which the verifier takes on trust with the root, as it takes the weights. A multiply table still names its tensor and is still checked.
+- **The security arithmetic moved by under a bit.** Fewer opened values and taller tables nearly cancel: the model gives the ResNet-20 shape 98.2 bits where it gave 97.4, and the largest network 95.2 where it gave 94.4.
+
+### Checking that the tests bite
+
+23 removals or alterations (`mutate_m9.py`, outside the repository). Where a constraint and the prover's columns had to stay in step for an honest proof to verify, both were altered together, so that only a test of a false statement could tell. 22 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| A layer's matmul sum does not restart; starts only at the top of the table | Honest proofs of several layers no longer verify |
+| A layer's two sums not linked at all | The false-product tests: 14 fail |
+| Every layer's sum under one key, in the constraints and the prover alike | One test: two layers that exchange their products |
+| A sum on the bus without its last coordinate, likewise | One test: a layer's sum goes on the bus whole |
+| A matmul check table reads every layer's values from the first tensor | Honest proofs, and the test of a layer reading another's tensor |
+| Every rescale row uses the first activation table; every operation uses it; every operation has its own | Honest proofs; the tests that count activation tables |
+| A rescale table by rows reads every accumulator from the first multiply table | Honest proofs by rows |
+| An add reads its second tensor from wherever the first add does | The test of an add reading another add's tensors |
+| The last operation of a table does not take the padding | Nearly every proof |
+| An activation table counts only its first user | Honest proofs |
+| A shared table grows without limit; no table is shared; taller tables always or never taken | The tests of the limit and of the rule |
+| A rescale table need not prove the products the layer's way; a table lists operations in any order; tables in any order; a rescale table too small | The table-list tests |
+| A proof may carry more claimed sums than tables | The claimed-sum tests |
+
+The one not caught at first: **an operation listed in two tables of multiplies or adds.** Every malformed list the tests had was refused for another reason as well. Three lists that are in order and put an operation in two tables were added.
+
+Two tests were written for an alteration no other test would see:
+
+- **One key for every layer.** Two layers that both read the model's input have their products exchanged, each with its own biases and rescale. Every read is of a value its tensor holds and every row is a right rescale, so the only thing wrong is that each layer's rescale sum is the other's matmul sum. The test checks that the sums do cross over before it checks the rejection.
+- **A coordinate left out.** A unit test that the bus tuple of a sum changes when any one of its four coordinates or its key does.
+
+### Not covered
+
+- The choice of the two numbers in the sharing rule. They come from one set of measurements on one machine.
+- Models whose layers differ in more ways than the measured ones. A model of many shapes shares little.
+- Why the library costs what it does for a tall table, beyond reading it. No profile was taken.
+- A sum's tuple in the security arithmetic. The tool counts every bus entry as a tuple of three; two entries for each layer have six.
+- The emulator backend for the new Python tests' largest model. They ran on the NVIDIA backend.
+- Whether rounding quotient widths up, so that more layers share a rescale table, would be worth it. It is an open question in DESIGN.md.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
@@ -670,6 +766,9 @@ The two that were not caught at first:
 - **The matmul check became two-sided with one challenge**, where the design's formula had two. The powers of one challenge do both jobs.
 - **"Elementwise add with rescale"** in the milestone table is not what the quantization spec says, and the spec was followed: no rescale.
 - **The model stopped being a chain** one milestone later than the exporter design implied: the design's description of layer functions already included `add`, which needs a graph.
+- **"Sharing tables so that columns stop growing with depth"** was the proposal. Built, they grow at about a quarter of the rate: sharing without limit made the prover 70% slower, which the proposal did not foresee.
+- **A layer's claim left the proof** one milestone after DESIGN.md recorded it as the one format change since the freeze. The link it made is on the bus.
+- **The table list no longer names the tensors a table reads**, except for a multiply table. DESIGN.md's table of what binds what now says they are preprocessed.
 - **The command line no longer takes exactly one run.** DESIGN.md gave `prove <model dir> <run dir>`. Since milestone 8 it takes one or more run directories. It is still the one `prove` entry point.
 - **"At least 100 bits, sized by the proven FRI bound" cannot be met by choosing parameters.** DESIGN.md treated the level as a property of the parameter set. Milestone 7 found two rounds whose level depends on the proof's size and the field's, and which no parameter of Stwo 2.3.0 moves. DESIGN.md now states the target as the query round's level and the cap separately.
 - **"Production parameters are chosen at milestone 7"** became a draft set and a finding. There is no production set.

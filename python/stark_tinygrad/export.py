@@ -29,7 +29,7 @@ from .quant import AddLayer, ConvLayer, ConvParams, DenseLayer, LinearParams, Qu
 from .trace import ADD, CONV2D, LINEAR, record
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m6"
+ARITHMETIZER = "stark-tinygrad-air/m9"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.

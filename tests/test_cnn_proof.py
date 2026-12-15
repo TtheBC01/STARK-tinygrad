@@ -328,17 +328,28 @@ def test_residual_cnn_is_proved_from_a_script(prover_binary, tmp_path, monkeypat
     assert len(set(result["output"].tolist())) > 5
 
     commitment = json.loads(result["commitment"].read_text())
-    dense_table = {"rows": "mac", "check": "matmul_check"}[matmul]
-    assert [t["kind"] for t in commitment["tables"]] == (
-        ["input"]
-        + ["matmul_check", "rescale", "activation"] * 2
-        + ["add", "activation"]
-        + ["matmul_check", "rescale", "activation"]
-        + [dense_table, "rescale", "activation"]
-        + ["range"]
-    )
-    add_table = next(t for t in commitment["tables"] if t["kind"] == "add")
-    assert (add_table["a"], add_table["b"]) == (2, 1)
+    tables = commitment["tables"]
+
+    def of_kind(kind):
+        return [t for t in tables if t["kind"] == kind]
+
+    # Tables come kind by kind, and operations with the same table
+    # parameters share one: the first two convolutions have one shape.
+    order = ["input", "mac", "matmul_check", "rescale", "add", "activation", "range"]
+    kinds = [t["kind"] for t in tables]
+    assert kinds == sorted(kinds, key=order.index)
+    checked = [[0, 1], [3]] + ([[4]] if matmul == "check" else [])
+    assert [t["ops"] for t in of_kind("matmul_check")] == checked
+    assert [t["op"] for t in of_kind("mac")] == ([4] if matmul == "rows" else [])
+    assert sorted(op for t in of_kind("rescale") for op in t["ops"]) == [0, 1, 3, 4]
+    assert [t["ops"] for t in of_kind("add")] == [[2]]
+    # ReLU and the identity: two activation tables for five operations.
+    assert [t["id"] for t in of_kind("activation")] == [0, 1]
+    assert len(tables) < 2 + 3 * 4 + 2
+    # Which tensors the add reads is not in the table list. It is in the
+    # description, and in the commitment under the root.
+    assert "a" not in of_kind("add")[0] and "input" not in of_kind("matmul_check")[0]
+    assert description.ops[2].inputs == ("t2", "t1")
     assert [info["kind"] for info in commitment["info"]] == CNN_KINDS
     assert commitment["public_input"] == {"name": "t0", "len": 256}
     assert commitment["public_output"] == {"name": "t5", "len": 10}
@@ -810,7 +821,12 @@ def test_rows_are_only_for_dense_layers(prover, tmp_path):
     convolutions keep the matmul check: they have no other table."""
     c = Cnn(prover, tmp_path, matmul="rows")
     tables = json.loads(c.commitment.read_text())["tables"]
-    kinds = [t["kind"] for t in tables if t["kind"] in ("mac", "matmul_check")]
-    assert kinds == ["matmul_check", "matmul_check", "matmul_check", "mac"]
-    assert [t["matmul"] for t in tables if t["kind"] == "rescale"] == ["check"] * 3 + ["rows"]
+    assert [t["op"] for t in tables if t["kind"] == "mac"] == [4]
+    checked = sorted(op for t in tables if t["kind"] == "matmul_check" for op in t["ops"])
+    assert checked == [0, 1, 3]
+    by_way = {"rows": [], "check": []}
+    for t in tables:
+        if t["kind"] == "rescale":
+            by_way[t["matmul"]] += t["ops"]
+    assert by_way["rows"] == [4] and sorted(by_way["check"]) == [0, 1, 3]
     assert c.outcome() == "accepted"

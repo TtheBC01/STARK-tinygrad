@@ -135,128 +135,167 @@ pub enum OpKind {
     Add,
 }
 
-/// Where one operation's tables sit in a table list.
+/// Where one operation's rows are in a table list: which tables, and the
+/// operation's position among each table's operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpTables {
-    /// The index of the operation's first table.
-    pub first: usize,
+pub struct OpPlace {
     pub kind: OpKind,
+    /// The table with the operation's multiplies, or its add.
+    pub main: (usize, usize),
+    /// A dense layer's or a convolution's rescale table. An add has none.
+    pub rescale: Option<(usize, usize)>,
 }
 
-impl OpTables {
-    /// How many tables the operation has. A linear operation has a multiply
-    /// or matmul check table, a rescale table and an activation table; an
-    /// add has an add table and an activation table.
-    pub const fn n_tables(&self) -> usize {
-        match self.kind {
-            OpKind::Linear(_) => 3,
-            OpKind::Add => 2,
-        }
-    }
-
-    /// The index of the operation's activation table: its last.
-    pub const fn activation(&self) -> usize {
-        self.first + self.n_tables() - 1
+/// The order tables of each kind come in, between the Input table and the
+/// Range table.
+fn kind_rank(table: &TableSpec) -> Option<u32> {
+    match table {
+        TableSpec::Mac { .. } => Some(0),
+        TableSpec::MatmulCheck { .. } => Some(1),
+        TableSpec::Rescale { .. } => Some(2),
+        TableSpec::Add { .. } => Some(3),
+        TableSpec::Activation { .. } => Some(4),
+        TableSpec::Input { .. } | TableSpec::Range {} => None,
     }
 }
 
-/// The operations a table list describes, if it is well formed: the Input
-/// table, then each operation's tables in order, then the Range table.
+/// Where each operation is in a table list, if the list is well formed.
 ///
-/// Operation `k` may read tensors 0 to `k`: the model's input and the
-/// outputs of the operations before it.
-pub fn op_tables(tables: &[TableSpec]) -> Result<Vec<OpTables>, String> {
-    let malformed = || {
-        "tables must be: input; then for each operation in order either mac or matmul_check, \
-         rescale and activation, the rescale naming the same way of proving the products, or \
-         add and activation; then range. An operation reads only earlier tensors"
-            .to_string()
+/// A well-formed list is: the Input table; the multiply tables, one for each
+/// dense layer proved by rows; the matmul check tables; the rescale tables;
+/// the add tables; the activation tables; the Range table. Within a kind,
+/// tables come in the order of their first operation, and a table lists its
+/// operations in increasing order. Every operation from 0 to the last is in
+/// exactly one multiply, matmul check or add table, and a dense layer or
+/// convolution is also in exactly one rescale table, which proves its
+/// products the same way.
+///
+/// Which operations share a table is not constrained further. Two tables may
+/// have the same parameters: a prover splits a table that would grow too
+/// tall.
+pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
+    let malformed = |why: &str| {
+        Err(format!(
+            "malformed table list ({why}). Tables must be: input; a mac table for each layer \
+             proved by rows; the matmul_check tables; the rescale tables; the add tables; the \
+             activation tables; range"
+        ))
     };
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
-        return Err(malformed());
+        return malformed("the first table is the input and the last is the range");
     };
-    let mut ops = Vec::new();
-    let mut at = 0;
-    while at < middle.len() {
-        if ops.len() >= MAX_OPS {
-            return Err(malformed());
+
+    // Kinds in order, and within a kind, tables in the order of their first
+    // operation.
+    let mut previous: Option<(u32, u32)> = None;
+    let mut activations = 0u32;
+    for table in middle {
+        let Some(rank) = kind_rank(table) else {
+            return malformed("an input or range table in the middle");
+        };
+        let ops = table.ops();
+        let order = match *table {
+            TableSpec::Activation { id } => {
+                if id != activations {
+                    return malformed("activation tables are numbered from 0 in order");
+                }
+                activations += 1;
+                id
+            }
+            _ => {
+                let strictly_increasing = ops.windows(2).all(|pair| pair[0] < pair[1]);
+                let in_range = ops.iter().all(|&op| (op as usize) < MAX_OPS);
+                if ops.is_empty() || !strictly_increasing || !in_range {
+                    return malformed("a table lists its operations in increasing order");
+                }
+                ops[0]
+            }
+        };
+        if previous.is_some_and(|before| (rank, order) <= before) {
+            return malformed("tables are out of order");
         }
-        let k = ops.len() as u32;
-        let kind = match middle[at..] {
-            // The rescale table must take its accumulators from the table
-            // that is actually there. A list pairing a multiply table with a
-            // rescale that waits for a claim, or the reverse, links nothing.
-            [TableSpec::Mac { op: a, input, .. }, TableSpec::Rescale {
-                op: b,
-                matmul: Matmul::Rows,
-                ..
-            }, TableSpec::Activation { op: c }, ..]
-                if a == k && b == k && c == k && input <= k =>
-            {
-                OpKind::Linear(Matmul::Rows)
+        previous = Some((rank, order));
+    }
+    if activations == 0 {
+        return malformed("there is no activation table");
+    }
+
+    // Each operation's tables.
+    let n_ops = middle
+        .iter()
+        .flat_map(|table| table.ops())
+        .map(|&op| op as usize + 1)
+        .max()
+        .unwrap_or(0);
+    if n_ops == 0 {
+        return malformed("there are no operations");
+    }
+    let mut main: Vec<Option<(usize, usize, OpKind)>> = vec![None; n_ops];
+    let mut rescale: Vec<Option<(usize, usize, Matmul)>> = vec![None; n_ops];
+    for (index, table) in middle.iter().enumerate() {
+        // The index in the whole list, where the Input table is first.
+        let index = index + 1;
+        for (position, &op) in table.ops().iter().enumerate() {
+            let op = op as usize;
+            let kind = match *table {
+                TableSpec::Mac { input, .. } => {
+                    // An operation reads only the model's input or the
+                    // output of an earlier operation.
+                    if input as usize > op {
+                        return malformed("an operation reads a later tensor");
+                    }
+                    Some(OpKind::Linear(Matmul::Rows))
+                }
+                TableSpec::MatmulCheck { .. } => Some(OpKind::Linear(Matmul::Check)),
+                TableSpec::Add { .. } => Some(OpKind::Add),
+                TableSpec::Rescale { matmul, .. } => {
+                    if rescale[op].replace((index, position, matmul)).is_some() {
+                        return malformed("an operation is in two rescale tables");
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                if main[op].replace((index, position, kind)).is_some() {
+                    return malformed("an operation is in two tables of multiplies or adds");
+                }
             }
-            [TableSpec::MatmulCheck {
-                op: a,
-                input,
-                c_out,
-                positions,
-                w_cols,
-                x_cols,
-                ..
-            }, TableSpec::Rescale {
-                op: b,
-                log_size,
-                matmul: Matmul::Check,
-                ..
-            }, TableSpec::Activation { op: c }, ..]
-                if a == k
-                    && b == k
-                    && c == k
-                    && input <= k
-                    // A row holds at least one weight and one value, and no
-                    // more of either than the layer has.
-                    && (1..=c_out).contains(&w_cols)
-                    && (1..=positions).contains(&x_cols)
-                    // The outputs are the rescale table's real rows.
-                    && log_size <= MAX_LOG_TABLE_SIZE
-                    && c_out as u64 * positions as u64 <= 1u64 << log_size =>
-            {
-                OpKind::Linear(Matmul::Check)
-            }
-            [TableSpec::Add {
-                op: a,
-                a: first,
-                b: second,
-                ..
-            }, TableSpec::Activation { op: c }, ..]
-                if a == k && c == k && first <= k && second <= k =>
-            {
-                OpKind::Add
-            }
-            _ => return Err(malformed()),
+        }
+    }
+    let mut places = Vec::with_capacity(n_ops);
+    for (main, rescale) in main.into_iter().zip(rescale) {
+        let Some((table, position, kind)) = main else {
+            return malformed("an operation has no table");
         };
-        let op = OpTables {
-            first: at + 1,
+        // The rescale table must take its accumulators from the table that
+        // is actually there. A list pairing a multiply table with a rescale
+        // that waits for a matmul sum, or the reverse, links nothing.
+        let rescale = match (kind, rescale) {
+            (OpKind::Linear(matmul), Some((table, position, way))) if way == matmul => {
+                Some((table, position))
+            }
+            (OpKind::Add, None) => None,
+            _ => return malformed("an operation's rescale table does not match it"),
+        };
+        places.push(OpPlace {
             kind,
-        };
-        at += op.n_tables();
-        ops.push(op);
+            main: (table, position),
+            rescale,
+        });
     }
-    if ops.is_empty() {
-        return Err(malformed());
-    }
-    Ok(ops)
+    Ok(places)
 }
 
 /// How many operations a table list describes, if it is well formed.
 pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
-    Ok(op_tables(tables)?.len())
+    Ok(op_places(tables)?.len())
 }
 
 /// How each operation's products are proved, read back from a table list.
 /// None for an add, which has no products.
 pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, String> {
-    Ok(op_tables(tables)?
+    Ok(op_places(tables)?
         .into_iter()
         .map(|op| match op.kind {
             OpKind::Linear(matmul) => Some(matmul),
@@ -267,7 +306,7 @@ pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, Strin
 
 /// Checks the shape of the table list and the parameters of every table.
 pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
-    n_ops(tables)?;
+    let places = op_places(tables)?;
     for table in tables {
         if !(MIN_LOG_TABLE_SIZE..=MAX_LOG_TABLE_SIZE).contains(&table.log_size()) {
             return Err(format!(
@@ -275,14 +314,55 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                 table.log_size()
             ));
         }
-        // The limb layout of a rescale table comes from these two numbers, and
-        // the proof's meaning depends on their sum staying within the field.
-        if let TableSpec::Rescale { shift, q_bits, .. } = *table {
-            if shift < 1 || q_bits < 1 || q_bits + shift > MAX_RESCALE_BITS {
-                return Err(format!(
-                    "rescale shift {shift} and quotient width {q_bits} are outside the spec"
-                ));
+        match *table {
+            // The limb layout of a rescale table comes from these two
+            // numbers, and the proof's meaning depends on their sum staying
+            // within the field.
+            TableSpec::Rescale { shift, q_bits, .. } => {
+                if shift < 1 || q_bits < 1 || q_bits + shift > MAX_RESCALE_BITS {
+                    return Err(format!(
+                        "rescale shift {shift} and quotient width {q_bits} are outside the spec"
+                    ));
+                }
             }
+            // A row holds at least one weight and one value, and no more of
+            // either than a layer has.
+            TableSpec::MatmulCheck {
+                c_out,
+                positions,
+                w_cols,
+                x_cols,
+                ..
+            } => {
+                if !(1..=c_out).contains(&w_cols) || !(1..=positions).contains(&x_cols) {
+                    return Err(format!(
+                        "a matmul check table of {w_cols} weights and {x_cols} values to a row \
+                         does not fit {c_out} outputs and {positions} positions"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    // A rescale table has a row for every output element of every layer it
+    // holds. For a layer proved with the matmul check that number is in the
+    // table list.
+    for (index, table) in tables.iter().enumerate() {
+        let TableSpec::Rescale { ops, log_size, .. } = table else {
+            continue;
+        };
+        let mut rows = 0u64;
+        for &op in ops {
+            let place = places[op as usize];
+            debug_assert_eq!(place.rescale.map(|(table, _)| table), Some(index));
+            if let Some(shape) = tables[place.main.0].check_shape() {
+                rows += shape.c_out as u64 * shape.positions as u64;
+            }
+        }
+        if rows > 1u64 << log_size {
+            return Err(format!(
+                "a rescale table of 2^{log_size} rows cannot hold {rows} output elements"
+            ));
         }
     }
     Ok(())
@@ -349,13 +429,13 @@ mod tests {
                     log_size: 6,
                 },
                 TableSpec::Rescale {
-                    op: 0,
+                    ops: vec![0],
                     log_size: 4,
                     shift: 3,
                     q_bits: 12,
                     matmul: Matmul::Rows,
                 },
-                TableSpec::Activation { op: 0 },
+                TableSpec::Activation { id: 0 },
                 TableSpec::Range {},
             ],
             info: vec![OpInfo {
@@ -396,7 +476,7 @@ mod tests {
 
     fn set_rescale(c: &mut Commitment, shift: u32, q_bits: u32) {
         c.tables[2] = TableSpec::Rescale {
-            op: 0,
+            ops: vec![0],
             log_size: 4,
             shift,
             q_bits,
@@ -496,61 +576,72 @@ mod tests {
         c.validate().unwrap();
     }
 
+    /// Dense layers proved by rows: a multiply table each, and one rescale
+    /// table for all of them, since they have the same shift and width.
+    fn rows_list(ops: &[u32]) -> Vec<TableSpec> {
+        let mut tables = vec![TableSpec::Input { log_size: 4 }];
+        tables.extend(ops.iter().map(|&k| TableSpec::Mac {
+            op: k,
+            input: k,
+            log_size: 6,
+        }));
+        tables.push(TableSpec::Rescale {
+            ops: ops.to_vec(),
+            log_size: 6,
+            shift: 3,
+            q_bits: 12,
+            matmul: Matmul::Rows,
+        });
+        tables.push(TableSpec::Activation { id: 0 });
+        tables.push(TableSpec::Range {});
+        tables
+    }
+
     #[test]
     fn table_lists_for_several_operations() {
-        let op = |k: u32| {
-            [
-                TableSpec::Mac {
-                    op: k,
-                    input: k,
-                    log_size: 6,
-                },
-                TableSpec::Rescale {
-                    op: k,
-                    log_size: 4,
-                    shift: 3,
-                    q_bits: 12,
-                    matmul: Matmul::Rows,
-                },
-                TableSpec::Activation { op: k },
-            ]
-        };
-        let list = |ops: &[u32]| -> Vec<TableSpec> {
-            let mut tables = vec![TableSpec::Input { log_size: 4 }];
-            tables.extend(ops.iter().flat_map(|&k| op(k)));
-            tables.push(TableSpec::Range {});
-            tables
-        };
-        assert_eq!(n_ops(&list(&[0])), Ok(1));
-        assert_eq!(n_ops(&list(&[0, 1, 2])), Ok(3));
-        validate_tables(&list(&[0, 1, 2])).unwrap();
+        assert_eq!(n_ops(&rows_list(&[0])), Ok(1));
+        assert_eq!(n_ops(&rows_list(&[0, 1, 2])), Ok(3));
+        validate_tables(&rows_list(&[0, 1, 2])).unwrap();
+        // The three share a rescale table, each in its position.
+        let places = op_places(&rows_list(&[0, 1, 2])).unwrap();
+        for (k, place) in places.iter().enumerate() {
+            assert_eq!(place.kind, OpKind::Linear(Matmul::Rows));
+            assert_eq!(place.main, (1 + k, 0));
+            assert_eq!(place.rescale, Some((4, k)));
+        }
         // Operations out of order, repeated, skipped, or absent.
         for bad in [&[1u32, 0][..], &[0, 0], &[0, 2], &[1], &[]] {
-            assert!(n_ops(&list(bad)).is_err(), "{bad:?}");
+            assert!(n_ops(&rows_list(bad)).is_err(), "{bad:?}");
         }
+        let most: Vec<u32> = (0..MAX_OPS as u32).collect();
+        assert_eq!(n_ops(&rows_list(&most)), Ok(MAX_OPS));
         let too_many: Vec<u32> = (0..=MAX_OPS as u32).collect();
-        assert!(n_ops(&list(&too_many)).is_err());
-        // A stray table in the middle, or a bad parameter in a later operation.
-        let mut stray = list(&[0, 1]);
-        stray.insert(4, TableSpec::Range {});
+        assert!(n_ops(&rows_list(&too_many)).is_err());
+        // A stray table in the middle, or a bad parameter.
+        let mut stray = rows_list(&[0, 1]);
+        stray.insert(2, TableSpec::Range {});
         assert!(n_ops(&stray).is_err());
-        let mut bad_shift = list(&[0, 1]);
-        bad_shift[5] = TableSpec::Rescale {
-            op: 1,
-            log_size: 4,
+        let mut stray = rows_list(&[0, 1]);
+        stray.insert(2, TableSpec::Input { log_size: 4 });
+        assert!(n_ops(&stray).is_err());
+        let mut bad_shift = rows_list(&[0, 1]);
+        bad_shift[3] = TableSpec::Rescale {
+            ops: vec![0, 1],
+            log_size: 6,
             shift: 20,
             q_bits: 12,
             matmul: Matmul::Rows,
         };
+        assert_eq!(n_ops(&bad_shift), Ok(2));
         assert!(validate_tables(&bad_shift).is_err());
     }
+
     /// A checked layer's two tables must both say so. Either half alone
     /// would leave the accumulators linked to nothing.
     #[test]
     fn a_layers_tables_must_agree_on_how_its_products_are_proved() {
         let check = TableSpec::MatmulCheck {
-            op: 0,
-            input: 0,
+            ops: vec![0],
             log_size: 4,
             c_out: 8,
             positions: 1,
@@ -558,7 +649,7 @@ mod tests {
             x_cols: 1,
         };
         let rescale = |matmul| TableSpec::Rescale {
-            op: 0,
+            ops: vec![0],
             log_size: 4,
             shift: 3,
             q_bits: 12,
@@ -570,13 +661,17 @@ mod tests {
             c.tables[2] = second;
             c
         };
-        let mac = sample().tables[1];
+        let mac = sample().tables[1].clone();
         assert!(matches!(mac, TableSpec::Mac { .. }));
 
-        with(mac, rescale(Matmul::Rows)).validate().unwrap();
-        with(check, rescale(Matmul::Check)).validate().unwrap();
+        with(mac.clone(), rescale(Matmul::Rows)).validate().unwrap();
+        with(check.clone(), rescale(Matmul::Check))
+            .validate()
+            .unwrap();
         assert!(with(mac, rescale(Matmul::Check)).validate().is_err());
-        assert!(with(check, rescale(Matmul::Rows)).validate().is_err());
+        assert!(with(check.clone(), rescale(Matmul::Rows))
+            .validate()
+            .is_err());
 
         assert_eq!(
             matmul_choices(&with(check, rescale(Matmul::Check)).tables),
@@ -591,8 +686,7 @@ mod tests {
         // rescale table has rows.
         for (n_out, ok) in [(0, false), (1, true), (16, true), (17, false)] {
             let check = TableSpec::MatmulCheck {
-                op: 0,
-                input: 0,
+                ops: vec![0],
                 log_size: 4,
                 c_out: n_out,
                 positions: 1,
@@ -605,10 +699,9 @@ mod tests {
                 "n_out = {n_out}"
             );
         }
-        // The check table belongs to the operation in its position.
+        // The check table and the rescale table hold the same operation.
         let other_op = TableSpec::MatmulCheck {
-            op: 1,
-            input: 1,
+            ops: vec![1],
             log_size: 4,
             c_out: 8,
             positions: 1,
@@ -617,16 +710,32 @@ mod tests {
         };
         assert!(with(other_op, rescale(Matmul::Check)).validate().is_err());
     }
-    /// A table list with a multiply table, a check table and an add, as a
-    /// model of three operations would have.
-    fn graph_tables() -> Vec<TableSpec> {
-        let rescale = |op, matmul| TableSpec::Rescale {
-            op,
-            log_size: 4,
+
+    fn rescale_of(ops: &[u32], matmul: Matmul) -> TableSpec {
+        TableSpec::Rescale {
+            ops: ops.to_vec(),
+            log_size: 6,
             shift: 3,
             q_bits: 12,
             matmul,
-        };
+        }
+    }
+
+    fn check_of(ops: &[u32], c_out: u32) -> TableSpec {
+        TableSpec::MatmulCheck {
+            ops: ops.to_vec(),
+            log_size: 5,
+            c_out,
+            positions: 8,
+            w_cols: 1,
+            x_cols: 4,
+        }
+    }
+
+    /// A table list with a multiply table, a check table and an add, as a
+    /// model of three operations would have. The add uses another
+    /// activation table than the layers.
+    fn graph_tables() -> Vec<TableSpec> {
         vec![
             TableSpec::Input { log_size: 4 },
             TableSpec::Mac {
@@ -634,26 +743,15 @@ mod tests {
                 input: 0,
                 log_size: 6,
             },
-            rescale(0, Matmul::Rows),
-            TableSpec::Activation { op: 0 },
-            TableSpec::MatmulCheck {
-                op: 1,
-                input: 1,
-                log_size: 5,
-                c_out: 2,
-                positions: 8,
-                w_cols: 1,
-                x_cols: 4,
-            },
-            rescale(1, Matmul::Check),
-            TableSpec::Activation { op: 1 },
+            check_of(&[1], 2),
+            rescale_of(&[0], Matmul::Rows),
+            rescale_of(&[1], Matmul::Check),
             TableSpec::Add {
-                op: 2,
-                a: 2,
-                b: 1,
+                ops: vec![2],
                 log_size: 4,
             },
-            TableSpec::Activation { op: 2 },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 1 },
             TableSpec::Range {},
         ]
     }
@@ -661,26 +759,26 @@ mod tests {
     #[test]
     fn table_lists_of_a_graph() {
         let tables = graph_tables();
-        let ops = op_tables(&tables).unwrap();
         assert_eq!(
-            ops,
+            op_places(&tables).unwrap(),
             vec![
-                OpTables {
-                    first: 1,
-                    kind: OpKind::Linear(Matmul::Rows)
+                OpPlace {
+                    kind: OpKind::Linear(Matmul::Rows),
+                    main: (1, 0),
+                    rescale: Some((3, 0)),
                 },
-                OpTables {
-                    first: 4,
-                    kind: OpKind::Linear(Matmul::Check)
+                OpPlace {
+                    kind: OpKind::Linear(Matmul::Check),
+                    main: (2, 0),
+                    rescale: Some((4, 0)),
                 },
-                OpTables {
-                    first: 7,
-                    kind: OpKind::Add
+                OpPlace {
+                    kind: OpKind::Add,
+                    main: (5, 0),
+                    rescale: None,
                 },
             ]
         );
-        assert_eq!(ops[1].activation(), 6);
-        assert_eq!(ops[2].activation(), 8);
         assert_eq!(n_ops(&tables), Ok(3));
         assert_eq!(
             matmul_choices(&tables),
@@ -689,88 +787,254 @@ mod tests {
         validate_tables(&tables).unwrap();
 
         type Edit = fn(&mut Vec<TableSpec>);
-        let broken: [(&str, Edit); 14] = [
-            // An operation reads only the model's input and earlier outputs.
-            ("the add reads its own output", |t| {
-                if let TableSpec::Add { a, .. } = &mut t[7] {
-                    *a = 3
-                }
-            }),
-            ("the add reads a later tensor", |t| {
-                if let TableSpec::Add { b, .. } = &mut t[7] {
-                    *b = 7
-                }
-            }),
-            ("a check table reads its own output", |t| {
-                if let TableSpec::MatmulCheck { input, .. } = &mut t[4] {
-                    *input = 2
-                }
-            }),
+        let broken: [(&str, Edit); 24] = [
+            // A multiply table names the tensor it reads, and reads only
+            // the model's input or an earlier output.
             ("a multiply table reads a later tensor", |t| {
                 if let TableSpec::Mac { input, .. } = &mut t[1] {
                     *input = 1
                 }
             }),
+            // Every operation is in one table of multiplies or adds.
             ("the add under another operation's number", |t| {
-                if let TableSpec::Add { op, .. } = &mut t[7] {
-                    *op = 1
+                t[5] = TableSpec::Add {
+                    ops: vec![1],
+                    log_size: 4,
                 }
             }),
-            ("the add without its activation table", |t| {
-                t.remove(8);
+            ("the add under a number past the last", |t| {
+                t[5] = TableSpec::Add {
+                    ops: vec![3],
+                    log_size: 4,
+                }
             }),
+            ("the add listed twice", |t| {
+                t[5] = TableSpec::Add {
+                    ops: vec![2, 2],
+                    log_size: 4,
+                }
+            }),
+            ("an add table of no operations", |t| {
+                t[5] = TableSpec::Add {
+                    ops: vec![],
+                    log_size: 4,
+                }
+            }),
+            ("a second add table for the same add", |t| {
+                t.insert(
+                    6,
+                    TableSpec::Add {
+                        ops: vec![2],
+                        log_size: 4,
+                    },
+                )
+            }),
+            ("a check table for the layer proved by rows", |t| {
+                t[2] = check_of(&[0, 1], 2)
+            }),
+            ("a check table's operations out of order", |t| {
+                t[1] = check_of(&[1, 0], 2);
+                t.remove(2);
+            }),
+            // A dense layer or convolution has a rescale table that proves
+            // its products the same way, and an add has none.
             ("the add with a rescale table", |t| {
-                let rescale = t[5];
-                t.insert(8, rescale)
+                t[4] = rescale_of(&[1, 2], Matmul::Check)
             }),
-            ("an activation table alone", |t| {
+            ("the checked layer in the rescale table of the rows", |t| {
+                t[3] = rescale_of(&[0, 1], Matmul::Rows);
+                t.remove(4);
+            }),
+            ("the checked layer in both rescale tables", |t| {
+                t[3] = rescale_of(&[0, 1], Matmul::Rows)
+            }),
+            ("the checked layer without a rescale table", |t| {
+                t.remove(4);
+            }),
+            ("the checked layer's rescale table by rows", |t| {
+                t[4] = rescale_of(&[1], Matmul::Rows)
+            }),
+            // Tables come kind by kind, and within a kind in the order of
+            // their first operation.
+            ("the add table before the rescale tables", |t| t.swap(4, 5)),
+            ("the rescale tables in the other order", |t| t.swap(3, 4)),
+            ("no activation table", |t| {
                 t.remove(7);
+                t.remove(6);
+            }),
+            ("activation tables numbered from 1", |t| {
+                t[6] = TableSpec::Activation { id: 1 };
+                t[7] = TableSpec::Activation { id: 2 };
+            }),
+            ("an activation table twice", |t| {
+                t[7] = TableSpec::Activation { id: 0 }
             }),
             // A row of a check table holds at least one of each, and no
             // more than the layer has.
             ("no weight columns", |t| {
-                if let TableSpec::MatmulCheck { w_cols, .. } = &mut t[4] {
+                if let TableSpec::MatmulCheck { w_cols, .. } = &mut t[2] {
                     *w_cols = 0
                 }
             }),
             ("more weight columns than outputs", |t| {
-                if let TableSpec::MatmulCheck { w_cols, .. } = &mut t[4] {
+                if let TableSpec::MatmulCheck { w_cols, .. } = &mut t[2] {
                     *w_cols = 3
                 }
             }),
             ("no value columns", |t| {
-                if let TableSpec::MatmulCheck { x_cols, .. } = &mut t[4] {
+                if let TableSpec::MatmulCheck { x_cols, .. } = &mut t[2] {
                     *x_cols = 0
                 }
             }),
             ("more value columns than positions", |t| {
-                if let TableSpec::MatmulCheck { x_cols, .. } = &mut t[4] {
+                if let TableSpec::MatmulCheck { x_cols, .. } = &mut t[2] {
                     *x_cols = 9
                 }
             }),
             ("no positions", |t| {
-                if let TableSpec::MatmulCheck { positions, .. } = &mut t[4] {
+                if let TableSpec::MatmulCheck { positions, .. } = &mut t[2] {
                     *positions = 0
                 }
             }),
             ("more outputs than the rescale table has rows", |t| {
-                if let TableSpec::MatmulCheck { positions, .. } = &mut t[4] {
-                    *positions = 9
+                if let TableSpec::MatmulCheck { positions, .. } = &mut t[2] {
+                    *positions = 33
                 }
             }),
         ];
         for (what, edit) in broken {
             let mut tables = graph_tables();
             edit(&mut tables);
-            assert!(op_tables(&tables).is_err(), "{what}");
             assert!(validate_tables(&tables).is_err(), "{what}");
         }
         // An add table of a size the prover cannot hold.
         let mut tables = graph_tables();
-        if let TableSpec::Add { log_size, .. } = &mut tables[7] {
+        if let TableSpec::Add { log_size, .. } = &mut tables[5] {
             *log_size = MAX_LOG_TABLE_SIZE + 1;
         }
         assert!(validate_tables(&tables).is_err());
+    }
+
+    /// Operations with the same table parameters share a table: five
+    /// operations in three shapes, two rescale settings and one add table.
+    #[test]
+    fn table_lists_with_shared_tables() {
+        let tables = vec![
+            TableSpec::Input { log_size: 4 },
+            check_of(&[0, 3], 2),
+            check_of(&[1], 4),
+            rescale_of(&[0, 1], Matmul::Check),
+            TableSpec::Rescale {
+                ops: vec![3],
+                log_size: 4,
+                shift: 5,
+                q_bits: 9,
+                matmul: Matmul::Check,
+            },
+            TableSpec::Add {
+                ops: vec![2, 4],
+                log_size: 5,
+            },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Range {},
+        ];
+        validate_tables(&tables).unwrap();
+        let places = op_places(&tables).unwrap();
+        assert_eq!(places.len(), 5);
+        assert_eq!((places[0].main, places[0].rescale), ((1, 0), Some((3, 0))));
+        assert_eq!((places[1].main, places[1].rescale), ((2, 0), Some((3, 1))));
+        assert_eq!((places[2].main, places[2].rescale), ((5, 0), None));
+        assert_eq!((places[3].main, places[3].rescale), ((1, 1), Some((4, 0))));
+        assert_eq!((places[4].main, places[4].rescale), ((5, 1), None));
+        assert_eq!(
+            matmul_choices(&tables).unwrap(),
+            vec![
+                Some(Matmul::Check),
+                Some(Matmul::Check),
+                None,
+                Some(Matmul::Check),
+                None
+            ]
+        );
+        // No two tables' columns have the same names.
+        let mut ids: Vec<String> = crate::air::preprocessed_ids(&tables)
+            .into_iter()
+            .map(|id| id.id)
+            .collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
+        // The first rescale table has 16 and 32 outputs to hold: 48 rows of
+        // its 64. One row fewer in the table is too few.
+        let mut small = tables.clone();
+        small[3] = TableSpec::Rescale {
+            ops: vec![0, 1],
+            log_size: 5,
+            shift: 3,
+            q_bits: 12,
+            matmul: Matmul::Check,
+        };
+        assert!(validate_tables(&small).is_err());
+        // Two tables may have the same parameters, as when a prover splits
+        // a table that would be too tall. Their columns still have different
+        // names: a table is named after its first operation.
+        let mut twice = tables.clone();
+        twice[2] = check_of(&[1], 2);
+        validate_tables(&twice).unwrap();
+        let mut ids: Vec<String> = crate::air::preprocessed_ids(&twice)
+            .into_iter()
+            .map(|id| id.id)
+            .collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
+        // A second add table, for another add.
+        let mut more = tables.clone();
+        more.insert(
+            6,
+            TableSpec::Add {
+                ops: vec![5],
+                log_size: 4,
+            },
+        );
+        validate_tables(&more).unwrap();
+        assert_eq!(n_ops(&more), Ok(6));
+        // An operation is in one table of a kind, and no more. Each of
+        // these lists is in order, and puts an operation in two tables.
+        let mut twice = tables.clone();
+        twice[2] = check_of(&[1, 3], 4);
+        assert!(validate_tables(&twice).is_err());
+        let mut twice = tables.clone();
+        twice.insert(
+            6,
+            TableSpec::Add {
+                ops: vec![4],
+                log_size: 4,
+            },
+        );
+        assert!(validate_tables(&twice).is_err());
+        let mut twice = tables.clone();
+        twice[4] = TableSpec::Rescale {
+            ops: vec![1, 3],
+            log_size: 6,
+            shift: 5,
+            q_bits: 9,
+            matmul: Matmul::Check,
+        };
+        assert!(validate_tables(&twice).is_err());
+        // The list is canonical: operations in another order within a
+        // table, or tables in another order, is another list and not read.
+        let mut reordered = tables.clone();
+        reordered[5] = TableSpec::Add {
+            ops: vec![4, 2],
+            log_size: 5,
+        };
+        assert!(validate_tables(&reordered).is_err());
+        let mut swapped = tables.clone();
+        swapped.swap(1, 2);
+        assert!(validate_tables(&swapped).is_err());
     }
 
     #[test]
