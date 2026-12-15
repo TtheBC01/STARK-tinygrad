@@ -7,7 +7,7 @@ Findings go here as they are made. Each entry says whether it was **run** (a tes
 | Item | Pin | Where recorded |
 | --- | --- | --- |
 | Stwo | `stwo` 2.3.0 and `stwo-constraint-framework` 2.3.0 from crates.io | `prover/Cargo.toml`, `prover/Cargo.lock` |
-| Rust | `nightly-2026-01-15`, the toolchain Stwo's own v2.3.0 tag pins | `prover/rust-toolchain.toml` |
+| Rust | `nightly-2026-01-15`, the toolchain Stwo's own v2.3.0 tag pins | `rust-toolchain.toml` |
 | tinygrad | v0.14.0, commit `6f87158d77f66a36d5f8bbe915170b24e2acabe8` | `pyproject.toml`, `uv.lock` |
 | Python | 3.14 (3.14.4 on the development machine) | `pyproject.toml`, `.python-version` |
 | numpy, pytest | 2.5.5, 9.2.0 | `pyproject.toml`, `uv.lock` |
@@ -38,7 +38,7 @@ Every item was exercised against Stwo 2.3.0 as published. The tests are in `prov
 | Proof serialization to and from bytes | **Run, works through serde.** Stwo has no byte format of its own; see Discrepancies. | `two_tables::tests::proof_round_trips_through_a_file` |
 | A verifier usable without the prover | **Run, works.** The library compiles with the `prover` feature off. | `tests/test_prover_crate.py::test_verifier_builds_without_prover_code` |
 | Witness columns that depend on a mid-proof challenge | **Run, works**, in the same component and the same interaction tree as LogUp. | `challenge_column::tests::*` |
-| Toolchain | **Run.** The prover needs `nightly-2026-01-15`. Whether the verifier-only build compiles on stable was **not tested**: no stable toolchain is installed. | `prover/rust-toolchain.toml` |
+| Toolchain | **Run.** The prover needs `nightly-2026-01-15`. Whether the verifier-only build compiles on stable was **not tested**: no stable toolchain is installed. | `rust-toolchain.toml` |
 | `verify` does not pin the preprocessed root | **Run, confirmed.** A proof for different wiring is accepted when the root is taken from the proof. | `two_tables::tests::proof_for_different_wiring_is_rejected_by_the_root_check` |
 | The proof carries its own PCS configuration | **Run, confirmed.** `StarkProof` holds a `PcsConfig`, and Stwo's examples build the verifier from it. A proof made with weaker parameters is accepted unless the caller compares. | `two_tables::tests::proof_with_weaker_parameters_is_rejected_by_the_config_check` |
 
@@ -1377,6 +1377,27 @@ The real-valued network has 90.90% there. All four are within half a point, so t
 - A model that mutates a tensor in place between layers. The check of the record would catch one that changes the outputs.
 - `quantized.json` is not bound to the weights beside it: scales edited by hand, or from another model of the same shape, are believed.
 - A layer whose shift the spec has no room for is refused. Choosing a coarser weight scale would let some of them through.
+
+## Milestone 17: packaging
+
+The package and the prover install from one wheel of 1.5 MB. The design, the measurements behind it and how to release are in [`PACKAGING.md`](PACKAGING.md). Nothing changed in the prover, the constraints, the spec or the file formats.
+
+**The exit test** is a CI job, `wheel.yml`: on a runner with Rust removed and no copy of the repository, `pip` installs the wheel and its dependencies, and both of the README's examples run from an empty folder, on Python 3.12 with numpy 2.0.0 and on Python 3.14 with the newest numpy. The same was done by hand on the development machine, on Python 3.14.
+
+`uv run pytest`: 1,072 passed, 14 skipped, all for want of time on the emulator.
+
+**Things learned**
+
+- **`verify` could have called a good proof bad.** On a processor without AVX2 the released prover is stopped by a signal. `st.verify` took that for "not accepted". It is now an error.
+- **A prover built at home names its builder.** Rust puts the paths of the sources into the program for its panic messages, 116 of them under the home directory, and maturin's list of libraries has the repository's path.
+- **tinygrad could be named by its release.** It had been assumed that the pin to a commit kept the package off PyPI. The release is that commit.
+
+**Not covered**
+
+- A processor without AVX2. The test stands a program that kills itself with the same signal in for the prover.
+- The release workflow, until it is first run.
+- Installing from the source, with `pip install git+https://…`, which needs rustup.
+- Any platform but Linux on x86-64.
 
 ## Discrepancies with DESIGN.md
 

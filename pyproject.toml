@@ -1,21 +1,59 @@
+[build-system]
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
 [project]
 name = "stark-tinygrad"
-version = "0.0.0"
-description = "Provable inference for quantized tinygrad models"
+version = "0.1.0a1"
+description = "Provable inference for quantized tinygrad models. A research prototype with no security claim."
+readme = "README.md"
 license = "MIT OR Apache-2.0"
-requires-python = "==3.14.*"
+# The last holds the notices of the Rust libraries compiled into the prover.
+# tools/third_party_licenses.py writes it.
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "LICENSES-THIRD-PARTY"]
+requires-python = ">=3.12,<3.15"
 dependencies = [
-    "numpy==2.5.5",
-    "pytest==9.2.0",
-    # tinygrad v0.14.0, pinned by commit. Confirmed by the project owner on 2026-12-13.
-    "tinygrad @ git+https://github.com/tinygrad/tinygrad@6f87158d77f66a36d5f8bbe915170b24e2acabe8",
+    "numpy>=2.0,<3",
+    # Exactly this release: the package relies on one of its private helpers
+    # and on integer semantics that tests pin down. The release is the commit
+    # named below, file for file.
+    "tinygrad==0.14.0",
+]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
 ]
 
+[project.urls]
+Repository = "https://github.com/TtheBC01/STARK-tinygrad"
+
+[dependency-groups]
+dev = ["pytest==9.2.0"]
+
+[tool.maturin]
+# The prover is a program, installed beside Python's own scripts.
+bindings = "bin"
+manifest-path = "prover/Cargo.toml"
+python-source = "python"
+module-name = "stark_tinygrad"
+locked = true
+strip = true
+
 [tool.uv]
-# Not built as a wheel yet: tests import the package from python/ directly.
+# Working in the repository needs no build of the package: the tests import it
+# from python/ and use the prover in prover/target.
 package = false
+
+[tool.uv.sources]
+# tinygrad v0.14.0, pinned by commit. Confirmed by the project owner on 2026-12-13.
+tinygrad = { git = "https://github.com/tinygrad/tinygrad", rev = "6f87158d77f66a36d5f8bbe915170b24e2acabe8" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["python"]
 addopts = "-ra"
+# The tests use the insecure parameters on purpose. One test checks the warning.
+filterwarnings = ["ignore:setting up with the \"insecure-test\" parameters"]

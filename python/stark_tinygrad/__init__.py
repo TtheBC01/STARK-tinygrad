@@ -22,7 +22,16 @@ it is written with the layer functions of `real` in place of the ones here.
 tinygrad implementation that must match it bit for bit. See docs/DESIGN.md.
 """
 
-from .bridge import MATMUL_CHECK, MATMUL_ROWS, Prover, ProverError, prove, setup, verify
+from .bridge import (
+    MATMUL_CHECK,
+    MATMUL_ROWS,
+    InsecureParametersWarning,
+    Prover,
+    ProverError,
+    prove,
+    setup,
+    verify,
+)
 from . import real
 from .evaluate import evaluate_batch
 from .export import ModelDescription, evaluate_ref, export
@@ -45,7 +54,8 @@ from .quantizer import Quantized, load_quantized, quantize
 from .run import Witness, run
 from .trace import activation, add, avg_pool2d, conv2d, flatten, linear, max_pool2d
 
-__version__ = "0.0.0"
+#: As in pyproject.toml.
+__version__ = "0.1.0a1"
 
 __all__ = [
     "AddLayer",
@@ -58,6 +68,7 @@ __all__ = [
     "avg_pool_params",
     "conv2d",
     "flatten",
+    "InsecureParametersWarning",
     "LinearParams",
     "MaxPoolLayer",
     "MaxPoolParams",

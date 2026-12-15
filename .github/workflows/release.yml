@@ -1,0 +1,47 @@
+# Puts the wheel on a GitHub release. Started by hand, on main, once the
+# version in pyproject.toml is the one to release. A version that has been
+# released already is refused, because its tag exists.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/wheel.yml
+
+  publish:
+    name: Publish
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          wheel=$(basename dist/*.whl)
+          version=$(echo "$wheel" | cut -d- -f2)
+          cat > notes.md <<NOTES
+          A research prototype with **no security claim**. Nobody has independently reviewed the constraints or the proof parameters, and proofs made with the \`insecure-test\` parameters can be forged.
+
+          For Linux on x86-64 with AVX2 and glibc 2.34 or later (Ubuntu 22.04, Debian 12), and Python 3.12 to 3.14:
+
+              pip install https://github.com/$GH_REPO/releases/download/v$version/$wheel
+          NOTES
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "v$version is released already" && exit 1
+          fi
+          gh release create "v$version" dist/*.whl --prerelease --target "$GITHUB_SHA" --title "v$version" --notes-file notes.md

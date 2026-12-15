@@ -43,8 +43,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
+import sysconfig
 import tempfile
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -172,13 +175,57 @@ def _placeholder_layer(witness: LayerValues) -> DenseLayer:
 # --------------------------------------------------------------------------
 
 
+class ProverError(RuntimeError):
+    """The prover binary is missing, cannot run, or failed where it was
+    expected to succeed."""
+
+
+class InsecureParametersWarning(UserWarning):
+    """A model was set up with parameters whose proofs can be forged,
+    without naming them."""
+
+
+PROVER_NAME = "stark-tinygrad-prover"
+
+
 def default_prover_path() -> Path:
-    """The release binary inside this repository, or STARK_TINYGRAD_PROVER."""
+    """Where the prover is: ``STARK_TINYGRAD_PROVER`` if it is set; in a copy
+    of the repository, the release binary built there; and otherwise the one
+    installed with this package."""
     override = os.environ.get("STARK_TINYGRAD_PROVER")
     if override:
         return Path(override)
-    repo_root = Path(__file__).resolve().parents[2]
-    return repo_root / "prover" / "target" / "release" / "stark-tinygrad-prover"
+    package = Path(__file__).resolve().parent
+    crate = package.parents[1] / "prover"
+    if (crate / "Cargo.toml").is_file():
+        built = crate / "target" / "release" / PROVER_NAME
+        if not built.is_file():
+            raise ProverError(
+                f"the prover is not built. Run `cargo build --release` in {crate}"
+            )
+        return built
+    return _installed_prover(package)
+
+
+def _installed_prover(package: Path) -> Path:
+    """The program an installer put beside Python's own scripts. Where that
+    is depends on how the package was installed, so it is looked for first by
+    where the package itself is."""
+    places = [
+        # <prefix>/lib/pythonX.Y/site-packages/stark_tinygrad
+        *[parent / "bin" for parent in package.parents[3:4]],
+        # pip install --target <directory>
+        package.parent / "bin",
+        Path(sysconfig.get_path("scripts")),
+    ]
+    for place in places:
+        if (place / PROVER_NAME).is_file():
+            return place / PROVER_NAME
+    raise ProverError(
+        f"the prover, {PROVER_NAME}, is not installed with this package. Looked in "
+        + ", ".join(dict.fromkeys(map(str, places)))
+        + ". STARK_TINYGRAD_PROVER can name it."
+    )
 
 
 class Prover:
@@ -189,9 +236,18 @@ class Prover:
         self.binary = Path(binary) if binary is not None else default_prover_path()
 
     def _run(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
+        result = subprocess.run(
             [str(self.binary), *args], capture_output=True, text=True, timeout=3600
         )
+        if result.returncode == -signal.SIGILL:
+            # Not an answer about a proof: the program cannot run here.
+            raise ProverError(
+                f"this processor cannot run {self.binary}: it uses instructions the processor "
+                "does not have. The installed prover needs x86-64-v3, which includes AVX2. "
+                "Build it on this machine from the repository, and name it in "
+                "STARK_TINYGRAD_PROVER."
+            )
+        return result
 
     def setup(
         self,
@@ -237,20 +293,21 @@ class Prover:
 # --------------------------------------------------------------------------
 
 
-class ProverError(RuntimeError):
-    """The prover binary failed where it was expected to succeed."""
-
-
 def setup(
     description: ModelDescription,
     model_dir: Path,
     *,
-    parameters: str = INSECURE_TEST_PARAMETERS,
+    parameters: str | None = None,
     matmul: str = MATMUL_CHECK,
     prover: Prover | None = None,
 ) -> Path:
     """Writes the description to ``model_dir``, computes the model commitment
     and returns the path of ``commitment.json``.
+
+    ``parameters`` names the proof parameters. Left out they are
+    ``"insecure-test"``, with a warning: proofs made with those can be
+    forged. ``"unreviewed-draft-1"`` is the other set. Neither is claimed to
+    give any security level.
 
     ``matmul`` chooses how each layer's products are proved. Both choices
     prove the same statement; they give different commitments, and a proof
@@ -258,6 +315,15 @@ def setup(
     """
     if matmul not in MATMUL_CHOICES:
         raise ValueError(f"matmul must be one of {MATMUL_CHOICES}, not {matmul!r}")
+    if parameters is None:
+        parameters = INSECURE_TEST_PARAMETERS
+        warnings.warn(
+            f'setting up with the "{parameters}" parameters, whose proofs can be forged. Name '
+            "the parameters to choose them and to silence this: "
+            f'parameters="{UNREVIEWED_DRAFT_1_PARAMETERS}" is an unreviewed draft of real ones.',
+            InsecureParametersWarning,
+            stacklevel=2,
+        )
     model_dir = Path(model_dir)
     description.write(model_dir)
     result = (prover or Prover()).setup(model_dir, parameters, matmul=matmul)

@@ -25,7 +25,7 @@ def _cargo() -> str:
         return str(fallback)
     pytest.fail(
         "cargo not found. Install rustup (https://rustup.rs); the pinned "
-        "toolchain in prover/rust-toolchain.toml installs itself on first use."
+        "toolchain in rust-toolchain.toml installs itself on first use."
     )
 
 

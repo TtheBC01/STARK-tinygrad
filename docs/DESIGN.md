@@ -98,8 +98,12 @@ Three properties of Stwo's `verify` were confirmed by test, and the project's ve
 ```
 stark-tinygrad/
   README.md           # what this is, an example, how to run it; a test runs the example
+  rust-toolchain.toml
+  .cargo/config.toml  # builds for the host CPU; says how to build without
   .github/workflows/
     ci.yml            # the Rust and Python suites on a runner with no GPU
+    wheel.yml         # builds the wheel and installs it on clean machines
+    release.yml       # started by hand: puts the wheel on a GitHub release
   python/stark_tinygrad/
     quant.py          # quantization spec v0: numpy reference and tinygrad ops
     trace.py          # the layer functions a model is written with, and the recorder
@@ -111,8 +115,6 @@ stark-tinygrad/
     evaluate.py       # an exported model on a batch, for measuring accuracy
     bridge.py         # invokes the prover binary; setup / prove / verify workflow
   prover/             # Rust crate: tables, constraints, setup / prove / verify CLI
-    rust-toolchain.toml
-    .cargo/config.toml  # builds for the host CPU; says how to build without
     tests/            # tests that run the built binary
     examples/         # compare_matmul.rs: the same models proved both ways, measured
                       # measure.rs: time, peak memory and proof size against model size
@@ -133,14 +135,17 @@ stark-tinygrad/
     DESIGN.md         # this document
     NOTES.md          # findings from reading library and tinygrad source
     DECISIONS.md      # dated decisions and deviations
+    PACKAGING.md      # milestone 17: how the package is built and released
     QUANTIZER.md      # milestone 16: how a trained model becomes an int8 one
     MEASUREMENTS.md   # milestone 7: the measurements and the four decisions
     measurements/     # the measured numbers, one JSON object per line
   tools/
     soundness_model.py  # the arithmetic behind the draft proof parameters
+    third_party_licenses.py  # writes LICENSES-THIRD-PARTY
   pyproject.toml      # tinygrad pinned to an exact commit
   LICENSE-APACHE
   LICENSE-MIT
+  LICENSES-THIRD-PARTY  # the Rust libraries compiled into the prover
 ```
 
 ### Toolchain and pins
@@ -152,7 +157,7 @@ stark-tinygrad/
 | Merkle hash | Blake2s |
 | tinygrad | The v0.14.0 release commit, pinned by hash in `pyproject.toml`; record the hash in `docs/NOTES.md` |
 | Python | One minor version, 3.11 or later (tinygrad requires 3.11), stated in `pyproject.toml`; numpy and pytest as the only other dependencies |
-| Rust | The nightly that Stwo 2.3.0 pins, in `prover/rust-toolchain.toml` |
+| Rust | The nightly that Stwo 2.3.0 pins, in `rust-toolchain.toml` |
 | Tests | `pytest` drives everything, including building and calling the Rust binary |
 | Licence | Dual MIT or Apache-2.0 |
 
@@ -954,6 +959,7 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 14 (done) | An add at two scales | An add with two input shifts and a rescale, in the spec, the model and the package; a scaled add table that hands its sums to a rescale table; the shifts three scales call for | A network with residual adds at two scales is proved from Python, and a false sum with everything after it consistent is not accepted |
 | 15 (done) | A trained residual network | A ResNet-20 trained on CIFAR-10 with tinygrad; batch normalization folded into the convolutions; scales chosen for residual adds at two scales; the quantized model stored with what was measured of it | Inferences of the trained ResNet-20 on images of CIFAR-10's test set are proved, and what each proved output names is what the model names |
 | 16 (done) | A quantizer | `st.quantize`, which turns a trained model in real numbers, written once, into an int8 one; real-valued layer functions and their recorder; batch evaluation of any exported model; a trained MobileNet. Its design is in [`QUANTIZER.md`](QUANTIZER.md) | The quantizer gives exactly the hand-written conversions of LeNet-5 and ResNet-20 from the same trained weights; a trained MobileNet is quantized with no conversion code of its own, loses at most one point of accuracy, and its inferences are proved from Python |
+| 17 (done) | Packaging | A wheel with the package and the prover, built by maturin; an installed prover found; a warning about the default parameters; a workflow that tests the wheel on clean machines and one that releases it. Its design is in [`PACKAGING.md`](PACKAGING.md) | On a CI runner with no Rust and no copy of the repository, the wheel and its dependencies install with `pip`, and the README's example is proved and verified from an empty folder, on the oldest and newest Python supported |
 
 Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. Milestone 11 added max pooling: the layers of LeNet-5 prove in 0.13 s with a 0.65 MB proof, and a VGG-style network of 153 million multiplies in 0.48 s. Milestone 12 added groups: a depthwise-separable network of 24 million multiplies proves in 0.58 s, and the ResNet-20 layers hold 276 thousand weights where the pooled head alone had taken them to 534 thousand. Milestone 13 trained a real model: a LeNet-5 that is 98.88% right on MNIST's test set in int8, one image in ten thousand fewer than before quantization, with each inference proved in 0.13 s. Milestone 14 let an add take tensors at different scales: with such an add on every residual connection the ResNet-20 layers prove in 0.44 s with a 1.0 MB proof. Milestone 15 trained a residual network: a ResNet-20 that is 90.26% right on CIFAR-10's test set in int8, two tenths of a point below its accuracy before quantization, with six of its nine residual adds at two scales. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` to `m15.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
 
@@ -1053,7 +1059,7 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] Should a few MNIST digits be kept in the repository, so that the test of proofs on real digits runs on a machine without the dataset? It is skipped there now, and a test on made-up images runs in its place. MNIST's licence is not this project's.
 - [x] Does a trained model need more of the quantizer than milestone 13 had? For ResNet-20, a little: decided by building it at milestone 15. Batch normalization is folded into the convolutions; each residual add gets shifts from the scales of its two inputs and of its sum; and how large a tensor gets is a high percentile of its magnitudes, chosen on images kept out of training. With that the int8 network is 90.26% right on CIFAR-10's test set against 90.47% before quantization.
 - [ ] Would training that knows about the quantization, or scales for each channel, be worth their cost? Not on the evidence so far. One power-of-two scale a tensor cost the trained ResNet-20 two tenths of a point, and at milestone 16 a trained MobileNet, whose depthwise convolutions were the likely place for it to cost more, 0.15. Both are small networks on CIFAR-10.
-- [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
+- [x] Should the Python package be installable? Yes: decided by the project owner on December 15, 2026, and built at milestone 17, with maturin. It is released on GitHub and not on PyPI.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
 - [ ] Is on-chain verification a requirement or an option? Milestone 7 decided not to start the Starknet route. If on-chain verification becomes a requirement, that decision has to be looked at again.
 - [ ] Should a rescale table's quotient width be rounded up so that more layers share one? Layers of one shift often differ by a bit of width, which comes from their weights, and then do not share. Rounding up is within the spec's bound and proves a looser range for the quotient.
@@ -1063,7 +1069,7 @@ Answered by the review, and recorded here so they are not reopened without cause
 
 - *Should the prover do proof of work before the lookup challenges?* Not now. In all 15 models measured at milestone 9 the batching round is the weakest, 1.3 to 4.4 bits below the lookup round, so lifting the lookup round would change no model's level, and it would add 0.1 to 0.2 s to every proof and a nonce to `proof.bin`. Decided by the project owner on Dec 14, 2026. To be looked at again when the library can lift the batching round.
 - *How far should tables be shared?* As built at milestone 9: a shared table may be as tall as the tallest table of one operation, or twice that where it cuts the columns by a quarter. Sharing without limit gave proofs 7 to 29% smaller on the three models measured, for a prover 1.7 to 2.2 times slower and up to 1.8 times the memory. Decided by the project owner on Dec 14, 2026. To be looked at again if proof size comes to matter more than prover cost, or for very deep models, where the gap widens.
-- *Should the default build target the host CPU?* Yes. It was part of the CPU work the project owner asked for on Dec 14, 2026, and milestone 8 did it. `prover/.cargo/config.toml` says how to build a binary for other processors.
+- *Should the default build target the host CPU?* Yes. It was part of the CPU work the project owner asked for on Dec 14, 2026, and milestone 8 did it. `.cargo/config.toml` says how to build a binary for other processors.
 - *Are milestone 7's four decisions accepted?* Yes: stay with the AIR; no production parameter set, with `unreviewed-draft-1` kept as a draft and the security target restated; no GPU prover now; do not start the Starknet route. Confirmed by the project owner on Dec 14, 2026.
 - *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
 - *Does a preprocessed column work as a LogUp multiplicity?* Yes. Confirmed by test at milestone 0.

@@ -1,5 +1,5 @@
-# Two jobs: the Rust prover, and the Python package with the prover built for
-# it. A hosted runner has no GPU, so the Python job runs tinygrad on its CPU
+# The Rust prover; the Python package with the prover built for it; and the
+# wheel, built and installed on clean machines (wheel.yml). A hosted runner has no GPU, so the Python job runs tinygrad on its CPU
 # backend, which compiles its kernels with clang.
 #
 # Nothing here downloads a dataset. The tests that need MNIST or CIFAR-10 are
@@ -23,7 +23,7 @@ env:
   CARGO_TERM_COLOR: always
   # Incremental build files are large, and no use to a later run.
   CARGO_INCREMENTAL: 0
-  # prover/.cargo/config.toml builds for the processor of the machine doing
+  # .cargo/config.toml builds for the processor of the machine doing
   # the build. Runners differ, and a cached build may be restored on another
   # one, so build for a fixed level that has AVX2. This replaces that setting.
   RUSTFLAGS: -C target-cpu=x86-64-v3
@@ -49,7 +49,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             prover/target
-          key: rust-${{ runner.os }}-x86-64-v3-${{ hashFiles('prover/Cargo.lock', 'prover/rust-toolchain.toml') }}
+          key: rust-${{ runner.os }}-x86-64-v3-${{ hashFiles('prover/Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests, with overflow checks
@@ -84,8 +84,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             prover/target
-          key: python-${{ runner.os }}-x86-64-v3-${{ hashFiles('prover/Cargo.lock', 'prover/rust-toolchain.toml') }}
+          key: python-${{ runner.os }}-x86-64-v3-${{ hashFiles('prover/Cargo.lock', 'rust-toolchain.toml') }}
       - name: The compiler tinygrad's CPU backend uses
         run: clang --version
       - run: uv sync --locked
       - run: uv run --locked pytest --durations=15
+
+  wheel:
+    name: Wheel
+    uses: ./.github/workflows/wheel.yml

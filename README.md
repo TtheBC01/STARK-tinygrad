@@ -34,7 +34,7 @@ def model(x):
 
 # Once per model.
 description = st.export(model, input_shape=(64,))
-commitment = st.setup(description, "work/model")
+commitment = st.setup(description, "work/model", parameters="insecure-test")
 
 # Once per input.
 x = Tensor(rng.integers(-128, 128, size=64).astype(np.int8))
@@ -79,32 +79,40 @@ y, witness = st.run(quantized.model, x, description)
 
 `samples` are inputs like those the model will see; they decide the scales, and need no labels. `quantized.evaluate` gives the int8 outputs of a whole batch, to measure accuracy with. A proof is about the int8 model. How closely that follows the original is measured, not proved.
 
-## Getting started
+## Installing
 
-You need:
-
-- Linux on x86-64, the only platform this has been run on.
-- [uv](https://docs.astral.sh/uv/), which installs Python 3.14 and the pinned packages.
-- [rustup](https://rustup.rs), which installs the pinned nightly toolchain on first use.
-- A backend for tinygrad: a GPU it supports, or `clang` for its CPU backend.
-
-Build the prover, then run an example:
+On Linux, x86-64, with Python 3.12 to 3.14:
 
 ```bash
-(cd prover && cargo build --release)
+pip install https://github.com/TtheBC01/STARK-tinygrad/releases/download/v0.1.0a1/stark_tinygrad-0.1.0a1-py3-none-manylinux_2_34_x86_64.whl
+```
+
+That includes the prover, ready to run. You also need:
+
+- A processor with AVX2, which is most since 2015, and glibc 2.34 or later: Ubuntu 22.04, Debian 12 or newer.
+- A backend for tinygrad: a GPU it supports, or `clang` for its CPU backend.
+
+It is not on PyPI. Other platforms have not been tried.
+
+## Working in the repository
+
+You need [uv](https://docs.astral.sh/uv/), which installs Python 3.14 and the pinned packages, and [rustup](https://rustup.rs), which installs the pinned nightly toolchain on first use. Build the prover, then run an example:
+
+```bash
+cargo build --release --manifest-path prover/Cargo.toml
 ```
 
 ```bash
 uv run examples/lenet5.py
 ```
 
-The package is not installable yet. The example scripts find it by themselves; for your own script, put `python/` on the path:
+The example scripts find the package by themselves. For your own script, put `python/` on the path:
 
 ```bash
 PYTHONPATH=python uv run my_script.py
 ```
 
-The prover is built for the processor it is built on. [`prover/.cargo/config.toml`](prover/.cargo/config.toml) says how to build one to copy elsewhere.
+The prover is built for the processor it is built on. [`.cargo/config.toml`](.cargo/config.toml) says how to build one to copy elsewhere, and the releases are built that way.
 
 ## What it can prove
 
@@ -149,10 +157,11 @@ Much of the suite is negative tests: each plays a dishonest prover and checks th
 | [`examples/`](examples) | Models proved end to end, and the trained weights |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | The design: what is proved, the constraints, the file formats, open questions |
 | [`docs/QUANTIZER.md`](docs/QUANTIZER.md) | How a trained model becomes an int8 one |
+| [`docs/PACKAGING.md`](docs/PACKAGING.md) | How the package is built and released |
 | [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md) | Cost against model size, and the security arithmetic |
 | [`docs/NOTES.md`](docs/NOTES.md) | What each milestone built, checked and did not cover |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decisions, dated |
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. The Rust libraries compiled into the prover have [licenses of their own](LICENSES-THIRD-PARTY).
