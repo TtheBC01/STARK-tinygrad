@@ -225,6 +225,66 @@ class ConvParams:
         return (self.c_out, spatial[0], spatial[1])
 
 
+# --------------------------------------------------------------------------
+# Average pooling
+# --------------------------------------------------------------------------
+
+
+def avg_pool_scale(window: int) -> tuple[int, int]:
+    """The multiplier ``m`` and shift ``s`` of an average over ``window``
+    elements: ``y = saturate(floor((m * sum + 2**(s-1)) / 2**s))``.
+
+    The spec has power-of-two scales only, so an average is a sum times
+    ``m / 2**s``:
+
+    - A window of ``2**k`` elements has ``m = 1`` and ``s = k``. That is the
+      average exactly, rounded half up.
+    - Any other window has the largest ``s`` with ``2**s <= 127 * window``,
+      and ``m = round(2**s / window)``, which is between 64 and 127. Then
+      ``m / 2**s`` is ``1 / window`` to within one part in 127: 0.49% high
+      for a window of 49, 0.20% high for 9.
+    """
+    if not isinstance(window, (int, np.integer)) or isinstance(window, bool) or window < 2:
+        raise QuantError(f"an average is over at least 2 elements, got {window!r}")
+    window = int(window)
+    if window & (window - 1) == 0:
+        return 1, window.bit_length() - 1
+    shift = (INT8_MAX * window).bit_length() - 1
+    multiplier = (2**shift + window // 2) // window
+    return multiplier, shift
+
+
+def avg_pool_params(
+    channels: int,
+    kernel: int | tuple[int, int],
+    stride: int | tuple[int, int] | None = None,
+    padding: int | tuple[int, int] = 0,
+) -> ConvParams:
+    """Average pooling of a (channels, height, width) tensor, as the
+    convolution it is: each output channel reads its own input channel with
+    the weight ``m`` of [`avg_pool_scale`] at every element of the window,
+    there is no bias, and the shift is that function's ``s``.
+
+    It is not a new operation. It is proved, exported and run as a
+    convolution, and its weights, most of them zero, are the model's like
+    any others. The stride is the kernel unless given. Padding is zero
+    padding and counts in the average: the divisor is always the window.
+    """
+    if not isinstance(channels, (int, np.integer)) or isinstance(channels, bool) or channels < 1:
+        raise QuantError(f"channels must be a positive integer, got {channels!r}")
+    kh, kw = _pair(kernel, "kernel", 1)
+    multiplier, shift = avg_pool_scale(kh * kw)
+    weight = np.zeros((channels, channels, kh, kw), dtype=np.int8)
+    weight[np.arange(channels), np.arange(channels)] = multiplier
+    return ConvParams(
+        weight,
+        np.zeros(channels, dtype=np.int32),
+        shift,
+        (kh, kw) if stride is None else stride,
+        padding,
+    )
+
+
 def _check_scale(name: str, f: int) -> None:
     if not isinstance(f, int) or isinstance(f, bool) or f < 0:
         raise QuantError(f"{name} must be a non-negative integer, got {f!r}")
@@ -337,6 +397,43 @@ def conv_accumulate_ref(x: np.ndarray, params: ConvParams) -> np.ndarray:
 def conv2d_ref(x: np.ndarray, params: ConvParams) -> np.ndarray:
     """Convolution, rescale and saturate."""
     return saturate_ref(rescale_ref(conv_accumulate_ref(x, params), params.shift))
+
+
+def avg_pool2d_ref(
+    x: np.ndarray,
+    kernel: int | tuple[int, int],
+    stride: int | tuple[int, int] | None = None,
+    padding: int | tuple[int, int] = 0,
+) -> np.ndarray:
+    """Average pooling by its definition: for each channel and each window
+    of the zero-padded input, the sum of the window times ``m / 2**s``,
+    rounded half up and saturated. Input and output int8, shapes
+    (channels, height, width).
+
+    It shares the scale with [`avg_pool_params`] and nothing else: no
+    convolution, no weights.
+    """
+    _check_int8_array(x, "x")
+    if x.ndim != 3:
+        raise QuantError("average pooling reads a (channels, height, width) tensor")
+    kh, kw = _pair(kernel, "kernel", 1)
+    sh, sw = (kh, kw) if stride is None else _pair(stride, "stride", 1)
+    ph, pw = _pair(padding, "padding", 0)
+    multiplier, shift = avg_pool_scale(kh * kw)
+    channels, height, width = x.shape
+    if height + 2 * ph < kh or width + 2 * pw < kw:
+        raise QuantError("the kernel is larger than the padded input")
+    padded = np.zeros((channels, height + 2 * ph, width + 2 * pw), dtype=np.int64)
+    padded[:, ph : ph + height, pw : pw + width] = x
+    oh, ow = (height + 2 * ph - kh) // sh + 1, (width + 2 * pw - kw) // sw + 1
+    out = np.empty((channels, oh, ow), dtype=np.int64)
+    for c in range(channels):
+        for oy in range(oh):
+            for ox in range(ow):
+                total = int(padded[c, oy * sh : oy * sh + kh, ox * sw : ox * sw + kw].sum())
+                # Floor division: Python's // rounds toward minus infinity.
+                out[c, oy, ox] = (multiplier * total + (1 << (shift - 1))) // (1 << shift)
+    return np.clip(out, INT8_MIN, INT8_MAX).astype(np.int8)
 
 
 def rescale_ref(acc: np.ndarray, shift: int) -> np.ndarray:

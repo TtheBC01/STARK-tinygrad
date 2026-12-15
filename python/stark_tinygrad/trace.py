@@ -214,6 +214,25 @@ def activation(x: Tensor, table: np.ndarray) -> Tensor:
     return recorder.activation(x, table)
 
 
+def avg_pool2d(
+    x: Tensor,
+    kernel: int | tuple[int, int],
+    stride: int | tuple[int, int] | None = None,
+    padding: int | tuple[int, int] = 0,
+) -> Tensor:
+    """Average pooling of a (channels, height, width) int8 tensor. For global
+    average pooling, give the tensor's height and width as the kernel.
+
+    This is a convolution with constant weights, and is recorded, exported
+    and proved as one: see `quant.avg_pool_params`. A window of a power-of-two
+    number of elements gives the rounded average exactly; any other gives it
+    to within one part in 127.
+    """
+    if not isinstance(x, Tensor) or len(x.shape) != 3:
+        raise QuantError("average pooling reads a (channels, height, width) tensor")
+    return conv2d(x, quant.avg_pool_params(int(x.shape[0]), kernel, stride, padding))
+
+
 def flatten(x: Tensor) -> Tensor:
     """The same tensor as one dimension, elements in row-major order. Only
     the shape changes, so this is not a layer: nothing is proved about it."""

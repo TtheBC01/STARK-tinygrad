@@ -28,12 +28,13 @@ from .quant import (
     DenseLayer,
     LinearParams,
     QuantError,
+    avg_pool_params,
     identity_table,
     relu_table,
     table_from_function,
 )
 from .run import Witness, run
-from .trace import activation, add, conv2d, flatten, linear
+from .trace import activation, add, avg_pool2d, conv2d, flatten, linear
 
 __version__ = "0.0.0"
 
@@ -43,6 +44,8 @@ __all__ = [
     "ConvParams",
     "DenseLayer",
     "add",
+    "avg_pool2d",
+    "avg_pool_params",
     "conv2d",
     "flatten",
     "LinearParams",

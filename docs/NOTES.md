@@ -756,6 +756,77 @@ Two tests were written for an alteration no other test would see:
 - The emulator backend for the new Python tests' largest model. They ran on the NVIDIA backend.
 - Whether rounding quotient widths up, so that more layers share a rescale table, would be worth it. It is an open question in DESIGN.md.
 
+## Milestone 10: average pooling
+
+The owner chose pooling over proof of work before the lookup challenges, and average pooling alone over average and max. Proof of work was put off because the batching round is the weakest in every model measured, so lifting the lookup round would change no model's level.
+
+### What was built
+
+- **`quant.avg_pool_scale`**: the multiplier and shift of an average over a window, as DESIGN.md's quantization spec now states them.
+- **`quant.avg_pool_params`**: the convolution an average pooling is. Each output channel reads its own input channel with the multiplier at every element of the window; no bias.
+- **`st.avg_pool2d`**: the layer function. It builds those parameters and calls `st.conv2d`, so a pooling is recorded, exported, run and proved as a convolution.
+- **`quant.avg_pool2d_ref`**: a reference written from the definition of an average, with plain loops over windows. It shares the scale with the parameters and nothing else.
+- **`examples/resnet20.py`**: the layers of ResNet-20 on a 3 × 32 × 32 image, proved end to end from a script.
+- **A `resnetp` family in the measurement program**: the residual networks with a pooled head.
+
+Nothing changed in the prover, the verifier, the constraints or any file format. The quantization spec gained a paragraph that defines average pooling in terms of the convolution it already had.
+
+### The exit test
+
+The layers of ResNet-20 are proved from a Python script, and the pooled tensor in the proof is the average.
+
+- `examples/resnet20.py` is accepted: 32 operations, of which 22 are convolutions (one of them the pooling), 9 adds and one dense layer. On the development machine: export 7.5 s, once per model; run 0.38 s; prove 0.36 s through the command line; verify 0.01 s. The test runs it under the draft parameters.
+- The test reads the tensors the proof is about back from `witness.npz` and compares the pooled one with the reference, and, since 8 × 8 is a power of two, with the average computed directly.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. The crate's tests are as at milestone 9: 199 and 3.
+- `uv run pytest`: 706 passed, 8 skipped, all eight "too slow on the emulator". 65 of the tests are new, in `tests/test_pooling.py`. The count rose by more than that because the machine was restarted since milestone 9 and two more tinygrad backends work on it, CUDA and CL beside NV and the emulator: every test that runs once for each backend now runs on four, and all pass.
+- Measured with the draft parameters (`docs/measurements/m10.jsonl`):
+
+| Model | Operations | Weights and biases | Tables | Columns | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `resnet:3:16:32`, dense over the whole feature map | 31 | 312,010 | 22 | 1,019 | 388 ms | 11.5 ms | 897 kB | 717 MB |
+| `resnetp:3:16:32`, the layers of ResNet-20 | 32 | 533,898 | 24 | 1,143 | 390 ms | 11.8 ms | 945 kB | 710 MB |
+| `resnetp:9:16:32`, of ResNet-56 | 86 | 1,115,850 | 47 | 2,517 | 782 ms | 19.8 ms | 1,749 kB | 1,658 MB |
+| `resnetp:18:16:32`, of ResNet-110 | 167 | 1,988,778 | 80 | 4,463 | 1,368 ms | 31.2 ms | 2,867 kB | 3,036 MB |
+| `resnetp:3:64:32`, four times as wide | 32 | 8,519,178 | 25 | 1,435 | 1,381 ms | 16.9 ms | 1,234 kB | 2,986 MB |
+
+- **The pooled head costs next to nothing to prove**: 390 ms against 388 ms, and 48 kB more proof for the two tables the pooling adds.
+- **Its weights are another matter.** A pooling over c channels is a full convolution of c² weights for each element of the window, all but c of them zero for each element. That is 262,144 weights for ResNet-20's 64 channels, nearly half of the model's count above, and 4.2 million at 256 channels.
+
+### Things learned
+
+- **The spec already had average pooling in it.** A convolution with constant weights is an average up to the scale, and the scale is the only thing to decide.
+- **A window that is not a power of two cannot be averaged exactly** with power-of-two scales. The nearest multiplier that is still an int8 weight leaves an error under one part in 127, and at the extremes the result saturates: a 7 × 7 window of all 127 comes to 127.6, rounds to 128 and saturates to 127.
+- **tinygrad's own float average agrees** with the integer one, rounded half up, where the window is a power of two.
+- **The exporter took a 64-channel 8 × 8 kernel without change.** Nothing in it assumed small kernels.
+
+### Checking that the tests bite
+
+16 removals or alterations (`mutate_m10.py`, outside the repository). 15 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| A power-of-two window given a bit too much shift, or treated like any other | The exact-average tests |
+| The multiplier rounded down; the shift one smaller than it could be | The scale tests |
+| Every channel reads the first, or every channel, or the channels in reverse | The reference against the convolution |
+| The pooling given a bias; the stride defaulting to 1; padding dropped | The same, and the parameter test |
+| The reference rounding down, not saturating, or padding with the edge | The average tests |
+| A window of one element allowed | The parameter tests |
+| Pooling in a model ignoring the stride it is given | The tinygrad test |
+
+The one not caught at first: **the layer function taking a tensor of any shape.** The convolution under it refuses the same tensor, so the test saw a refusal either way. The test now requires the pooling's own message.
+
+### Not covered
+
+- Max pooling, which is not built.
+- A trained model. The weights are random, so nothing here says what the 0.49% scale error of a 7 × 7 pooling does to accuracy.
+- Pooling with a window that overlaps padding in a proved model. The reference and tinygrad tests cover it; the proved models pool without padding.
+- The example on tinygrad's emulator, which is too slow for 41 million multiplies. It ran on the NVIDIA backend.
+- The cost of a pooling's zero weights at widths above 256 channels.
+- The removal-check scripts of milestones 5 to 9 were in a scratch directory that has since been cleared. Their results are recorded above under each milestone; the scripts themselves would have to be written again to rerun them.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

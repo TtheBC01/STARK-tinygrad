@@ -112,6 +112,7 @@ stark-tinygrad/
   examples/
     mnist_scale_mlp.py  # a 784-128-64-10 model proved end to end, both ways
     residual_cnn.py     # a small CNN with a residual connection proved end to end
+    resnet20.py         # the layers of ResNet-20, with its pooled head, proved end to end
   tests/              # differential and negative tests, driven from Python
   docs/
     DESIGN.md         # this document
@@ -618,6 +619,14 @@ The floor is toward negative infinity, which is Python's `//` and an arithmetic 
 
 **Convolution** is the linear layer's formula at every output position: each output element sums one window of the input, and a window element that falls on padding contributes nothing. The accumulator bound is taken over one whole window per output channel; padding only removes terms, so it holds at the borders too.
 
+**Average pooling** is not an operation of its own. It is the convolution in which each output channel reads its own input channel with one weight m at every element of the window, with no bias and a shift s, added to the package at milestone 10:
+
+- For a window of 2^k elements, m = 1 and s = k. The result is the average of the window exactly, rounded half up.
+- For any other window of N elements, s is the largest shift with 2^s ≤ 127 · N and m is 2^s / N rounded to the nearest integer, which is between 64 and 127. Then m / 2^s is 1 / N to within one part in 127: 0.49% high for a 7 × 7 window, 0.20% high for 3 × 3. The spec has power-of-two scales only, so this is the nearest average it can state.
+- Padding is zero padding and counts in the average: the divisor is always the whole window.
+
+Nothing about it is special to the prover, the exporter or the file formats. Its weights, nearly all zero, are in the model like any others. Max pooling is not built: it is a different operation and needs a table of its own.
+
 ### Rules for the tinygrad implementation
 
 Each of these was confirmed by running the pinned release at milestone 1, on the NVIDIA backend and on tinygrad's Python emulator. `tests/test_tinygrad_semantics.py` pins the behaviour down, and breaking any rule in `quant.py` makes the differential tests fail.
@@ -854,8 +863,9 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 7 (done) | Measure and decide | Prover time, peak memory and proof size against model size | A written decision on AIR versus sum-check, on production proof parameters, on whether to pursue a GPU prover, and on whether the Starknet route is worth starting |
 | 8 (done) | Use the CPU | This project's own column building on threads; the preprocessed tree built once for a model and reused; `prove` taking several runs; a build for the host CPU | Proofs byte for byte those of milestone 7; measured again on the same models |
 | 9 (done) | Shared tables | Operations with the same table parameters share a table; a layer's two tables linked by the bus; the limit of 64 operations raised | Proofs of the deeper networks 56 to 65% smaller with the prover within 13%; a layer of a shared table cannot use another's rows, tensors, sums or activation table |
+| 10 (done) | Average pooling | Average pooling as a convolution with constant weights, with a reference written from the definition of an average; an example with the layers of ResNet-20 | The layers of ResNet-20 are proved from a Python script, and the pooled tensor in the proof is the average |
 
-Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` and `m9.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
+Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl`, `m9.jsonl` and `m10.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
 
 ### Security parameters after milestone 7
 
@@ -942,24 +952,23 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 
 ### Open questions
 
-- [ ] Should clang be installed so that tinygrad's CPU backend can be tested? Only the NVIDIA backend and the Python emulator work on the development machine.
+- [ ] Should clang be installed so that tinygrad's CPU backend can be tested? The NV, CUDA and CL backends and the Python emulator work on the development machine; until it was restarted during milestone 10 only NV and the emulator did.
 - [ ] Should the range table have 16-bit entries? Byte limbs cost up to five lookups per range-checked value. A 65,536-row table would cut that to three, at the price of a large table in every proof.
 - [ ] Does the verifier-only build compile on stable Rust? Not tested; no stable toolchain was installed.
 - [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
 - [ ] Is the check table's default layout the right one? Milestone 6 splits a layer's weights and input values over several rows: 16 input values to a row, and at most 256 weight columns. That fixed the wide-layer cost found at milestone 5. The two numbers were chosen by judgement and one measurement each, not tuned.
 - [ ] Should an add accept inputs at different scales? The milestone table says "elementwise add with rescale"; the quantization spec says both inputs are at the same scale and that is what is built. Different scales would change the spec.
-- [ ] Which operations does the first real model need next? Not built: pooling, batch dimensions, dilation, groups, concatenation.
+- [ ] Which operations does the first real model need next? Average pooling was added at milestone 10, as a convolution. Not built: max pooling, batch dimensions, dilation, groups, concatenation. Groups would also make a pooling cheap: as a full convolution over c channels it holds c² weights for each element of the window, nearly all zero.
 - [ ] Should a real MNIST classifier be trained and quantized now? Milestone 4's model has the shape of one and random weights. A real one needs the dataset downloaded and a float-to-int8 quantizer written; neither exists yet.
 - [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
 - [ ] Is on-chain verification a requirement or an option? Milestone 7 decided not to start the Starknet route. If on-chain verification becomes a requirement, that decision has to be looked at again.
-- [ ] Is the rest of the proposed order of work right: proof of work before the lookup challenges, then new operations? CPU use was milestone 8 and shared tables milestone 9.
 - [ ] Should a rescale table's quotient width be rounded up so that more layers share one? Layers of one shift often differ by a bit of width, which comes from their weights, and then do not share. Rounding up is within the spec's bound and proves a looser range for the quotient.
-- [ ] Should the prover do proof of work before the lookup challenges? It lifts one of the two capped rounds, and it adds a nonce to `proof.bin`, which is a format change.
 - [ ] Who reviews the constraints and the parameter arithmetic before anything is called secure?
 
 Answered by the review, and recorded here so they are not reopened without cause:
 
+- *Should the prover do proof of work before the lookup challenges?* Not now. In all 15 models measured at milestone 9 the batching round is the weakest, 1.3 to 4.4 bits below the lookup round, so lifting the lookup round would change no model's level, and it would add 0.1 to 0.2 s to every proof and a nonce to `proof.bin`. Decided by the project owner on Dec 14, 2026. To be looked at again when the library can lift the batching round.
 - *How far should tables be shared?* As built at milestone 9: a shared table may be as tall as the tallest table of one operation, or twice that where it cuts the columns by a quarter. Sharing without limit gave proofs 7 to 29% smaller on the three models measured, for a prover 1.7 to 2.2 times slower and up to 1.8 times the memory. Decided by the project owner on Dec 14, 2026. To be looked at again if proof size comes to matter more than prover cost, or for very deep models, where the gap widens.
 - *Should the default build target the host CPU?* Yes. It was part of the CPU work the project owner asked for on Dec 14, 2026, and milestone 8 did it. `prover/.cargo/config.toml` says how to build a binary for other processors.
 - *Are milestone 7's four decisions accepted?* Yes: stay with the AIR; no production parameter set, with `unreviewed-draft-1` kept as a draft and the security target restated; no GPU prover now; do not start the Starknet route. Confirmed by the project owner on Dec 14, 2026.

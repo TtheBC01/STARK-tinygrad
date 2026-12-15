@@ -26,10 +26,16 @@
 //!                         blocks at WIDTH, 2 WIDTH and 4 WIDTH channels, and
 //!                         a dense layer. resnet:3:16:32 has the convolutions
 //!                         of ResNet-20.
+//! resnetp:BLOCKS:WIDTH:SIZE  the same with the head a residual network
+//!                         has: global average pooling, then a dense layer
+//!                         from 4 WIDTH channels. resnetp:3:16:32 is the
+//!                         layers of ResNet-20.
 //! ```
 //!
-//! The weights are random. Nothing here is a trained model, and the networks
-//! have a dense layer where the originals pool, because there is no pooling.
+//! The weights are random. Nothing here is a trained model. The `resnet`
+//! family has a dense layer over the whole feature map where the originals
+//! pool; the `resnetp` family pools. Both use a strided 1 x 1 convolution on
+//! the shortcut where a stage changes shape.
 //!
 //! "prove" prepares the model and proves, as one call does. "prepared" is
 //! the proof alone from a model prepared beforehand, which is what each
@@ -157,6 +163,46 @@ impl Builder {
         output
     }
 
+    /// Global average pooling of a `channels` x `hw` x `hw` tensor, as the
+    /// convolution it is: each channel reads itself with one weight at every
+    /// element, no bias, and no activation. `hw * hw` must be a power of
+    /// two, which makes the weight 1 and the result the exact average.
+    fn global_average(&mut self, input: usize, channels: usize, hw: usize) -> usize {
+        let window = hw * hw;
+        assert!(window.is_power_of_two() && window >= 2);
+        let shape = ConvShape {
+            c_in: channels,
+            h: hw,
+            w: hw,
+            c_out: channels,
+            kernel: [hw, hw],
+            stride: [1, 1],
+            padding: [0, 0],
+        };
+        let output = self.next_tensor();
+        // One row of weights per output channel, a column for each element
+        // of the window of each input channel.
+        let mut weight = vec![0i8; channels * shape.groups()];
+        for c in 0..channels {
+            let row = c * shape.groups();
+            weight[row + c * window..row + (c + 1) * window].fill(1);
+        }
+        let op = LinearOp::conv(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            shape,
+            window.ilog2(),
+            weight,
+            vec![0; channels],
+            identity_table(),
+        )
+        .expect("an average within the accumulator bound");
+        self.count(&op);
+        self.ops.push(op.into());
+        output
+    }
+
     fn dense(&mut self, input: usize, n_in: usize, n_out: usize, relu: bool) -> usize {
         let output = self.next_tensor();
         let weight = (0..n_in * n_out).map(|_| self.rng.int8()).collect();
@@ -241,7 +287,8 @@ fn build(spec: &str) -> Result<Built, String> {
                 format!("residual CNN, 1x{hw}x{hw} image, {width} channels"),
             )
         }
-        "resnet" => {
+        family @ ("resnet" | "resnetp") => {
+            let pooled = family == "resnetp";
             let (blocks, width, image) = (number(1)?, number(2)?, number(3)?);
             if image % 4 != 0 {
                 return Err(format!("{spec:?}: the image side must be a multiple of 4"));
@@ -268,11 +315,22 @@ fn build(spec: &str) -> Result<Built, String> {
                     (channels, hw) = (out, out_hw);
                 }
             }
-            b.dense(at, channels * hw * hw, 10, false);
+            if pooled {
+                if !(hw * hw).is_power_of_two() {
+                    return Err(format!(
+                        "{spec:?}: the last feature map must be a power of two"
+                    ));
+                }
+                let average = b.global_average(at, channels, hw);
+                b.dense(average, channels, 10, false);
+            } else {
+                b.dense(at, channels * hw * hw, 10, false);
+            }
             (
                 3 * image * image,
                 format!(
-                    "residual network, 3x{image}x{image} image, {blocks} blocks a stage, {width} channels"
+                    "residual network, 3x{image}x{image} image, {blocks} blocks a stage, {width} channels{}",
+                    if pooled { ", pooled head" } else { "" }
                 ),
             )
         }
