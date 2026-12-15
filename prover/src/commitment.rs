@@ -6,8 +6,8 @@ use stwo::core::vcs::blake2_hash::Blake2sHash;
 
 use crate::air::TableSpec;
 use crate::model::{
-    Matmul, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_RESCALE_BITS, QUANTIZATION,
-    SCHEMA_VERSION,
+    Matmul, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_POOL_WINDOW, MAX_RESCALE_BITS,
+    QUANTIZATION, SCHEMA_VERSION,
 };
 use crate::util::{insecure_test_pcs_config, unreviewed_draft_1_pcs_config};
 
@@ -51,12 +51,13 @@ pub struct PublicTensor {
 #[serde(deny_unknown_fields)]
 pub struct OpInfo {
     pub name: String,
-    /// `linear`, `conv2d` or `add`.
+    /// `linear`, `conv2d`, `add` or `max_pool2d`.
     pub kind: String,
     /// Elements of each tensor read, and of the tensor written.
     pub n_in: usize,
     pub n_out: usize,
-    /// The rescale shift and quotient width. An add has neither.
+    /// The rescale shift and quotient width. An add and a max pooling have
+    /// neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shift: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +134,7 @@ pub enum OpKind {
     /// A dense layer or a convolution, with how its products are proved.
     Linear(Matmul),
     Add,
+    MaxPool,
 }
 
 /// Where one operation's rows are in a table list: which tables, and the
@@ -140,9 +142,10 @@ pub enum OpKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpPlace {
     pub kind: OpKind,
-    /// The table with the operation's multiplies, or its add.
+    /// The table with the operation's multiplies, its add or its pooling.
     pub main: (usize, usize),
-    /// A dense layer's or a convolution's rescale table. An add has none.
+    /// A dense layer's or a convolution's rescale table. Any other
+    /// operation has none.
     pub rescale: Option<(usize, usize)>,
 }
 
@@ -154,7 +157,8 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
         TableSpec::MatmulCheck { .. } => Some(1),
         TableSpec::Rescale { .. } => Some(2),
         TableSpec::Add { .. } => Some(3),
-        TableSpec::Activation { .. } => Some(4),
+        TableSpec::MaxPool { .. } => Some(4),
+        TableSpec::Activation { .. } => Some(5),
         TableSpec::Input { .. } | TableSpec::Range {} => None,
     }
 }
@@ -163,12 +167,12 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 ///
 /// A well-formed list is: the Input table; the multiply tables, one for each
 /// dense layer proved by rows; the matmul check tables; the rescale tables;
-/// the add tables; the activation tables; the Range table. Within a kind,
-/// tables come in the order of their first operation, and a table lists its
-/// operations in increasing order. Every operation from 0 to the last is in
-/// exactly one multiply, matmul check or add table, and a dense layer or
-/// convolution is also in exactly one rescale table, which proves its
-/// products the same way.
+/// the add tables; the max pooling tables; the activation tables; the Range
+/// table. Within a kind, tables come in the order of their first operation,
+/// and a table lists its operations in increasing order. Every operation
+/// from 0 to the last is in exactly one multiply, matmul check, add or max
+/// pooling table, and a dense layer or convolution is also in exactly one
+/// rescale table, which proves its products the same way.
 ///
 /// Which operations share a table is not constrained further. Two tables may
 /// have the same parameters: a prover splits a table that would grow too
@@ -178,7 +182,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         Err(format!(
             "malformed table list ({why}). Tables must be: input; a mac table for each layer \
              proved by rows; the matmul_check tables; the rescale tables; the add tables; the \
-             activation tables; range"
+             max_pool tables; the activation tables; range"
         ))
     };
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
@@ -248,6 +252,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 }
                 TableSpec::MatmulCheck { .. } => Some(OpKind::Linear(Matmul::Check)),
                 TableSpec::Add { .. } => Some(OpKind::Add),
+                TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
                 TableSpec::Rescale { matmul, .. } => {
                     if rescale[op].replace((index, position, matmul)).is_some() {
                         return malformed("an operation is in two rescale tables");
@@ -258,7 +263,9 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
             };
             if let Some(kind) = kind {
                 if main[op].replace((index, position, kind)).is_some() {
-                    return malformed("an operation is in two tables of multiplies or adds");
+                    return malformed(
+                        "an operation is in two tables of multiplies, adds or poolings",
+                    );
                 }
             }
         }
@@ -275,7 +282,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
             (OpKind::Linear(matmul), Some((table, position, way))) if way == matmul => {
                 Some((table, position))
             }
-            (OpKind::Add, None) => None,
+            (OpKind::Add | OpKind::MaxPool, None) => None,
             _ => return malformed("an operation's rescale table does not match it"),
         };
         places.push(OpPlace {
@@ -293,13 +300,13 @@ pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
 }
 
 /// How each operation's products are proved, read back from a table list.
-/// None for an add, which has no products.
+/// None for an add or a max pooling, which has no products.
 pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, String> {
     Ok(op_places(tables)?
         .into_iter()
         .map(|op| match op.kind {
             OpKind::Linear(matmul) => Some(matmul),
-            OpKind::Add => None,
+            OpKind::Add | OpKind::MaxPool => None,
         })
         .collect())
 }
@@ -338,6 +345,14 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                     return Err(format!(
                         "a matmul check table of {w_cols} weights and {x_cols} values to a row \
                          does not fit {c_out} outputs and {positions} positions"
+                    ));
+                }
+            }
+            // The table's columns come from this number.
+            TableSpec::MaxPool { window, .. } => {
+                if !(1..=MAX_POOL_WINDOW as u32).contains(&window) {
+                    return Err(format!(
+                        "a max pooling window of {window} elements is outside the spec"
                     ));
                 }
             }
@@ -1035,6 +1050,103 @@ mod tests {
         let mut swapped = tables.clone();
         swapped.swap(1, 2);
         assert!(validate_tables(&swapped).is_err());
+    }
+
+    #[test]
+    fn table_lists_with_max_poolings() {
+        let pool_of = |ops: &[u32], window: u32| TableSpec::MaxPool {
+            ops: ops.to_vec(),
+            log_size: 4,
+            window,
+        };
+        // The graph's three operations, then two poolings with one size of
+        // window and one with another.
+        let mut tables = graph_tables();
+        tables.splice(6..6, [pool_of(&[3, 5], 4), pool_of(&[4], 6)]);
+        assert_eq!(validate_tables(&tables), Ok(()));
+        let places = op_places(&tables).unwrap();
+        assert_eq!(places.len(), 6);
+        for (op, main) in [(3, (6, 0)), (4, (7, 0)), (5, (6, 1))] {
+            assert_eq!(
+                places[op],
+                OpPlace {
+                    kind: OpKind::MaxPool,
+                    main,
+                    rescale: None,
+                }
+            );
+        }
+        assert_eq!(matmul_choices(&tables).unwrap()[3..], [None, None, None]);
+
+        type Edit = fn(&mut Vec<TableSpec>);
+        let bad: [(&str, Edit); 9] = [
+            ("poolings before the adds", |t| t.swap(5, 6)),
+            ("poolings after the activations", |t| t.swap(7, 8)),
+            ("pooling tables out of order", |t| t.swap(6, 7)),
+            ("a pooling in two tables", |t| {
+                t[7] = TableSpec::MaxPool {
+                    ops: vec![4, 5],
+                    log_size: 4,
+                    window: 6,
+                }
+            }),
+            ("a pooling that is also an add", |t| {
+                t[5] = TableSpec::Add {
+                    ops: vec![2, 4],
+                    log_size: 4,
+                }
+            }),
+            ("a pooling with a rescale table", |t| {
+                t[4] = rescale_of(&[1, 4], Matmul::Check)
+            }),
+            // Operation 4, with operations 3 and 5 still listed.
+            ("an operation with no table", |t| {
+                t.remove(7);
+            }),
+            ("a window of nothing", |t| {
+                t[7] = TableSpec::MaxPool {
+                    ops: vec![4],
+                    log_size: 4,
+                    window: 0,
+                }
+            }),
+            ("a window of 257", |t| {
+                t[7] = TableSpec::MaxPool {
+                    ops: vec![4],
+                    log_size: 4,
+                    window: 257,
+                }
+            }),
+        ];
+        for (what, edit) in bad {
+            let mut list = tables.clone();
+            edit(&mut list);
+            assert!(validate_tables(&list).is_err(), "{what} was accepted");
+        }
+        // The largest window, and the smallest.
+        for window in [1, 256] {
+            let mut list = tables.clone();
+            list[7] = pool_of(&[4], window);
+            assert_eq!(validate_tables(&list), Ok(()));
+        }
+        // Two tables with one size of window are a table that was split.
+        let mut list = tables.clone();
+        list[6] = pool_of(&[3], 4);
+        list[7] = pool_of(&[4, 5], 4);
+        assert_eq!(validate_tables(&list), Ok(()));
+        // A pooling's facts are written as an add's are: with no rescale.
+        let pool = OpInfo {
+            name: "pool".into(),
+            kind: "max_pool2d".into(),
+            n_in: 32,
+            n_out: 8,
+            shift: None,
+            q_bits: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&pool).unwrap(),
+            r#"{"name":"pool","kind":"max_pool2d","n_in":32,"n_out":8}"#
+        );
     }
 
     #[test]

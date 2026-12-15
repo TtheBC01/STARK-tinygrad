@@ -31,9 +31,9 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 
 from . import quant
-from .quant import ConvParams, LinearParams, QuantError
+from .quant import ConvParams, LinearParams, MaxPoolParams, QuantError
 
-LINEAR, CONV2D, ADD = "linear", "conv2d", "add"
+LINEAR, CONV2D, ADD, MAX_POOL2D = "linear", "conv2d", "add", "max_pool2d"
 
 
 @dataclass
@@ -42,8 +42,9 @@ class RecordedOp:
     each realized so that its buffer stays readable."""
 
     kind: str
-    #: ``LinearParams``, ``ConvParams``, or None for an add.
-    params: LinearParams | ConvParams | None
+    #: ``LinearParams``, ``ConvParams``, ``MaxPoolParams``, or None for an
+    #: add.
+    params: LinearParams | ConvParams | MaxPoolParams | None
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
     #: The tensors the layer read, as indices: 0 is the model's input and
@@ -51,10 +52,11 @@ class RecordedOp:
     inputs: tuple[int, ...]
     #: The same tensors, as the layer read them.
     input_tensors: tuple[Tensor, ...]
-    #: The accumulators. None for an add.
+    #: The accumulators. None for an add and for a max pooling.
     acc: Tensor | None
     #: The value that is saturated: the rescaled accumulator, or for an add
-    #: the sum of its inputs.
+    #: the sum of its inputs. For a max pooling it is the maximum, which is
+    #: int8 already.
     q: Tensor
     #: The saturated value, before any activation.
     pre: Tensor
@@ -146,6 +148,11 @@ class Recorder:
         q = quant.add_sum(a, b).realize()
         return self._append(ADD, None, (ia, ib), (a, b), None, q)
 
+    def max_pool2d(self, x: Tensor, params: MaxPoolParams) -> Tensor:
+        index = self._require(x, "a max pooling")
+        q = quant.max_pool_max(x, params).realize()
+        return self._append(MAX_POOL2D, params, (index,), (x,), None, q)
+
     def activation(self, x: Tensor, table: np.ndarray) -> Tensor:
         index = self._require(x, "an activation")
         op = self.ops[index - 1] if index > 0 else None
@@ -231,6 +238,22 @@ def avg_pool2d(
     if not isinstance(x, Tensor) or len(x.shape) != 3:
         raise QuantError("average pooling reads a (channels, height, width) tensor")
     return conv2d(x, quant.avg_pool_params(int(x.shape[0]), kernel, stride, padding))
+
+
+def max_pool2d(
+    x: Tensor,
+    kernel: int | tuple[int, int],
+    stride: int | tuple[int, int] | None = None,
+    padding: int | tuple[int, int] = 0,
+) -> Tensor:
+    """Max pooling of a (channels, height, width) int8 tensor: the largest
+    element of each window. The stride defaults to the kernel. Padding does
+    not count towards a maximum, and must be smaller than the kernel."""
+    params = quant.MaxPoolParams(kernel, stride, padding)
+    recorder = _active.get()
+    if recorder is None:
+        return quant.max_pool2d(x, params)
+    return recorder.max_pool2d(x, params)
 
 
 def flatten(x: Tensor) -> Tensor:

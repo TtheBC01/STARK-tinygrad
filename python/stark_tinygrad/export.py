@@ -25,19 +25,33 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 
 from . import quant
-from .quant import AddLayer, ConvLayer, ConvParams, DenseLayer, LinearParams, QuantError
-from .trace import ADD, CONV2D, LINEAR, record
+from .quant import (
+    AddLayer,
+    ConvLayer,
+    ConvParams,
+    DenseLayer,
+    LinearParams,
+    MaxPoolLayer,
+    MaxPoolParams,
+    QuantError,
+)
+from .trace import ADD, CONV2D, LINEAR, MAX_POOL2D, record
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m9"
+ARITHMETIZER = "stark-tinygrad-air/m11"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
 WIRING_PARTS = ("weight_index", "input_index", "reset")
 CONV_WIRING_PARTS = ("unfold_index",)
-WIRING_PARTS_BY_KIND = {LINEAR: WIRING_PARTS, CONV2D: CONV_WIRING_PARTS, ADD: ()}
+WIRING_PARTS_BY_KIND = {
+    LINEAR: WIRING_PARTS,
+    CONV2D: CONV_WIRING_PARTS,
+    ADD: (),
+    MAX_POOL2D: CONV_WIRING_PARTS,
+}
 
-Layer = DenseLayer | ConvLayer | AddLayer
+Layer = DenseLayer | ConvLayer | AddLayer | MaxPoolLayer
 
 
 @dataclass(frozen=True)
@@ -45,8 +59,8 @@ class OpDescription:
     """One operation, with the tensors it reads and writes.
 
     ``layer`` says what kind it is: a :class:`DenseLayer`, a
-    :class:`ConvLayer` or an :class:`AddLayer`. A dense layer and a
-    convolution read one tensor; an add reads two.
+    :class:`ConvLayer`, an :class:`AddLayer` or a :class:`MaxPoolLayer`. An
+    add reads two tensors; the others read one.
     """
 
     name: str
@@ -57,6 +71,8 @@ class OpDescription:
     #: Convolution: ``unfold_index`` (int64), for each element of a window
     #: and each output position the input element read, or -1 for padding.
     #: An add has no wiring: element ``i`` reads element ``i`` of each input.
+    #: Max pooling: ``unfold_index`` (int64), as a convolution's, for a
+    #: kernel that reads each channel on its own.
     wiring: dict[str, np.ndarray] = field(default_factory=dict)
     #: The tensor read, for an operation that reads one.
     input: str = ""
@@ -72,14 +88,22 @@ class OpDescription:
 
     @property
     def kind(self) -> str:
-        return {DenseLayer: LINEAR, ConvLayer: CONV2D, AddLayer: ADD}[type(self.layer)]
+        return {
+            DenseLayer: LINEAR,
+            ConvLayer: CONV2D,
+            AddLayer: ADD,
+            MaxPoolLayer: MAX_POOL2D,
+        }[type(self.layer)]
 
     @property
-    def params(self) -> LinearParams | ConvParams | None:
-        """The parameters of a dense layer or a convolution; None for an add."""
-        return {LINEAR: lambda: self.layer.linear, CONV2D: lambda: self.layer.conv}.get(
-            self.kind, lambda: None
-        )()
+    def params(self) -> LinearParams | ConvParams | MaxPoolParams | None:
+        """The parameters of a dense layer, a convolution or a max pooling;
+        None for an add."""
+        return {
+            LINEAR: lambda: self.layer.linear,
+            CONV2D: lambda: self.layer.conv,
+            MAX_POOL2D: lambda: self.layer.pool,
+        }.get(self.kind, lambda: None)()
 
     @property
     def table(self) -> np.ndarray:
@@ -100,6 +124,8 @@ class OpDescription:
             return (self.layer.linear.n_out,)
         if self.kind == CONV2D:
             return self.layer.conv.output_shape(input_shapes[0])
+        if self.kind == MAX_POOL2D:
+            return self.layer.pool.output_shape(input_shapes[0])
         if input_shapes[0] != input_shapes[1]:
             raise QuantError(f"{self.name}: an add needs two tensors of the same shape")
         return input_shapes[0]
@@ -169,6 +195,10 @@ class ModelDescription:
             if op.kind == ADD:
                 entry["inputs"] = list(op.inputs)
                 entry["output"] = op.output
+            elif op.kind == MAX_POOL2D:
+                # No weights and no rescale: there is nothing to shift.
+                entry["input"] = op.input
+                entry["output"] = op.output
             else:
                 entry["input"] = op.input
                 entry["output"] = op.output
@@ -176,7 +206,7 @@ class ModelDescription:
                 weights[f"{op.name}.weight"] = op.params.weight
                 weights[f"{op.name}.bias"] = op.params.bias
             entry["table"] = [int(v) for v in op.table]
-            if op.kind == CONV2D:
+            if op.kind in (CONV2D, MAX_POOL2D):
                 entry["kernel"] = list(op.params.kernel)
                 entry["stride"] = list(op.params.stride)
                 entry["padding"] = list(op.params.padding)
@@ -212,6 +242,15 @@ class ModelDescription:
                 table = np.array(op["table"], dtype=np.int8)
                 if kind == ADD:
                     layer = AddLayer(table=table)
+                elif kind == MAX_POOL2D:
+                    layer = MaxPoolLayer(
+                        pool=MaxPoolParams(
+                            kernel=tuple(op["kernel"]),
+                            stride=tuple(op["stride"]),
+                            padding=tuple(op["padding"]),
+                        ),
+                        table=table,
+                    )
                 elif kind == CONV2D:
                     layer = ConvLayer(
                         conv=ConvParams(
@@ -288,6 +327,26 @@ def conv_wiring(
     return {"unfold_index": grid.numpy().astype(np.int64).reshape(-1)}
 
 
+def max_pool_wiring(
+    params: MaxPoolParams, input_shape: tuple[int, ...], device: str | None = None
+) -> dict[str, np.ndarray]:
+    """The wiring of a max pooling, derived as a convolution's is: element
+    indices go through the unfold the values go through, padded with -1.
+
+    Entry ``(c * window + t) * positions + p`` is the input element that
+    element ``t`` of the window reads for channel ``c`` at output position
+    ``p``, or -1 where it falls on padding.
+    """
+    c, oh, ow = params.output_shape(input_shape)
+    count = int(np.prod(input_shape))
+    indices = Tensor(np.arange(count, dtype=np.int32).reshape(input_shape), device=device)
+    grid = quant.conv_unfold(indices, params.kernel, params.stride, params.padding, -1)
+    expected = (c * params.window, oh * ow)
+    if grid.shape != expected:
+        raise QuantError(f"the unfold gave shape {grid.shape}, expected {expected}")
+    return {"unfold_index": grid.numpy().astype(np.int64).reshape(-1)}
+
+
 @dataclass
 class LayerValues:
     """Every value of one dense layer or convolution, in numpy, each as one
@@ -320,11 +379,34 @@ class AddValues:
     d: np.ndarray
 
 
+@dataclass
+class PoolValues:
+    """Every value of one max pooling. ``x``, ``pre`` and ``y`` are int8:
+    ``pre`` is the maximum of each window. ``q`` is the same in int64, and
+    ``arg`` (int64) says which element of its window each maximum is,
+    counted along the kernel's rows; the first, where several hold it."""
+
+    x: np.ndarray
+    pre: np.ndarray
+    y: np.ndarray
+    q: np.ndarray
+    arg: np.ndarray
+
+
 TENSOR_PARTS = ("x", "pre", "y")
 HINT_PARTS = ("acc", "q", "r", "b_lo", "b_hi", "d")
 #: The hints an add supplies. Its sum is not one: it follows from its inputs.
 ADD_HINT_PARTS = ("b_lo", "b_hi", "d")
-HINT_PARTS_BY_KIND = {LINEAR: HINT_PARTS, CONV2D: HINT_PARTS, ADD: ADD_HINT_PARTS}
+#: The hint a max pooling supplies. Its maximum is ``pre``.
+MAX_POOL_HINT_PARTS = ("arg",)
+HINT_PARTS_BY_KIND = {
+    LINEAR: HINT_PARTS,
+    CONV2D: HINT_PARTS,
+    ADD: ADD_HINT_PARTS,
+    MAX_POOL2D: MAX_POOL_HINT_PARTS,
+}
+#: Every hint, of any operation. These are int64 in ``witness.npz``.
+ALL_HINT_PARTS = HINT_PARTS + MAX_POOL_HINT_PARTS
 
 
 def layer_values(op: OpDescription, x: np.ndarray, acc: np.ndarray, q: np.ndarray) -> LayerValues:
@@ -346,13 +428,34 @@ def add_values(op: OpDescription, a: np.ndarray, b: np.ndarray, q: np.ndarray) -
     return AddValues(a=a, b=b, pre=pre, y=y, q=q, b_lo=b_lo, b_hi=b_hi, d=d)
 
 
-def evaluate_ref(description: ModelDescription, x: np.ndarray) -> list[LayerValues | AddValues]:
+def pool_values(op: OpDescription, x: np.ndarray, input_shape: tuple[int, ...]) -> PoolValues:
+    """A max pooling's values, from its input and its exported wiring alone:
+    each window is gathered through the wiring, and an element the wiring
+    marks as padding is left out."""
+    x = x.reshape(-1)
+    channels, oh, ow = op.layer.pool.output_shape(input_shape)
+    index = op.wiring["unfold_index"].reshape(channels, op.layer.pool.window, oh * ow)
+    # Below every int8 value, so that padding is never the largest.
+    below = np.int64(quant.INT8_MIN) - 1
+    windows = np.where(index >= 0, x.astype(np.int64)[np.maximum(index, 0)], below)
+    q = windows.max(axis=1).reshape(-1)
+    if q.min() < quant.INT8_MIN:
+        raise QuantError(f"{op.name}: a window of the wiring has no element off the padding")
+    # The first element that holds the maximum.
+    arg = windows.argmax(axis=1).astype(np.int64).reshape(-1)
+    pre = q.astype(np.int8)
+    return PoolValues(x=x, pre=pre, y=quant.activation_ref(pre, op.table), q=q, arg=arg)
+
+
+def evaluate_ref(
+    description: ModelDescription, x: np.ndarray
+) -> list[LayerValues | AddValues | PoolValues]:
     """Evaluates a description in numpy, from its exported arrays alone.
 
     The accumulators are gathered through the wiring: nothing here knows what
     a dense layer or a convolution is, only which input element each multiply
-    reads. This is the independent re-evaluation that an exported model is
-    checked against.
+    reads, and for a max pooling which elements each window holds. This is
+    the independent re-evaluation that an exported model is checked against.
     """
     if x.dtype != np.int8 or x.size != description.n_in:
         raise QuantError(f"x must be an int8 array of {description.n_in} elements")
@@ -363,6 +466,8 @@ def evaluate_ref(description: ModelDescription, x: np.ndarray) -> list[LayerValu
         if op.kind == ADD:
             a, b = inputs
             layer = add_values(op, a, b, a.astype(np.int64) + b.astype(np.int64))
+        elif op.kind == MAX_POOL2D:
+            layer = pool_values(op, inputs[0], description.shapes[op.input])
         else:
             x64 = inputs[0].astype(np.int64)
             if op.kind == LINEAR:
@@ -419,6 +524,9 @@ def export(
         elif op.kind == CONV2D:
             layer = ConvLayer(conv=op.params, table=op.table)
             wiring = conv_wiring(op.params, tuple(op.input_tensors[0].shape), device)
+        elif op.kind == MAX_POOL2D:
+            layer = MaxPoolLayer(pool=op.params, table=op.table)
+            wiring = max_pool_wiring(op.params, tuple(op.input_tensors[0].shape), device)
         else:
             layer, wiring = AddLayer(table=op.table), {}
         ops.append(OpDescription(layer=layer, wiring=wiring, **common))

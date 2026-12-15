@@ -34,8 +34,8 @@ use crate::commitment::{
     MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
-    AddOp, LinearOp, Matmul, Model, ModelError, ModelWitness, Op, PublicIo, ARITHMETIZER, FIELD,
-    MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION,
+    AddOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError, ModelWitness, Op, PublicIo,
+    ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION,
 };
 use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
@@ -84,8 +84,8 @@ fn activation_tables(model: &Model) -> (Vec<u32>, Vec<usize>) {
     (of_op, first)
 }
 
-/// How many rows an operation has in the table of its multiplies or its
-/// add, and in its rescale table.
+/// How many rows an operation has in the table of its multiplies, its add
+/// or its pooling, and in its rescale table.
 fn real_rows(op: &Op) -> (usize, usize) {
     match op {
         Op::Linear(op) => (
@@ -96,6 +96,7 @@ fn real_rows(op: &Op) -> (usize, usize) {
             op.n_out,
         ),
         Op::Add(op) => (op.n, 0),
+        Op::MaxPool(op) => (op.n_out, 0),
     }
 }
 
@@ -138,7 +139,8 @@ fn shared_rows_cap(model: &Model, headroom: u32) -> usize {
 /// with their rows one after another in the order of the operations: a
 /// matmul check table for layers of one shape, a rescale table for layers
 /// of one shift and quotient width proved one way, an add table for adds,
-/// and an activation table for each different table of entries. A dense
+/// a max pooling table for poolings with one size of window, and an
+/// activation table for each different table of entries. A dense
 /// layer proved by rows keeps a multiply table of its own.
 ///
 /// A shared table is not allowed to grow without limit. An operation whose
@@ -191,6 +193,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut checks: Vec<Group<CheckShape>> = Vec::new();
     let mut rescales: Vec<Group<(Matmul, u32, u32)>> = Vec::new();
     let mut adds: Vec<Group<()>> = Vec::new();
+    let mut pools: Vec<Group<u32>> = Vec::new();
     for (k, op) in model.ops.iter().enumerate() {
         let op_id = k as u32;
         let (main_rows, rescale_rows) = real_rows(op);
@@ -208,6 +211,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 join(&mut rescales, key, op_id, rescale_rows, cap);
             }
             Op::Add(_) => join(&mut adds, (), op_id, main_rows, cap),
+            Op::MaxPool(op) => join(&mut pools, op.window as u32, op_id, main_rows, cap),
         }
     }
 
@@ -236,6 +240,11 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     tables.extend(adds.into_iter().map(|group| TableSpec::Add {
         ops: group.ops,
         log_size: log_table_size(group.rows),
+    }));
+    tables.extend(pools.into_iter().map(|group| TableSpec::MaxPool {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+        window: group.key,
     }));
     let (_, activation_first) = activation_tables(model);
     tables.extend((0..activation_first.len() as u32).map(|id| TableSpec::Activation { id }));
@@ -318,7 +327,8 @@ impl Layout {
         }
     }
 
-    /// An operation's block in the table of its multiplies or its add.
+    /// An operation's block in the table of its multiplies, its add or its
+    /// pooling.
     fn main(&self, op: usize) -> Block {
         let (table, position) = self.places[op].main;
         self.blocks[table][position]
@@ -527,7 +537,8 @@ fn rescale_columns(op: &LinearOp, len: usize, read_counts: &[u32]) -> Vec<(Strin
     columns
 }
 
-/// The Input table's columns, and an add table's: one row per element.
+/// The Input table's columns, and some of an add table's and of a max
+/// pooling table's: one row per element.
 fn element_columns(n: usize, len: usize, read_counts: &[u32]) -> Vec<(String, Vec<M31>)> {
     vec![
         named("idx", padded((0..n).map(M31::from), len)),
@@ -692,6 +703,34 @@ impl Preprocessed {
                     ]);
                     columns
                 }
+                (TableSpec::MaxPool { .. }, _) => {
+                    let Op::MaxPool(pool) = &model.ops[k] else {
+                        unreachable!("a max pooling table holds max poolings")
+                    };
+                    let mut columns = element_columns(pool.n_out, len, &model.read_counts(k + 1));
+                    columns.extend([
+                        named("src", constant_column(tensor_id(inputs[0]), len)),
+                        named("tensor", constant_column(output, len)),
+                        named("act", constant_column(act, len)),
+                    ]);
+                    // For each element of the window: the input element it
+                    // reads, where it reads one.
+                    for t in 0..pool.window {
+                        let read = |j: usize| pool.read_at(j, t);
+                        columns.push((
+                            index_column_name(t as u32),
+                            padded(
+                                (0..pool.n_out).map(|j| M31::from(read(j).unwrap_or(0))),
+                                len,
+                            ),
+                        ));
+                        columns.push((
+                            real_column_name(t as u32),
+                            padded((0..pool.n_out).map(|j| m31(read(j).is_some() as u32)), len),
+                        ));
+                    }
+                    columns
+                }
                 _ => unreachable!("a table with no operations has no block"),
             }
         });
@@ -767,12 +806,24 @@ pub struct AddTrace {
     pub y: Vec<M31>,
 }
 
+/// The witness columns of a max pooling table, in row order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MaxPoolTrace {
+    /// For each element of the window, the value it reads. Where it falls
+    /// on padding the cell holds the row's maximum.
+    pub x: Vec<Vec<M31>>,
+    /// For each element of the window, 1 where it is the one selected.
+    pub selector: Vec<Vec<M31>>,
+    pub max: Vec<M31>,
+    pub y: Vec<M31>,
+}
+
 /// The witness columns of one operation's tables, in row order.
 ///
 /// Which are filled depends on the operation. A dense layer proved by rows
 /// has `mac_x` and `mac_acc`; a layer proved with the matmul check has
 /// `check_x`, one column per value column of its table. Both have `rescale`.
-/// An add has `add`. The others are empty.
+/// An add has `add`, and a max pooling has `pool`. The others are empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerTrace {
     pub mac_x: Vec<M31>,
@@ -780,6 +831,7 @@ pub struct LayerTrace {
     pub check_x: Vec<Vec<M31>>,
     pub rescale: RescaleTrace,
     pub add: AddTrace,
+    pub pool: MaxPoolTrace,
     pub activation_mult: Vec<M31>,
 }
 
@@ -853,9 +905,19 @@ impl AddTrace {
     }
 }
 
+impl MaxPoolTrace {
+    /// The distance from the maximum down to each element of the window.
+    fn range_lookups(&self) -> Vec<Vec<M31>> {
+        self.x
+            .iter()
+            .map(|x| self.max.iter().zip(x).map(|(&max, &x)| max - x).collect())
+            .collect()
+    }
+}
+
 impl Traces {
     /// Recomputes the Range table's multiplicities, and every Activation
-    /// table's, from the rescale and add tables as they stand. A looked-up
+    /// table's, from the rescale, add and max pooling tables as they stand. A looked-up
     /// value that is not in a table is not counted, which leaves the lookup
     /// unbalanced.
     pub fn recount_multiplicities(&mut self, model: &Model) {
@@ -868,6 +930,7 @@ impl Traces {
                     (rs.range_lookups(r_plan, q_plan), &rs.y_sat, &rs.y)
                 }
                 Op::Add(_) => (layer.add.range_lookups(), &layer.add.y_sat, &layer.add.y),
+                Op::MaxPool(_) => (layer.pool.range_lookups(), &layer.pool.max, &layer.pool.y),
             };
             for col in lookups {
                 for value in col {
@@ -979,6 +1042,7 @@ fn linear_trace(
             y: scalar_column(&hints.y, op.activate(0) as i64, rescale_len),
         },
         add: AddTrace::default(),
+        pool: MaxPoolTrace::default(),
         activation_mult: zeros(BYTE_TABLE_ROWS),
     }
 }
@@ -1007,6 +1071,45 @@ fn add_trace(
             y_sat: scalar_column(&hints.pre, 0, len),
             y: scalar_column(&hints.y, op.activate(0) as i64, len),
         },
+        pool: MaxPoolTrace::default(),
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+    }
+}
+
+fn max_pool_trace(
+    op: &MaxPoolOp,
+    x: &[i64],
+    hints: &crate::model::LayerWitness,
+    len: usize,
+) -> LayerTrace {
+    // A padding row is all zeros: a maximum of zero over cells of zero,
+    // nothing selected, with real lookups. The maximum and the selection
+    // are the witness's as given. A cell that reads padding is given the
+    // row's maximum, which its range lookup allows.
+    let max = scalar_column(&hints.pre, 0, len);
+    let mut cells = vec![zeros(len); op.window];
+    let mut selector = vec![zeros(len); op.window];
+    for j in 0..op.n_out {
+        for (t, column) in cells.iter_mut().enumerate() {
+            column[j] = match op.read_at(j, t) {
+                Some(input) => felt(x[input]),
+                None => max[j],
+            };
+        }
+        selector[hints.arg[j] as usize][j] = m31(1);
+    }
+    LayerTrace {
+        mac_x: Vec::new(),
+        mac_acc: Vec::new(),
+        check_x: Vec::new(),
+        rescale: RescaleTrace::default(),
+        add: AddTrace::default(),
+        pool: MaxPoolTrace {
+            x: cells,
+            selector,
+            max,
+            y: scalar_column(&hints.y, op.activate(0) as i64, len),
+        },
         activation_mult: zeros(BYTE_TABLE_ROWS),
     }
 }
@@ -1017,9 +1120,11 @@ fn add_trace(
 /// operation's inputs. A multiply-accumulate table's running accumulators
 /// are computed here from the weights and those values; a matmul check
 /// table and an add table hold the values and nothing else. Everything in
-/// the rescale tables, and an add's saturate hints, are copied from the
-/// witness as given, so that a wrong hint is caught by the constraints and
-/// not corrected on the way in.
+/// the rescale tables, an add's saturate hints, and a max pooling's maximum
+/// and selection are copied from the witness as given, so that a wrong hint
+/// is caught by the constraints and not corrected on the way in. The one
+/// thing refused here is a selection that names no element of the window:
+/// there is no column to put it in.
 pub fn build_traces(model: &Model, witness: &ModelWitness) -> Result<Traces, ModelError> {
     build_traces_on(model, witness, worker_threads())
 }
@@ -1048,20 +1153,24 @@ fn build_traces_on(
         ));
     }
     for (op, layer) in model.ops.iter().zip(&witness.layers) {
-        // An add has no accumulator and no rescale.
-        let rescale = match op {
-            Op::Linear(_) => op.n_out(),
-            Op::Add(_) => 0,
+        // An add has no accumulator and no rescale. A max pooling has
+        // neither, and nothing to saturate; it has a selection.
+        let n = op.n_out();
+        let (rescale, saturate, select) = match op {
+            Op::Linear(_) => (n, n, 0),
+            Op::Add(_) => (0, n, 0),
+            Op::MaxPool(_) => (0, 0, n),
         };
         for (what, values, want) in [
             ("acc", &layer.acc, rescale),
             ("q", &layer.q, rescale),
             ("r", &layer.r, rescale),
-            ("b_lo", &layer.b_lo, op.n_out()),
-            ("b_hi", &layer.b_hi, op.n_out()),
-            ("d", &layer.d, op.n_out()),
-            ("pre", &layer.pre, op.n_out()),
-            ("y", &layer.y, op.n_out()),
+            ("b_lo", &layer.b_lo, saturate),
+            ("b_hi", &layer.b_hi, saturate),
+            ("d", &layer.d, saturate),
+            ("arg", &layer.arg, select),
+            ("pre", &layer.pre, n),
+            ("y", &layer.y, n),
         ] {
             if values.len() != want {
                 return Err(mismatch(
@@ -1069,6 +1178,19 @@ fn build_traces_on(
                     values.len(),
                     want,
                 ));
+            }
+        }
+        if let Op::MaxPool(pool) = op {
+            if let Some(arg) = layer
+                .arg
+                .iter()
+                .find(|&&a| a < 0 || a >= pool.window as i64)
+            {
+                return Err(ModelError(format!(
+                    "witness {}.arg has {arg}, which is no element of a window of {}",
+                    op.name(),
+                    pool.window
+                )));
             }
         }
     }
@@ -1100,6 +1222,9 @@ fn build_traces_on(
                     hints,
                     layout.main(k).len,
                 ),
+                Op::MaxPool(op) => {
+                    max_pool_trace(op, witness.tensor(inputs[0]), hints, layout.main(k).len)
+                }
             }
         },
     );
@@ -1523,6 +1648,17 @@ fn main_columns<'a>(
             across(blocks, |op| &layer(op).add.y_sat),
             across(blocks, |op| &layer(op).add.y),
         ],
+        TableSpec::MaxPool { window, .. } => {
+            let window = window as usize;
+            let mut columns: Vec<_> = (0..window)
+                .map(|t| across(blocks, move |op| &layer(op).pool.x[t]))
+                .collect();
+            columns
+                .extend((0..window).map(|t| across(blocks, move |op| &layer(op).pool.selector[t])));
+            columns.push(across(blocks, |op| &layer(op).pool.max));
+            columns.push(across(blocks, |op| &layer(op).pool.y));
+            columns
+        }
         // How often each entry is used, over every operation that uses the
         // table.
         TableSpec::Activation { id } => {
@@ -1680,6 +1816,38 @@ fn bus_entries(
             ];
             entries.extend(limb_entries(std::slice::from_ref(d), ADD_DISTANCE_PLAN));
             entries.push(Entry::new(Num::One, col(pre.col("act")), y_sat, y));
+            entries.push(Entry::new(
+                emit(pre.col("read_count")),
+                col(pre.col("tensor")),
+                pre.col("idx"),
+                y,
+            ));
+            entries
+        }
+        TableSpec::MaxPool { window, .. } => {
+            let window = window as usize;
+            // The order of `main_columns`.
+            let x = &main[..window];
+            let max = &main[2 * window];
+            let y = &main[2 * window + 1];
+            assert_eq!(main.len(), 2 * window + 2);
+            let mut entries: Vec<Entry> = x
+                .iter()
+                .enumerate()
+                .map(|(t, x)| {
+                    Entry::new(
+                        read(pre.col(&real_column_name(t as u32))),
+                        col(pre.col("src")),
+                        pre.col(&index_column_name(t as u32)),
+                        x,
+                    )
+                })
+                .collect();
+            for x in x {
+                let distance: Vec<M31> = max.iter().zip(x.iter()).map(|(&m, &x)| m - x).collect();
+                entries.push(Entry::range(&distance));
+            }
+            entries.push(Entry::new(Num::One, col(pre.col("act")), max, y));
             entries.push(Entry::new(
                 emit(pre.col("read_count")),
                 col(pre.col("tensor")),
@@ -1864,10 +2032,11 @@ impl<'a> ModelProver<'a> {
                     let linear = op.as_linear();
                     OpInfo {
                         name: op.name().into(),
-                        kind: match linear {
-                            Some(op) if op.conv.is_some() => "conv2d",
-                            Some(_) => "linear",
-                            None => "add",
+                        kind: match op {
+                            Op::Linear(op) if op.conv.is_some() => "conv2d",
+                            Op::Linear(_) => "linear",
+                            Op::Add(_) => "add",
+                            Op::MaxPool(_) => "max_pool2d",
                         }
                         .into(),
                         n_in: op.n_in(),
@@ -2153,9 +2322,17 @@ mod tests {
         let rescales: BTreeSet<_> = linear()
             .map(|op| (op.matmul == Matmul::Check, op.shift, op.bound.q_bits))
             .collect();
-        let adds = model.ops.iter().any(|op| op.as_linear().is_none()) as usize;
+        let adds = model.ops.iter().any(|op| matches!(op, Op::Add(_))) as usize;
+        let pools: BTreeSet<usize> = model
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::MaxPool(pool) => Some(pool.window),
+                _ => None,
+            })
+            .collect();
         let activations: BTreeSet<&[i8]> = model.ops.iter().map(|op| op.table()).collect();
-        2 + by_rows + checks.len() + rescales.len() + adds + activations.len()
+        2 + by_rows + checks.len() + rescales.len() + adds + pools.len() + activations.len()
     }
 
     fn fixture_with(seed: u64, n_in: usize, n_out: usize, shift: u32, table: Vec<i8>) -> Fixture {
@@ -5013,6 +5190,622 @@ mod tests {
         }
     }
 
+    // ---- max pooling -------------------------------------------------------
+
+    /// The largest element of each window, from the definition: loops over
+    /// coordinates, with no wiring.
+    fn max_pool_by_definition(x: &[i8], s: &ConvShape) -> Vec<i64> {
+        let oh = (s.h + 2 * s.padding[0] - s.kernel[0]) / s.stride[0] + 1;
+        let ow = (s.w + 2 * s.padding[1] - s.kernel[1]) / s.stride[1] + 1;
+        let mut out = Vec::new();
+        for c in 0..s.c_in {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut best = i64::MIN;
+                    for ky in 0..s.kernel[0] {
+                        for kx in 0..s.kernel[1] {
+                            let y = (oy * s.stride[0] + ky) as i64 - s.padding[0] as i64;
+                            let col = (ox * s.stride[1] + kx) as i64 - s.padding[1] as i64;
+                            if (0..s.h as i64).contains(&y) && (0..s.w as i64).contains(&col) {
+                                let at = c * s.h * s.w + y as usize * s.w + col as usize;
+                                best = best.max(x[at] as i64);
+                            }
+                        }
+                    }
+                    out.push(best);
+                }
+            }
+        }
+        out
+    }
+
+    const POOLING_SHAPE: ConvShape = conv_shape(2, [4, 5], 2, [2, 3], [2, 2], [1, 1]);
+
+    /// One max pooling of a 2 x 4 x 5 tensor, with a 2 x 3 kernel, a stride
+    /// of 2 and padding of 1: 18 output elements, so the table has padding
+    /// rows, and windows that are whole and windows with one, three and
+    /// four elements on padding. The second channel is all negative.
+    ///
+    /// ```text
+    ///   10   -3   50   50    7
+    ///  -20   33   -8   12  127
+    ///    5   34   -9   11 -128
+    ///    0   -1   60   61   62
+    /// ```
+    fn pooling_with(table: Vec<i8>) -> Fixture {
+        let mut x: Vec<i8> = vec![
+            10, -3, 50, 50, 7, -20, 33, -8, 12, 127, 5, 34, -9, 11, -128, 0, -1, 60, 61, 62,
+        ];
+        x.extend((1..=20).map(|i| -3 * i as i8));
+        let pool = MaxPoolOp::new("pool", "x", "y", POOLING_SHAPE, table).unwrap();
+        fixture_of(Model::new(vec![pool]).unwrap(), x)
+    }
+
+    fn pooling() -> Fixture {
+        pooling_with(identity_table())
+    }
+
+    /// The pooling fixture's whole window: row 4, whose elements are
+    /// 33, -8, 12, 34, -9, 11 and whose maximum is 34, element 3.
+    const WHOLE: usize = 4;
+    /// A row with elements 0 and 3 of its window on padding: row 3, which
+    /// reads -20, 33, 5, 34 at elements 1, 2, 4 and 5.
+    const EDGE: usize = 3;
+
+    #[test]
+    fn honest_max_poolings_verify() {
+        let f = pooling();
+        let w = &f.witness.layers[0];
+        assert!(w.acc.is_empty() && w.q.is_empty() && w.r.is_empty());
+        assert!(w.b_lo.is_empty() && w.b_hi.is_empty() && w.d.is_empty());
+        // Worked by hand from the tensor above.
+        let by_hand = vec![
+            10, 50, 50, 34, 34, 127, 0, 61, 62, -3, -6, -12, -18, -21, -27, -48, -51, -57,
+        ];
+        assert_eq!(w.pre, by_hand);
+        assert_eq!(w.pre, max_pool_by_definition(&f.x, &POOLING_SHAPE));
+        assert_eq!(w.y, by_hand);
+        assert_eq!(w.arg[..9], [4, 4, 3, 5, 3, 1, 1, 2, 1]);
+        assert_eq!(
+            f.commitment.tables,
+            vec![
+                TableSpec::Input { log_size: 6 },
+                TableSpec::MaxPool {
+                    ops: vec![0],
+                    log_size: 5,
+                    window: 6
+                },
+                TableSpec::Activation { id: 0 },
+                TableSpec::Range {},
+            ]
+        );
+        assert_eq!(f.commitment.info[0].kind, "max_pool2d");
+        assert_eq!(f.commitment.info[0].shift, None);
+        // A row of the input is in one row of windows; its columns are in
+        // one window or two.
+        assert_eq!(f.model.read_counts(0), [1, 2, 1, 2, 1].repeat(8));
+        // The fixture is what the tests below take it to be.
+        let pool = &f.traces.layers[0].pool;
+        let cells = |row: usize| -> Vec<M31> { pool.x.iter().map(|x| x[row]).collect() };
+        assert_eq!(cells(WHOLE), [33, -8, 12, 34, -9, 11].map(felt));
+        // A cell on padding holds the row's maximum.
+        assert_eq!(cells(EDGE), [34, -20, 33, 34, 5, 34].map(felt));
+        assert_eq!(cells(20), [0; 6].map(felt));
+        for table in [identity_table(), relu_table(), random_table(5)] {
+            let f = pooling_with(table);
+            let w = &f.witness.layers[0];
+            let activated: Vec<i64> = by_hand
+                .iter()
+                .map(|&v| f.model.ops[0].activate(v as i8) as i64)
+                .collect();
+            assert_eq!((&w.pre, &w.y), (&by_hand, &activated));
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{outcome:?}");
+            assert_eq!(f.prove_honest().claimed_sums.len(), 4);
+        }
+    }
+
+    #[test]
+    fn any_altered_value_of_a_max_pooling_is_not_accepted() {
+        let f = pooling();
+        type Edit = fn(&mut LayerWitness);
+        let edits: [(&str, Edit); 5] = [
+            ("maximum one more", |w| w.pre[WHOLE] += 1),
+            ("maximum one less", |w| w.pre[WHOLE] -= 1),
+            ("output", |w| w.y[WHOLE] += 1),
+            // Element 0 holds 33, not the maximum.
+            ("another element selected", |w| w.arg[WHOLE] = 0),
+            ("an element on padding selected", |w| w.arg[EDGE] = 0),
+        ];
+        for (what, edit) in edits {
+            let outcome = f.attempt_edit(|w, _| edit(w));
+            assert!(!matches!(outcome, Accepted), "{what}: {outcome:?}");
+        }
+        // An element other than the maximum altered in the table, by one,
+        // with the maximum left as it was. The row is right in itself; its
+        // read of the tensor is not.
+        for element in [1, 2, 5] {
+            let outcome = f.attempt_traces(|t| {
+                t.layers[0].pool.x[element][WHOLE] += m31(1);
+                t.recount_multiplicities(&f.model);
+            });
+            assert!(sum_check_rejects(&outcome), "{element}: {outcome:?}");
+        }
+    }
+
+    /// A maximum larger than every element of the window, with the output
+    /// that follows from it claimed. The three ways to select for it.
+    #[test]
+    fn a_maximum_that_is_no_element_of_the_window_is_refused() {
+        let f = pooling();
+        let claim = |row: usize, arg: Option<i64>| -> (PublicIo, Traces) {
+            let mut witness = f.witness.clone();
+            let layer = &mut witness.layers[0];
+            layer.pre[row] += 1;
+            layer.y[row] += 1;
+            if let Some(arg) = arg {
+                layer.arg[row] = arg;
+            }
+            let traces = build_traces(&f.model, &witness).unwrap();
+            (witness.public_io(), traces)
+        };
+        // 35 for the whole window, whose largest element is 34.
+        //
+        // With the largest element selected: the maximum is not it.
+        let (io, traces) = claim(WHOLE, None);
+        assert_eq!(traces.layers[0].pool.max[WHOLE], m31(35));
+        assert_eq!(io.output[WHOLE], 35);
+        let outcome = f.attempt(&io, &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // With nothing selected: every lookup is satisfied, and the sum
+        // over the selected elements is zero because it is empty.
+        let (io, mut traces) = claim(WHOLE, None);
+        traces.layers[0].pool.selector[3][WHOLE] = m31(0);
+        let outcome = f.attempt(&io, &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // 35 for the window at the edge, with an element on padding
+        // selected. Its cell is the prover's to fill, and holds 35.
+        let (io, traces) = claim(EDGE, Some(0));
+        let pool = &traces.layers[0].pool;
+        assert_eq!((pool.x[0][EDGE], pool.max[EDGE]), (m31(35), m31(35)));
+        assert_eq!(pool.selector[0][EDGE], m31(1));
+        let outcome = f.attempt(&io, &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // The same with the largest element selected as well: now one
+        // element that is read is selected, and it is not the maximum.
+        let (io, mut traces) = claim(EDGE, Some(0));
+        traces.layers[0].pool.selector[5][EDGE] = m31(1);
+        let outcome = f.attempt(&io, &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// An element of the window that is not the largest, selected and
+    /// claimed as the maximum. Every constraint holds; the distance up to
+    /// a larger element is negative, and that is not in the Range table.
+    #[test]
+    fn a_maximum_smaller_than_an_element_is_rejected() {
+        let f = pooling();
+        // Element 0 is 33, one less than the largest. Element 4 is -9, the
+        // smallest.
+        for (arg, value) in [(0, 33), (4, -9)] {
+            let mut witness = f.witness.clone();
+            let layer = &mut witness.layers[0];
+            layer.arg[WHOLE] = arg;
+            layer.pre[WHOLE] = value;
+            layer.y[WHOLE] = value;
+            let traces = build_traces(&f.model, &witness).unwrap();
+            let io = witness.public_io();
+            assert_eq!(io.output[WHOLE] as i64, value);
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{value}: {outcome:?}");
+        }
+    }
+
+    /// 35 for the whole window, whose elements 0 and 3 are 33 and 34. With
+    /// selectors of -1 and 2 on them, one element is selected by count and
+    /// the sum over the selected is -1 * 2 + 2 * 1 = 0. Every lookup is
+    /// satisfied and the output 35 is claimed. Only the constraints that a
+    /// selector is a bit object.
+    #[test]
+    fn a_max_poolings_selector_that_is_not_a_bit_is_refused() {
+        let f = pooling();
+        let mut witness = f.witness.clone();
+        witness.layers[0].pre[WHOLE] = 35;
+        witness.layers[0].y[WHOLE] = 35;
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        let pool = &mut traces.layers[0].pool;
+        assert_eq!((pool.x[0][WHOLE], pool.x[3][WHOLE]), (m31(33), m31(34)));
+        pool.selector[0][WHOLE] = felt(-1);
+        pool.selector[3][WHOLE] = m31(2);
+        // The two sums the other constraints take, over the row.
+        let (mut count, mut distance) = (M31::zero(), M31::zero());
+        for t in 0..6 {
+            count += pool.selector[t][WHOLE];
+            distance += pool.selector[t][WHOLE] * (pool.max[WHOLE] - pool.x[t][WHOLE]);
+        }
+        assert_eq!((count, distance), (m31(1), m31(0)));
+        let io = witness.public_io();
+        let outcome = f.attempt(&io, &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_cell_on_padding_is_the_provers_to_fill_up_to_the_maximum() {
+        let f = pooling();
+        // Anything from 255 below the maximum up to it is accepted: the
+        // cell is read from no tensor.
+        for below in [5, 255] {
+            let outcome = f.attempt_traces(|t| {
+                let pool = &mut t.layers[0].pool;
+                pool.x[0][EDGE] = pool.max[EDGE] - m31(below);
+                t.recount_multiplicities(&f.model);
+            });
+            assert!(matches!(outcome, Accepted), "{below}: {outcome:?}");
+        }
+        // Above it, or further below, the distance is no byte.
+        for cell in [35, 34 - 256] {
+            let outcome = f.attempt_traces(|t| {
+                t.layers[0].pool.x[0][EDGE] = felt(cell);
+                t.recount_multiplicities(&f.model);
+            });
+            assert!(sum_check_rejects(&outcome), "{cell}: {outcome:?}");
+        }
+        // A selector set on it as well as on the largest element, with the
+        // cell at the maximum, changes nothing.
+        let outcome = f.attempt_traces(|t| t.layers[0].pool.selector[0][EDGE] = m31(1));
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_max_pooling_reads_each_element_where_it_says() {
+        let f = pooling();
+        // Two elements of the whole window exchanged, neither the largest:
+        // the row has the same values and the same maximum, and each cell
+        // reads the wrong element of the tensor.
+        let outcome = f.attempt_traces(|t| {
+            let pool = &mut t.layers[0].pool;
+            let (a, b) = (pool.x[1][WHOLE], pool.x[2][WHOLE]);
+            assert_ne!(a, b);
+            pool.x[1][WHOLE] = b;
+            pool.x[2][WHOLE] = a;
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // Two rows exchanged whole, and the outputs with them: every row
+        // is a true pooling of some window, at the wrong place.
+        let outcome = f.attempt_traces(|t| {
+            let pool = &mut t.layers[0].pool;
+            for column in pool.x.iter_mut().chain(pool.selector.iter_mut()) {
+                column.swap(WHOLE, 13);
+            }
+            pool.max.swap(WHOLE, 13);
+            pool.y.swap(WHOLE, 13);
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn padding_rows_of_a_max_pooling_are_constrained_only_within_themselves() {
+        let f = pooling();
+        // Another window on a padding row, with a maximum and an output
+        // that follow: the row reads nothing and emits nothing.
+        let outcome = f.attempt_traces(|t| {
+            let pool = &mut t.layers[0].pool;
+            for (cell, value) in pool.x.iter_mut().zip([3, 9, -4, 9, 0, 1]) {
+                cell[20] = felt(value);
+            }
+            pool.selector[1][20] = m31(1);
+            pool.max[20] = m31(9);
+            pool.y[20] = m31(9);
+            t.recount_multiplicities(&f.model);
+        });
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        // A padding row whose output is not the activation of its maximum.
+        let outcome = f.attempt_traces(|t| {
+            t.layers[0].pool.y[20] = m31(9);
+            t.recount_multiplicities(&f.model);
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // A padding row whose selected cell is not its maximum.
+        let outcome = f.attempt_traces(|t| {
+            let pool = &mut t.layers[0].pool;
+            pool.selector[1][20] = m31(1);
+            pool.max[20] = m31(9);
+            pool.y[20] = m31(9);
+            t.recount_multiplicities(&f.model);
+        });
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_selection_outside_the_window_is_no_witness() {
+        let f = pooling();
+        for arg in [6, -1, 1 << 40] {
+            let mut witness = f.witness.clone();
+            witness.layers[0].arg[WHOLE] = arg;
+            let refusal = build_traces(&f.model, &witness).unwrap_err();
+            assert!(refusal.0.contains("no element of a window"), "{refusal}");
+        }
+        // A pooling's witness has a selection for each output element, and
+        // no saturation hints.
+        let mut witness = f.witness.clone();
+        witness.layers[0].arg.pop();
+        assert!(build_traces(&f.model, &witness).is_err());
+        let mut witness = f.witness.clone();
+        witness.layers[0].d = vec![0; 18];
+        assert!(build_traces(&f.model, &witness).is_err());
+        // Not even a whole set of them, as an add would have.
+        let mut witness = f.witness.clone();
+        let layer = &mut witness.layers[0];
+        (layer.b_lo, layer.b_hi, layer.d) = (vec![0; 18], vec![0; 18], vec![0; 18]);
+        assert!(build_traces(&f.model, &witness).is_err());
+    }
+
+    /// An add, two max poolings of its output with windows of one size, an
+    /// add of the two, and a max pooling with another size of window:
+    ///
+    /// ```text
+    /// t0 --add--> t1 --pool a--> t2 --add--> t4 --pool c--> t5
+    ///              \---pool b--> t3 --/
+    /// ```
+    ///
+    /// The first two poolings share a table, and the tensor they read has
+    /// two readers.
+    fn pooled_with(b_stride: usize, b_padding: usize) -> Fixture {
+        let mut rng = Lcg(7);
+        let x: Vec<i8> = (0..32).map(|_| (rng.next() % 101) as i8 - 50).collect();
+        let pool = |name: &str, tensors: (&str, &str), shape: ConvShape, table: Vec<i8>| -> Op {
+            MaxPoolOp::new(name, tensors.0, tensors.1, shape, table)
+                .unwrap()
+                .into()
+        };
+        let a = conv_shape(2, [4, 4], 2, [2, 2], [2, 2], [0, 0]);
+        let b = conv_shape(2, [4, 4], 2, [2, 2], [b_stride; 2], [b_padding; 2]);
+        let c = conv_shape(2, [2, 2], 2, [1, 2], [1, 1], [0, 0]);
+        let ops: Vec<Op> = vec![
+            AddOp::new("double", "t0", "t0", "t1", 32, identity_table())
+                .unwrap()
+                .into(),
+            pool("a", ("t1", "t2"), a, relu_table()),
+            pool("b", ("t1", "t3"), b, relu_table()),
+            AddOp::new("sum", "t2", "t3", "t4", 8, identity_table())
+                .unwrap()
+                .into(),
+            pool("c", ("t4", "t5"), c, identity_table()),
+        ];
+        fixture_of(Model::new(ops).unwrap(), x)
+    }
+
+    fn pooled() -> Fixture {
+        pooled_with(3, 1)
+    }
+
+    #[test]
+    fn max_poolings_with_one_size_of_window_share_a_table() {
+        let f = pooled();
+        let pools: Vec<&TableSpec> = f
+            .commitment
+            .tables
+            .iter()
+            .filter(|table| matches!(table, TableSpec::MaxPool { .. }))
+            .collect();
+        assert_eq!(
+            pools,
+            [
+                &TableSpec::MaxPool {
+                    ops: vec![1, 2],
+                    log_size: 4,
+                    window: 4
+                },
+                &TableSpec::MaxPool {
+                    ops: vec![4],
+                    log_size: 4,
+                    window: 2
+                },
+            ]
+        );
+        assert!(f.commitment.tables.len() >= fewest_tables(&f.model));
+        // The poolings come after the adds and before the activations.
+        let kinds: Vec<u32> = f
+            .commitment
+            .tables
+            .iter()
+            .map(|table| match table {
+                TableSpec::Input { .. } => 0,
+                TableSpec::Add { .. } => 1,
+                TableSpec::MaxPool { .. } => 2,
+                TableSpec::Activation { .. } => 3,
+                TableSpec::Range {} => 4,
+                _ => unreachable!("the model has no layer with weights"),
+            })
+            .collect();
+        assert!(kinds.windows(2).all(|pair| pair[0] <= pair[1]), "{kinds:?}");
+        // Every tensor is what the definition says.
+        let a = conv_shape(2, [4, 4], 2, [2, 2], [2, 2], [0, 0]);
+        let b = conv_shape(2, [4, 4], 2, [2, 2], [3, 3], [1, 1]);
+        let int8 = |t: usize| -> Vec<i8> { f.witness.tensor(t).iter().map(|&v| v as i8).collect() };
+        let relu = |values: Vec<i64>| -> Vec<i64> { values.iter().map(|&v| v.max(0)).collect() };
+        assert_eq!(
+            f.witness.tensor(2),
+            relu(max_pool_by_definition(&int8(1), &a))
+        );
+        assert_eq!(
+            f.witness.tensor(3),
+            relu(max_pool_by_definition(&int8(1), &b))
+        );
+        assert_ne!(f.witness.tensor(2), f.witness.tensor(3));
+        // The first pooling reads each element once. The second reads nine
+        // of a channel's sixteen: its windows start a row and a column
+        // before the tensor and then three further on.
+        let counts = f.model.read_counts(1);
+        assert_eq!(
+            counts[..16],
+            [2, 1, 2, 2, 1, 1, 1, 1, 2, 1, 2, 2, 2, 1, 2, 2]
+        );
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    /// The two poolings that share a table have their rows exchanged. Each
+    /// run of rows is a true pooling, of the other's windows.
+    #[test]
+    fn poolings_that_share_a_table_cannot_exchange_their_rows() {
+        let f = pooled();
+        assert_ne!(f.traces.layers[1].pool, f.traces.layers[2].pool);
+        let exchange = |t: &mut Traces| {
+            let (first, second) = t.layers.split_at_mut(2);
+            // The second pooling's columns take in the table's padding
+            // rows, so only the real rows change places.
+            for (a, b) in first[1]
+                .pool
+                .x
+                .iter_mut()
+                .chain(first[1].pool.selector.iter_mut())
+                .chain([&mut first[1].pool.max, &mut first[1].pool.y])
+                .zip(
+                    second[0]
+                        .pool
+                        .x
+                        .iter_mut()
+                        .chain(second[0].pool.selector.iter_mut())
+                        .chain([&mut second[0].pool.max, &mut second[0].pool.y]),
+                )
+            {
+                a[..8].swap_with_slice(&mut b[..8]);
+            }
+        };
+        let outcome = f.attempt_traces(|t| {
+            exchange(t);
+            t.recount_multiplicities(&f.model);
+        });
+        assert!(!matches!(outcome, Accepted), "{outcome:?}");
+        // With a second pooling that has the windows of the first, the
+        // exchange changes nothing: the test above rests on the windows.
+        let same = pooled_with(2, 0);
+        assert_eq!(same.traces.layers[1].pool.max, {
+            let mut max = same.traces.layers[2].pool.max.clone();
+            max.truncate(8);
+            max
+        });
+        let outcome = same.attempt_traces(exchange);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    /// The first add is honest. Everything after it is run, honestly and
+    /// completely, on a tensor that differs from the add's output in one
+    /// element, and its output is claimed.
+    #[test]
+    fn a_max_pooling_run_on_a_different_tensor_is_rejected() {
+        let f = pooled();
+        let forged = (0..32)
+            .map(|j| {
+                let mut first = f.witness.layers[0].clone();
+                first.y[j] += 1;
+                ModelWitness::honest_from(&f.model, &f.x, 1, &[first])
+            })
+            .find(|forged| forged.public_io().output != f.io.output)
+            .expect("some element reaches the output");
+        let io = forged.public_io();
+        let mut traces = build_traces(&f.model, &forged).unwrap();
+        traces.layers[0] = f.traces.layers[0].clone();
+        traces.recount_multiplicities(&f.model);
+        let outcome = f.attempt(&io, &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // The same with only the first pooling on the other tensor, and
+        // the second on the true one: two readers of one tensor.
+        let honest = &f.witness.layers;
+        let given = [
+            honest[0].clone(),
+            forged.layers[1].clone(),
+            honest[2].clone(),
+        ];
+        assert_ne!(given[1], honest[1]);
+        let mixed = ModelWitness::honest_from(&f.model, &f.x, 3, &given);
+        let io = mixed.public_io();
+        assert_ne!(io.output, f.io.output);
+        let mut mixed_traces = build_traces(&f.model, &mixed).unwrap();
+        mixed_traces.layers[1] = traces.layers[1].clone();
+        mixed_traces.recount_multiplicities(&f.model);
+        let outcome = f.attempt(&io, &mixed_traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_proof_for_another_pooling_fails_against_the_original_commitment() {
+        let f = pooled();
+        fn rebuilt(op: &MaxPoolOp, shape: ConvShape, table: Vec<i8>) -> MaxPoolOp {
+            MaxPoolOp::new(&op.name, &op.input, &op.output, shape, table).unwrap()
+        }
+        const OTHER_WINDOWS: ConvShape = conv_shape(2, [4, 4], 2, [2, 2], [3, 3], [1, 1]);
+        type Edit = fn(&MaxPoolOp) -> MaxPoolOp;
+        let edits: [(&str, Edit); 2] = [
+            ("other windows", |op| {
+                rebuilt(op, OTHER_WINDOWS, op.table.clone())
+            }),
+            ("another activation", |op| {
+                rebuilt(op, op.shape, identity_table())
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut ops = f.model.ops.clone();
+            let Op::MaxPool(pool) = &ops[1] else {
+                unreachable!("operation 1 is a pooling")
+            };
+            ops[1] = edit(pool).into();
+            let other = fixture_of(Model::new(ops).unwrap(), f.x.clone());
+            assert_ne!(
+                other.commitment.preprocessed_root, f.commitment.preprocessed_root,
+                "{what}"
+            );
+            let proof = other.prove_honest();
+            assert!(verify(&other.commitment, &other.io, proof.clone()).is_ok());
+            assert!(
+                verify(&f.commitment, &other.io, proof).is_err(),
+                "{what} was accepted"
+            );
+        }
+        // A table list that gives the pooling table another window, or
+        // moves a pooling out of its table.
+        type TableEdit = fn(&mut Vec<TableSpec>);
+        let edits: [(&str, TableEdit); 3] = [
+            ("another window", |tables| {
+                for table in tables {
+                    if let TableSpec::MaxPool { window: 4, .. } = table {
+                        *table = TableSpec::MaxPool {
+                            ops: vec![1, 2],
+                            log_size: 4,
+                            window: 5,
+                        };
+                    }
+                }
+            }),
+            ("a pooling in the other table", |tables| {
+                for table in tables {
+                    if let TableSpec::MaxPool { ops, .. } = table {
+                        *ops = if ops.len() == 2 { vec![1] } else { vec![2, 4] };
+                    }
+                }
+            }),
+            ("a pooling listed as an add", |tables| {
+                for table in tables {
+                    match table {
+                        TableSpec::MaxPool { ops, window: 4, .. } => *ops = vec![1],
+                        TableSpec::Add { ops, .. } => *ops = vec![0, 2, 3],
+                        _ => {}
+                    }
+                }
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment.tables);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            assert!(
+                verify(&commitment, &f.io, f.prove_honest()).is_err(),
+                "{what} was accepted"
+            );
+        }
+    }
+
     // ---- a small network with a residual connection --------------------------
 
     fn random_conv(
@@ -5694,6 +6487,7 @@ mod tests {
             pre,
             q,
             acc,
+            arg: vec![],
         }
     }
 

@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m9";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m11";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -52,6 +52,10 @@ pub const MAX_LOG_TABLE_SIZE: u32 = 26;
 
 /// Most operations a model may have.
 pub const MAX_OPS: usize = 1024;
+
+/// The most elements a max pooling's window may have. A max pooling table
+/// has a handful of columns for each.
+pub const MAX_POOL_WINDOW: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ModelError(pub String);
@@ -608,6 +612,114 @@ impl AddOp {
     }
 }
 
+/// A max pooling over a (channels, height, width) tensor, then a table
+/// activation: `y[c][p] = table[max of the window of channel c at p]`.
+///
+/// A window element that falls on padding does not count. Padding is
+/// smaller than the kernel, so every window has an element that does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaxPoolOp {
+    pub name: String,
+    pub input: String,
+    pub output: String,
+    /// The pooling's shape. `c_out` is `c_in`: a channel is pooled on its
+    /// own.
+    pub shape: ConvShape,
+    pub n_in: usize,
+    pub n_out: usize,
+    /// Output positions of one channel.
+    pub positions: usize,
+    /// Elements of one window: kernel height times kernel width.
+    pub window: usize,
+    /// [`ConvShape::unfold_index`] of the shape: for channel `c`, window
+    /// element `t` and position `p`, at `(c * window + t) * positions + p`,
+    /// the input element read, or -1 for padding.
+    pub unfold: Vec<i32>,
+    /// The activation table: entry `x + 128` is the output for input `x`.
+    pub table: Vec<i8>,
+}
+
+impl MaxPoolOp {
+    /// `shape.c_out` is ignored and set to `shape.c_in`.
+    pub fn new(
+        name: &str,
+        input: &str,
+        output: &str,
+        shape: ConvShape,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
+            check_name(what, text)?;
+        }
+        let shape = ConvShape {
+            c_out: shape.c_in,
+            ..shape
+        };
+        let [oh, ow] = shape.output_hw()?;
+        // With padding as large as the kernel a window could lie wholly on
+        // padding, and its maximum would be over nothing.
+        if shape.padding[0] >= shape.kernel[0] || shape.padding[1] >= shape.kernel[1] {
+            return err(format!(
+                "{name}: a max pooling's padding must be smaller than its kernel"
+            ));
+        }
+        let window = shape.kernel[0] * shape.kernel[1];
+        if window > MAX_POOL_WINDOW {
+            return err(format!(
+                "{name}: a max pooling's window has at most {MAX_POOL_WINDOW} elements"
+            ));
+        }
+        check_table(&table)?;
+        let unfold = shape.unfold_index()?;
+        let positions = oh * ow;
+        let op = Self {
+            name: name.into(),
+            input: input.into(),
+            output: output.into(),
+            shape,
+            n_in: shape.c_in * shape.h * shape.w,
+            n_out: shape.c_in * positions,
+            positions,
+            window,
+            unfold,
+            table,
+        };
+        debug_assert!((0..op.n_out).all(|j| (0..window).any(|t| op.read_at(j, t).is_some())));
+        Ok(op)
+    }
+
+    /// The input element that element `t` of output element `j`'s window
+    /// reads, or None where it falls on padding.
+    pub fn read_at(&self, j: usize, t: usize) -> Option<usize> {
+        let (c, p) = (j / self.positions, j % self.positions);
+        usize::try_from(self.unfold[(c * self.window + t) * self.positions + p]).ok()
+    }
+
+    /// For each output element: the largest element of its window, and the
+    /// first window element that holds it.
+    pub fn pool(&self, x: &[i8]) -> (Vec<i64>, Vec<i64>) {
+        assert_eq!(x.len(), self.n_in);
+        (0..self.n_out)
+            .map(|j| {
+                let mut best: Option<(i8, usize)> = None;
+                for t in 0..self.window {
+                    if let Some(input) = self.read_at(j, t) {
+                        if best.is_none_or(|(max, _)| x[input] > max) {
+                            best = Some((x[input], t));
+                        }
+                    }
+                }
+                let (max, arg) = best.expect("a window has an element off the padding");
+                (max as i64, arg as i64)
+            })
+            .unzip()
+    }
+
+    pub fn activate(&self, x: i8) -> i8 {
+        self.table[(x as i16 + 128) as usize]
+    }
+}
+
 /// One operation of a model.
 // A model has at most a few dozen of these, so the layers are held inline.
 #[allow(clippy::large_enum_variant)]
@@ -616,6 +728,7 @@ pub enum Op {
     /// A dense layer or a convolution.
     Linear(LinearOp),
     Add(AddOp),
+    MaxPool(MaxPoolOp),
 }
 
 impl From<LinearOp> for Op {
@@ -630,11 +743,18 @@ impl From<AddOp> for Op {
     }
 }
 
+impl From<MaxPoolOp> for Op {
+    fn from(op: MaxPoolOp) -> Self {
+        Op::MaxPool(op)
+    }
+}
+
 impl Op {
     pub fn name(&self) -> &str {
         match self {
             Op::Linear(op) => &op.name,
             Op::Add(op) => &op.name,
+            Op::MaxPool(op) => &op.name,
         }
     }
 
@@ -642,6 +762,7 @@ impl Op {
         match self {
             Op::Linear(op) => &op.output,
             Op::Add(op) => &op.output,
+            Op::MaxPool(op) => &op.output,
         }
     }
 
@@ -650,6 +771,7 @@ impl Op {
         match self {
             Op::Linear(op) => vec![&op.input],
             Op::Add(op) => vec![&op.a, &op.b],
+            Op::MaxPool(op) => vec![&op.input],
         }
     }
 
@@ -658,6 +780,7 @@ impl Op {
         match self {
             Op::Linear(op) => op.n_in,
             Op::Add(op) => op.n,
+            Op::MaxPool(op) => op.n_in,
         }
     }
 
@@ -666,6 +789,7 @@ impl Op {
         match self {
             Op::Linear(op) => op.n_out,
             Op::Add(op) => op.n,
+            Op::MaxPool(op) => op.n_out,
         }
     }
 
@@ -673,6 +797,7 @@ impl Op {
         match self {
             Op::Linear(op) => &op.table,
             Op::Add(op) => &op.table,
+            Op::MaxPool(op) => &op.table,
         }
     }
 
@@ -684,18 +809,19 @@ impl Op {
     pub fn as_linear(&self) -> Option<&LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) => None,
+            Op::Add(_) | Op::MaxPool(_) => None,
         }
     }
 
     pub fn as_linear_mut(&mut self) -> Option<&mut LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) => None,
+            Op::Add(_) | Op::MaxPool(_) => None,
         }
     }
 
-    /// The dense layer or convolution this is. Panics for an add.
+    /// The dense layer or convolution this is. Panics for any other
+    /// operation.
     pub fn linear(&self) -> &LinearOp {
         self.as_linear().expect("a dense layer or a convolution")
     }
@@ -940,8 +1066,9 @@ impl Model {
     /// How often each element of tensor `t` is read, by every operation
     /// that reads it. A table with a row per multiply reads an element once
     /// per multiply; a matmul check table reads it once for every place it
-    /// has in the layer's unfold; an add reads it once. The last tensor is
-    /// the model's output, read once per element by the verifier.
+    /// has in the layer's unfold; an add reads it once; a max pooling reads
+    /// it once for every window it is in. The last tensor is the model's
+    /// output, read once per element by the verifier.
     pub fn read_counts(&self, tensor: usize) -> Vec<u32> {
         let mut counts = vec![0u32; self.tensor_lens[tensor]];
         for (op, inputs) in self.ops.iter().zip(&self.inputs) {
@@ -960,6 +1087,13 @@ impl Model {
                         }
                     }
                     Op::Add(_) => counts.iter_mut().for_each(|c| *c += 1),
+                    Op::MaxPool(op) => {
+                        for &input in &op.unfold {
+                            if let Ok(input) = usize::try_from(input) {
+                                counts[input] += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1017,6 +1151,15 @@ enum OperationJson {
         output: String,
         table: Vec<i64>,
     },
+    MaxPool2d {
+        name: String,
+        input: String,
+        output: String,
+        table: Vec<i64>,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    },
 }
 
 impl OperationJson {
@@ -1024,7 +1167,8 @@ impl OperationJson {
         match self {
             OperationJson::Linear { name, .. }
             | OperationJson::Conv2d { name, .. }
-            | OperationJson::Add { name, .. } => name,
+            | OperationJson::Add { name, .. }
+            | OperationJson::MaxPool2d { name, .. } => name,
         }
     }
 }
@@ -1102,6 +1246,11 @@ impl Model {
                 OperationJson::Linear { .. } => &["weight_index", "input_index", "reset"],
                 OperationJson::Conv2d { .. } => &["unfold_index"],
                 OperationJson::Add { .. } => continue,
+                // A max pooling has wiring and no weights.
+                OperationJson::MaxPool2d { .. } => {
+                    wiring_keys.push(format!("{name}.unfold_index"));
+                    continue;
+                }
             };
             weight_keys.extend(["weight", "bias"].map(|part| format!("{name}.{part}")));
             wiring_keys.extend(parts.iter().map(|part| format!("{name}.{part}")));
@@ -1274,6 +1423,49 @@ impl Model {
                     ops.push(AddOp::new(name, a, b, output, n, int8_table(table)?)?.into());
                     output_shapes.push(shape.to_vec());
                 }
+                OperationJson::MaxPool2d {
+                    name,
+                    input,
+                    output,
+                    table,
+                    kernel,
+                    stride,
+                    padding,
+                } => {
+                    let [c, h, w] = shape_of(input)?[..] else {
+                        return err(format!(
+                            "{name}: a max pooling reads a (channels, height, width) tensor"
+                        ));
+                    };
+                    let shape = ConvShape {
+                        c_in: c,
+                        h,
+                        w,
+                        c_out: c,
+                        kernel: *kernel,
+                        stride: *stride,
+                        padding: *padding,
+                    };
+                    let [oh, ow] = shape.output_hw()?;
+                    let pool = MaxPoolOp::new(name, input, output, shape, int8_table(table)?)?;
+                    // As for a convolution: the exporter's wiring must be
+                    // the pooling the description declares.
+                    let exported = wiring.array(&key("unfold_index"), DType::I64)?;
+                    if exported.shape != [pool.unfold.len()]
+                        || exported
+                            .data
+                            .iter()
+                            .zip(&pool.unfold)
+                            .any(|(&got, &want)| got != want as i64)
+                    {
+                        return err(format!(
+                            "{name}: wiring unfold_index is not the wiring of the declared \
+                             max pooling"
+                        ));
+                    }
+                    ops.push(pool.into());
+                    output_shapes.push(vec![c, oh, ow]);
+                }
             }
         }
         let model = Self::new(ops)?;
@@ -1364,10 +1556,15 @@ pub struct LayerWitness {
     pub b_lo: Vec<i64>,
     pub b_hi: Vec<i64>,
     pub d: Vec<i64>,
-    /// The saturated value, before the activation.
+    /// The value the activation is applied to: the saturated value, or a
+    /// max pooling's maximum.
     pub pre: Vec<i64>,
     /// The operation's output tensor, after the activation.
     pub y: Vec<i64>,
+    /// A max pooling's hint: which element of its window each maximum is,
+    /// counted along the kernel's rows. Where several elements hold the
+    /// maximum, any of them will do. Empty for any other operation.
+    pub arg: Vec<i64>,
 }
 
 /// The saturate hints and the saturated value for a value `q`.
@@ -1393,6 +1590,7 @@ impl LayerWitness {
             d: hints.iter().map(|h| h.2).collect(),
             y: pre.iter().map(|&v| op.activate(v as i8) as i64).collect(),
             pre,
+            arg: vec![],
         }
     }
 
@@ -1418,6 +1616,20 @@ impl LayerWitness {
                     .map(|(&a, &b)| a as i64 + b as i64)
                     .collect();
                 Self::from_values(op, vec![], vec![], vec![], &sums)
+            }
+            Op::MaxPool(pool) => {
+                let (pre, arg) = pool.pool(inputs[0]);
+                Self {
+                    acc: vec![],
+                    q: vec![],
+                    r: vec![],
+                    b_lo: vec![],
+                    b_hi: vec![],
+                    d: vec![],
+                    y: pre.iter().map(|&v| op.activate(v as i8) as i64).collect(),
+                    pre,
+                    arg,
+                }
             }
         }
     }
@@ -1483,10 +1695,12 @@ impl ModelWitness {
     pub fn load(dir: &Path, model: &Model) -> Result<Self, ModelError> {
         const LINEAR_HINTS: [&str; 6] = ["acc", "q", "r", "b_lo", "b_hi", "d"];
         const ADD_HINTS: [&str; 3] = ["b_lo", "b_hi", "d"];
+        const MAX_POOL_HINTS: [&str; 1] = ["arg"];
         let hints = |op: &Op| -> &'static [&'static str] {
             match op {
                 Op::Linear(_) => &LINEAR_HINTS,
                 Op::Add(_) => &ADD_HINTS,
+                Op::MaxPool(_) => &MAX_POOL_HINTS,
             }
         };
         let mut witness = Npz::open(&dir.join("witness.npz"))?;
@@ -1518,6 +1732,7 @@ impl ModelWitness {
             };
             let (acc, q, r) = (hint("acc")?, hint("q")?, hint("r")?);
             let (b_lo, b_hi, d) = (hint("b_lo")?, hint("b_hi")?, hint("d")?);
+            let arg = hint("arg")?;
             layers.push(LayerWitness {
                 y: read(op.output().to_string(), DType::I8, n)?,
                 pre: read(key("pre"), DType::I8, n)?,
@@ -1527,6 +1742,7 @@ impl ModelWitness {
                 b_lo,
                 b_hi,
                 d,
+                arg,
             });
         }
         Ok(Self { x, layers })
@@ -2089,5 +2305,151 @@ mod tests {
             forged.layers[2],
             LayerWitness::honest(&model.ops[2], &[&t2, &t1])
         );
+    }
+
+    // ---- max pooling -----------------------------------------------------
+
+    fn pool_shape(
+        c: usize,
+        hw: [usize; 2],
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> ConvShape {
+        ConvShape {
+            c_in: c,
+            h: hw[0],
+            w: hw[1],
+            c_out: c,
+            kernel,
+            stride,
+            padding,
+        }
+    }
+
+    fn pool(shape: ConvShape) -> Result<MaxPoolOp, ModelError> {
+        MaxPoolOp::new("pool", "x", "y", shape, identity_table())
+    }
+
+    #[test]
+    fn a_max_pooling_by_hand() {
+        //  1  -3    5
+        // -8  -2   -9
+        //  4   0 -128
+        let x = [1i8, -3, 5, -8, -2, -9, 4, 0, -128];
+        let op = pool(pool_shape(1, [3, 3], [2, 2], [1, 1], [0, 0])).unwrap();
+        assert_eq!((op.n_in, op.n_out, op.positions, op.window), (9, 4, 4, 4));
+        assert_eq!(op.pool(&x), (vec![1, 5, 4, 0], vec![0, 1, 2, 2]));
+        // With padding of one and a stride of two, the corner windows hold
+        // one element, two, two and four. What is on padding does not
+        // count: the first maximum is 1 and not anything the padding holds.
+        let op = pool(pool_shape(1, [3, 3], [2, 2], [2, 2], [1, 1])).unwrap();
+        assert_eq!(op.n_out, 4);
+        assert_eq!(op.pool(&x), (vec![1, 5, 4, 0], vec![3, 3, 3, 2]));
+        let reads: Vec<Vec<Option<usize>>> = (0..4)
+            .map(|j| (0..4).map(|t| op.read_at(j, t)).collect())
+            .collect();
+        assert_eq!(reads[0], vec![None, None, None, Some(0)]);
+        assert_eq!(reads[1], vec![None, None, Some(1), Some(2)]);
+        assert_eq!(reads[2], vec![None, Some(3), None, Some(6)]);
+        assert_eq!(reads[3], vec![Some(4), Some(5), Some(7), Some(8)]);
+        // A window of negative elements beside padding has a negative
+        // maximum: padding is not a zero.
+        let op = pool(pool_shape(1, [1, 1], [2, 2], [1, 1], [1, 1])).unwrap();
+        assert_eq!(op.pool(&[-5]), (vec![-5; 4], vec![3, 2, 1, 0]));
+        // Where several elements hold the maximum, the first is named.
+        let op = pool(pool_shape(1, [2, 2], [2, 2], [2, 2], [0, 0])).unwrap();
+        assert_eq!(op.pool(&[-7, 3, 3, 3]), (vec![3], vec![1]));
+        // Channels are pooled apart.
+        let op = pool(pool_shape(2, [1, 2], [1, 2], [1, 1], [0, 0])).unwrap();
+        assert_eq!(op.pool(&[1, 2, -4, -3]), (vec![2, -3], vec![1, 1]));
+    }
+
+    #[test]
+    fn a_max_poolings_witness_follows_the_spec() {
+        let x = [1i8, -3, 5, -8, -2, -9, 4, 0, -128];
+        let shape = pool_shape(1, [3, 3], [2, 2], [1, 1], [0, 0]);
+        let op: Op = MaxPoolOp::new("pool", "x", "y", shape, relu_table())
+            .unwrap()
+            .into();
+        let w = LayerWitness::honest(&op, &[&x]);
+        assert_eq!(w.pre, vec![1, 5, 4, 0]);
+        assert_eq!(w.arg, vec![0, 1, 2, 2]);
+        assert_eq!(w.y, vec![1, 5, 4, 0]);
+        assert!(w.acc.is_empty() && w.q.is_empty() && w.r.is_empty());
+        assert!(w.b_lo.is_empty() && w.b_hi.is_empty() && w.d.is_empty());
+        // The activation follows the maximum.
+        let x = [-1i8, -3, -5, -8, -2, -9, -4, -6, -128];
+        let w = LayerWitness::honest(&op, &[&x]);
+        assert_eq!(w.pre, vec![-1, -2, -2, -2]);
+        assert_eq!(w.y, vec![0; 4]);
+    }
+
+    #[test]
+    fn max_pooling_shapes_are_checked() {
+        let good = pool_shape(2, [4, 5], [2, 3], [2, 2], [1, 1]);
+        let op = pool(good).unwrap();
+        assert_eq!((op.n_in, op.n_out, op.window), (40, 18, 6));
+        // Whatever the shape says of output channels, a channel is pooled
+        // on its own.
+        let odd = ConvShape { c_out: 7, ..good };
+        assert_eq!(pool(odd).unwrap(), op);
+        type Edit = fn(&mut ConvShape);
+        let bad: [(&str, Edit); 7] = [
+            // A window could lie wholly on padding.
+            ("padding as large as the kernel", |s| s.padding = [2, 1]),
+            ("padding as large as the kernel", |s| s.padding = [1, 3]),
+            ("a kernel larger than the input", |s| s.kernel = [7, 3]),
+            ("a stride of zero", |s| s.stride = [0, 1]),
+            ("no channels", |s| s.c_in = 0),
+            ("a window of 289", |s| {
+                s.kernel = [17, 17];
+                s.h = 20;
+                s.w = 20;
+            }),
+            ("a kernel of zero", |s| s.kernel = [0, 3]),
+        ];
+        for (what, edit) in bad {
+            let mut shape = good;
+            edit(&mut shape);
+            assert!(pool(shape).is_err(), "{what} was accepted");
+        }
+        // The largest window allowed.
+        let mut shape = pool_shape(1, [16, 16], [16, 16], [1, 1], [0, 0]);
+        assert_eq!(pool(shape).unwrap().window, MAX_POOL_WINDOW);
+        shape.kernel = [1, 1];
+        assert_eq!(pool(shape).unwrap().n_out, 256);
+        assert!(MaxPoolOp::new("../pool", "x", "y", good, identity_table()).is_err());
+        assert!(MaxPoolOp::new("pool", "x", "y", good, vec![0; 255]).is_err());
+    }
+
+    #[test]
+    fn a_max_pooling_reads_an_element_once_for_each_window_it_is_in() {
+        // 4 x 4, kernel 2, stride 1: a corner is in one window, an edge in
+        // two and the middle in four.
+        let shape = pool_shape(1, [4, 4], [2, 2], [1, 1], [0, 0]);
+        let ops: Vec<Op> = vec![pool(shape).unwrap().into()];
+        let model = Model::new(ops).unwrap();
+        assert_eq!((model.n_in(), model.n_out()), (16, 9));
+        assert_eq!(
+            model.read_counts(0),
+            vec![1, 2, 2, 1, 2, 4, 4, 2, 2, 4, 4, 2, 1, 2, 2, 1]
+        );
+        // A stride that skips elements reads them not at all.
+        let shape = pool_shape(1, [4, 4], [1, 1], [2, 2], [0, 0]);
+        let ops: Vec<Op> = vec![pool(shape).unwrap().into()];
+        let model = Model::new(ops).unwrap();
+        assert_eq!(
+            model.read_counts(0),
+            vec![1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0]
+        );
+        // A max pooling must read a tensor of its own input's size.
+        let ops: Vec<Op> = vec![
+            layer("a", "x", "t1", 4, 15).into(),
+            MaxPoolOp::new("pool", "t1", "t2", shape, identity_table())
+                .unwrap()
+                .into(),
+        ];
+        assert!(Model::new(ops).is_err());
     }
 }

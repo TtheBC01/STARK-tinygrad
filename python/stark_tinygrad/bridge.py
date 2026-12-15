@@ -12,18 +12,23 @@ members, so they must be written with ``numpy.savez``, never
                                 <op>.weight_index  int64  (n_out * n_in,)
                                 <op>.input_index   int64  (n_out * n_in,)
                                 <op>.reset         uint8  (n_out * n_in,)
-                                convolution:
+                                convolution and max pooling:
                                 <op>.unfold_index  int64  (window elements * positions,)
                                                           the input element read, -1 for padding
     <model dir>/commitment.json written by `setup`
     <run dir>/witness.npz       <model input>      int8   every tensor is one dimension:
                                 <op's output>      int8   its elements in row-major order
-                                <op>.pre           int8   saturated, before the activation
+                                <op>.pre           int8   before the activation: the
+                                                          saturated value, or a max
+                                                          pooling's maximum
                                 dense layer and convolution:
                                 <op>.acc           int64  accumulators
                                 <op>.q, .r         int64  rescale hints
-                                every operation, an add included:
+                                dense layer, convolution and add:
                                 <op>.b_lo, .b_hi, .d  int64  saturate hints
+                                max pooling:
+                                <op>.arg           int64  which element of its window
+                                                          each maximum is
     <run dir>/io.npz            <model input>      int8   the public statement
                                 <model output>     int8
     <run dir>/proof.bin         written by `prove`

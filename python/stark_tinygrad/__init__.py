@@ -27,6 +27,8 @@ from .quant import (
     ConvParams,
     DenseLayer,
     LinearParams,
+    MaxPoolLayer,
+    MaxPoolParams,
     QuantError,
     avg_pool_params,
     identity_table,
@@ -34,7 +36,7 @@ from .quant import (
     table_from_function,
 )
 from .run import Witness, run
-from .trace import activation, add, avg_pool2d, conv2d, flatten, linear
+from .trace import activation, add, avg_pool2d, conv2d, flatten, linear, max_pool2d
 
 __version__ = "0.0.0"
 
@@ -49,6 +51,8 @@ __all__ = [
     "conv2d",
     "flatten",
     "LinearParams",
+    "MaxPoolLayer",
+    "MaxPoolParams",
     "ModelDescription",
     "Prover",
     "ProverError",
@@ -59,6 +63,7 @@ __all__ = [
     "export",
     "identity_table",
     "linear",
+    "max_pool2d",
     "prove",
     "relu_table",
     "run",

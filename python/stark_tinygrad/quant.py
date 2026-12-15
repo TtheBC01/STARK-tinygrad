@@ -151,7 +151,10 @@ class LinearParams:
 
 def _pair(value, what: str, minimum: int) -> tuple[int, int]:
     """A (height, width) pair of integers, each at least ``minimum``."""
-    pair = (value, value) if isinstance(value, (int, np.integer)) else tuple(value)
+    try:
+        pair = (value, value) if isinstance(value, (int, np.integer)) else tuple(value)
+    except TypeError:
+        pair = ()
     if len(pair) != 2 or any(
         not isinstance(v, (int, np.integer)) or isinstance(v, bool) or v < minimum for v in pair
     ):
@@ -223,6 +226,62 @@ class ConvParams:
                 raise QuantError("the kernel is larger than the padded input")
             spatial.append((size + 2 * p - k) // s + 1)
         return (self.c_out, spatial[0], spatial[1])
+
+
+# --------------------------------------------------------------------------
+# Max pooling
+# --------------------------------------------------------------------------
+
+#: The most elements a max pooling's window may have. The prover's table for
+#: a pooling has a handful of columns for each.
+MAX_POOL_WINDOW = 256
+
+
+@dataclass(frozen=True)
+class MaxPoolParams:
+    """One 2-D max pooling over a (channels, height, width) tensor.
+
+    Each output element is the largest element of one window of its channel.
+    A window element that falls on padding does not count, so padding must be
+    smaller than the kernel: then every window has an element that does.
+    There is no rescale, and the output has the input's scale.
+    """
+
+    kernel: tuple[int, int]
+    #: Left out, the stride is the kernel: windows that do not overlap.
+    stride: tuple[int, int] | None = None
+    padding: tuple[int, int] = (0, 0)
+
+    def __post_init__(self) -> None:
+        kernel = _pair(self.kernel, "kernel", 1)
+        stride = kernel if self.stride is None else _pair(self.stride, "stride", 1)
+        padding = _pair(self.padding, "padding", 0)
+        if padding[0] >= kernel[0] or padding[1] >= kernel[1]:
+            raise QuantError("a max pooling's padding must be smaller than its kernel")
+        if kernel[0] * kernel[1] > MAX_POOL_WINDOW:
+            raise QuantError(f"a max pooling's window has at most {MAX_POOL_WINDOW} elements")
+        object.__setattr__(self, "kernel", kernel)
+        object.__setattr__(self, "stride", stride)
+        object.__setattr__(self, "padding", padding)
+
+    @property
+    def window(self) -> int:
+        """Elements of one window."""
+        return self.kernel[0] * self.kernel[1]
+
+    def output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, int, int]:
+        """The shape of the output for an input of shape (channels, h, w)."""
+        if len(input_shape) != 3:
+            raise QuantError(
+                "a max pooling reads a (channels, height, width) tensor, not one of shape "
+                f"{tuple(input_shape)}"
+            )
+        spatial = []
+        for size, k, s, p in zip(input_shape[1:], self.kernel, self.stride, self.padding):
+            if size + 2 * p < k:
+                raise QuantError("the kernel is larger than the padded input")
+            spatial.append((size + 2 * p - k) // s + 1)
+        return (int(input_shape[0]), spatial[0], spatial[1])
 
 
 # --------------------------------------------------------------------------
@@ -436,6 +495,26 @@ def avg_pool2d_ref(
     return np.clip(out, INT8_MIN, INT8_MAX).astype(np.int8)
 
 
+def max_pool2d_ref(x: np.ndarray, params: MaxPoolParams) -> np.ndarray:
+    """Max pooling by its definition: for each channel and each window, the
+    largest of the window's elements that are inside the input. Input and
+    output int8, shapes (channels, height, width)."""
+    _check_int8_array(x, "x")
+    channels, oh, ow = params.output_shape(x.shape)
+    (kh, kw), (sh, sw), (ph, pw) = params.kernel, params.stride, params.padding
+    _, height, width = x.shape
+    out = np.empty((channels, oh, ow), dtype=np.int8)
+    for c in range(channels):
+        for oy in range(oh):
+            for ox in range(ow):
+                # The window's rows and columns, cut off at the input's edge.
+                top, left = oy * sh - ph, ox * sw - pw
+                rows = slice(max(top, 0), min(top + kh, height))
+                cols = slice(max(left, 0), min(left + kw, width))
+                out[c, oy, ox] = x[c, rows, cols].max()
+    return out
+
+
 def rescale_ref(acc: np.ndarray, shift: int) -> np.ndarray:
     """q = floor((acc + 2**(s-1)) / 2**s), in int64."""
     _check_shift(shift)
@@ -590,6 +669,25 @@ def conv2d(x: Tensor, params: ConvParams) -> Tensor:
     return saturate(rescale(conv_accumulate(x, params), params.shift))
 
 
+def max_pool_max(x: Tensor, params: MaxPoolParams) -> Tensor:
+    """The largest element of each window, as int32 of shape (c, oh, ow).
+
+    The windows are the convolution's unfold, with -128 where a window
+    element is on padding. A window always has an element that is not, and
+    no element is below -128, so the padding never decides the maximum:
+    this is the largest of the elements that count.
+    """
+    _require_dtype(x, dtypes.int8, "x")
+    c, oh, ow = params.output_shape(tuple(x.shape))
+    grid = conv_unfold(x.cast(dtypes.int32), params.kernel, params.stride, params.padding, INT8_MIN)
+    return grid.reshape(c, params.window, oh * ow).max(axis=1).reshape(c, oh, ow)
+
+
+def max_pool2d(x: Tensor, params: MaxPoolParams) -> Tensor:
+    """Max pooling. int8 in, int8 out."""
+    return max_pool_max(x, params).cast(dtypes.int8)
+
+
 def rescale(acc: Tensor, shift: int) -> Tensor:
     """q = floor((acc + 2**(s-1)) / 2**s), as int32. On signed integers ``>>``
     is an arithmetic shift, which floors."""
@@ -665,6 +763,18 @@ class AddLayer:
     """An elementwise add of two tensors, saturated, followed by an optional
     table activation."""
 
+    table: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class MaxPoolLayer:
+    """A max pooling followed by an optional table activation."""
+
+    pool: MaxPoolParams
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:

@@ -13,7 +13,7 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 200, f"expected at least 200 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 218, f"expected at least 218 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
@@ -61,6 +61,13 @@ def test_rust_tests_pass(cargo):
         "prove::tests::a_prepared_model_is_for_its_own_model_and_parameters",
         "util::threads::tests::results_come_back_in_order_whatever_the_threads_and_weights",
         "util::threads::tests::a_panic_in_a_job_reaches_the_caller_with_its_message",
+        "prove::tests::honest_max_poolings_verify",
+        "prove::tests::a_maximum_that_is_no_element_of_the_window_is_refused",
+        "prove::tests::a_maximum_smaller_than_an_element_is_rejected",
+        "prove::tests::a_max_poolings_selector_that_is_not_a_bit_is_refused",
+        "prove::tests::a_max_pooling_run_on_a_different_tensor_is_rejected",
+        "prove::tests::poolings_that_share_a_table_cannot_exchange_their_rows",
+        "commitment::tests::table_lists_with_max_poolings",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"
 

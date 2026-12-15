@@ -30,6 +30,14 @@
 //!                         has: global average pooling, then a dense layer
 //!                         from 4 WIDTH channels. resnetp:3:16:32 is the
 //!                         layers of ResNet-20.
+//! lenet                   the layers of LeNet-5 on a 1 x 32 x 32 image, as
+//!                         examples/lenet5.py has them: two 5 x 5
+//!                         convolutions, each followed by a 2 x 2 max
+//!                         pooling, and three dense layers.
+//! vgg:WIDTH:SIZE          a VGG-style network on a 3 x SIZE x SIZE image:
+//!                         three stages of two 3 x 3 convolutions at WIDTH,
+//!                         2 WIDTH and 4 WIDTH channels, each stage followed
+//!                         by a 2 x 2 max pooling, and a dense layer.
 //! ```
 //!
 //! The weights are random. Nothing here is a trained model. The `resnet`
@@ -57,8 +65,8 @@ use serde_json::{json, Value};
 use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, TableSpec};
 use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::{
-    identity_table, relu_table, AddOp, ConvShape, LinearOp, MacWiring, Matmul, Model, ModelWitness,
-    Op,
+    identity_table, relu_table, AddOp, ConvShape, LinearOp, MacWiring, Matmul, MaxPoolOp, Model,
+    ModelWitness, Op,
 };
 use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
 use stark_tinygrad_prover::verify::verify;
@@ -123,7 +131,7 @@ impl Builder {
         self.parameters += (op.weight.len() + op.bias.len()) as u64;
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A convolution padded so that a stride of 1 keeps the image's size.
     fn conv(
         &mut self,
         input: usize,
@@ -133,6 +141,20 @@ impl Builder {
         stride: usize,
         relu: bool,
     ) -> usize {
+        self.conv_padded(input, channels, hw, kernel, stride, kernel / 2, relu)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_padded(
+        &mut self,
+        input: usize,
+        channels: (usize, usize),
+        hw: usize,
+        kernel: usize,
+        stride: usize,
+        padding: usize,
+        relu: bool,
+    ) -> usize {
         let shape = ConvShape {
             c_in: channels.0,
             h: hw,
@@ -140,7 +162,7 @@ impl Builder {
             c_out: channels.1,
             kernel: [kernel, kernel],
             stride: [stride, stride],
-            padding: [kernel / 2, kernel / 2],
+            padding: [padding, padding],
         };
         let output = self.next_tensor();
         let weight = (0..shape.c_out * shape.groups())
@@ -199,6 +221,31 @@ impl Builder {
         )
         .expect("an average within the accumulator bound");
         self.count(&op);
+        self.ops.push(op.into());
+        output
+    }
+
+    /// A max pooling of a `channels` x `hw` x `hw` tensor with a square
+    /// kernel, a stride equal to it and no padding or activation.
+    fn max_pool(&mut self, input: usize, channels: usize, hw: usize, kernel: usize) -> usize {
+        let shape = ConvShape {
+            c_in: channels,
+            h: hw,
+            w: hw,
+            c_out: channels,
+            kernel: [kernel, kernel],
+            stride: [kernel, kernel],
+            padding: [0, 0],
+        };
+        let output = self.next_tensor();
+        let op = MaxPoolOp::new(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            shape,
+            identity_table(),
+        )
+        .expect("a max pooling");
         self.ops.push(op.into());
         output
     }
@@ -334,6 +381,37 @@ fn build(spec: &str) -> Result<Built, String> {
                 ),
             )
         }
+        "lenet" => {
+            let first = b.conv_padded(0, (1, 6), 32, 5, 1, 0, true);
+            let pooled = b.max_pool(first, 6, 28, 2);
+            let second = b.conv_padded(pooled, (6, 16), 14, 5, 1, 0, true);
+            let pooled = b.max_pool(second, 16, 10, 2);
+            let fc1 = b.dense(pooled, 400, 120, true);
+            let fc2 = b.dense(fc1, 120, 84, true);
+            b.dense(fc2, 84, 10, false);
+            (32 * 32, "the layers of LeNet-5, 1x32x32 image".into())
+        }
+        "vgg" => {
+            let (width, image) = (number(1)?, number(2)?);
+            if image % 8 != 0 {
+                return Err(format!("{spec:?}: the image side must be a multiple of 8"));
+            }
+            let (mut at, mut channels, mut hw) = (0, 3, image);
+            for stage in 0..3 {
+                let out = width << stage;
+                at = b.conv(at, (channels, out), hw, 3, 1, true);
+                at = b.conv(at, (out, out), hw, 3, 1, true);
+                at = b.max_pool(at, out, hw, 2);
+                (channels, hw) = (out, hw / 2);
+            }
+            b.dense(at, channels * hw * hw, 10, false);
+            (
+                3 * image * image,
+                format!(
+                    "VGG-style network, 3x{image}x{image} image, {width} channels, three max poolings"
+                ),
+            )
+        }
         other => return Err(format!("unknown model family {other:?}")),
     };
     let input = (0..n_in).map(|_| b.rng.int8()).collect();
@@ -375,6 +453,7 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::MatmulCheck { .. } => "matmul_check",
         TableSpec::Rescale { .. } => "rescale",
         TableSpec::Add { .. } => "add",
+        TableSpec::MaxPool { .. } => "max_pool",
         TableSpec::Activation { .. } => "activation",
         TableSpec::Range { .. } => "range",
     }

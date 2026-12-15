@@ -827,6 +827,91 @@ The one not caught at first: **the layer function taking a tensor of any shape.*
 - The cost of a pooling's zero weights at widths above 256 channels.
 - The removal-check scripts of milestones 5 to 9 were in a scratch directory that has since been cleared. Their results are recorded above under each milestone; the scripts themselves would have to be written again to rerun them.
 
+## Milestone 11: max pooling
+
+The owner chose max pooling as the next operation and approved, before anything was built, the addition to the quantization spec and the additions to four file formats. Both are stated in DESIGN.md.
+
+### What was built
+
+- **The operation**, in the Rust model (`MaxPoolOp`) and the Python package (`MaxPoolParams`, `MaxPoolLayer`, `st.max_pool2d`).
+- **A table and its constraints** (`MaxPoolEval`): a row for each output element, with a cell and a selector for each element of the window. Poolings with windows of one size share a table.
+- **A reference** (`quant.max_pool2d_ref`), written from the definition: the largest element of each window, with the window cut off at the input's edge.
+- **The tinygrad implementation** (`quant.max_pool_max`): the convolution's unfold, padded with −128, and a maximum over each window.
+- **Export, run and the files**: the wiring comes from the same unfold as a convolution's; the run finds which element holds each maximum through the exported wiring.
+- **`examples/lenet5.py`**: the layers of LeNet-5, proved end to end from a script.
+- **`lenet` and `vgg` families in the measurement program.**
+
+### The exit test
+
+The layers of LeNet-5, with two max poolings, are proved from a Python script, under the test parameters and under the draft parameters, and the pooled tensors in the proof are the maxima.
+
+- `examples/lenet5.py` is accepted: 7 operations and 416,520 multiplies. On the development machine at the test parameters: export 2.2 s, once per model; run 0.07 s; prove 0.05 s through the command line; verify 0.01 s; a proof of 40 kB.
+- The test reads the tensors the proof is about back from `witness.npz` and compares both pooled tensors with the reference.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. `cargo test`, in both profiles: 218 and 3 pass. 19 of the 218 are new.
+- `cargo check --no-default-features --lib`: the verifier still builds without the prover.
+- `uv run pytest`: 826 passed, 10 skipped, all ten "too slow on the emulator". 120 are new, in `tests/test_max_pooling.py`.
+- Measured with the draft parameters (`docs/measurements/m11.jsonl`):
+
+| Model | Operations | Multiplies | Tables | Columns | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `lenet`, the layers of LeNet-5 | 7 | 416,520 | 15 | 762 | 127 ms | 8.0 ms | 647 kB | 52 MB |
+| `vgg:16:32`, six convolutions and three max poolings | 10 | 9,889,792 | 15 | 698 | 196 ms | 9.4 ms | 665 kB | 193 MB |
+| `vgg:32:32` | 10 | 38,653,952 | 15 | 716 | 290 ms | 9.8 ms | 719 kB | 380 MB |
+| `vgg:64:32` | 10 | 152,805,376 | 15 | 752 | 483 ms | 11.5 ms | 791 kB | 764 MB |
+| `resnetp:3:16:32`, for comparison: no max pooling | 32 | 41,075,328 | 24 | 1,143 | 403 ms | 12.2 ms | 963 kB | 658 MB |
+
+- **A max pooling table is cheap beside a convolution's.** With a window of w elements it has 6 + 2w preprocessed columns, 2w + 2 in the main trace and 4(w + 1) in the interaction trace: 44 columns for a 2 × 2 window and 84 for 3 × 3, at a row for each output element. A network's three poolings share one table.
+- **The ResNet-20 layers measure 963 kB and 403 ms here against 945 kB and 390 ms at milestone 10**, with the same tables and columns. The table list and the arithmetizer's name are part of the transcript, so the queries fall elsewhere and the openings share more or fewer hashes. The time is within what one run varies by; the measurements are single runs.
+
+### Things learned
+
+- **Max pooling needs no range check of its own and no saturation.** The maximum is one of the elements read, so it is an int8 because they are.
+- **Padding as "does not count" cost nothing extra in the constraints.** A cell on padding is simply not read from the bus. It is free, and it is harmless: see the gadget's description in DESIGN.md.
+- **tinygrad's own float max pooling agrees** with the reference on every case tested, padding included.
+- **The convolution's unfold served unchanged** for values and for wiring. A pooling's wiring is a convolution's whose kernel reads each channel on its own.
+- **A window need not be selected only once.** A constraint that exactly one selector is set over the whole window would be redundant, as b\_lo · b\_hi = 0 was in the saturate gadget: a second selector on a cell on padding only demands that the cell equal the maximum.
+
+### Checking that the tests bite
+
+24 removals or alterations (`mutate_m11.py`, outside the repository). 22 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| A selector need not be a bit | The forgery with selectors of −1 and 2 |
+| Nothing need be selected | A maximum larger than every element, with no selection |
+| The maximum need not be the selected element | The same, with the largest element selected |
+| An element on padding may be the one selected | The same, with a cell on padding selected |
+| The maximum need not be at least each element | A smaller element claimed as the maximum |
+| Padding as large as the kernel; a window of any size (Rust and Python) | The shape and parameter tests |
+| A table list with any window; a pooling with a rescale table | The table-list tests |
+| The last of several maxima named (Rust and Python) | The by-hand and wiring tests |
+| A selection outside the window not checked | The witness test |
+| The loader taking any wiring for a pooling | Setup's refusals, through the command line |
+| Padding counted as zero in tinygrad | tinygrad against the reference |
+| The stride defaulting to 1; the reference's windows one short at the edge | The parameter and by-hand tests |
+| Padding tying with the lowest value in the run's selection | The wiring test on a tensor of −128 |
+| A run taking any pooling for the exported one; not comparing maxima | The run tests |
+| A float kernel raising a `TypeError` | The parameter test |
+
+The two not caught at first:
+
+- **A pooling's witness with saturation hints.** The test gave one hint array where an add has three, so a prover that took a whole set would have passed it. The test now gives the whole set. The hints would have been ignored, so this was not a soundness matter.
+- **A pooling of a tensor with more than three dimensions recorded.** Equivalent: the unfold refuses such a tensor itself.
+
+Five of the constraint alterations keep every honest proof valid, which is what makes them worth running: they are caught only by a test that makes the forgery. Alterations to the bus reads, the activation lookup and the emit are not in the list, because they break honest proofs and any test catches them.
+
+### Not covered
+
+- A trained model. The weights are random.
+- Windows of more than nine elements in a proof. The largest proved is 3 × 3; the limit of 256 is tested as a limit only.
+- Max pooling with dilation or with windows rounded up at the edge (`ceil_mode`), which are not in the spec.
+- The LeNet example on tinygrad's emulator and on CUDA and CL. It ran on the NV backend; the smaller model of the tests ran on all four.
+- Memory and time are single runs.
+- The removal checks were run on the prover's library tests or on `tests/test_max_pooling.py`, whichever covers the altered code, not on both suites each time.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

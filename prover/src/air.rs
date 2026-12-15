@@ -11,6 +11,7 @@
 //! | Matmul check | a few per column of a weight matrix | takes the place of multiply-accumulate: reads each input element and proves a random combination of a layer's products |
 //! | Rescale | one per output element | takes an accumulator, proves the rescale, saturates, applies the activation, and emits the output element |
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
+//! | Max pooling | one per output element | reads the elements of a window, proves which is the largest, applies the activation, and emits the output element |
 //! | Activation | 256 | an activation table |
 //! | Range | 256 | the values 0 to 255 |
 //!
@@ -25,6 +26,7 @@
 //! * A rescale table holds layers with the same shift and quotient width,
 //!   proved the same way.
 //! * An add table holds adds.
+//! * A max pooling table holds poolings with windows of one size.
 //! * An activation table is one table of 256 entries; operations that use
 //!   the same entries use the same table.
 //! * A multiply-accumulate table is still one operation's own.
@@ -227,6 +229,13 @@ pub enum TableSpec {
         ops: Vec<u32>,
         log_size: u32,
     },
+    /// The max poolings with one size of window, each with its activation.
+    MaxPool {
+        ops: Vec<u32>,
+        log_size: u32,
+        /// Elements of a window: kernel height times kernel width.
+        window: u32,
+    },
     /// Activation table `id`. Which operations use it is in their own
     /// tables' preprocessed columns.
     Activation {
@@ -281,6 +290,12 @@ pub const ADD_PREPROCESSED: [&str; 7] = [
     "tensor",
     "act",
 ];
+/// A max pooling table's columns before those of its window: `src` is the
+/// bus id of the tensor a row reads. After them come, for each element of
+/// the window, the index of the input element it reads and whether it reads
+/// one at all.
+pub const MAX_POOL_PREPROCESSED: [&str; 6] =
+    ["idx", "is_real", "read_count", "src", "tensor", "act"];
 pub const ACTIVATION_PREPROCESSED: [&str; 2] = ["x", "y"];
 pub const RANGE_PREPROCESSED: [&str; 1] = ["value"];
 
@@ -333,7 +348,8 @@ impl TableSpec {
             | TableSpec::Mac { log_size, .. }
             | TableSpec::MatmulCheck { log_size, .. }
             | TableSpec::Rescale { log_size, .. }
-            | TableSpec::Add { log_size, .. } => log_size,
+            | TableSpec::Add { log_size, .. }
+            | TableSpec::MaxPool { log_size, .. } => log_size,
             TableSpec::Activation { .. } | TableSpec::Range {} => LOG_BYTE_TABLE,
         }
     }
@@ -345,7 +361,8 @@ impl TableSpec {
             TableSpec::Mac { op, .. } => std::slice::from_ref(op),
             TableSpec::MatmulCheck { ops, .. }
             | TableSpec::Rescale { ops, .. }
-            | TableSpec::Add { ops, .. } => ops,
+            | TableSpec::Add { ops, .. }
+            | TableSpec::MaxPool { ops, .. } => ops,
             TableSpec::Input { .. } | TableSpec::Activation { .. } | TableSpec::Range {} => &[],
         }
     }
@@ -379,6 +396,7 @@ impl TableSpec {
                 Matmul::Check => &RESCALE_CHECK_PREPROCESSED,
             },
             TableSpec::Add { .. } => &ADD_PREPROCESSED,
+            TableSpec::MaxPool { .. } => &MAX_POOL_PREPROCESSED,
             TableSpec::Activation { .. } => &ACTIVATION_PREPROCESSED,
             TableSpec::Range {} => &RANGE_PREPROCESSED,
         };
@@ -391,6 +409,10 @@ impl TableSpec {
                 names.extend(MATMUL_CHECK_GROUP_PREPROCESSED.map(String::from));
             }
             names.extend(MATMUL_CHECK_LINK_PREPROCESSED.map(String::from));
+        }
+        if let TableSpec::MaxPool { window, .. } = *self {
+            names.extend((0..window).map(index_column_name));
+            names.extend((0..window).map(real_column_name));
         }
         names
     }
@@ -406,6 +428,7 @@ impl TableSpec {
             TableSpec::MatmulCheck { .. } => format!("op{}/matmul", first()),
             TableSpec::Rescale { .. } => format!("op{}/rescale", first()),
             TableSpec::Add { .. } => format!("op{}/add", first()),
+            TableSpec::MaxPool { .. } => format!("op{}/max_pool", first()),
             TableSpec::Activation { id } => format!("activation{id}"),
             TableSpec::Range {} => "range".into(),
         }
@@ -429,14 +452,15 @@ pub fn weight_column_name(t: u32) -> String {
     format!("w{t}")
 }
 
-/// The matmul check table's column of input element indices for value
-/// column `t`.
+/// The column of input element indices for value column `t` of a matmul
+/// check table, or for window element `t` of a max pooling table.
 pub fn index_column_name(t: u32) -> String {
     format!("idx{t}")
 }
 
-/// The matmul check table's column saying whether value column `t` reads an
-/// input element. It is 0 for padding and for a spare slot.
+/// The column saying whether value column `t` of a matmul check table, or
+/// window element `t` of a max pooling table, reads an input element. It is
+/// 0 for padding and for a spare slot.
 pub fn real_column_name(t: u32) -> String {
     format!("real{t}")
 }
@@ -1086,6 +1110,108 @@ impl FrameworkEval for AddEval {
 }
 
 // ---------------------------------------------------------------------------
+// Max pooling
+// ---------------------------------------------------------------------------
+
+/// One row per output element. With `x_t` the elements of the row's window,
+/// `m` the claimed maximum and `s_t` a selector for each element:
+///
+/// * `m - x_t` is looked up in the Range table for every `t`, so `m` is at
+///   least every element;
+/// * each `s_t` is a bit, and the bits of the elements that are read add up
+///   to one on a real row, so exactly one element that is read is selected;
+/// * `sum_t s_t * (m - x_t) = 0`. Every term is a bit times a value from 0
+///   to 255, so each selected term is zero: `m` is the selected element.
+///
+/// So `m` is an element of the window and no element is larger.
+///
+/// An element that falls on padding is not read from the bus, and its cell
+/// is the prover's to fill. That is harmless: the cell must still be at
+/// most `m` to pass its range lookup, which it can always be, and it cannot
+/// be the one element the second rule requires, because that one is read.
+/// A selector set on such an element only adds the third rule's demand that
+/// the cell equal `m`.
+#[derive(Clone)]
+pub struct MaxPoolEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for MaxPoolEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::MaxPool { window, .. } = self.spec else {
+            unreachable!("a MaxPoolEval is built from a MaxPool spec")
+        };
+        let pre =
+            |eval: &mut E, name: &str| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let is_real = pre(&mut eval, "is_real");
+        let read_count = pre(&mut eval, "read_count");
+        let src = pre(&mut eval, "src");
+        let tensor = pre(&mut eval, "tensor");
+        let act = pre(&mut eval, "act");
+        let index: Vec<E::F> = (0..window)
+            .map(|t| pre(&mut eval, &index_column_name(t)))
+            .collect();
+        let real: Vec<E::F> = (0..window)
+            .map(|t| pre(&mut eval, &real_column_name(t)))
+            .collect();
+
+        let x: Vec<E::F> = (0..window).map(|_| eval.next_trace_mask()).collect();
+        let selector: Vec<E::F> = (0..window).map(|_| eval.next_trace_mask()).collect();
+        let max = eval.next_trace_mask();
+        let y = eval.next_trace_mask();
+
+        // Each selector is a bit. Left free, the two sums below could be
+        // solved for field-valued selectors whatever the maximum is.
+        for s in &selector {
+            eval.add_constraint(s.clone() * (s.clone() - constant::<E>(1)));
+        }
+        // One element that is read is selected, on a real row.
+        let selected = selector
+            .iter()
+            .zip(&real)
+            .fold(E::F::zero(), |sum, (s, real)| {
+                sum + s.clone() * real.clone()
+            });
+        eval.add_constraint(selected - is_real);
+        // The maximum is every selected element.
+        let distance = selector.iter().zip(&x).fold(E::F::zero(), |sum, (s, x)| {
+            sum + s.clone() * (max.clone() - x.clone())
+        });
+        eval.add_constraint(distance);
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        // The elements of the window, where they are not padding.
+        for ((x, index), real) in x.iter().zip(index).zip(real) {
+            entries.add(E::EF::from(real), src.clone(), index, x.clone());
+        }
+        // The maximum is at least each of them.
+        for x in x {
+            entries.range(max.clone() - x);
+        }
+        // The activation. The maximum is int8 already: it is an element
+        // read from a tensor.
+        entries.read(act, max, y.clone());
+        // Emit the output element, as often as it is read.
+        entries.add(-E::EF::from(read_count), tensor, idx, y);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Activation and Range
 // ---------------------------------------------------------------------------
 
@@ -1171,6 +1297,7 @@ pub enum TableComponent {
     MatmulCheck(FrameworkComponent<MatmulCheckEval>),
     Rescale(FrameworkComponent<RescaleEval>),
     Add(FrameworkComponent<AddEval>),
+    MaxPool(FrameworkComponent<MaxPoolEval>),
     Activation(FrameworkComponent<ActivationEval>),
     Range(FrameworkComponent<RangeEval>),
 }
@@ -1183,6 +1310,7 @@ impl TableComponent {
             TableComponent::MatmulCheck(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
+            TableComponent::MaxPool(c) => c,
             TableComponent::Activation(c) => c,
             TableComponent::Range(c) => c,
         }
@@ -1198,6 +1326,7 @@ impl TableComponent {
             TableComponent::MatmulCheck(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
+            TableComponent::MaxPool(c) => c,
             TableComponent::Activation(c) => c,
             TableComponent::Range(c) => c,
         }
@@ -1241,6 +1370,11 @@ pub fn components(
                 TableSpec::Add { .. } => {
                     TableComponent::Add(FrameworkComponent::new(a, AddEval { spec, relation }, sum))
                 }
+                TableSpec::MaxPool { .. } => TableComponent::MaxPool(FrameworkComponent::new(
+                    a,
+                    MaxPoolEval { spec, relation },
+                    sum,
+                )),
                 TableSpec::Activation { .. } => TableComponent::Activation(
                     FrameworkComponent::new(a, ActivationEval { spec, relation }, sum),
                 ),
@@ -1419,6 +1553,65 @@ mod tests {
     }
 
     #[test]
+    fn a_max_pooling_table_has_columns_for_each_element_of_its_window() {
+        let tables = |ops: Vec<u32>, window: u32| {
+            vec![
+                TableSpec::Input { log_size: 4 },
+                TableSpec::MaxPool {
+                    ops,
+                    log_size: 6,
+                    window,
+                },
+                TableSpec::Activation { id: 0 },
+                TableSpec::Range {},
+            ]
+        };
+        let without = size(&[
+            TableSpec::Input { log_size: 4 },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Range {},
+        ]);
+        for window in [1usize, 2, 4, 6, 9] {
+            let list = tables(vec![3], window as u32);
+            let with = size(&list);
+            let own: [usize; 3] =
+                std::array::from_fn(|tree| with.columns[tree] - without.columns[tree]);
+            // Preprocessed: six, and an index and a flag for each element.
+            // Main: a cell and a selector for each element, the maximum
+            // and the output. Interaction: a read and a range lookup for
+            // each element, the activation and the emit, two to a column
+            // of four coordinates.
+            assert_eq!(own, [6 + 2 * window, 2 * window + 2, 4 * (window + 1)]);
+            // A bit constraint for each selector, the two sums, and one
+            // for each interaction column.
+            assert_eq!(
+                constraint_count(&list) - constraint_count(&list[..1]) - 2,
+                window + 2 + (window + 1)
+            );
+            // Sharing does not change the columns.
+            assert_eq!(size(&tables(vec![3, 5, 8], window as u32)), with);
+        }
+        let table = &tables(vec![3, 5], 2)[1];
+        assert_eq!(
+            table.preprocessed_names(),
+            [
+                "idx",
+                "is_real",
+                "read_count",
+                "src",
+                "tensor",
+                "act",
+                "idx0",
+                "idx1",
+                "real0",
+                "real1"
+            ]
+        );
+        assert_eq!(table.column_id("real1").id, "op3/max_pool/real1");
+        assert_eq!(table.ops(), [3, 5]);
+    }
+
+    #[test]
     fn limb_plans() {
         let cases = [
             (1, 1, 1),
@@ -1494,10 +1687,16 @@ mod tests {
                 ops: vec![2],
                 log_size: 4,
             },
+            TableSpec::MaxPool {
+                ops: vec![4, 5],
+                log_size: 5,
+                window: 6,
+            },
             TableSpec::Activation { id: 0 },
             TableSpec::Range {},
         ];
         let json = serde_json::to_string(&tables).unwrap();
+        assert!(json.contains(r#"{"kind":"max_pool","ops":[4,5],"log_size":5,"window":6}"#));
         assert!(json.contains(r#"{"kind":"mac","op":0,"input":0,"log_size":6}"#));
         assert!(json.contains(r#"{"kind":"add","ops":[2],"log_size":4}"#));
         assert!(json.contains(

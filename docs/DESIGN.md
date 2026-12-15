@@ -113,6 +113,7 @@ stark-tinygrad/
     mnist_scale_mlp.py  # a 784-128-64-10 model proved end to end, both ways
     residual_cnn.py     # a small CNN with a residual connection proved end to end
     resnet20.py         # the layers of ResNet-20, with its pooled head, proved end to end
+    lenet5.py           # the layers of LeNet-5, with its max poolings, proved end to end
   tests/              # differential and negative tests, driven from Python
   docs/
     DESIGN.md         # this document
@@ -372,6 +373,7 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Clamp to int8 | Saturate q to \[−128, 127\] with two selector bits and range lookups; constraints are in the quantization spec |  |
 | Single-input activation (ReLU, SiLU, GELU, sigmoid, tanh) | Lookup of (x, y) into a 256-row table | The table is computed once offline in floating point. Cost is the same for every function. |
 | Elementwise add (residual connections) | y = saturate(a + b), then the activation table | Both inputs are at the same scale in v0, so there is no rescale: each input was brought to that scale by the layer that produced it. Built at milestone 6. |
+| Max pooling | y = the largest element of a window, then the activation table | No rescale and no saturation: the maximum is one of the int8 elements read. A selector for each element of the window says which. Built at milestone 11. |
 | Movement (reshape, permute, pad, expand, stride) | None | Changes only which index reads which, which is wiring. |
 
 ### Tables
@@ -383,6 +385,7 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Matmul check, in place of multiply-accumulate, shared by layers of one shape | weights, a few per row; for each value column the index of the input element it reads and a flag saying whether it reads one; with several rows to a group, two selectors marking a group's first and last row; the bus id of the tensor a row reads; flags for a layer's first and last row; the layer's key for its sum | input values, a few per row; in the interaction trace, a running sum, and with several rows to a group the group's running weights and running values |
 | Rescale, a row per layer output, shared by layers of one shift and quotient width (also holds saturate and activation columns) | output index, real-row flag, read count; the bus ids of the tensor a row writes, of the activation table it uses and of the multiply table its accumulator comes from. The shift and quotient width are table parameters. With the matmul check: output index, read count, bias, two selectors for the running sum, and the same two bus ids. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value. With the matmul check, a running sum in the interaction trace. |
 | Add, shared by adds (also holds their saturate and activation columns) | element index, real-row flag, read count; the bus ids of the two tensors a row reads, of the tensor it writes and of the activation table it uses | both input values, b\_lo, b\_hi, d, saturated value, output value |
+| Max pooling, a row per output element, shared by poolings with windows of one size (also holds their activation columns) | element index, real-row flag, read count; the bus ids of the tensor a row reads, of the tensor it writes and of the activation table it uses; for each element of the window the index of the input element it reads and a flag saying whether it reads one. The window's size is a table parameter. | for each element of the window its value and a selector; the maximum; the output value |
 | Activation function, one for each different table of 256 entries | input, output | multiplicity |
 | Range | value | multiplicity |
 
@@ -547,6 +550,7 @@ Operations whose tables would have the same parameters now share a table:
 | Matmul check | Layers of one shape: the same output channels, positions and row layout |
 | Rescale | Layers of one shift and quotient width, proved the same way |
 | Add | Adds |
+| Max pooling | Poolings whose windows have the same number of elements |
 | Activation | Operations that use the same 256 entries |
 | Multiply-accumulate | Nothing: a dense layer proved by rows keeps its own |
 
@@ -554,7 +558,7 @@ Operations whose tables would have the same parameters now share a table:
 - **What differs between two operations of a table is preprocessed**: the weights and wiring as before, and now the bus ids of the tensors a row reads and writes and of the activation table it uses. Which tensors an operation reads is therefore under the root and no longer in the table list.
 - **A layer's two tables are linked by the bus, not by a claim.** Each table's running sum restarts on a layer's first row. On the layer's last row the matmul check table puts its sum on the bus, as the four coordinates of an extension-field element under the layer's key, and the rescale table reads its own sum under the same key. The key is the bus id of the layer's output tensor. The proof no longer carries a claim for each checked layer.
 - **A false product no longer stops the prover.** With every constraint satisfied, the two sums differ where they meet, the lookup sums do not cancel, and the verifier's sum check rejects the proof. That is how a layer proved by rows has always failed.
-- **The table list says which operations each table holds**, and the verifier requires every operation to be in the tables it should be: one multiply, matmul check or add table, and for a layer one rescale table that proves its products the same way.
+- **The table list says which operations each table holds**, and the verifier requires every operation to be in the tables it should be: one multiply, matmul check, add or max pooling table, and for a layer one rescale table that proves its products the same way.
 
 **How far tables are shared is the prover's choice, and it is limited.** Several steps of the proof library cost in proportion to the tallest table, whatever the total number of cells. One table for all the layers of a shape makes that table many times taller, and measured on the ResNet-20 shape it made the prover 70% slower and its memory 67% larger. So:
 
@@ -625,7 +629,21 @@ The floor is toward negative infinity, which is Python's `//` and an arithmetic 
 - For any other window of N elements, s is the largest shift with 2^s ≤ 127 · N and m is 2^s / N rounded to the nearest integer, which is between 64 and 127. Then m / 2^s is 1 / N to within one part in 127: 0.49% high for a 7 × 7 window, 0.20% high for 3 × 3. The spec has power-of-two scales only, so this is the nearest average it can state.
 - Padding is zero padding and counts in the average: the divisor is always the whole window.
 
-Nothing about it is special to the prover, the exporter or the file formats. Its weights, nearly all zero, are in the model like any others. Max pooling is not built: it is a different operation and needs a table of its own.
+Nothing about it is special to the prover, the exporter or the file formats. Its weights, nearly all zero, are in the model like any others.
+
+**Max pooling**, added to the spec at milestone 11 with the owner's agreement. It reads a (channels, height, width) tensor, and each output element is the largest element of one window of its channel:
+
+```latex
+y_{c,i,j} = \max \{\, x_{c,\; i \cdot s_h + k_h - p_h,\; j \cdot s_w + k_w - p_w} \,\}
+```
+
+over the kernel offsets (k\_h, k\_w) whose element is inside the input.
+
+- **Padding does not count.** A window element that falls on padding is left out of the maximum. It is not a zero, as it is for a convolution: a window of negative elements beside padding has a negative maximum.
+- **Padding is smaller than the kernel**, in each direction. Then every window has at least one element inside the input, and the maximum is never over nothing.
+- **There is no rescale and no saturation.** The output has the input's scale, and the maximum is an int8 because it is one of the elements.
+- **An activation table may follow**, as after any layer.
+- **A window has at most 256 elements.** The stride defaults to the kernel in the package; the files always state it.
 
 ### Rules for the tinygrad implementation
 
@@ -664,6 +682,7 @@ Signed values are range-checked by adding an offset: v in \[−2^(B−1), 2^(B�
 | Activation | none beyond x and y | (x, y) is in the activation table |
 | Matmul check | the input values; in the interaction trace, running sums | every input value that is read is its producer's, over the bus at a preprocessed index; the layer's products, weighted by powers of a challenge, add up to the layer's claim; so do the rescale table's accumulators less their biases |
 | Add | both input values; b\_lo, b\_hi, d | each input read from its producer over the bus at the element's own index; the saturate gadget on a + b, with d a single byte; the activation lookup |
+| Max pooling | the value x\_t of each element of the window; a selector s\_t for each; the maximum m | each x\_t that is not on padding read from its producer over the bus at a preprocessed index; m − x\_t in the range table for every t; each s\_t is 0 or 1; the s\_t of the elements that are read add up to 1; Σ s\_t · (m − x\_t) = 0; the activation lookup on m |
 
 The hints are defined in the reference (`rescale_hints_ref`, `saturate_hints_ref`): r = acc + 2^(s−1) − q · 2^s; b\_hi = 1 exactly when q > 127; b\_lo = 1 exactly when q < −128. A test checks that they satisfy every equation in the table above.
 
@@ -675,16 +694,32 @@ Testing it changed the gadget in three ways from the first proposal:
 - **The constraint b\_lo · b\_hi = 0 was dropped.** With both bits set the equation for d gives −257 whatever q is, and the range check on d rejects it. No test could be written that only this constraint catches, which is what showed it was redundant.
 - **The lookup of y + 128 was dropped.** The activation lookup already forces the saturated value into int8. Every layer has an activation table; a layer with no activation uses the identity table. An operation without a table would need this lookup back.
 
+**The max pooling gadget**, built at milestone 11. Three facts make m the maximum:
+
+- **m is at least every element.** Each m − x\_t is looked up in the range table, so it is between 0 and 255.
+- **Exactly one element that is read is selected.** Each selector is a bit, and the bits of the elements that are not on padding add up to 1.
+- **m is the selected element.** Σ s\_t · (m − x\_t) is a sum of bits times values from 0 to 255, at most 256 of them, so it is zero in the field only if every selected term is zero.
+
+So m is an element of the window and no element is larger. Points that tests settled:
+
+- **The bit constraints are essential here too.** With selectors of −1 and 2 on elements of 33 and 34, one element is selected by count and the sum for a claimed maximum of 35 is zero. A test makes that forgery, in which every lookup holds, and checks that the prover cannot prove it.
+- **A cell on padding is the prover's to fill.** It is read from no tensor. It must still pass its range lookup, which it can with any value from m − 255 to m, and it cannot be the one element the count requires, because that one is read. A selector set on it as well only demands that the cell equal m.
+- **Which element is selected is a hint, not part of the statement.** Where several elements hold the maximum, any of them is accepted. The run names the first.
+- **The maximum needs no range check of its own.** It is an element read from a tensor, and the activation lookup has entries for int8 inputs only.
+- **A padding row** reads nothing and emits nothing. Its bits are still bits, its distances are still looked up and its output is still the activation of its maximum.
+
 ## File formats v0
 
-The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m9`. Each file carries a `schema_version` so the prover can reject a mismatch.
+The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m11`. Each file carries a `schema_version` so the prover can reject a mismatch.
 
-Three changes have been agreed since the freeze:
+Four changes have been agreed since the freeze:
 
 - **Milestone 5.** The proof carries one matmul claim per checked layer, which took `proof.bin` from version 1 to 2; the commitment's table list gained the `matmul_check` table and a `matmul` field on the rescale table; and the arithmetizer name moved from `m4` to `m5`.
 - **Milestone 6, additions only.** `model.json` gained two operation types, `conv2d` (with `kernel`, `stride` and `padding`) and `add` (with `inputs`, two tensor names, in place of `input`, and no `shift`), and a tensor's shape may have three dimensions. `wiring.npz` gained one array per convolution, `<operation>.unfold_index`. `witness.npz` holds an add's `pre`, `b_lo`, `b_hi` and `d`, and no accumulator or rescale hints for it. The commitment's table list gained the `add` table; the `mac` and `matmul_check` tables name the tensor they read, and `matmul_check` has `c_out`, `positions`, `w_cols` and `x_cols` in place of `n_out`; each entry of `info` has a `kind`. The arithmetizer name moved to `m6`. `proof.bin` kept its layout and its version. What a dense-only model's files contain did not change, apart from the arithmetizer name.
 
 - **Milestone 9, shared tables.** In the commitment's table list a `matmul_check`, `rescale` or `add` entry has `ops`, the operations whose rows the table holds, in place of `op`; it no longer names the tensors read, which are in preprocessed columns; an `activation` entry has `id`, the number of an activation table, in place of `op`; and tables come kind by kind. The proof no longer carries matmul claims, which took `proof.bin` from version 2 to 3. The arithmetizer name moved from `m6` to `m9`. A commitment or proof made before does not verify, as after any change to the constraints.
+
+- **Milestone 11, additions only.** `model.json` gained the operation type `max_pool2d`, with `input`, `output`, `table`, `kernel`, `stride` and `padding`, and no `shift`. `wiring.npz` gained one array for each max pooling, `<operation>.unfold_index`, laid out as a convolution's. `witness.npz` holds a max pooling's `pre`, which is the maximum, and `arg`, int64, which says for each output element which element of its window the maximum is, counted along the kernel's rows; it holds no accumulator, rescale or saturate hints for it. The commitment's table list gained the `max_pool` table, with `ops`, `log_size` and `window`, between the `add` tables and the `activation` tables, and an entry of `info` may have the kind `max_pool2d`. The arithmetizer name moved from `m9` to `m11`. `proof.bin` is unchanged. A commitment made before does not verify, as after any change to the constraints.
 
 **As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
 
@@ -692,16 +727,16 @@ Three changes have been agreed since the freeze:
 - **Each archive holds exactly the arrays expected.** A missing array is unusable; an extra one usually means a misspelled key, so it is refused too.
 - **Every array's element type is checked on read and never converted.**
 
-Array keys are `<operation>.weight`, `<operation>.bias`, `<operation>.weight_index`, `<operation>.input_index`, `<operation>.reset`, `<operation>.unfold_index`, the tensors' names, and `<operation>.pre`, `.acc`, `.q`, `.r`, `.b_lo`, `.b_hi` and `.d`. A dense layer's weight has shape (n\_out, n\_in) and a convolution's (c\_out, c\_in, kernel height, kernel width). Every other array has one dimension: a tensor is its elements in row-major order, whatever its shape, and the shape is in `model.json`.
+Array keys are `<operation>.weight`, `<operation>.bias`, `<operation>.weight_index`, `<operation>.input_index`, `<operation>.reset`, `<operation>.unfold_index`, the tensors' names, and `<operation>.pre`, `.acc`, `.q`, `.r`, `.b_lo`, `.b_hi`, `.d` and `.arg`. A dense layer's weight has shape (n\_out, n\_in) and a convolution's (c\_out, c\_in, kernel height, kernel width). Every other array has one dimension: a tensor is its elements in row-major order, whatever its shape, and the shape is in `model.json`.
 
 The proof file's version byte is bumped whenever the bytes after it change meaning, which includes any Stwo upgrade that changes its proof type. The decoder refuses an unknown version, a wrong marker, and any bytes after the proof.
 
 | File | Format | Written by | Contents |
 | --- | --- | --- | --- |
-| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift, activation table; for a convolution its kernel, stride and padding) |
+| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift, activation table; for a convolution and for a max pooling its kernel, stride and padding) |
 | `weights.npz` | numpy archive | Python export | int8 weight arrays and int32 bias arrays, keyed by tensor name |
-| `wiring.npz` | numpy archive | Python export | For each dense layer: the weight index, input index and reset flag of every multiply, as explicit integer arrays. For each convolution: for every element of a window and every output position, the input element read, or −1 for padding |
-| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name; for each dense layer and convolution the accumulators and the hints q, r, b\_lo, b\_hi and d; for each add the hints b\_lo, b\_hi and d; for every operation the saturated value before its activation |
+| `wiring.npz` | numpy archive | Python export | For each dense layer: the weight index, input index and reset flag of every multiply, as explicit integer arrays. For each convolution and each max pooling: for every element of a window and every output position, the input element read, or −1 for padding |
+| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name; for each dense layer and convolution the accumulators and the hints q, r, b\_lo, b\_hi and d; for each add the hints b\_lo, b\_hi and d; for each max pooling which element of its window each maximum is; for every operation the value before its activation, which is the saturated value or a pooling's maximum |
 | `io.npz` | numpy archive | Python run | The public input and output tensors |
 | `commitment.json` | JSON | Rust setup | The preprocessed root in hex, the list of tables with their heights, the proof parameters, and the field, hash and versions they depend on |
 | `proof.bin` | Four marker bytes `STGP`, one format-version byte, then the postcard encoding of the proof. Stwo provides serde derives and no byte format of its own, so the encoding is this project's. | Rust prove | The proof |
@@ -864,8 +899,9 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 8 (done) | Use the CPU | This project's own column building on threads; the preprocessed tree built once for a model and reused; `prove` taking several runs; a build for the host CPU | Proofs byte for byte those of milestone 7; measured again on the same models |
 | 9 (done) | Shared tables | Operations with the same table parameters share a table; a layer's two tables linked by the bus; the limit of 64 operations raised | Proofs of the deeper networks 56 to 65% smaller with the prover within 13%; a layer of a shared table cannot use another's rows, tensors, sums or activation table |
 | 10 (done) | Average pooling | Average pooling as a convolution with constant weights, with a reference written from the definition of an average; an example with the layers of ResNet-20 | The layers of ResNet-20 are proved from a Python script, and the pooled tensor in the proof is the average |
+| 11 (done) | Max pooling | Max pooling as an operation of the spec, with a table and constraints of its own, a reference, and export and run support; an example with the layers of LeNet-5 | The layers of LeNet-5 are proved from a Python script, and the pooled tensors in the proof are the maxima |
 
-Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl`, `m9.jsonl` and `m10.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
+Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. Milestone 11 added max pooling: the layers of LeNet-5 prove in 0.13 s with a 0.65 MB proof, and a VGG-style network of 153 million multiplies in 0.48 s. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` to `m11.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
 
 ### Security parameters after milestone 7
 
@@ -958,7 +994,7 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] Which existing quantized format should the v0 quantization spec later be extended to match, so that published models can be imported?
 - [ ] Is the check table's default layout the right one? Milestone 6 splits a layer's weights and input values over several rows: 16 input values to a row, and at most 256 weight columns. That fixed the wide-layer cost found at milestone 5. The two numbers were chosen by judgement and one measurement each, not tuned.
 - [ ] Should an add accept inputs at different scales? The milestone table says "elementwise add with rescale"; the quantization spec says both inputs are at the same scale and that is what is built. Different scales would change the spec.
-- [ ] Which operations does the first real model need next? Average pooling was added at milestone 10, as a convolution. Not built: max pooling, batch dimensions, dilation, groups, concatenation. Groups would also make a pooling cheap: as a full convolution over c channels it holds c² weights for each element of the window, nearly all zero.
+- [ ] Which operations does the first real model need next? Average pooling was added at milestone 10, as a convolution, and max pooling at milestone 11, as an operation of its own. Not built: batch dimensions, dilation, groups, concatenation. Groups would also make an average pooling cheap: as a full convolution over c channels it holds c² weights for each element of the window, nearly all zero.
 - [ ] Should a real MNIST classifier be trained and quantized now? Milestone 4's model has the shape of one and random weights. A real one needs the dataset downloaded and a float-to-int8 quantizer written; neither exists yet.
 - [ ] Should the Python package be installable? It is imported from `python/` by a path setting. Installing it needs a build backend, which is a new build dependency.
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?

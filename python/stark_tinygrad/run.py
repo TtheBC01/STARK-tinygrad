@@ -11,16 +11,18 @@ import numpy as np
 from tinygrad import Tensor
 
 from .export import (
-    HINT_PARTS,
+    ALL_HINT_PARTS,
     HINT_PARTS_BY_KIND,
     AddValues,
     LayerValues,
     ModelDescription,
+    PoolValues,
     add_values,
     layer_values,
+    pool_values,
 )
 from .quant import QuantError
-from .trace import ADD, CONV2D, record
+from .trace import ADD, CONV2D, MAX_POOL2D, record
 
 
 @dataclass
@@ -30,7 +32,7 @@ class Witness:
     tinygrad's own execution; the remaining hints are derived from them."""
 
     x: np.ndarray
-    layers: list[LayerValues | AddValues]
+    layers: list[LayerValues | AddValues | PoolValues]
 
     @property
     def output(self) -> np.ndarray:
@@ -52,7 +54,7 @@ class Witness:
             for part in HINT_PARTS_BY_KIND[op.kind]:
                 arrays[f"{op.name}.{part}"] = getattr(layer, part)
         for key, array in arrays.items():
-            expected = np.int64 if key.rsplit(".", 1)[-1] in HINT_PARTS else np.int8
+            expected = np.int64 if key.rsplit(".", 1)[-1] in ALL_HINT_PARTS else np.int8
             if array.dtype != expected:
                 raise QuantError(f"witness array {key} must be {np.dtype(expected).name}")
             if array.ndim != 1:
@@ -67,6 +69,8 @@ class Witness:
 def _same_params(a, b, kind: str) -> bool:
     if a is b:
         return True
+    if kind == MAX_POOL2D:
+        return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
     same = a.shift == b.shift and np.array_equal(a.weight, b.weight) and np.array_equal(a.bias, b.bias)
     if kind == CONV2D:
         same = same and a.stride == b.stride and a.padding == b.padding
@@ -113,6 +117,12 @@ def run(
         inputs = [t.numpy() for t in got.input_tensors]
         if op.kind == ADD:
             values = add_values(op, inputs[0], inputs[1], q)
+        elif op.kind == MAX_POOL2D:
+            # Which element holds each maximum is found here, through the
+            # exported wiring. The maximum itself is tinygrad's.
+            values = pool_values(op, inputs[0], description.shapes[op.input])
+            if not np.array_equal(values.q, q.reshape(-1)):
+                raise QuantError(f"layer {op.name}: tinygrad's maxima are not the wiring's")
         else:
             values = layer_values(op, inputs[0], got.acc.numpy().astype(np.int64), q)
         # The saturated value and the output are tinygrad's, not derived.
