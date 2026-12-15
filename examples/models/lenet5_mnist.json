@@ -1,0 +1,59 @@
+{
+  "model": "LeNet-5 with max pooling and ReLU, on 1 x 28 x 28 images with padding 2",
+  "dataset": "MNIST",
+  "dataset_sha256": {
+    "train_images": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "train_labels": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5",
+    "test_images": "0fa7898d509279e482958e8ce81c8e77db3f2f8254e26661ceb7762c4d494ce7",
+    "test_labels": "ff7bcfd416de33731a308c3f266cc351222c34898ecbeaf847f06e48f7ec33f2"
+  },
+  "training": {
+    "seed": 0,
+    "steps": 3000,
+    "batch": 256,
+    "learning_rate": 0.002,
+    "optimizer": "Adam",
+    "images": 55000,
+    "backend": "NV"
+  },
+  "quantization": {
+    "method": "one power-of-two scale a tensor, from the largest magnitude; round to nearest",
+    "calibration_images": 2000,
+    "scales": {
+      "input": 7,
+      "conv1": {
+        "weight": 7,
+        "output": 5,
+        "shift": 9
+      },
+      "conv2": {
+        "weight": 7,
+        "output": 3,
+        "shift": 9
+      },
+      "fc1": {
+        "weight": 7,
+        "output": 1,
+        "shift": 9
+      },
+      "fc2": {
+        "weight": 8,
+        "output": 2,
+        "shift": 7
+      },
+      "fc3": {
+        "weight": 7,
+        "output": 2,
+        "shift": 7
+      }
+    }
+  },
+  "float_held_out_accuracy": 0.9886,
+  "int8_held_out_accuracy": 0.9888,
+  "float_test_accuracy": 0.9889,
+  "int8_test_accuracy": 0.9888,
+  "int8_test_correct": 9888,
+  "test_images": 10000,
+  "test_digits_the_two_models_agree_on": 9992,
+  "weights_and_biases": 61706
+}

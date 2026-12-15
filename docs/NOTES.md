@@ -1006,6 +1006,101 @@ Every alteration to the step breaks honest proofs of a convolution with groups, 
 - Memory and time are single runs.
 - The removal checks were run on the prover's library tests or on `tests/test_grouped_conv.py` and `tests/test_pooling.py`, whichever covers the altered code.
 
+## Milestone 13: a trained model
+
+The owner chose a trained model as the next step. Until now every model proved had random weights, so nothing said what accuracy survives the int8 spec.
+
+### What was built
+
+- **`stark_tinygrad.ptq`**: post-training quantization to the spec. `scale_for` picks the largest power-of-two scale that holds a magnitude, `quantize_values` rounds to it, and `quantize_layer` does a dense layer or a convolution: the weight's scale from its largest weight, the output's from the largest output seen on calibration data, the bias at the accumulator's scale, and a shift of at least 1.
+- **`examples/train_lenet5_mnist.py`**: trains LeNet-5 on MNIST with tinygrad, quantizes it, and measures both models.
+- **`examples/models/lenet5_mnist.npz`** and **`.json`**: the trained, quantized model, 61,706 weights and biases in 66 kB, and what was measured of it.
+- **`examples/lenet5_mnist.py`**: loads the stored model and proves its inferences on MNIST digits.
+
+Nothing changed in the prover, the constraints, the quantization spec or any file format. No dependency was added: training uses tinygrad's own layers and optimizer.
+
+### Nothing was downloaded
+
+MNIST was already in tinygrad's download cache on the development machine: four files, with the sizes, headers and label counts MNIST has. Their SHA-256 digests are recorded beside the model. The examples and the tests read the cache directly and do not fetch; the two example scripts fetch through tinygrad's loader only when run with `--download`, and a test checks that without it the network is not touched.
+
+### The exit test
+
+Inferences of the trained model on the first five digits of MNIST's test set are proved, under the test parameters and under the draft parameters. Each proof verifies, and the digit each proved output names is the image's label: 7, 2, 1, 0, 4.
+
+- A proof is for its own image and its own scores: it is not accepted with one score altered, nor for another image.
+- A digit the model gets wrong is proved like any other. A proof says what the model computed, not that it was right.
+- Where MNIST is not in the cache these tests are skipped, and a test that proves the trained model on made-up images runs in their place.
+
+### Results
+
+**Accuracy**, on MNIST's 10,000 test images:
+
+| Model | Right | Accuracy |
+| --- | --- | --- |
+| Real-valued, as trained | 9,889 | 98.89% |
+| int8, as proved | 9,888 | 98.88% |
+
+- **Quantization cost one image in ten thousand.** The two models name the same digit on 9,992 of the test images.
+- **On the 5,000 training images kept out of training**: 98.86% real-valued, 98.88% int8.
+- **The int8 number is exact and is checked by a test**: the stored model, on the cached test set, in the integer arithmetic the proofs are about, is right 9,888 times. The real-valued number is what the training run printed; the real-valued weights were not kept.
+- **Training**: 3,000 steps of 256 images with Adam, about 15 seconds on the NV backend, on 55,000 images.
+- **The scales chosen**: the input at 7 fractional bits; the layers' outputs at 5, 3, 1, 2 and 2; weights at 7 or 8; shifts of 9, 9, 9, 7 and 7.
+
+**Proving** (`docs/measurements/m13.jsonl`), through the Python API, which runs the prover as a program:
+
+| Parameters | Digits | Prove a digit | Verify a digit | Proof |
+| --- | --- | --- | --- | --- |
+| `insecure-test` | 16 in one call | 29 ms | 4 ms | 42 kB |
+| `unreviewed-draft-1` | 1 | 149 ms | 17 ms | 654 kB |
+| `unreviewed-draft-1` | 16 in one call | 130 ms | 17 ms | 650 kB |
+
+- Export takes 1.7 s the first time in a process and 0.1 s after; setup 0.02 s; a run 0.07 s.
+- All 16 digits were named rightly, and all 32 proofs under the two parameter sets were accepted.
+
+**Checks**
+
+- `uv run pytest`: 920 passed, 12 skipped, all twelve "too slow on the emulator". 22 of the passes are new, in `tests/test_trained_model.py`.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` in both profiles: as at milestone 12. No Rust source changed.
+
+### Things learned
+
+- **The simplest quantizer was enough for LeNet-5.** One power-of-two scale a tensor, from a largest magnitude, with no fine-tuning and no scale search.
+- **Power-of-two scales waste up to a bit of each tensor's range**, and it did not matter here. The outputs' scales fell as the network went on, to 1 fractional bit after the first dense layer, because the largest magnitudes grow.
+- **Halving the bytes is the input's quantization.** The spec has no zero point, so a byte cannot be an int8 as it is. Training on exactly the halved values means the input is not a place where the real model and the int8 model differ.
+- **The spec's operations were enough for a real classifier**: convolution, max pooling, ReLU by table, dense layers.
+- **A batch evaluation was needed to measure accuracy.** The layer functions take one image; ten thousand runs of the model would take minutes. The batch version is a second implementation of the same integers, and is tested against the first.
+
+### Checking that the tests bite
+
+22 removals or alterations (`mutate_m13.py`, outside the repository). 21 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| A scale that lets its magnitude round to 128, or is one too large | The scale test |
+| Quantized values wrapping instead of saturating, or rounded down | The rounding test |
+| The output scale not limited by the shift; the shift one too large; the bias at the weight's scale; a bias of any size taken | The layer tests |
+| An image read as bytes less 128 | The input test |
+| The batch evaluation rounding down, pooling the smallest, or without one ReLU | The batch evaluation against the reference |
+| The batch evaluation not saturating | The recorded accuracy |
+| The data fetched without being asked; a label or image file of any form read | The data test |
+| The digit taken as the last largest score | The digit test |
+| A model file with other arrays read | The model file test |
+| The real network reading bytes over 255; every layer quantized as if it read the input; the script writing without being asked | The training script's tests |
+
+The one not caught at first: **a model file of other shapes read.** The test's wrong-shaped file was refused for another reason, a bias that did not match its weight. The test now also gives a file the spec accepts and that is not LeNet-5.
+
+One of these showed a second gap. **The batch evaluation without saturation** passed the comparison with the reference, because the trained model seldom saturates, and was caught only by the recorded accuracy on real digits, which needs the dataset. A test now runs the batch evaluation on random weights with small shifts, which saturate at every layer, against the reference; it catches the alteration without the dataset.
+
+### Not covered
+
+- Any model but LeNet-5, and any dataset but MNIST. A deeper network, or one with residual adds, which need both inputs at one scale, may need more of the quantizer.
+- The real-valued accuracy cannot be rechecked: the real-valued weights were not kept. Training again gives a slightly different model.
+- Training is not checked to be repeatable across backends. Two runs on the NV backend gave the same accuracies.
+- Training that knows about the quantization, per-channel scales, and scales that are not powers of two, which the spec does not have.
+- The tests on real digits, and the check of the recorded accuracy, are skipped on a machine without MNIST in tinygrad's cache.
+- `--download` was not exercised against the network. A test puts a stand-in in place of tinygrad's loader.
+- The times are single runs, and include starting the prover as a program.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
