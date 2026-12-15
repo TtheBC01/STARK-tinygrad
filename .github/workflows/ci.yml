@@ -1,0 +1,91 @@
+# Two jobs: the Rust prover, and the Python package with the prover built for
+# it. A hosted runner has no GPU, so the Python job runs tinygrad on its CPU
+# backend, which compiles its kernels with clang.
+#
+# Nothing here downloads a dataset. The tests that need MNIST or CIFAR-10 are
+# skipped, as they are on any machine without them in tinygrad's cache.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental build files are large, and no use to a later run.
+  CARGO_INCREMENTAL: 0
+  # prover/.cargo/config.toml builds for the processor of the machine doing
+  # the build. Runners differ, and a cached build may be restored on another
+  # one, so build for a fixed level that has AVX2. This replaces that setting.
+  RUSTFLAGS: -C target-cpu=x86-64-v3
+
+jobs:
+  rust:
+    name: Rust prover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: prover
+    steps:
+      # Actions are pinned by commit: a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain rust-toolchain.toml pins
+        run: rustup toolchain install && rustc --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            prover/target
+          key: rust-${{ runner.os }}-x86-64-v3-${{ hashFiles('prover/Cargo.lock', 'prover/rust-toolchain.toml') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests, with overflow checks
+        run: cargo test --locked
+      - name: Tests, optimized
+        run: cargo test --locked --release
+      - name: The verifier builds without the prover
+        run: cargo check --locked --no-default-features --lib
+
+  python:
+    name: Python package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # Named, so that a backend that stops working is an error. Left to
+      # themselves the tests run on whatever backends they find.
+      STARK_TINYGRAD_DEVICES: CPU,PYTHON
+      DEV: CPU
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.15
+      - name: Install the toolchain rust-toolchain.toml pins
+        working-directory: prover
+        run: rustup toolchain install && rustc --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            prover/target
+          key: python-${{ runner.os }}-x86-64-v3-${{ hashFiles('prover/Cargo.lock', 'prover/rust-toolchain.toml') }}
+      - name: The compiler tinygrad's CPU backend uses
+        run: clang --version
+      - run: uv sync --locked
+      - run: uv run --locked pytest --durations=15

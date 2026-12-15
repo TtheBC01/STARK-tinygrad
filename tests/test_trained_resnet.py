@@ -576,7 +576,7 @@ def test_an_untrained_network_quantizes_to_a_model_the_spec_accepts(trainer):
     assert np.abs(got - real).max() < 0.25 * spread
 
 
-def test_the_training_script_trains_quantizes_and_measures(trainer, monkeypatch, capsys):
+def test_the_training_script_trains_quantizes_and_measures(trainer, monkeypatch, capsys, tmp_path):
     """A short run of the script that made the stored model, on a twentieth
     of the data, with nothing written. Its int8 model follows its real one.
     The data is made up where CIFAR-10 is not there: this is a test of the
@@ -590,6 +590,10 @@ def test_the_training_script_trains_quantizes_and_measures(trainer, monkeypatch,
             "test_images": made_up_images(2, 300),
             "test_labels": rng.integers(0, 10, 300).astype(np.uint8),
         }
+        # The script records the digest of the file the data came from.
+        stand_in = tmp_path / "archive"
+        stand_in.write_bytes(b"made up")
+        monkeypatch.setattr(resnet, "cifar10_cache_path", lambda: stand_in)
     small = {
         "train_images": data["train_images"][:2000],
         "train_labels": data["train_labels"][:2000],

@@ -192,3 +192,10 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-14. Milestone 15: how large a tensor "gets" is the largest magnitude on 1,000 training images or a high percentile of them. Each of four is tried and the one that does best on 5,000 training images kept out of training is taken. The test set is measured once, after that choice.
 - 2026-12-14. Milestone 15: accuracy is measured with a batch evaluation in float64, on several threads. Every value in it is an integer far below 2^53, so it is exact, and tests hold it against the spec's reference image by image.
 - 2026-12-14. Milestone 15: the trained, quantized weights are in the repository (`examples/models/resnet20_cifar10.npz`), with what was measured of them beside them.
+- 2026-12-15. A README and continuous integration were added at the owner's request.
+- 2026-12-15. CI has two jobs on GitHub's hosted Ubuntu 24.04 runners: the Rust crate's formatting, lints and tests in both profiles with the verifier-only build, and the whole Python suite. It runs on pushes to `main`, on pull requests and by hand.
+- 2026-12-15. CI names the tinygrad backends it tests, CPU and the Python emulator, so that a backend that stops working is an error and not a shorter run. The GPU backends are tested on the development machine only.
+- 2026-12-15. CI fetches no dataset. The tests that need MNIST or CIFAR-10 are skipped there, among them the check of each trained model's recorded accuracy.
+- 2026-12-15. CI builds the prover for x86-64-v3, not for the processor of the runner, because a cached build may be restored on a runner with another one.
+- 2026-12-15. CI's actions are pinned by commit and its token can only read the repository.
+- 2026-12-15. The README's example is run by a test, so that it cannot drift from the package.

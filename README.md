@@ -1,0 +1,127 @@
+# stark-tinygrad
+
+[![CI](https://github.com/TtheBC01/STARK-tinygrad/actions/workflows/ci.yml/badge.svg)](https://github.com/TtheBC01/STARK-tinygrad/actions/workflows/ci.yml)
+
+Proofs that a quantized [tinygrad](https://github.com/tinygrad/tinygrad) model was run correctly. A proof states:
+
+> The public model identified by this model commitment, on this input, produces this output.
+
+Anyone can check that from the commitment, the input, the output and the proof, without the weights and without running the model.
+
+You write the model with this package's int8 layer functions. They run on tinygrad, on whatever backend it has, and the values it computes are what the proof is about. A Rust prover turns them into a STARK proof with StarkWare's [Stwo](https://github.com/starkware-libs/stwo).
+
+> [!WARNING]
+> **This is a research prototype and makes no security claim.** Nobody has independently reviewed the constraints or the proof parameters. The default parameters, `insecure-test`, are for tests: proofs made with them can be forged. `unreviewed-draft-1` is a first draft of real parameters, and is named for what it is. Do not rely on a proof from this code.
+
+## Example
+
+```python
+import numpy as np
+from tinygrad import Tensor
+import stark_tinygrad as st
+
+rng = np.random.default_rng(0)
+
+def dense(n_out, n_in, shift):
+    weight = rng.integers(-128, 128, size=(n_out, n_in)).astype(np.int8)
+    return st.LinearParams(weight, np.zeros(n_out, dtype=np.int32), shift)
+
+hidden, last = dense(32, 64, 10), dense(10, 32, 9)
+
+def model(x):
+    h = st.activation(st.linear(x, hidden), st.relu_table())
+    return st.linear(h, last)
+
+# Once per model.
+description = st.export(model, input_shape=(64,))
+commitment = st.setup(description, "work/model")
+
+# Once per input.
+x = Tensor(rng.integers(-128, 128, size=64).astype(np.int8))
+y, witness = st.run(model, x, description)
+proof = st.prove(description, witness, "work/model", "work/run")
+
+# Anywhere, with only the commitment, the input, the output and the proof.
+assert st.verify(commitment, public_input=x.numpy(), public_output=y.numpy(), proof=proof)
+
+# Any other output is not accepted.
+wrong = y.numpy().copy()
+wrong[0] ^= 1
+assert not st.verify(commitment, public_input=x.numpy(), public_output=wrong, proof=proof)
+```
+
+## Getting started
+
+You need:
+
+- Linux on x86-64, the only platform this has been run on.
+- [uv](https://docs.astral.sh/uv/), which installs Python 3.14 and the pinned packages.
+- [rustup](https://rustup.rs), which installs the pinned nightly toolchain on first use.
+- A backend for tinygrad: a GPU it supports, or `clang` for its CPU backend.
+
+Build the prover, then run an example:
+
+```bash
+(cd prover && cargo build --release)
+```
+
+```bash
+uv run examples/lenet5.py
+```
+
+The package is not installable yet. The example scripts find it by themselves; for your own script, put `python/` on the path:
+
+```bash
+PYTHONPATH=python uv run my_script.py
+```
+
+The prover is built for the processor it is built on. [`prover/.cargo/config.toml`](prover/.cargo/config.toml) says how to build one to copy elsewhere.
+
+## What it can prove
+
+Feed-forward int8 models with public weights, built from:
+
+| Layer | Function |
+| --- | --- |
+| Dense | `st.linear` |
+| Convolution, with stride, padding and groups | `st.conv2d` |
+| Add, of tensors at one scale or two | `st.add` |
+| Max and average pooling | `st.max_pool2d`, `st.avg_pool2d` |
+| Any activation of one value, as a table of 256 entries | `st.activation` |
+
+Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, attention, softmax and layer normalization, batches, and tinygrad operations of your own between layers.
+
+Two trained models are in the repository, with the scripts that trained and quantized them:
+
+| Model | Accuracy in int8 (before quantization) | Prove | Verify | Proof |
+| --- | --- | --- | --- | --- |
+| [LeNet-5 on MNIST](examples/lenet5_mnist.py) | 98.88% (98.89%) | 0.13 s | 17 ms | 650 kB |
+| [ResNet-20 on CIFAR-10](examples/resnet20_cifar10.py) | 90.26% (90.47%) | 0.39 s | 25 ms | 1.06 MB |
+
+Times are for one image out of sixteen proved in one call, with the `unreviewed-draft-1` parameters, on a 16-thread desktop processor. They are single runs. Both scripts read their dataset from tinygrad's download cache, and fetch it only if you pass `--download`.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+This builds the prover, runs its Rust tests, and runs every Python test on each tinygrad backend that works on the machine. Tests that need MNIST or CIFAR-10 are skipped where the dataset is not cached.
+
+Much of the suite is negative tests: each plays a dishonest prover and checks that a false claim is not accepted.
+
+## Where things are
+
+| Path | Contents |
+| --- | --- |
+| [`python/stark_tinygrad/`](python/stark_tinygrad) | The package: layers, quantization, export, and the calls to the prover |
+| [`prover/`](prover) | The Rust prover and verifier |
+| [`examples/`](examples) | Models proved end to end, and the trained weights |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | The design: what is proved, the constraints, the file formats, open questions |
+| [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md) | Cost against model size, and the security arithmetic |
+| [`docs/NOTES.md`](docs/NOTES.md) | What each milestone built, checked and did not cover |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decisions, dated |
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.

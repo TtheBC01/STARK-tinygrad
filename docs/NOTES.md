@@ -1293,6 +1293,14 @@ The two not caught at first:
 - The times are single runs, and include starting the prover as a program.
 - The removal checks were run on `tests/test_trained_resnet.py` alone.
 
+## README and continuous integration
+
+Added after milestone 15 at the owner's request: `README.md`, `.github/workflows/ci.yml`, and `tests/test_readme.py`, which runs the README's example as written.
+
+**How the workflow was checked before it was pushed.** Its steps were run from clean clones on four cores, with no dataset cached and the prover built for x86-64-v3. The Rust steps pass as written, in about four minutes. The Python suite was run on tinygrad's CPU backend and the emulator, and took nine minutes. The development machine has no clang, so two things differ from a runner: tinygrad compiled its kernels through libLLVM and not from C, and the few helper programs it needs clang for were compiled by gcc. tinygrad's C renderer with a real clang is therefore first tested by the first run on GitHub.
+
+**What it found.** `test_the_training_script_trains_quantizes_and_measures` failed. It is written to make up its data where CIFAR-10 is not cached, but the script it runs also records the digest of the dataset's file, which was not there. The test was added at milestone 15 and had only ever run with the dataset present. It now gives the script a stand-in file. Every other test passed, or was skipped for want of a dataset or on the emulator.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

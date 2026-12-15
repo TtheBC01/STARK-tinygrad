@@ -97,6 +97,9 @@ Three properties of Stwo's `verify` were confirmed by test, and the project's ve
 
 ```
 stark-tinygrad/
+  README.md           # what this is, an example, how to run it; a test runs the example
+  .github/workflows/
+    ci.yml            # the Rust and Python suites on a runner with no GPU
   python/stark_tinygrad/
     quant.py          # quantization spec v0: numpy reference and tinygrad ops
     trace.py          # the layer functions a model is written with, and the recorder
