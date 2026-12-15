@@ -954,13 +954,13 @@ The largest risk is cost: an AIR may be too slow for models of useful size even 
 - [ ] What is the first model worth proving beyond MNIST, and who would verify the proof?
 - [ ] Is on-chain verification a requirement or an option? Milestone 7 decided not to start the Starknet route. If on-chain verification becomes a requirement, that decision has to be looked at again.
 - [ ] Is the rest of the proposed order of work right: proof of work before the lookup challenges, then new operations? CPU use was milestone 8 and shared tables milestone 9.
-- [ ] How far should tables be shared? As built, a shared table may be as tall as the tallest table of one operation, or twice that where it cuts the columns by a quarter. With no limit, columns stop growing with depth altogether and the prover is about 70% slower. The two numbers are judgement and one set of measurements.
 - [ ] Should a rescale table's quotient width be rounded up so that more layers share one? Layers of one shift often differ by a bit of width, which comes from their weights, and then do not share. Rounding up is within the spec's bound and proves a looser range for the quotient.
 - [ ] Should the prover do proof of work before the lookup challenges? It lifts one of the two capped rounds, and it adds a nonce to `proof.bin`, which is a format change.
 - [ ] Who reviews the constraints and the parameter arithmetic before anything is called secure?
 
 Answered by the review, and recorded here so they are not reopened without cause:
 
+- *How far should tables be shared?* As built at milestone 9: a shared table may be as tall as the tallest table of one operation, or twice that where it cuts the columns by a quarter. Sharing without limit gave proofs 7 to 29% smaller on the three models measured, for a prover 1.7 to 2.2 times slower and up to 1.8 times the memory. Decided by the project owner on Dec 14, 2026. To be looked at again if proof size comes to matter more than prover cost, or for very deep models, where the gap widens.
 - *Should the default build target the host CPU?* Yes. It was part of the CPU work the project owner asked for on Dec 14, 2026, and milestone 8 did it. `prover/.cargo/config.toml` says how to build a binary for other processors.
 - *Are milestone 7's four decisions accepted?* Yes: stay with the AIR; no production parameter set, with `unreviewed-draft-1` kept as a draft and the security target restated; no GPU prover now; do not start the Starknet route. Confirmed by the project owner on Dec 14, 2026.
 - *Does Stwo 2.3.0, as published, expose everything the randomized check needs?* Yes. Confirmed by test at milestone 0.
