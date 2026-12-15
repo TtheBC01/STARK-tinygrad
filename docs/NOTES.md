@@ -1178,6 +1178,121 @@ Two alterations were not run because they change nothing: the model's own refusa
 - Memory and time are single runs.
 - The removal checks were run on the prover's library tests or on `tests/test_scaled_add.py` and `tests/test_cnn_proof.py`, whichever covers the altered code.
 
+## Milestone 15: a trained residual network
+
+The owner chose a trained ResNet as the next step. It is the first trained network to use the add at two scales, and the first test of whether the quantizer of milestone 13 holds up on a deeper network with residual adds and batch normalization.
+
+### The download
+
+The owner approved downloading CIFAR-10 and chose the source: the mirror the pinned tinygrad's own loader uses, `data.brainchip.com`, over the dataset's own page.
+
+- **One file**, `cifar-10-binary.tar.gz`, fetched with tinygrad's own `fetch`, which unpacks the gzip as it downloads: 184,391,680 bytes of tar in tinygrad's download cache. Its SHA-256 is recorded beside the model.
+- **The MD5 the dataset's page publishes could not be checked**, because the file as downloaded is never on disk. What was checked is the contents: six batches of 10,000 images of 3,073 bytes, 5,000 training images and 1,000 test images of each class, and the ten class names.
+- **Nothing in the archive is written to disk.** It is read member by member, by name.
+- **The examples and tests never fetch it.** A test checks that without the cache the network is not touched.
+
+### What was built
+
+- **`examples/train_resnet20_cifar10.py`**: trains ResNet-20 with batch normalization, folds each normalization into its convolution, chooses scales, quantizes, and measures.
+- **`examples/models/resnet20_cifar10.npz`** and **`.json`**: the trained, quantized model, 271,690 weights and biases in 294 kB, and what was measured of it.
+- **`examples/resnet20_cifar10.py`**: loads the stored model and proves its inferences on CIFAR-10 images.
+
+Nothing changed in the prover, the constraints, the quantization spec, the file formats or the package. No dependency was added.
+
+### The exit test
+
+Inferences of the trained ResNet-20 on the first four images of CIFAR-10's test set are proved, under the test parameters and under the draft parameters. Each proof verifies, and what each proved output names is what the model names: a cat, two ships and an airplane, all four rightly.
+
+- A proof is for its own image and its own scores.
+- An image the model gets wrong is proved like any other.
+- Where CIFAR-10 is not in the cache these tests are skipped, and a test that proves the trained model on made-up images runs in their place.
+
+### Results
+
+**Accuracy**, on CIFAR-10's 10,000 test images:
+
+| Model | Right | Accuracy |
+| --- | --- | --- |
+| Real-valued, as trained | 9,047 | 90.47% |
+| int8, as proved | 9,026 | 90.26% |
+
+- **Quantization cost 21 images in ten thousand.** The two models name the same class on 9,798 of the test images.
+- **On the 5,000 training images kept out of training**: 90.82% real-valued, 90.64% int8.
+- **The int8 number is exact and is checked by a test.** The real-valued number is what the training run printed; the real-valued weights were not kept.
+- **Training**: 40 epochs of batches of 256, about nine minutes on the NV backend, on 45,000 images, with random crops and flips. ResNet-20 trained for 160 epochs or more is usually reported a point or so higher; this run was not tuned for accuracy.
+
+**The scales chosen**
+
+- **Six of the nine residual adds have their two inputs at different scales.** Two more have them at one scale and an output a bit coarser. One is the add with no shifts.
+- **Every add's shifts are small**: an input shift of 0 or 1 and a rescale of 0 or 1. The model has four scaled add tables.
+- **How large a tensor gets was taken as the 99.9th percentile of its magnitudes.** On the images kept aside:
+
+| Taken as the largest | int8 accuracy on the images kept aside |
+| --- | --- |
+| The maximum | 89.96% |
+| The 99.999th percentile | 90.16% |
+| The 99.99th percentile | 90.60% |
+| The 99.9th percentile | 90.64% |
+
+**Proving** (`docs/measurements/m15.jsonl`), through the Python API, which runs the prover as a program:
+
+| Parameters | Images | Prove an image | Verify an image | Proof |
+| --- | --- | --- | --- | --- |
+| `insecure-test` | 16 in one call | 0.24 s | 7 ms | 67 kB |
+| `unreviewed-draft-1` | 1 | 0.56 s | 26 ms | 1.06 MB |
+| `unreviewed-draft-1` | 16 in one call | 0.39 s | 25 ms | 1.06 MB |
+
+- Export takes 5.6 s the first time in a process; setup 0.1 s; a run 0.39 s.
+- All 16 images were named rightly, and all 34 proofs under the two parameter sets were accepted.
+
+**Checks**
+
+- `uv run pytest`: 1,015 passed, 14 skipped, all fourteen "too slow on the emulator". 23 of the passes are new, in `tests/test_trained_resnet.py`. The suite now takes five minutes where it took three: measuring the stored model on the whole test set takes 50 seconds, and the short run of the training script 40.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release`: as at milestone 14. No Rust source changed.
+- The six example scripts are accepted.
+
+### Things learned
+
+- **The simple quantizer held up, with two additions.** Batch normalization had to be folded, and the residual adds needed their own scales. One power-of-two scale a tensor still cost only two tenths of a point.
+- **The add at two scales was needed.** Left to the data, a block's two convolutions and its shortcut do not end at one scale: six adds of nine differ by a bit.
+- **Clipping outliers was worth more than the add's shifts cost.** Taking a high percentile for a tensor's size, so that a few values saturate and the rest gain a bit, recovered 0.7 of a point on the images kept aside against taking the maximum.
+- **Folded weights did not hurt.** Folding multiplies each output channel's weights by its own factor, which is where one scale for a whole tensor could lose precision. For this network it did not show.
+- **Reading the bytes less 128 keeps all eight bits.** For MNIST the bytes were halved to keep the background at zero; a photograph has no background to keep.
+- **Measuring accuracy needed a faster evaluation than for LeNet-5.** The batch evaluation is in float64, so that numpy's matrix multiply applies, and is exact because every value is an integer far below 2^53. It takes about 5 ms an image.
+
+### Checking that the tests bite
+
+20 removals or alterations (`mutate_m15.py`, outside the repository). 18 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| An image read as halved bytes | The input test |
+| The data fetched without being asked; a batch of any size, or a label that is no class, read | The data test |
+| The batch evaluation's add ignoring a shift, its average over 32, its rounding down, its not saturating | The batch evaluation against the reference |
+| An add's shifts of any form, a convolution of any shape, or a file with other arrays, read | The model file test |
+| The class taken as the last largest score | The class test |
+| The model's adds built without their shifts | The batch evaluation against the model tinygrad runs |
+| Folding that forgets the running mean | The folding test |
+| A shortcut convolution's scale taken as its input's; an add's two input scales exchanged | The quantizer on an untrained network |
+| The worst way of measuring a tensor taken; the script writing without being asked | The short run of the training script |
+
+The two not caught at first:
+
+- **A sum's scale one too large.** Nothing tied the scale chosen for a tensor to how large the tensor was measured to be. A test now requires each sum's scale, and each layer's output scale, to be the largest that holds the measured size.
+- **Folding that divides by the variance where it should divide by its root.** The first form of this alteration did not parse, so it was caught for the wrong reason. Written so that it runs, it is caught by the folding test.
+
+### Not covered
+
+- Any other residual network, and any dataset but CIFAR-10. A network with depthwise convolutions is the likely place for one scale a tensor to cost more.
+- The real-valued accuracy cannot be rechecked: the real-valued weights were not kept. Training again gives a slightly different model.
+- Training is not checked to be repeatable, on this backend or across backends. It was run once.
+- Training that knows about the quantization, and scales for each channel.
+- The published MD5 of the dataset's archive, as said above.
+- The tests on real images, and the check of the recorded accuracy, are skipped on a machine without CIFAR-10 in tinygrad's cache.
+- `--download` was not exercised by a test against the network. A test puts a stand-in in place of tinygrad's fetch. The download itself was done once, by hand, with the same call.
+- The times are single runs, and include starting the prover as a program.
+- The removal checks were run on `tests/test_trained_resnet.py` alone.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
