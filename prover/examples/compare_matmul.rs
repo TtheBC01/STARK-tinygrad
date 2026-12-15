@@ -227,7 +227,7 @@ fn measure_cnn(size: usize, width: usize, runs: usize) {
     );
     let multiplies: usize = [&stem, &block, &down, &fc]
         .iter()
-        .map(|op| op.c_out * op.groups * op.positions)
+        .map(|op| op.c_out * op.window() * op.positions)
         .sum();
     let ops: Vec<Op> = vec![
         stem.into(),

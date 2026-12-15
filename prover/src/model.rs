@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m11";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m12";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -194,8 +194,10 @@ impl CheckLayout {
     }
 }
 
-/// The shape of a 2-D convolution with zero padding, no dilation and no
-/// groups, over a (channels, height, width) tensor.
+/// The shape of a 2-D convolution with zero padding and no dilation, over a
+/// (channels, height, width) tensor. Its groups are not here: they do not
+/// change which input element a window element reads, only which weights
+/// multiply it. See [`LinearOp::grouped_conv`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConvShape {
     pub c_in: usize,
@@ -305,6 +307,11 @@ impl ConvShape {
 /// `acc[o * positions + p] = bias[o] + sum_k weight[o][k] * u[k][p]`
 ///
 /// A dense layer has one position, and its unfold is the input itself.
+///
+/// A convolution with groups is the same with a weight matrix in blocks:
+/// with `g` groups, the rows and the columns are each cut into `g` equal
+/// runs, and row `o` has weights only in the columns of its own run. Only
+/// those weights are held.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearOp {
     pub name: String,
@@ -322,8 +329,12 @@ pub struct LinearOp {
     pub groups: usize,
     /// Output positions: 1 for a dense layer.
     pub positions: usize,
+    /// A convolution's groups: how many blocks the weight matrix is in. 1
+    /// for a dense layer and for a convolution without groups.
+    pub conv_groups: usize,
     pub shift: u32,
-    /// Row-major, `c_out` rows of `groups`.
+    /// Row-major, `c_out` rows of `groups / conv_groups`: for each row, the
+    /// weights of the columns of its own group.
     pub weight: Vec<i8>,
     /// One per row of the weight matrix.
     pub bias: Vec<i32>,
@@ -416,6 +427,7 @@ impl LinearOp {
             c_out: n_out,
             groups: n_in,
             positions: 1,
+            conv_groups: 1,
             shift,
             weight,
             bias,
@@ -443,12 +455,44 @@ impl LinearOp {
         bias: Vec<i32>,
         table: Vec<i8>,
     ) -> Result<Self, ModelError> {
+        Self::grouped_conv(name, input, output, shape, 1, shift, weight, bias, table)
+    }
+
+    /// A convolution with `conv_groups` groups. The input channels and the
+    /// output channels are each cut into that many equal runs, and an output
+    /// channel reads only the input channels of its own run. `weight` is
+    /// row-major, `c_out` rows of
+    /// `c_in / conv_groups * kernel height * kernel width`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_conv(
+        name: &str,
+        input: &str,
+        output: &str,
+        shape: ConvShape,
+        conv_groups: usize,
+        shift: u32,
+        weight: Vec<i8>,
+        bias: Vec<i32>,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
         for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
             check_name(what, text)?;
         }
         let [oh, ow] = shape.output_hw()?;
+        if conv_groups == 0
+            || !shape.c_in.is_multiple_of(conv_groups)
+            || !shape.c_out.is_multiple_of(conv_groups)
+        {
+            return err(format!(
+                "{name}: a convolution's groups must divide its {} input channels and its {} \
+                 output channels, and {conv_groups} does not",
+                shape.c_in, shape.c_out
+            ));
+        }
         let unfold = shape.unfold_index()?;
         let (groups, positions) = (shape.groups(), oh * ow);
+        // The columns of one group's block of the weight matrix.
+        let window = groups / conv_groups;
         let too_large = || ModelError("layer is too large".into());
         let n_out = shape
             .c_out
@@ -457,7 +501,7 @@ impl LinearOp {
             .ok_or_else(too_large)?;
         let weights = shape
             .c_out
-            .checked_mul(groups)
+            .checked_mul(window)
             .filter(|&n| n <= 1 << MAX_LOG_TABLE_SIZE)
             .ok_or_else(too_large)?;
         if weight.len() != weights {
@@ -475,8 +519,8 @@ impl LinearOp {
         }
         check_table(&table)?;
         // Padding only removes terms, so the bound over a whole window holds
-        // at the borders too.
-        let bound = accumulator_bound(&weight, &bias, groups, shift)?;
+        // at the borders too. An output's window is its own group's.
+        let bound = accumulator_bound(&weight, &bias, window, shift)?;
         Ok(Self {
             name: name.into(),
             input: input.into(),
@@ -486,6 +530,7 @@ impl LinearOp {
             c_out: shape.c_out,
             groups,
             positions,
+            conv_groups,
             shift,
             weight,
             bias,
@@ -495,13 +540,41 @@ impl LinearOp {
             table,
             bound,
             matmul: Matmul::Check,
-            layout: CheckLayout::for_layer(shape.c_out, positions),
+            layout: CheckLayout::for_layer(shape.c_out / conv_groups, positions),
         })
     }
 
-    /// The weight in row `o`, column `k` of the weight matrix.
+    /// Columns of one group's block of the weight matrix: the elements of
+    /// the window an output reads.
+    pub fn window(&self) -> usize {
+        self.groups / self.conv_groups
+    }
+
+    /// Rows of one group's block of the weight matrix.
+    pub fn group_outputs(&self) -> usize {
+        self.c_out / self.conv_groups
+    }
+
+    /// The group that column `k` of the weight matrix is in.
+    pub fn group_of_column(&self, k: usize) -> usize {
+        k / self.window()
+    }
+
+    /// The weight in column `k` of the weight matrix and row `o` of that
+    /// column's own group: every weight the column has.
+    pub fn group_weight(&self, k: usize, o: usize) -> i8 {
+        let (window, group) = (self.window(), self.group_of_column(k));
+        self.weight[(group * self.group_outputs() + o) * window + (k - group * window)]
+    }
+
+    /// The weight in row `o`, column `k` of the whole weight matrix, which
+    /// is zero outside the row's own group.
     pub fn weight_at(&self, o: usize, k: usize) -> i8 {
-        self.weight[o * self.groups + k]
+        let group = self.group_of_column(k);
+        match o / self.group_outputs() == group {
+            true => self.weight[o * self.window() + (k - group * self.window())],
+            false => 0,
+        }
     }
 
     /// The bias of output element `j`.
@@ -519,9 +592,12 @@ impl LinearOp {
     pub fn accumulate(&self, x: &[i8]) -> Vec<i64> {
         assert_eq!(x.len(), self.n_in);
         let mut acc: Vec<i64> = (0..self.n_out).map(|j| self.bias_of(j) as i64).collect();
+        let (window, outputs) = (self.window(), self.group_outputs());
         for o in 0..self.c_out {
-            for k in 0..self.groups {
-                let w = self.weight_at(o, k) as i64;
+            // The columns of the row's own group.
+            let first = o / outputs * window;
+            for k in first..first + window {
+                let w = self.weight[o * window + (k - first)] as i64;
                 for p in 0..self.positions {
                     if let Some(i) = self.read_at(k, p) {
                         acc[o * self.positions + p] += w * x[i] as i64;
@@ -1144,6 +1220,7 @@ enum OperationJson {
         kernel: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        groups: usize,
     },
     Add {
         name: String,
@@ -1341,6 +1418,7 @@ impl Model {
                     kernel,
                     stride,
                     padding,
+                    groups,
                 } => {
                     let [c_in, h, w] = shape_of(input)?[..] else {
                         return err(format!(
@@ -1354,10 +1432,12 @@ impl Model {
                              kernel width)"
                         ));
                     };
-                    if weight_c_in != c_in || [kh, kw] != *kernel {
+                    // The weight holds, for each output channel, the input
+                    // channels of its own group.
+                    if weight_c_in.checked_mul(*groups) != Some(c_in) || [kh, kw] != *kernel {
                         return err(format!(
-                            "{name}: the weight's shape does not match the input's channels and \
-                             the declared kernel"
+                            "{name}: the weight's shape does not match the input's channels, \
+                             the declared groups and the declared kernel"
                         ));
                     }
                     let bias = weights.array(&key("bias"), DType::I32)?;
@@ -1374,11 +1454,12 @@ impl Model {
                         padding: *padding,
                     };
                     let [oh, ow] = shape.output_hw()?;
-                    let conv = LinearOp::conv(
+                    let conv = LinearOp::grouped_conv(
                         name,
                         input,
                         output,
                         shape,
+                        *groups,
                         *shift,
                         weight.data.iter().map(|&v| v as i8).collect(),
                         bias.data.iter().map(|&v| v as i32).collect(),
@@ -2451,5 +2532,193 @@ mod tests {
                 .into(),
         ];
         assert!(Model::new(ops).is_err());
+    }
+
+    // ---- convolution with groups -----------------------------------------
+
+    /// The same convolution without groups: the whole weight matrix, with a
+    /// zero wherever a row would read a column of another group.
+    fn ungrouped(op: &LinearOp) -> LinearOp {
+        let weight = (0..op.c_out)
+            .flat_map(|o| (0..op.groups).map(move |k| op.weight_at(o, k)))
+            .collect();
+        LinearOp::conv(
+            &op.name,
+            &op.input,
+            &op.output,
+            op.conv.unwrap(),
+            op.shift,
+            weight,
+            op.bias.clone(),
+            op.table.clone(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_grouped_convolution_by_hand() {
+        // Two channels of two elements, a 1 x 1 kernel, two groups: each
+        // output channel is its own input channel times its own weight.
+        let s = shape(2, [1, 2], 2, [1, 1], [1, 1], [0, 0]);
+        let conv = LinearOp::grouped_conv(
+            "dw",
+            "x",
+            "y",
+            s,
+            2,
+            1,
+            vec![3, -5],
+            vec![10, 20],
+            identity_table(),
+        )
+        .unwrap();
+        assert_eq!((conv.c_out, conv.groups, conv.conv_groups), (2, 2, 2));
+        assert_eq!((conv.window(), conv.group_outputs()), (1, 1));
+        assert_eq!(
+            conv.accumulate(&[1, 2, 7, -8]),
+            vec![10 + 3, 10 + 6, 20 - 35, 20 + 40]
+        );
+        // The whole matrix has a zero where a row is not in a column's group.
+        let whole: Vec<i8> = (0..2)
+            .flat_map(|o| (0..2).map(move |k| (o, k)))
+            .map(|(o, k)| conv.weight_at(o, k))
+            .collect();
+        assert_eq!(whole, vec![3, 0, 0, -5]);
+
+        // Four input channels and four output channels in two groups, a
+        // 1 x 2 kernel on a 1 x 2 image: one position. Output o reads the
+        // two channels of its group, two elements each.
+        let s = shape(4, [1, 2], 4, [1, 2], [1, 1], [0, 0]);
+        let weight: Vec<i8> = vec![
+            1, 2, 3, 4, // output 0: channels 0 and 1
+            -1, 0, 0, 1, // output 1: channels 0 and 1
+            5, 0, 0, 0, // output 2: channels 2 and 3
+            1, 1, 1, 1, // output 3: channels 2 and 3
+        ];
+        let conv = LinearOp::grouped_conv(
+            "g",
+            "x",
+            "y",
+            s,
+            2,
+            1,
+            weight,
+            vec![0, 0, 0, 100],
+            identity_table(),
+        )
+        .unwrap();
+        assert_eq!((conv.window(), conv.group_outputs()), (4, 2));
+        let x = [10i8, 20, 30, 40, 1, 2, 3, 4];
+        assert_eq!(
+            conv.accumulate(&x),
+            vec![10 + 40 + 90 + 160, -10 + 40, 5, 100 + 1 + 2 + 3 + 4]
+        );
+        // Each column has the weights of its own group's rows.
+        let columns: Vec<[i8; 2]> = (0..8)
+            .map(|k| [conv.group_weight(k, 0), conv.group_weight(k, 1)])
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                [1, -1],
+                [2, 0],
+                [3, 0],
+                [4, 1],
+                [5, 1],
+                [0, 1],
+                [0, 1],
+                [0, 1]
+            ]
+        );
+        assert_eq!(
+            (0..8).map(|k| conv.group_of_column(k)).collect::<Vec<_>>(),
+            [0, 0, 0, 0, 1, 1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn a_grouped_convolution_is_the_convolution_with_zeros_outside_its_groups() {
+        let mut state = 99u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as i64
+        };
+        // (shape, groups)
+        let cases = [
+            (shape(4, [5, 5], 6, [3, 3], [1, 1], [1, 1]), 2),
+            (shape(6, [4, 4], 6, [3, 3], [2, 2], [1, 1]), 6),
+            (shape(6, [4, 5], 3, [2, 3], [1, 2], [0, 1]), 3),
+            (shape(3, [3, 3], 9, [1, 1], [1, 1], [0, 0]), 3),
+            (shape(2, [4, 4], 4, [3, 3], [1, 1], [1, 1]), 1),
+        ];
+        for (s, groups) in cases {
+            let window = s.groups() / groups;
+            let weight: Vec<i8> = (0..s.c_out * window)
+                .map(|_| (next() % 256) as u8 as i8)
+                .collect();
+            let bias: Vec<i32> = (0..s.c_out)
+                .map(|_| (next() % 2001) as i32 - 1000)
+                .collect();
+            let x: Vec<i8> = (0..s.c_in * s.h * s.w)
+                .map(|_| (next() % 256) as u8 as i8)
+                .collect();
+            let grouped =
+                LinearOp::grouped_conv("g", "x", "y", s, groups, 9, weight, bias, relu_table())
+                    .unwrap();
+            let whole = ungrouped(&grouped);
+            assert_eq!(whole.weight.len(), grouped.weight.len() * groups);
+            assert_eq!(grouped.accumulate(&x), whole.accumulate(&x), "{s:?}");
+            // The bound is over an output's own window, which has the same
+            // weights that are not zero.
+            assert_eq!(grouped.bound, whole.bound);
+            assert_eq!((grouped.n_in, grouped.n_out), (whole.n_in, whole.n_out));
+            assert_eq!(grouped.unfold, whole.unfold);
+            // The table is laid out for one group's outputs.
+            assert_eq!(
+                grouped.layout,
+                CheckLayout::for_layer(s.c_out / groups, grouped.positions)
+            );
+            let (a, b): (Op, Op) = (grouped.into(), whole.into());
+            assert_eq!(
+                LayerWitness::honest(&a, &[&x]),
+                LayerWitness::honest(&b, &[&x])
+            );
+        }
+    }
+
+    #[test]
+    fn a_convolutions_groups_are_checked() {
+        let s = shape(4, [3, 3], 6, [1, 1], [1, 1], [0, 0]);
+        let build = |groups: usize, weights: usize| {
+            LinearOp::grouped_conv(
+                "g",
+                "x",
+                "y",
+                s,
+                groups,
+                4,
+                vec![1; weights],
+                vec![0; 6],
+                identity_table(),
+            )
+        };
+        assert!(build(1, 24).is_ok());
+        assert!(build(2, 12).is_ok());
+        // No groups at all; groups that do not divide the input channels;
+        // groups that do not divide the output channels.
+        assert!(build(0, 24).is_err());
+        assert!(build(3, 8).is_err());
+        assert!(build(4, 6).is_err());
+        assert!(build(8, 3).is_err());
+        // Three groups divide the six output channels and not the four
+        // input channels, whatever the number of weights.
+        for weights in [6, 8, 12, 24] {
+            assert!(build(3, weights).is_err());
+        }
+        // The weights of another number of groups.
+        assert!(build(2, 24).is_err());
+        assert!(build(1, 12).is_err());
     }
 }

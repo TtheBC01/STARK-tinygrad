@@ -54,7 +54,9 @@ fn log_table_size(rows: usize) -> u32 {
 /// The shape of a layer's matmul check table.
 fn check_shape(op: &LinearOp) -> CheckShape {
     CheckShape {
-        c_out: op.c_out,
+        // The rows of one block of the weight matrix: a convolution with
+        // groups is laid out a group at a time.
+        c_out: op.group_outputs(),
         positions: op.positions,
         w_cols: op.layout.w_cols,
         x_cols: op.layout.x_cols,
@@ -455,16 +457,16 @@ fn mac_columns(op: &LinearOp, len: usize) -> Vec<(String, Vec<M31>)> {
 }
 
 /// One weight column of a matmul check table. Group `k` of the table is
-/// column `k` of the weight matrix, on rows `k * rows_per_group ..`. See
-/// [`CheckShape`] for where the weights and the input elements sit in a
-/// group.
+/// column `k` of the weight matrix, on rows `k * rows_per_group ..`, with
+/// the weights of the rows of that column's own block. See [`CheckShape`]
+/// for where the weights and the input elements sit in a group.
 fn check_weight_column(op: &LinearOp, shape: &CheckShape, len: usize, t: usize) -> Vec<M31> {
     let rows = shape.rows_per_group();
     let mut column = zeros(len);
     for k in 0..op.groups {
         for c in 0..rows {
             if let Some(o) = shape.output_of_slot(c * shape.w_cols + t) {
-                column[k * rows + c] = felt(op.weight_at(o, k) as i64);
+                column[k * rows + c] = felt(op.group_weight(k, o) as i64);
             }
         }
     }
@@ -507,6 +509,17 @@ fn check_flag_columns(op: &LinearOp, shape: &CheckShape, len: usize) -> (Vec<M31
         }
     }
     (keep, last)
+}
+
+/// The column that marks where each group of a convolution with groups
+/// begins, but the first: the first row of the first column of its block of
+/// the weight matrix. All zero for a layer without groups.
+fn check_next_column(op: &LinearOp, shape: &CheckShape, len: usize) -> Vec<M31> {
+    let mut next = zeros(len);
+    for group in 1..op.conv_groups {
+        next[group * op.window() * shape.rows_per_group()] = m31(1);
+    }
+    next
 }
 
 fn rescale_columns(op: &LinearOp, len: usize, read_counts: &[u32]) -> Vec<(String, Vec<M31>)> {
@@ -612,7 +625,7 @@ impl Preprocessed {
                 PrePiece::Whole => tables[i].preprocessed_names().len(),
                 PrePiece::CheckWeight(_) => 1,
                 PrePiece::CheckRead(_) | PrePiece::CheckFlags => 2,
-                PrePiece::CheckLink => 4,
+                PrePiece::CheckLink => 5,
             };
             let rows = block.map_or(1usize << tables[i].log_size(), |block| block.len);
             (columns * rows) as u64
@@ -674,6 +687,7 @@ impl Preprocessed {
                         PrePiece::CheckLink => vec![
                             named("src", constant_column(tensor_id(inputs[0]), len)),
                             named("start", flag_column(0, len)),
+                            named("next", check_next_column(linear, &shape, len)),
                             named("end", flag_column(block.real - 1, len)),
                             named("key", constant_column(output, len)),
                         ],
@@ -1271,6 +1285,10 @@ pub struct CheckInputs {
     pub last: Vec<M31>,
     pub w_step: SecureField,
     pub x_step: SecureField,
+    /// Where each group of a convolution with groups begins, but the first,
+    /// and what the running sum is multiplied by there.
+    pub next: Vec<M31>,
+    pub group_step: SecureField,
     /// Per row of the matmul check table: the product an honest prover's row
     /// adds to the running sum.
     pub products: Vec<SecureField>,
@@ -1303,13 +1321,29 @@ pub struct CheckTrace {
     pub rescale_sum: Vec<SecureField>,
 }
 
-/// The matmul check table's running sum over a layer's rows: each row adds
-/// its product, starting from nothing on the layer's first row.
+/// The matmul check table's running sum over the rows of a layer without
+/// groups: each row adds its product, starting from nothing on the layer's
+/// first row.
 pub fn matmul_sum_column(products: &[SecureField]) -> Vec<SecureField> {
+    grouped_matmul_sum_column(products, &[], SecureField::one())
+}
+
+/// The same for any layer. Where `next` is 1, a group of a convolution
+/// begins, and the sum so far is multiplied by `group_step` before the row
+/// adds its product. An empty `next` is all zeros.
+pub fn grouped_matmul_sum_column(
+    products: &[SecureField],
+    next: &[M31],
+    group_step: SecureField,
+) -> Vec<SecureField> {
     let mut running = SecureField::zero();
     products
         .iter()
-        .map(|&product| {
+        .enumerate()
+        .map(|(row, &product)| {
+            if next.get(row).is_some_and(|&flag| flag == m31(1)) {
+                running *= group_step;
+            }
             running += product;
             running
         })
@@ -1398,6 +1432,8 @@ impl CheckInputs {
             last: selector("last"),
             w_step: powers.w_step,
             x_step: powers.x_step,
+            next: of_check("next").to_vec(),
+            group_step: powers.group_step,
             products: Vec::new(),
             terms: layer
                 .rescale
@@ -1458,7 +1494,7 @@ impl CheckInputs {
         CheckTrace {
             group_weights,
             group_values,
-            matmul_sum: matmul_sum_column(&self.products),
+            matmul_sum: grouped_matmul_sum_column(&self.products, &self.next, self.group_step),
             rescale_sum: rescale_sum_column(&self.terms, &self.step, self.challenge),
         }
     }
@@ -2317,7 +2353,10 @@ mod tests {
         let by_rows = linear().filter(|op| op.matmul == Matmul::Rows).count();
         let checks: BTreeSet<_> = linear()
             .filter(|op| op.matmul == Matmul::Check)
-            .map(|op| (op.c_out, op.positions, op.layout.w_cols, op.layout.x_cols))
+            .map(|op| {
+                let layout = (op.layout.w_cols, op.layout.x_cols);
+                (op.group_outputs(), op.positions, layout.0, layout.1)
+            })
             .collect();
         let rescales: BTreeSet<_> = linear()
             .map(|op| (op.matmul == Matmul::Check, op.shift, op.bound.q_bits))
@@ -3848,11 +3887,12 @@ mod tests {
                 x_cols: 1,
             }
         );
-        // The weights, an index and a real-row flag, and the four columns
-        // that say which tensor is read and where the layer's sum goes.
+        // The weights, an index and a real-row flag, and the five columns
+        // that say which tensor is read, where a group of a convolution
+        // begins and where the layer's sum goes.
         assert_eq!(
             check.commitment.tables[1].preprocessed_names().len(),
-            n_out + 2 + 4
+            n_out + 2 + 5
         );
         // By rows every input element is read once per output; the check
         // reads it once.
@@ -5188,6 +5228,381 @@ mod tests {
             let outcome = f.attempt(&io, &traces);
             assert!(sum_check_rejects(&outcome), "{matmul:?}: {outcome:?}");
         }
+    }
+
+    // ---- convolution with groups --------------------------------------------
+
+    /// One convolution with groups, with random weights and input.
+    fn grouped_fixture(
+        seed: u64,
+        shape: ConvShape,
+        conv_groups: usize,
+        shift: u32,
+        layout: Option<CheckLayout>,
+    ) -> Fixture {
+        let mut rng = Lcg(seed);
+        let window = shape.groups() / conv_groups;
+        let weight: Vec<i8> = (0..shape.c_out * window).map(|_| rng.int8()).collect();
+        let bias: Vec<i32> = (0..shape.c_out)
+            .map(|_| (rng.next() % 2001) as i32 - 1000)
+            .collect();
+        let x: Vec<i8> = (0..shape.c_in * shape.h * shape.w)
+            .map(|_| rng.int8())
+            .collect();
+        let mut op = LinearOp::grouped_conv(
+            "conv",
+            "x",
+            "y",
+            shape,
+            conv_groups,
+            shift,
+            weight,
+            bias,
+            relu_table(),
+        )
+        .unwrap();
+        if let Some(layout) = layout {
+            op.layout = layout;
+        }
+        fixture_of(Model::single(op), x)
+    }
+
+    /// The same convolution without groups: the whole weight matrix, with a
+    /// zero wherever a row would read a column of another group.
+    fn ungrouped(op: &LinearOp) -> LinearOp {
+        let weight = (0..op.c_out)
+            .flat_map(|o| (0..op.groups).map(move |k| op.weight_at(o, k)))
+            .collect();
+        let (shape, bias, table) = (op.conv.unwrap(), op.bias.clone(), op.table.clone());
+        LinearOp::conv(
+            &op.name, &op.input, &op.output, shape, op.shift, weight, bias, table,
+        )
+        .unwrap()
+    }
+
+    /// Three groups of two input and two output channels each, on a 4 x 4
+    /// image with a 3 x 3 kernel: 16 positions. With a weight and eight
+    /// values to a row, a column of the weight matrix is two rows, so a
+    /// group begins on a row that adds no product. The default layout has
+    /// one row to a column.
+    fn three_groups_laid_out(layout: Option<CheckLayout>) -> Fixture {
+        let shape = conv_shape(6, [4, 4], 6, [3, 3], [1, 1], [1, 1]);
+        grouped_fixture(41, shape, 3, 10, layout)
+    }
+
+    fn three_groups() -> Fixture {
+        three_groups_laid_out(Some(CheckLayout {
+            w_cols: 1,
+            x_cols: 8,
+        }))
+    }
+
+    #[test]
+    fn honest_grouped_convolutions_verify_across_shapes() {
+        let layout = |w_cols, x_cols| Some(CheckLayout { w_cols, x_cols });
+        // (shape, groups, shift, layout)
+        let cases = [
+            // Depthwise: a group for each channel.
+            (conv_shape(4, [5, 5], 4, [3, 3], [1, 1], [1, 1]), 4, 9, None),
+            // Depthwise with two output channels to a group.
+            (conv_shape(3, [4, 4], 6, [3, 3], [2, 2], [1, 1]), 3, 9, None),
+            // Two groups of several channels each.
+            (conv_shape(4, [6, 5], 6, [2, 3], [1, 2], [0, 1]), 2, 9, None),
+            // One position, so a group of rows is one row: the pooled head.
+            (conv_shape(5, [4, 4], 5, [4, 4], [1, 1], [0, 0]), 5, 9, None),
+            // One group is a convolution without groups.
+            (conv_shape(2, [4, 4], 3, [3, 3], [1, 1], [1, 1]), 1, 9, None),
+            // Several rows to a group of rows, with spare slots of each kind.
+            (
+                conv_shape(4, [3, 3], 6, [3, 3], [1, 1], [1, 1]),
+                2,
+                9,
+                layout(2, 5),
+            ),
+            (
+                conv_shape(4, [4, 4], 8, [3, 3], [1, 1], [1, 1]),
+                4,
+                9,
+                layout(1, 7),
+            ),
+            (
+                conv_shape(6, [3, 3], 6, [1, 1], [1, 1], [0, 0]),
+                3,
+                7,
+                layout(1, 1),
+            ),
+        ];
+        for (i, (shape, groups, shift, layout)) in cases.into_iter().enumerate() {
+            let f = grouped_fixture(500 + i as u64, shape, groups, shift, layout);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(
+                matches!(outcome, Accepted),
+                "{shape:?}, {groups} groups, {layout:?}: {outcome:?}"
+            );
+            // What was proved is what the convolution with the whole
+            // weight matrix computes.
+            let op = f.op();
+            let whole: Op = ungrouped(op).into();
+            let x: &[i8] = &f.x;
+            assert_eq!(f.witness.layers[0], LayerWitness::honest(&whole, &[x]));
+            // The table has the shape of one group, and a group of rows for
+            // each column of the whole matrix: the same rows as without
+            // groups, with fewer weights in each.
+            let table = f.commitment.tables[1].check_shape().unwrap();
+            assert_eq!(table.c_out, shape.c_out / groups);
+            assert_eq!(table.positions, op.positions);
+            let rows = shape.groups() * table.rows_per_group();
+            assert_eq!(real_rows(&f.model.ops[0]).0, rows);
+            // Every weight is in the table once, and nothing else is.
+            let prepared = ModelProver::new(&f.model, f.commitment.config).unwrap();
+            let pre = &prepared.pre.tables[1];
+            let mut in_table: Vec<M31> = (0..table.w_cols as u32)
+                .flat_map(|t| pre.col(&weight_column_name(t))[..rows].to_vec())
+                .filter(|&w| w != m31(0))
+                .collect();
+            let mut in_model: Vec<M31> = op
+                .weight
+                .iter()
+                .filter(|&&w| w != 0)
+                .map(|&w| felt(w as i64))
+                .collect();
+            in_table.sort_by_key(|w| w.0);
+            in_model.sort_by_key(|w| w.0);
+            assert_eq!(in_table, in_model);
+        }
+    }
+
+    #[test]
+    fn a_grouped_convolutions_table_marks_where_each_group_begins() {
+        let f = three_groups();
+        let op = f.op();
+        let shape = check_shape(op);
+        assert_eq!((op.window(), shape.rows_per_group()), (18, 2));
+        let prepared = ModelProver::new(&f.model, f.commitment.config).unwrap();
+        let pre = &prepared.pre.tables[1];
+        let marked = |name: &str| -> Vec<usize> {
+            let column = pre.col(name);
+            assert!(column.iter().all(|&v| v == m31(0) || v == m31(1)));
+            (0..column.len()).filter(|&r| column[r] == m31(1)).collect()
+        };
+        // 54 columns of the weight matrix, two rows each. The second group
+        // begins at column 18 and the third at column 36.
+        assert_eq!(marked("start"), [0]);
+        assert_eq!(marked("next"), [36, 72]);
+        assert_eq!(marked("end"), [107]);
+        // With one row to a column, at rows 18 and 36.
+        let single = three_groups_laid_out(None);
+        assert!(check_shape(single.op()).single_row());
+        let prepared = ModelProver::new(&single.model, single.commitment.config).unwrap();
+        let next = prepared.pre.tables[1].col("next");
+        let marked: Vec<usize> = (0..next.len()).filter(|&r| next[r] == m31(1)).collect();
+        assert_eq!(marked, [18, 36]);
+        // A convolution without groups marks nothing.
+        let plain = conv();
+        let prepared = ModelProver::new(&plain.model, plain.commitment.config).unwrap();
+        assert!(prepared.pre.tables[1]
+            .col("next")
+            .iter()
+            .all(|&v| v == m31(0)));
+    }
+
+    #[test]
+    fn a_false_product_in_any_group_is_rejected() {
+        let f = three_groups();
+        let op = f.op();
+        let per_group = op.group_outputs() * op.positions;
+        assert_eq!(per_group * 3, op.n_out);
+        for group in 0..3 {
+            // An output of this group that is in range and positive, so
+            // that a quotient one larger reaches the output.
+            let j = (group * per_group..(group + 1) * per_group)
+                .find(|&j| (2..100).contains(&f.witness.layers[0].q[j]))
+                .expect("the fixture has such an output in every group");
+            let mut witness = f.witness.clone();
+            let w = &mut witness.layers[0];
+            w.acc[j] += 1 << op.shift;
+            w.q[j] += 1;
+            w.pre[j] += 1;
+            w.y[j] = op.activate(w.pre[j] as i8) as i64;
+            let io = witness.public_io();
+            assert_ne!(io.output, f.io.output);
+            let traces = build_traces(&f.model, &witness).unwrap();
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "group {group}: {outcome:?}");
+        }
+    }
+
+    /// Each group's accumulators hold another group's products, with its
+    /// own biases, and everything after follows honestly. Every product in
+    /// the rescale table is a true product of the layer, of the wrong
+    /// group: only the powers of the challenge a group's outputs are
+    /// weighted with tell them apart.
+    #[test]
+    fn groups_cannot_exchange_their_products() {
+        let f = three_groups();
+        let op = f.op();
+        let per_group = op.group_outputs() * op.positions;
+        let honest = &f.witness.layers[0];
+        let product = |j: usize| honest.acc[j] - op.bias_of(j) as i64;
+        for (what, from) in [("two exchanged", [1, 0, 2]), ("all three moved", [2, 0, 1])] {
+            let acc: Vec<i64> = (0..op.n_out)
+                .map(|j| {
+                    let source = from[j / per_group] * per_group + j % per_group;
+                    product(source) + op.bias_of(j) as i64
+                })
+                .collect();
+            assert_ne!(acc, honest.acc);
+            let mut witness = f.witness.clone();
+            witness.layers[0] = rescaled(&f.model.ops[0], acc);
+            let io = witness.public_io();
+            assert_ne!(io.output, f.io.output);
+            let traces = build_traces(&f.model, &witness).unwrap();
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{what}: {outcome:?}");
+        }
+        // The helper is the spec: on the layer's own accumulators it gives
+        // the layer's own witness.
+        assert_eq!(rescaled(&f.model.ops[0], honest.acc.clone()), *honest);
+    }
+
+    /// The matmul check table's running sum must be multiplied by the
+    /// group's step where a group begins, and nowhere else.
+    #[test]
+    fn a_running_sum_that_mistreats_a_groups_step_is_refused() {
+        for f in [three_groups(), three_groups_laid_out(None)] {
+            running_sums_that_mistreat_a_step_are_refused(&f);
+        }
+    }
+
+    fn running_sums_that_mistreat_a_step_are_refused(f: &Fixture) {
+        let honest = f.attempt_check(&f.io, &f.traces, |_, _, _| {});
+        assert!(matches!(honest, Accepted), "{honest:?}");
+        type Forgery = fn(&CheckInputs, &mut CheckTrace);
+        let forgeries: [(&str, Forgery); 5] = [
+            // The sum a table without groups would have.
+            ("no step", |inputs, check| {
+                check.matmul_sum = matmul_sum_column(&inputs.products);
+            }),
+            // The same, with the sum the rescale table expects written over
+            // its end, so that the bus balances.
+            ("no step, and the end overwritten", |inputs, check| {
+                let wanted = check.rescale_sum[inputs.rescale_end];
+                check.matmul_sum = matmul_sum_column(&inputs.products);
+                for value in &mut check.matmul_sum[inputs.matmul_end..] {
+                    *value = wanted;
+                }
+            }),
+            ("a step taken one row late", |inputs, check| {
+                let mut next = inputs.next.clone();
+                next.rotate_right(1);
+                check.matmul_sum =
+                    grouped_matmul_sum_column(&inputs.products, &next, inputs.group_step);
+            }),
+            ("only the first step taken", |inputs, check| {
+                let mut next = inputs.next.clone();
+                let second = next.iter().rposition(|&flag| flag == m31(1)).unwrap();
+                next[second] = m31(0);
+                check.matmul_sum =
+                    grouped_matmul_sum_column(&inputs.products, &next, inputs.group_step);
+            }),
+            ("another step", |inputs, check| {
+                let step = inputs.group_step * inputs.challenge;
+                check.matmul_sum = grouped_matmul_sum_column(&inputs.products, &inputs.next, step);
+            }),
+        ];
+        for (what, forge) in forgeries {
+            let before = f.attempt_check(&f.io, &f.traces, |_, inputs, check| {
+                let honest = check.clone();
+                forge(inputs, check);
+                assert_ne!(*check, honest, "{what} changes nothing");
+            });
+            assert!(matches!(before, Refused), "{what}: {before:?}");
+        }
+        // The fixture has two steps to take, and its step is the power of
+        // the challenge that a group's outputs take up.
+        let _ = f.attempt_check(&f.io, &f.traces, |_, inputs, _| {
+            use stwo::core::fields::FieldExpOps;
+            assert_eq!(inputs.next.iter().filter(|&&n| n == m31(1)).count(), 2);
+            let per_group = f.op().group_outputs() * f.op().positions;
+            assert_eq!(inputs.group_step, inputs.challenge.pow(per_group as u128));
+        });
+    }
+
+    /// A convolution without groups, then one with two groups, each group
+    /// with the first one's shape, then a dense layer: the two convolutions
+    /// share a matmul check table.
+    fn grouped_and_plain() -> Fixture {
+        let mut rng = Lcg(77);
+        let first = conv_shape(2, [4, 4], 2, [3, 3], [1, 1], [1, 1]);
+        let second = conv_shape(2, [4, 4], 4, [3, 3], [1, 1], [1, 1]);
+        let plain = random_conv(&mut rng, "plain", ("t0", "t1"), first, 9, relu_table());
+        let weight: Vec<i8> = (0..4 * 9).map(|_| rng.int8()).collect();
+        let bias: Vec<i32> = (0..4).map(|_| (rng.next() % 2001) as i32 - 1000).collect();
+        let grouped = LinearOp::grouped_conv(
+            "grouped",
+            "t1",
+            "t2",
+            second,
+            2,
+            8,
+            weight,
+            bias,
+            relu_table(),
+        )
+        .unwrap();
+        let x: Vec<i8> = (0..32).map(|_| rng.int8()).collect();
+        fixture_of(Model::new(vec![plain, grouped]).unwrap(), x)
+    }
+
+    #[test]
+    fn a_grouped_convolution_shares_a_table_with_layers_of_its_groups_shape() {
+        let f = grouped_and_plain();
+        let checks: Vec<&TableSpec> = f
+            .commitment
+            .tables
+            .iter()
+            .filter(|table| matches!(table, TableSpec::MatmulCheck { .. }))
+            .collect();
+        // 18 columns of the weight matrix for each, a row to a column: 36
+        // rows.
+        assert_eq!(
+            checks,
+            [&TableSpec::MatmulCheck {
+                ops: vec![0, 1],
+                log_size: 6,
+                c_out: 2,
+                positions: 16,
+                w_cols: 2,
+                x_cols: 16,
+            }]
+        );
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        // The second layer's rows begin with `start`, and its second group
+        // with `next`.
+        let prepared = ModelProver::new(&f.model, f.commitment.config).unwrap();
+        let pre = &prepared.pre.tables[1];
+        let marked = |name: &str| -> Vec<usize> {
+            let column = pre.col(name);
+            (0..column.len()).filter(|&r| column[r] == m31(1)).collect()
+        };
+        assert_eq!(marked("start"), [0, 18]);
+        assert_eq!(marked("next"), [27]);
+        assert_eq!(marked("end"), [17, 35]);
+        // A false product in the second group of the second layer.
+        let op = f.model.ops[1].linear();
+        let j = (32..64)
+            .find(|&j| (2..100).contains(&f.witness.layers[1].q[j]))
+            .expect("the second group has such an output");
+        let outcome = f.attempt_model_edit(|witness, io| {
+            let w = &mut witness.layers[1];
+            w.acc[j] += 1 << op.shift;
+            w.q[j] += 1;
+            w.pre[j] += 1;
+            w.y[j] = op.activate(w.pre[j] as i8) as i64;
+            io.output[j] = w.y[j] as i8;
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
     }
 
     // ---- max pooling -------------------------------------------------------

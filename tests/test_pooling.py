@@ -143,19 +143,31 @@ def test_pooling_is_the_convolution_it_is_built_as(shape, kernel, stride, paddin
 
 def test_the_convolution_of_a_pooling_has_one_weight_and_no_bias():
     params = Q.avg_pool_params(5, (2, 3), stride=1, padding=(1, 0))
-    assert params.weight.shape == (5, 5, 2, 3) and params.weight.dtype == np.int8
+    # A group for each channel: a channel reads only itself, so the weight
+    # holds one input channel for each output channel.
+    assert params.groups == 5 and (params.c_in, params.c_out) == (5, 5)
+    assert params.weight.shape == (5, 1, 2, 3) and params.weight.dtype == np.int8
     m, s = Q.avg_pool_scale(6)
     assert params.shift == s and not params.bias.any()
+    assert (params.weight == m).all()
+    assert (params.stride, params.padding) == ((1, 1), (1, 0))
+    # It is the convolution without groups in which output channel c has
+    # the weight on input channel c and zero on every other.
+    whole = np.zeros((5, 5, 2, 3), dtype=np.int8)
     for out in range(5):
         for channel in range(5):
-            expected = m if out == channel else 0
-            assert (params.weight[out, channel] == expected).all()
-    assert (params.stride, params.padding) == ((1, 1), (1, 0))
+            whole[out, channel] = m if out == channel else 0
+    whole = st.ConvParams(whole, params.bias, s, (1, 1), (1, 0))
+    rng = np.random.default_rng(5)
+    for _ in range(3):
+        x = random_image(rng, (5, 4, 6))
+        assert np.array_equal(Q.conv_accumulate_ref(x, params), Q.conv_accumulate_ref(x, whole))
     # The stride is the kernel unless given.
     assert Q.avg_pool_params(2, (2, 3)).stride == (2, 3)
     # Built twice it is the same convolution, so a run matches its export.
     again = Q.avg_pool_params(5, (2, 3), stride=1, padding=(1, 0))
     assert np.array_equal(again.weight, params.weight) and again.shift == params.shift
+    assert again.groups == params.groups
 
 
 def test_pooling_parameters_are_checked():
@@ -423,6 +435,13 @@ def check_resnet(result, *, blocks, width, size):
     sums = before.astype(np.int64).reshape(4 * width, -1).sum(axis=1)
     assert np.array_equal(pooled.reshape(-1), (2 * sums + window) // (2 * window))
     assert len(set(pooled.reshape(-1).tolist())) > 2
+    # The pooling is a convolution with a group for each channel: it holds
+    # a weight for each element of each channel's window, and no zeros.
+    pooling = description.ops[-2]
+    assert pooling.params.groups == 4 * width
+    weights = load_npz(result["model_dir"] / "weights.npz")
+    assert weights[f"{pooling.name}.weight"].shape == (4 * width, 1, last, last)
+    assert (weights[f"{pooling.name}.weight"] == 1).all()
     # A false output is not accepted.
     wrong = result["output"].copy()
     wrong[0] += 1 if wrong[0] < 100 else -1

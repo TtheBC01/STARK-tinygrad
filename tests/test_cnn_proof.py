@@ -413,6 +413,7 @@ def test_cnn_description_round_trips_through_its_files(tmp_path):
             assert a.params.shift == b.params.shift
         if a.kind == "conv2d":
             assert (a.params.stride, a.params.padding) == (b.params.stride, b.params.padding)
+            assert a.params.groups == b.params.groups == 1
     written = json.loads((tmp_path / "model.json").read_text())
     assert written["operations"][0] == {
         "name": "op0",
@@ -424,6 +425,7 @@ def test_cnn_description_round_trips_through_its_files(tmp_path):
         "kernel": [3, 3],
         "stride": [1, 1],
         "padding": [1, 1],
+        "groups": 1,
     }
     assert written["operations"][2] == {
         "name": "op2",

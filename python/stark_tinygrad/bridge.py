@@ -6,7 +6,8 @@ members, so they must be written with ``numpy.savez``, never
 
     <model dir>/model.json      the description: tensors, operations, activation tables
     <model dir>/weights.npz     <op>.weight        int8   dense (n_out, n_in);
-                                                          convolution (c_out, c_in, kh, kw)
+                                                          convolution
+                                                          (c_out, c_in / groups, kh, kw)
                                 <op>.bias          int32  one per output or output channel
     <model dir>/wiring.npz      dense layer:
                                 <op>.weight_index  int64  (n_out * n_in,)

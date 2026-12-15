@@ -22,7 +22,8 @@
 //! would give it.
 //!
 //! * A matmul check table holds layers of one shape: the same output
-//!   channels, positions and row layout.
+//!   channels, positions and row layout. A convolution with groups counts
+//!   as the shape of one of its groups.
 //! * A rescale table holds layers with the same shift and quotient width,
 //!   proved the same way.
 //! * An add table holds adds.
@@ -73,6 +74,12 @@
 //! with fixed coefficients. If any accumulator is wrong it is not the zero
 //! polynomial, and a random `r` is a root with probability at most
 //! `(n_out - 1) / |QM31|`.
+//!
+//! A convolution with groups has a weight matrix in blocks, and the table
+//! holds only the blocks, one group's rows after another's. The identity is
+//! the same one; the matmul check table reaches each group's powers of `r`
+//! by multiplying its running sum, where a group begins, by the power that
+//! a whole group of outputs takes up.
 //!
 //! Sign convention (Stwo's): reading a tuple is multiplicity `+1`, producing
 //! it `n` times is `-n`. A proof is a statement only if every table's claimed
@@ -202,7 +209,8 @@ pub enum TableSpec {
         ops: Vec<u32>,
         log_size: u32,
         /// Rows of a layer's weight matrix: outputs of a dense layer, output
-        /// channels of a convolution.
+        /// channels of a convolution, or of one group of a convolution with
+        /// groups.
         c_out: u32,
         /// Output positions: 1 for a dense layer.
         positions: u32,
@@ -254,8 +262,9 @@ pub const MAC_PREPROCESSED: [&str; 7] = [
 pub const MATMUL_CHECK_GROUP_PREPROCESSED: [&str; 2] = ["keep", "last"];
 /// After a matmul check table's weights and wiring: `src` is the bus id of
 /// the tensor a row reads, `start` is 1 on a layer's first row and `end` on
-/// its last, and `key` is the layer's key for its sum.
-pub const MATMUL_CHECK_LINK_PREPROCESSED: [&str; 4] = ["src", "start", "end", "key"];
+/// its last, `next` is 1 on the first row of each group of a convolution
+/// with groups but the first, and `key` is the layer's key for its sum.
+pub const MATMUL_CHECK_LINK_PREPROCESSED: [&str; 5] = ["src", "start", "next", "end", "key"];
 /// `tensor` is the bus id of the tensor a row writes, `act` that of the
 /// activation table it uses, and `acc_bus` that of the multiply table its
 /// accumulator comes from.
@@ -731,6 +740,11 @@ pub struct CheckPowers {
     pub w_step: SecureField,
     /// `z^x_cols`, likewise for the values.
     pub x_step: SecureField,
+    /// `z^(c_out * positions)`: what the running sum is multiplied by where
+    /// one group of a convolution ends and the next begins. A group has
+    /// `c_out * positions` output elements, so this moves the sum of the
+    /// groups so far up past the powers the next group uses.
+    pub group_step: SecureField,
 }
 
 impl CheckPowers {
@@ -741,6 +755,7 @@ impl CheckPowers {
             x: matmul_powers(z, shape.x_cols),
             w_step: r.pow(shape.w_cols as u128),
             x_step: z.pow(shape.x_cols as u128),
+            group_step: r.pow(shape.c_out as u128),
         }
     }
 }
@@ -841,9 +856,20 @@ impl FrameworkEval for MatmulCheckEval {
         // layer's first row. Row 0 is always such a row, which cuts the
         // wrap-around from the table's last row. A padding row, whose
         // weights are all zero, adds nothing.
+        //
+        // A convolution with groups is several weight matrices one after
+        // another, each with the table's shape. Where the next one begins,
+        // the sum so far is multiplied by `group_step`: Horner's rule over
+        // the groups, which gives every group's outputs their own powers of
+        // the challenge. `start` and `next` are never both 1.
         let start = pre(&mut eval, "start");
+        let next = pre(&mut eval, "next");
         let (sum_prev, sum, sum_coordinates) = running_column(&mut eval);
-        eval.add_constraint(sum - sum_prev.clone() + sum_prev * start - product);
+        eval.add_constraint(
+            sum - sum_prev.clone() + sum_prev.clone() * start
+                - sum_prev * next * (self.powers.group_step - SecureField::one())
+                - product,
+        );
 
         let src = pre(&mut eval, "src");
         let end = pre(&mut eval, "end");
@@ -1475,17 +1501,17 @@ mod tests {
         // Rescale: 6 preprocessed.
         assert_eq!(rows.columns[0], 3 + 7 + 6 + 2 + 1);
         // Matmul check: 9 weight columns, an index and a real-row flag, and
-        // the 4 columns that link a layer; one main column; a running sum
-        // and one LogUp column. Rescale: 7 preprocessed, and a running sum
-        // in place of a bus read.
-        assert_eq!(check.columns[0], 3 + (9 + 2 + 4) + 7 + 2 + 1);
+        // the 5 columns that link a layer and its groups; one main column;
+        // a running sum and one LogUp column. Rescale: 7 preprocessed, and
+        // a running sum in place of a bus read.
+        assert_eq!(check.columns[0], 3 + (9 + 2 + 5) + 7 + 2 + 1);
         assert_eq!(rows.columns[1] - check.columns[1], 1);
         // By rows: 2 * 64 cells in the multiply table's main trace. With
         // the check: 16.
         assert_eq!(rows.cells[1] - check.cells[1], 2 * 64 - 16);
         assert_eq!(
             rows.cells[0] - check.cells[0],
-            (7 * 64 + 6 * 16) - (15 * 16 + 7 * 16)
+            (7 * 64 + 6 * 16) - (16 * 16 + 7 * 16)
         );
         // The rescale table has 11 bus entries either way, which is six
         // LogUp columns: by rows it reads its accumulator, with the check it
@@ -1542,7 +1568,7 @@ mod tests {
             names,
             [
                 "w0", "idx0", "idx1", "idx2", "idx3", "real0", "real1", "real2", "real3", "keep",
-                "last", "src", "start", "end", "key"
+                "last", "src", "start", "next", "end", "key"
             ]
         );
         assert_eq!(tables(vec![0], 8)[1].column_id("w0").id, "op0/matmul/w0");

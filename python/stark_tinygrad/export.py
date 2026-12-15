@@ -38,7 +38,7 @@ from .quant import (
 from .trace import ADD, CONV2D, LINEAR, MAX_POOL2D, record
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m11"
+ARITHMETIZER = "stark-tinygrad-air/m12"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
@@ -68,8 +68,9 @@ class OpDescription:
     layer: Layer
     #: Dense: per multiply row, ``weight_index`` and ``input_index`` (int64)
     #: and ``reset`` (uint8), 1 on the first row of each output element.
-    #: Convolution: ``unfold_index`` (int64), for each element of a window
-    #: and each output position the input element read, or -1 for padding.
+    #: Convolution: ``unfold_index`` (int64), for each element of each input
+    #: channel's window and each output position the input element read, or
+    #: -1 for padding. It does not depend on the convolution's groups.
     #: An add has no wiring: element ``i`` reads element ``i`` of each input.
     #: Max pooling: ``unfold_index`` (int64), as a convolution's, for a
     #: kernel that reads each channel on its own.
@@ -210,6 +211,8 @@ class ModelDescription:
                 entry["kernel"] = list(op.params.kernel)
                 entry["stride"] = list(op.params.stride)
                 entry["padding"] = list(op.params.padding)
+            if op.kind == CONV2D:
+                entry["groups"] = int(op.params.groups)
             operations.append(entry)
             for part in WIRING_PARTS_BY_KIND[op.kind]:
                 wiring[f"{op.name}.{part}"] = op.wiring[part]
@@ -259,6 +262,7 @@ class ModelDescription:
                             shift=op["shift"],
                             stride=tuple(op["stride"]),
                             padding=tuple(op["padding"]),
+                            groups=op["groups"],
                         ),
                         table=table,
                     )
@@ -321,7 +325,9 @@ def conv_wiring(
     count = int(np.prod(input_shape))
     indices = Tensor(np.arange(count, dtype=np.int32).reshape(input_shape), device=device)
     grid = quant.conv_unfold(indices, params.kernel, params.stride, params.padding, -1)
-    expected = (params.matrix.shape[1], oh * ow)
+    # A row for each element of each input channel's window, whatever the
+    # groups: they decide which weights multiply a row, not what it reads.
+    expected = (params.c_in * params.kernel[0] * params.kernel[1], oh * ow)
     if grid.shape != expected:
         raise QuantError(f"the unfold gave shape {grid.shape}, expected {expected}")
     return {"unfold_index": grid.numpy().astype(np.int64).reshape(-1)}
@@ -477,11 +483,16 @@ def evaluate_ref(
                 acc = op.params.bias.astype(np.int64).copy()
                 np.add.at(acc, group, products)
             else:
-                matrix = op.params.matrix.astype(np.int64)
-                index = op.wiring["unfold_index"].reshape(matrix.shape[1], -1)
+                # A group at a time: each has its own block of the weights
+                # and its own run of the unfolded rows.
+                groups = op.params.groups
+                c_out, window = op.params.matrix.shape
+                matrix = op.params.matrix.astype(np.int64).reshape(groups, c_out // groups, window)
+                index = op.wiring["unfold_index"].reshape(groups, window, -1)
                 # An index of -1 is padding: the multiply reads zero.
                 unfolded = np.where(index >= 0, x64[np.maximum(index, 0)], 0)
-                acc = (matrix @ unfolded + op.params.bias.astype(np.int64)[:, None]).reshape(-1)
+                products = (matrix @ unfolded).reshape(c_out, -1)
+                acc = (products + op.params.bias.astype(np.int64)[:, None]).reshape(-1)
             layer = layer_values(op, inputs[0], acc, quant.rescale_ref(acc, op.params.shift))
         values.append(layer)
         tensors[op.output] = layer.y

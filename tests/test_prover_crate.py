@@ -13,7 +13,7 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 218, f"expected at least 218 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 227, f"expected at least 227 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
@@ -68,6 +68,12 @@ def test_rust_tests_pass(cargo):
         "prove::tests::a_max_pooling_run_on_a_different_tensor_is_rejected",
         "prove::tests::poolings_that_share_a_table_cannot_exchange_their_rows",
         "commitment::tests::table_lists_with_max_poolings",
+        "model::tests::a_grouped_convolution_is_the_convolution_with_zeros_outside_its_groups",
+        "prove::tests::honest_grouped_convolutions_verify_across_shapes",
+        "prove::tests::a_false_product_in_any_group_is_rejected",
+        "prove::tests::groups_cannot_exchange_their_products",
+        "prove::tests::a_running_sum_that_mistreats_a_groups_step_is_refused",
+        "prove::tests::a_grouped_convolution_shares_a_table_with_layers_of_its_groups_shape",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"
 

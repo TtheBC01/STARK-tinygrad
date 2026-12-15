@@ -34,6 +34,12 @@
 //!                         examples/lenet5.py has them: two 5 x 5
 //!                         convolutions, each followed by a 2 x 2 max
 //!                         pooling, and three dense layers.
+//! mobile:WIDTH:SIZE       a network of depthwise-separable convolutions on a
+//!                         3 x SIZE x SIZE image: a 3 x 3 stem at WIDTH
+//!                         channels, then six blocks of a depthwise 3 x 3
+//!                         convolution and a 1 x 1 convolution, at WIDTH,
+//!                         2 WIDTH and 4 WIDTH channels, then global average
+//!                         pooling and a dense layer.
 //! vgg:WIDTH:SIZE          a VGG-style network on a 3 x SIZE x SIZE image:
 //!                         three stages of two 3 x 3 convolutions at WIDTH,
 //!                         2 WIDTH and 4 WIDTH channels, each stage followed
@@ -127,7 +133,7 @@ impl Builder {
     }
 
     fn count(&mut self, op: &LinearOp) {
-        self.multiplies += (op.c_out * op.groups * op.positions) as u64;
+        self.multiplies += (op.c_out * op.window() * op.positions) as u64;
         self.parameters += (op.weight.len() + op.bias.len()) as u64;
     }
 
@@ -186,7 +192,7 @@ impl Builder {
     }
 
     /// Global average pooling of a `channels` x `hw` x `hw` tensor, as the
-    /// convolution it is: each channel reads itself with one weight at every
+    /// convolution it is: a group for each channel, one weight at every
     /// element, no bias, and no activation. `hw * hw` must be a power of
     /// two, which makes the weight 1 and the result the exact average.
     fn global_average(&mut self, input: usize, channels: usize, hw: usize) -> usize {
@@ -202,24 +208,49 @@ impl Builder {
             padding: [0, 0],
         };
         let output = self.next_tensor();
-        // One row of weights per output channel, a column for each element
-        // of the window of each input channel.
-        let mut weight = vec![0i8; channels * shape.groups()];
-        for c in 0..channels {
-            let row = c * shape.groups();
-            weight[row + c * window..row + (c + 1) * window].fill(1);
-        }
-        let op = LinearOp::conv(
+        let op = LinearOp::grouped_conv(
             &format!("op{}", self.ops.len()),
             &Self::tensor(input),
             &Self::tensor(output),
             shape,
+            channels,
             window.ilog2(),
-            weight,
+            vec![1i8; channels * window],
             vec![0; channels],
             identity_table(),
         )
         .expect("an average within the accumulator bound");
+        self.count(&op);
+        self.ops.push(op.into());
+        output
+    }
+
+    /// A depthwise 3 x 3 convolution: a group for each channel.
+    fn depthwise(&mut self, input: usize, channels: usize, hw: usize, stride: usize) -> usize {
+        let shape = ConvShape {
+            c_in: channels,
+            h: hw,
+            w: hw,
+            c_out: channels,
+            kernel: [3, 3],
+            stride: [stride, stride],
+            padding: [1, 1],
+        };
+        let output = self.next_tensor();
+        let weight = (0..channels * 9).map(|_| self.rng.int8()).collect();
+        let bias = (0..channels).map(|_| self.rng.bias()).collect();
+        let op = LinearOp::grouped_conv(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            shape,
+            channels,
+            shift_for(9),
+            weight,
+            bias,
+            relu_table(),
+        )
+        .expect("a depthwise convolution within the accumulator bound");
         self.count(&op);
         self.ops.push(op.into());
         output
@@ -390,6 +421,29 @@ fn build(spec: &str) -> Result<Built, String> {
             let fc2 = b.dense(fc1, 120, 84, true);
             b.dense(fc2, 84, 10, false);
             (32 * 32, "the layers of LeNet-5, 1x32x32 image".into())
+        }
+        "mobile" => {
+            let (width, image) = (number(1)?, number(2)?);
+            if image % 4 != 0 || !(image * image / 16).is_power_of_two() {
+                return Err(format!(
+                    "{spec:?}: the image side must be a multiple of 4 and a power of two"
+                ));
+            }
+            let mut at = b.conv(0, (3, width), image, 3, 1, true);
+            let (mut channels, mut hw) = (width, image);
+            // (output channels as a multiple of the width, stride)
+            for (factor, stride) in [(1, 1), (2, 2), (2, 1), (4, 2), (4, 1), (4, 1)] {
+                at = b.depthwise(at, channels, hw, stride);
+                hw /= stride;
+                at = b.conv(at, (channels, factor * width), hw, 1, 1, true);
+                channels = factor * width;
+            }
+            let average = b.global_average(at, channels, hw);
+            b.dense(average, channels, 10, false);
+            (
+                3 * image * image,
+                format!("depthwise-separable network, 3x{image}x{image} image, {width} channels"),
+            )
         }
         "vgg" => {
             let (width, image) = (number(1)?, number(2)?);

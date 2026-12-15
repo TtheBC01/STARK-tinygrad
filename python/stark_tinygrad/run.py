@@ -73,7 +73,7 @@ def _same_params(a, b, kind: str) -> bool:
         return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
     same = a.shift == b.shift and np.array_equal(a.weight, b.weight) and np.array_equal(a.bias, b.bias)
     if kind == CONV2D:
-        same = same and a.stride == b.stride and a.padding == b.padding
+        same = same and (a.stride, a.padding, a.groups) == (b.stride, b.padding, b.groups)
     return same
 
 

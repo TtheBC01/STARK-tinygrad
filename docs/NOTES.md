@@ -912,6 +912,100 @@ Five of the constraint alterations keep every honest proof valid, which is what 
 - Memory and time are single runs.
 - The removal checks were run on the prover's library tests or on `tests/test_max_pooling.py`, whichever covers the altered code, not on both suites each time.
 
+## Milestone 12: convolution with groups
+
+The owner chose groups as the next operation and approved, before anything was built, the addition to the quantization spec, the format changes, and average pooling's move to a convolution with a group for each channel. All are stated in DESIGN.md.
+
+### What was built
+
+- **Groups in the model**: `LinearOp::grouped_conv` in Rust and `ConvParams(groups=...)` in Python. The weight holds, for each output channel, the input channels of its own group.
+- **No new table.** A matmul check table holds one group's weights for each column of the whole weight matrix, and its running sum is multiplied by a power of the challenge where each group begins. One preprocessed flag, `next`, marks those rows.
+- **The reference and tinygrad**: `conv_accumulate_ref` and `conv_accumulate` work a group at a time.
+- **Average pooling** is now built with a group for each channel.
+- **A `mobile` family in the measurement program**: depthwise-separable convolutions with a pooled head.
+
+### The exit test
+
+A network with a depthwise convolution, a convolution of two groups and a pooled head is proved from Python on every working backend but the emulator, and a false product in the first group, the last or one between is not accepted.
+
+- The proved tensors are compared with the reference and, as a third statement of the same thing, with the convolution without groups whose weights are zero outside the groups.
+- `examples/resnet20.py` is still accepted, with its pooling now holding 4,096 weights. Its export takes 5.4 s where it took 7.5 s.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. `cargo test`, in both profiles: 227 and 3 pass. 9 of the 227 are new.
+- `cargo check --no-default-features --lib`: the verifier still builds without the prover.
+- `uv run pytest`: 898 passed, 11 skipped, all eleven "too slow on the emulator". 72 of the passes are new, in `tests/test_grouped_conv.py`.
+- The three example scripts are accepted.
+- Measured with the draft parameters (`docs/measurements/m12.jsonl`), against the same models before groups (`m10.jsonl`, `m11.jsonl`):
+
+| Model | Weights and biases | Columns | Prove | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| `resnetp:3:16:32`, the layers of ResNet-20, before | 533,898 | 1,143 | 403 ms | 963 kB | 658 MB |
+| after | 275,850 | 1,086 | 425 ms | 922 kB | 655 MB |
+| `resnetp:9:16:32`, of ResNet-56, before | 1,115,850 | 2,517 | 782 ms | 1,749 kB | 1,658 MB |
+| after | 857,802 | 2,467 | 812 ms | 1,711 kB | 1,483 MB |
+| `resnetp:3:64:32`, four times as wide, before | 8,519,178 | 1,435 | 1,381 ms | 1,234 kB | 2,986 MB |
+| after | 4,341,258 | 1,186 | 1,428 ms | 1,088 kB | 2,626 MB |
+
+| Model | Operations | Weights and biases | Multiplies | Columns | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `mobile:16:32`, depthwise-separable | 15 | 19,802 | 2,108,032 | 1,109 | 225 ms | 11.2 ms | 890 kB | 258 MB |
+| `mobile:32:32` | 15 | 63,658 | 6,837,504 | 1,127 | 342 ms | 12.1 ms | 940 kB | 498 MB |
+| `mobile:64:32` | 15 | 223,562 | 24,160,768 | 1,163 | 582 ms | 13.3 ms | 1,012 kB | 1,005 MB |
+
+- **The pooled head's zero weights are gone.** A pooling over c channels held c² weights for each element of its window and holds c. For the widest network that halves the model's weights and takes 146 kB off the proof and 360 MB off the memory.
+- **The prover is not faster for it.** The times are single runs within a few percent of each other. The pooling's zeros were preprocessed cells in a table few rows tall, and the time is in the convolutions.
+- **Every matmul check table has one more preprocessed column**, the `next` flag, whether or not it holds a convolution with groups. The LeNet layers have 767 columns where they had 762.
+- **A depthwise-separable network proves at 14 to 33 times its inference time**, like the other families. Its cost is in the 1 × 1 convolutions and the reads of the unfolded input, not in the depthwise weights.
+
+### Things learned
+
+- **The matmul check needed one term and one flag.** The outputs of group γ need the weights of the first group times z^((g − 1 − γ) · m). Horner's rule over the groups gives that from one multiplication of the running sum at each group's first row.
+- **The rescale table needed nothing.** It folds every output element in order whatever the groups, which is also what makes the check table's step rigid: a wrong step leaves the two sums apart.
+- **The number of groups does not belong in the table list.** A table of one shape holds layers with and without groups; the groups are where the `next` flags are.
+- **The wiring does not know about groups.** They decide which weights multiply a row of the unfolded input, not what the row reads, so `wiring.npz` and the read counts are unchanged.
+- **tinygrad's own grouped convolution agrees** with the reference on every case tested.
+
+### What changed for the existing tests
+
+No negative test was weakened or removed. Four tests had expectations that the approved change alters, and were updated:
+
+- Three Rust tests count a matmul check table's preprocessed columns, which rose by one.
+- `test_cnn_description_round_trips_through_its_files` expects `"groups": 1` in a convolution's description, and now also checks that the groups survive the round trip.
+- `test_the_convolution_of_a_pooling_has_one_weight_and_no_bias` expected the pooling's weight to have a zero for every pair of different channels. It now expects a group for each channel, and compares the pooling's accumulators with those of the convolution it used to be.
+- Two tests name the arithmetizer.
+
+### Checking that the tests bite
+
+19 removals or alterations (`mutate_m12.py`, outside the repository). 18 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| The group step 1, or one output channel's power; the constraint or the prover's column taking no step | The honest grouped proofs and the forged running sums |
+| A group marked one row late; only the second group marked | The test of where the flags are, and the honest proofs |
+| Every column given the first group's weights; every output reading the first group's columns | The by-hand test and the comparison with the convolution without groups |
+| Groups that need not divide the input channels, or the output channels (Rust and Python) | The parameter tests |
+| The loader not comparing the weight's shape with the groups | Setup's refusals, through the command line |
+| The reference reading the first group's channels; tinygrad taking the groups' weights in reverse | The by-hand test; tinygrad against the reference |
+| The input channels taken as the weight's own | The parameter test |
+| A description read back with one group; the re-evaluation taking the groups' rows in reverse | The round trip and the re-evaluation tests |
+| A pooling built with one group | The end-to-end model |
+
+The one not caught: **a run that does not compare the groups of a layer with the exported one's.** Equivalent: the layers read the same tensor and have equal weights, and the groups are the tensor's channels divided by the weight's.
+
+One alteration showed a gap before it was run: groups that do not divide the input channels were refused only because the number of weights then came out wrong. The test now tries every number of weights.
+
+Every alteration to the step breaks honest proofs of a convolution with groups, so any honest test catches it. That is the rigidity noted above, and it means the forged-sum tests are not what guards the step: the rescale table's independent sum is.
+
+### Not covered
+
+- A trained model. The weights are random.
+- Depthwise convolutions wider than 256 channels in a proof.
+- A convolution with groups proved with a row per multiply, which does not exist: a convolution is proved with the check.
+- Memory and time are single runs.
+- The removal checks were run on the prover's library tests or on `tests/test_grouped_conv.py` and `tests/test_pooling.py`, whichever covers the altered code.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

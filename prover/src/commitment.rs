@@ -360,8 +360,9 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
         }
     }
     // A rescale table has a row for every output element of every layer it
-    // holds. For a layer proved with the matmul check that number is in the
-    // table list.
+    // holds. For a layer proved with the matmul check the table list gives
+    // that number, or for a convolution with groups the number for one of
+    // its groups, which is the least it can be.
     for (index, table) in tables.iter().enumerate() {
         let TableSpec::Rescale { ops, log_size, .. } = table else {
             continue;

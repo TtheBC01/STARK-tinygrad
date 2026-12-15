@@ -165,16 +165,21 @@ def _pair(value, what: str, minimum: int) -> tuple[int, int]:
 @dataclass(frozen=True)
 class ConvParams:
     """One 2-D convolution over a (channels, height, width) tensor, with
-    zero padding. No dilation and no groups in version 0.
+    zero padding. No dilation in version 0.
 
     A convolution is a linear layer applied at every output position: each
     output element is ``b + sum w_i * x_i`` over one window of the input. The
     accumulator bound is therefore the linear layer's, taken over the kernel
     of each output channel. Padding only removes terms, so it holds at the
     borders too.
+
+    With ``groups`` g, the input channels and the output channels are each
+    cut into g equal runs, and an output channel reads only the input
+    channels of its own run. A depthwise convolution has a group for each
+    input channel.
     """
 
-    #: int8, shape (c_out, c_in, kernel height, kernel width).
+    #: int8, shape (c_out, c_in / groups, kernel height, kernel width).
     weight: np.ndarray
     #: int32, shape (c_out,), at scale f_w + f_x.
     bias: np.ndarray
@@ -183,6 +188,8 @@ class ConvParams:
     stride: tuple[int, int] = (1, 1)
     #: Zero padding added to both sides of the height and of the width.
     padding: tuple[int, int] = (0, 0)
+    #: How many groups the channels are in. It divides the output channels.
+    groups: int = 1
     bound: AccumulatorBound = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -191,6 +198,14 @@ class ConvParams:
             raise QuantError("a convolution's weight must be a 4-D int8 numpy array")
         if 0 in weight.shape:
             raise QuantError("a convolution's weight must have no empty dimension")
+        groups = self.groups
+        if not isinstance(groups, (int, np.integer)) or isinstance(groups, bool) or groups < 1:
+            raise QuantError(f"groups must be a positive integer, got {groups!r}")
+        if weight.shape[0] % groups:
+            raise QuantError(
+                f"a convolution's {groups} groups must divide its {weight.shape[0]} output channels"
+            )
+        object.__setattr__(self, "groups", int(groups))
         object.__setattr__(self, "stride", _pair(self.stride, "stride", 1))
         object.__setattr__(self, "padding", _pair(self.padding, "padding", 0))
         object.__setattr__(self, "bound", accumulator_bound(self.matrix, self.bias, self.shift))
@@ -201,7 +216,7 @@ class ConvParams:
 
     @property
     def c_in(self) -> int:
-        return self.weight.shape[1]
+        return self.weight.shape[1] * self.groups
 
     @property
     def kernel(self) -> tuple[int, int]:
@@ -209,8 +224,8 @@ class ConvParams:
 
     @property
     def matrix(self) -> np.ndarray:
-        """The weights as a (c_out, c_in * kh * kw) matrix: one row per output
-        channel, one column per element of a window."""
+        """The weights as a (c_out, c_in / groups * kh * kw) matrix: one row
+        per output channel, one column per element of the window it reads."""
         return self.weight.reshape(self.c_out, -1)
 
     def output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, int, int]:
@@ -325,22 +340,23 @@ def avg_pool_params(
     there is no bias, and the shift is that function's ``s``.
 
     It is not a new operation. It is proved, exported and run as a
-    convolution, and its weights, most of them zero, are the model's like
-    any others. The stride is the kernel unless given. Padding is zero
-    padding and counts in the average: the divisor is always the window.
+    convolution with a group for each channel, and its weights, one for each
+    element of each channel's window, are the model's like any others. The
+    stride is the kernel unless given. Padding is zero padding and counts in
+    the average: the divisor is always the window.
     """
     if not isinstance(channels, (int, np.integer)) or isinstance(channels, bool) or channels < 1:
         raise QuantError(f"channels must be a positive integer, got {channels!r}")
     kh, kw = _pair(kernel, "kernel", 1)
     multiplier, shift = avg_pool_scale(kh * kw)
-    weight = np.zeros((channels, channels, kh, kw), dtype=np.int8)
-    weight[np.arange(channels), np.arange(channels)] = multiplier
+    weight = np.full((channels, 1, kh, kw), multiplier, dtype=np.int8)
     return ConvParams(
         weight,
         np.zeros(channels, dtype=np.int32),
         shift,
         (kh, kw) if stride is None else stride,
         padding,
+        groups=int(channels),
     )
 
 
@@ -446,10 +462,15 @@ def conv_accumulate_ref(x: np.ndarray, params: ConvParams) -> np.ndarray:
     padded[:, ph : ph + x.shape[1], pw : pw + x.shape[2]] = x
     w64 = params.weight.astype(np.int64)
     acc = np.empty((c_out, oh, ow), dtype=np.int64)
+    # The channels of one group: how many it reads and how many it writes.
+    reads, writes = params.c_in // params.groups, c_out // params.groups
     for oy in range(oh):
         for ox in range(ow):
             window = padded[:, oy * sh : oy * sh + kh, ox * sw : ox * sw + kw]
-            acc[:, oy, ox] = (w64 * window).sum(axis=(1, 2, 3))
+            for g in range(params.groups):
+                outputs = slice(g * writes, (g + 1) * writes)
+                own = window[g * reads : (g + 1) * reads]
+                acc[outputs, oy, ox] = (w64[outputs] * own).sum(axis=(1, 2, 3))
     return acc + params.bias.astype(np.int64)[:, None, None]
 
 
@@ -657,11 +678,15 @@ def conv_accumulate(x: Tensor, params: ConvParams) -> Tensor:
     _require_dtype(x, dtypes.int8, "x")
     c_out, oh, ow = params.output_shape(tuple(x.shape))
     grid = conv_unfold(x.cast(dtypes.int32), params.kernel, params.stride, params.padding, 0)
-    weight = Tensor(params.matrix, device=x.device).cast(dtypes.int32)
+    # A group at a time: the rows of the grid are the channels' windows in
+    # order, so a group's are consecutive, and so are its output channels.
+    groups, window = params.groups, params.matrix.shape[1]
+    weight = Tensor(params.matrix.reshape(groups, c_out // groups, window), device=x.device)
     bias = Tensor(params.bias, device=x.device)
-    # (c_out, k, 1) * (1, k, positions), summed over k.
-    acc = (weight.unsqueeze(-1) * grid.unsqueeze(0)).sum(axis=1) + bias.unsqueeze(-1)
-    return acc.reshape(c_out, oh, ow)
+    grid = grid.reshape(groups, 1, window, oh * ow)
+    # (groups, outputs, k, 1) * (groups, 1, k, positions), summed over k.
+    acc = (weight.cast(dtypes.int32).unsqueeze(-1) * grid).sum(axis=2)
+    return acc.reshape(c_out, oh * ow).add(bias.unsqueeze(-1)).reshape(c_out, oh, ow)
 
 
 def conv2d(x: Tensor, params: ConvParams) -> Tensor:
