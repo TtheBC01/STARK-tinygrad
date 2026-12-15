@@ -12,14 +12,16 @@ from tinygrad import Tensor
 
 from .export import (
     ALL_HINT_PARTS,
-    HINT_PARTS_BY_KIND,
     AddValues,
     LayerValues,
     ModelDescription,
     PoolValues,
+    ScaledAddValues,
     add_values,
+    hint_parts,
     layer_values,
     pool_values,
+    scaled_add_values,
 )
 from .quant import QuantError
 from .trace import ADD, CONV2D, MAX_POOL2D, record
@@ -32,7 +34,7 @@ class Witness:
     tinygrad's own execution; the remaining hints are derived from them."""
 
     x: np.ndarray
-    layers: list[LayerValues | AddValues | PoolValues]
+    layers: list[LayerValues | AddValues | ScaledAddValues | PoolValues]
 
     @property
     def output(self) -> np.ndarray:
@@ -51,7 +53,7 @@ class Witness:
         for op, layer in zip(description.ops, self.layers):
             arrays[op.output] = layer.y
             arrays[f"{op.name}.pre"] = layer.pre
-            for part in HINT_PARTS_BY_KIND[op.kind]:
+            for part in hint_parts(op):
                 arrays[f"{op.name}.{part}"] = getattr(layer, part)
         for key, array in arrays.items():
             expected = np.int64 if key.rsplit(".", 1)[-1] in ALL_HINT_PARTS else np.int8
@@ -84,7 +86,10 @@ def _same_layer(recorded, op, tensor_index: dict[str, int]) -> bool:
         return False
     if recorded.inputs != tuple(tensor_index[name] for name in op.inputs):
         return False
-    if op.kind != ADD and not _same_params(recorded.params, op.params, op.kind):
+    if op.kind == ADD:
+        if recorded.params != op.layer.params:
+            return False
+    elif not _same_params(recorded.params, op.params, op.kind):
         return False
     ta, tb = recorded.table, op.layer.table
     if ta is None or tb is None:
@@ -115,7 +120,10 @@ def run(
             raise QuantError(f"layer {op.name} ran differently from the exported one")
         q = got.q.numpy().astype(np.int64)
         inputs = [t.numpy() for t in got.input_tensors]
-        if op.kind == ADD:
+        if op.kind == ADD and op.layer.params.scaled:
+            acc = got.acc.numpy().astype(np.int64)
+            values = scaled_add_values(op, inputs[0], inputs[1], acc, q)
+        elif op.kind == ADD:
             values = add_values(op, inputs[0], inputs[1], q)
         elif op.kind == MAX_POOL2D:
             # Which element holds each maximum is found here, through the

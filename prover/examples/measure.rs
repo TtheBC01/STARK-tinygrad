@@ -30,6 +30,9 @@
 //!                         has: global average pooling, then a dense layer
 //!                         from 4 WIDTH channels. resnetp:3:16:32 is the
 //!                         layers of ResNet-20.
+//! resnetq:BLOCKS:WIDTH:SIZE  resnetp with every residual add at two
+//!                         scales: its inputs shifted by (0, 2) or (1, 0),
+//!                         turn about, and the sum rescaled.
 //! lenet                   the layers of LeNet-5 on a 1 x 32 x 32 image, as
 //!                         examples/lenet5.py has them: two 5 x 5
 //!                         convolutions, each followed by a 2 x 2 max
@@ -305,13 +308,28 @@ impl Builder {
     }
 
     fn add(&mut self, a: usize, b: usize, n: usize) -> usize {
+        self.add_scaled(a, b, n, [0, 0], 0)
+    }
+
+    /// An add that shifts its inputs and rescales, or with no shifts the
+    /// add of two tensors at one scale.
+    fn add_scaled(
+        &mut self,
+        a: usize,
+        b: usize,
+        n: usize,
+        input_shifts: [u32; 2],
+        shift: u32,
+    ) -> usize {
         let output = self.next_tensor();
-        let op = AddOp::new(
+        let op = AddOp::scaled(
             &format!("op{}", self.ops.len()),
             &Self::tensor(a),
             &Self::tensor(b),
             &Self::tensor(output),
             n,
+            input_shifts,
+            shift,
             relu_table(),
         )
         .expect("an add");
@@ -365,8 +383,10 @@ fn build(spec: &str) -> Result<Built, String> {
                 format!("residual CNN, 1x{hw}x{hw} image, {width} channels"),
             )
         }
-        family @ ("resnet" | "resnetp") => {
-            let pooled = family == "resnetp";
+        family @ ("resnet" | "resnetp" | "resnetq") => {
+            let pooled = family != "resnet";
+            let scaled = family == "resnetq";
+            let mut adds = 0;
             let (blocks, width, image) = (number(1)?, number(2)?, number(3)?);
             if image % 4 != 0 {
                 return Err(format!("{spec:?}: the image side must be a multiple of 4"));
@@ -389,7 +409,15 @@ fn build(spec: &str) -> Result<Built, String> {
                     } else {
                         at
                     };
-                    at = b.add(second, shortcut, out * out_hw * out_hw);
+                    let n = out * out_hw * out_hw;
+                    at = if scaled {
+                        // Two pairs of scales, turn about.
+                        let (input_shifts, shift) = [([0, 2], 2), ([1, 0], 1)][adds % 2];
+                        b.add_scaled(second, shortcut, n, input_shifts, shift)
+                    } else {
+                        b.add(second, shortcut, n)
+                    };
+                    adds += 1;
                     (channels, hw) = (out, out_hw);
                 }
             }
@@ -408,7 +436,11 @@ fn build(spec: &str) -> Result<Built, String> {
                 3 * image * image,
                 format!(
                     "residual network, 3x{image}x{image} image, {blocks} blocks a stage, {width} channels{}",
-                    if pooled { ", pooled head" } else { "" }
+                    match family {
+                        "resnet" => "",
+                        "resnetp" => ", pooled head",
+                        _ => ", pooled head, adds at two scales",
+                    }
                 ),
             )
         }
@@ -507,6 +539,7 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::MatmulCheck { .. } => "matmul_check",
         TableSpec::Rescale { .. } => "rescale",
         TableSpec::Add { .. } => "add",
+        TableSpec::ScaledAdd { .. } => "scaled_add",
         TableSpec::MaxPool { .. } => "max_pool",
         TableSpec::Activation { .. } => "activation",
         TableSpec::Range { .. } => "range",

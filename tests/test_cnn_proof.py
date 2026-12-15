@@ -432,6 +432,8 @@ def test_cnn_description_round_trips_through_its_files(tmp_path):
         "type": "add",
         "inputs": ["t2", "t1"],
         "output": "t3",
+        "input_shifts": [0, 0],
+        "shift": 0,
         "table": [int(v) for v in st.relu_table()],
     }
     assert written["tensors"][1] == {"name": "t1", "shape": [3, 8, 8], "scale": 0}
@@ -773,7 +775,20 @@ def test_setup_refuses_descriptions_that_are_not_a_graph_of_layers(cnn):
     # With the add reading t1 twice, nothing reads the second convolution.
     attempt("a tensor nothing reads", lambda j: ops(j)[2].__setitem__("inputs", ["t1", "t1"]))
     attempt("add of other shapes", lambda j: ops(j)[2].__setitem__("inputs", ["t2", "t0"]))
-    attempt("add with a shift", lambda j: ops(j)[2].__setitem__("shift", 3))
+    # Until milestone 14 an add had no shift, and one with a shift was
+    # refused here. An add may now rescale; what is still refused is a set
+    # of shifts the spec does not allow, and a description without them.
+    attempt("add that shifts an input and does not rescale",
+            lambda j: ops(j)[2].__setitem__("input_shifts", [1, 0]))
+    attempt("add with an input shift of 22",
+            lambda j: ops(j)[2].update(input_shifts=[22, 0], shift=3))
+    attempt("add with three input shifts",
+            lambda j: ops(j)[2].update(input_shifts=[0, 0, 0], shift=3))
+    attempt("add with a negative shift", lambda j: ops(j)[2].__setitem__("shift", -1))
+    attempt("add with a shift too large to prove", lambda j: ops(j)[2].__setitem__("shift", 29))
+    attempt("add with no shift stated", lambda j: ops(j)[2].pop("shift"))
+    attempt("add with no input shifts stated", lambda j: ops(j)[2].pop("input_shifts"))
+    attempt("add with a groups field", lambda j: ops(j)[2].__setitem__("groups", 1))
     attempt("convolution of a flat tensor", lambda j: tensors(j)[0].__setitem__("shape", [64]))
     attempt("tensor shape", lambda j: tensors(j)[2].__setitem__("shape", [8, 8, 3]))
     attempt("output shape", lambda j: tensors(j)[3].__setitem__("shape", [192]))
@@ -806,6 +821,8 @@ def test_setup_refuses_an_add_of_tensors_of_different_shapes(prover, tmp_path):
                 "type": "add",
                 "inputs": ["t1", "t0"],
                 "output": "t2",
+                "input_shifts": [0, 0],
+                "shift": 0,
                 "table": [int(v) for v in st.identity_table()],
             }
         )

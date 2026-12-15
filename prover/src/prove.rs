@@ -97,6 +97,8 @@ fn real_rows(op: &Op) -> (usize, usize) {
             },
             op.n_out,
         ),
+        // An add that shifts has a row in a rescale table for each element.
+        Op::Add(op) if op.is_scaled() => (op.n, op.n),
         Op::Add(op) => (op.n, 0),
         Op::MaxPool(op) => (op.n_out, 0),
     }
@@ -195,6 +197,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut checks: Vec<Group<CheckShape>> = Vec::new();
     let mut rescales: Vec<Group<(Matmul, u32, u32)>> = Vec::new();
     let mut adds: Vec<Group<()>> = Vec::new();
+    let mut scaled_adds: Vec<Group<[u32; 2]>> = Vec::new();
     let mut pools: Vec<Group<u32>> = Vec::new();
     for (k, op) in model.ops.iter().enumerate() {
         let op_id = k as u32;
@@ -212,7 +215,16 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 let key = (op.matmul, op.shift, op.bound.q_bits);
                 join(&mut rescales, key, op_id, rescale_rows, cap);
             }
-            Op::Add(_) => join(&mut adds, (), op_id, main_rows, cap),
+            Op::Add(op) => match op.bound {
+                // Its sums go to a rescale table over the bus, as a
+                // multiply table's accumulators do.
+                Some(bound) => {
+                    join(&mut scaled_adds, op.input_shifts, op_id, main_rows, cap);
+                    let key = (Matmul::Rows, op.shift, bound.q_bits);
+                    join(&mut rescales, key, op_id, rescale_rows, cap);
+                }
+                None => join(&mut adds, (), op_id, main_rows, cap),
+            },
             Op::MaxPool(op) => join(&mut pools, op.window as u32, op_id, main_rows, cap),
         }
     }
@@ -228,6 +240,12 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         positions: group.key.positions as u32,
         w_cols: group.key.w_cols as u32,
         x_cols: group.key.x_cols as u32,
+    }));
+    tables.extend(scaled_adds.into_iter().map(|group| TableSpec::ScaledAdd {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+        shift_a: group.key[0],
+        shift_b: group.key[1],
     }));
     tables.extend(rescales.into_iter().map(|group| {
         let (matmul, shift, q_bits) = group.key;
@@ -522,6 +540,19 @@ fn check_next_column(op: &LinearOp, shape: &CheckShape, len: usize) -> Vec<M31> 
     next
 }
 
+/// A rescale table's columns for an add that shifts its inputs: the ones
+/// of a layer whose accumulators come over the bus.
+fn add_rescale_columns(n: usize, len: usize, read_counts: &[u32]) -> Vec<(String, Vec<M31>)> {
+    vec![
+        named("out_idx", padded((0..n).map(M31::from), len)),
+        named(
+            "read_count",
+            padded(read_counts.iter().map(|&c| m31(c)), len),
+        ),
+        named("is_real", padded((0..n).map(|_| m31(1)), len)),
+    ]
+}
+
 fn rescale_columns(op: &LinearOp, len: usize, read_counts: &[u32]) -> Vec<(String, Vec<M31>)> {
     let n = op.n_out;
     let mut columns = vec![
@@ -696,8 +727,12 @@ impl Preprocessed {
                 }
                 (TableSpec::Mac { .. }, _) => mac_columns(model.ops[k].linear(), len),
                 (TableSpec::Rescale { matmul, .. }, _) => {
-                    let mut columns =
-                        rescale_columns(model.ops[k].linear(), len, &model.read_counts(k + 1));
+                    let counts = model.read_counts(k + 1);
+                    let mut columns = match &model.ops[k] {
+                        Op::Linear(linear) => rescale_columns(linear, len, &counts),
+                        Op::Add(add) => add_rescale_columns(add.n, len, &counts),
+                        Op::MaxPool(_) => unreachable!("a max pooling has no rescale"),
+                    };
                     columns.push(named("tensor", constant_column(output, len)));
                     columns.push(named("act", constant_column(act, len)));
                     if *matmul == Matmul::Rows {
@@ -716,6 +751,16 @@ impl Preprocessed {
                         named("act", constant_column(act, len)),
                     ]);
                     columns
+                }
+                (TableSpec::ScaledAdd { .. }, _) => {
+                    let n = model.ops[k].n_out();
+                    vec![
+                        named("idx", padded((0..n).map(M31::from), len)),
+                        named("is_real", padded((0..n).map(|_| m31(1)), len)),
+                        named("a_tensor", constant_column(tensor_id(inputs[0]), len)),
+                        named("b_tensor", constant_column(tensor_id(inputs[1]), len)),
+                        named("acc_bus", constant_column(bus::accumulator(k as u32), len)),
+                    ]
                 }
                 (TableSpec::MaxPool { .. }, _) => {
                     let Op::MaxPool(pool) = &model.ops[k] else {
@@ -937,14 +982,17 @@ impl Traces {
     pub fn recount_multiplicities(&mut self, model: &Model) {
         let mut range = vec![0u32; BYTE_TABLE_ROWS];
         for (op, layer) in model.ops.iter().zip(&mut self.layers) {
-            let (lookups, y_sat, y) = match op {
-                Op::Linear(op) => {
-                    let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
+            let (lookups, y_sat, y) = match (op, op.rescale()) {
+                // A layer, or an add that shifts: a rescale table's lookups.
+                (_, Some((shift, q_bits))) => {
+                    let (r_plan, q_plan) = rescale_limb_plans(shift, q_bits);
                     let rs = &layer.rescale;
                     (rs.range_lookups(r_plan, q_plan), &rs.y_sat, &rs.y)
                 }
-                Op::Add(_) => (layer.add.range_lookups(), &layer.add.y_sat, &layer.add.y),
-                Op::MaxPool(_) => (layer.pool.range_lookups(), &layer.pool.max, &layer.pool.y),
+                (Op::MaxPool(_), None) => {
+                    (layer.pool.range_lookups(), &layer.pool.max, &layer.pool.y)
+                }
+                (_, None) => (layer.add.range_lookups(), &layer.add.y_sat, &layer.add.y),
             };
             for col in lookups {
                 for value in col {
@@ -989,7 +1037,6 @@ fn linear_trace(
     mac_len: usize,
     rescale_len: usize,
 ) -> LayerTrace {
-    let (r_plan, q_plan) = rescale_limb_plans(op.shift, op.bound.q_bits);
     let mut mac_x = Vec::new();
     let mut mac_acc = Vec::new();
     let mut check_x = Vec::new();
@@ -1035,27 +1082,74 @@ fn linear_trace(
         }
     }
 
-    // A padding row of the rescale table is an honest rescale of a zero
-    // accumulator. Its range and activation lookups are real ones; only
-    // its links to other tables are switched off.
-    let half = 1i64 << (op.shift - 1);
-    let q_offset = 1i64 << (op.bound.q_bits - 1);
-    let row = |j: usize, real: &[i64], padding: i64| real.get(j).copied().unwrap_or(padding);
+    let rescale = rescale_trace(
+        (op.shift, op.bound.q_bits),
+        hints,
+        op.activate(0),
+        rescale_len,
+    );
     LayerTrace {
         mac_x,
         mac_acc,
         check_x,
-        rescale: RescaleTrace {
-            acc: scalar_column(&hints.acc, 0, rescale_len),
-            r_limbs: limb_columns(r_plan, rescale_len, &|j| row(j, &hints.r, half)),
-            q_limbs: limb_columns(q_plan, rescale_len, &|j| row(j, &hints.q, 0) + q_offset),
-            b_lo: scalar_column(&hints.b_lo, 0, rescale_len),
-            b_hi: scalar_column(&hints.b_hi, 0, rescale_len),
-            d_limbs: limb_columns(q_plan, rescale_len, &|j| row(j, &hints.d, 0)),
-            y_sat: scalar_column(&hints.pre, 0, rescale_len),
-            y: scalar_column(&hints.y, op.activate(0) as i64, rescale_len),
-        },
+        rescale,
         add: AddTrace::default(),
+        pool: MaxPoolTrace::default(),
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+    }
+}
+
+/// A rescale table's witness columns for one operation, from its hints as
+/// given. `at_zero` is the activation's output for 0.
+///
+/// A padding row of the rescale table is an honest rescale of a zero
+/// accumulator. Its range and activation lookups are real ones; only its
+/// links to other tables are switched off.
+fn rescale_trace(
+    (shift, q_bits): (u32, u32),
+    hints: &crate::model::LayerWitness,
+    at_zero: i8,
+    len: usize,
+) -> RescaleTrace {
+    let (r_plan, q_plan) = rescale_limb_plans(shift, q_bits);
+    let half = 1i64 << (shift - 1);
+    let q_offset = 1i64 << (q_bits - 1);
+    let row = |j: usize, real: &[i64], padding: i64| real.get(j).copied().unwrap_or(padding);
+    RescaleTrace {
+        acc: scalar_column(&hints.acc, 0, len),
+        r_limbs: limb_columns(r_plan, len, &|j| row(j, &hints.r, half)),
+        q_limbs: limb_columns(q_plan, len, &|j| row(j, &hints.q, 0) + q_offset),
+        b_lo: scalar_column(&hints.b_lo, 0, len),
+        b_hi: scalar_column(&hints.b_hi, 0, len),
+        d_limbs: limb_columns(q_plan, len, &|j| row(j, &hints.d, 0)),
+        y_sat: scalar_column(&hints.pre, 0, len),
+        y: scalar_column(&hints.y, at_zero as i64, len),
+    }
+}
+
+/// An add that shifts its inputs: the two values in its own table, and a
+/// rescale table's columns from the hints as given. The sum is in neither:
+/// its own table states it as an expression, and the rescale table's
+/// accumulator is the hint.
+fn scaled_add_trace(
+    op: &AddOp,
+    a: &[i64],
+    b: &[i64],
+    hints: &crate::model::LayerWitness,
+    main_len: usize,
+    rescale_len: usize,
+) -> LayerTrace {
+    let bound = op.bound.expect("an add that shifts has a rescale");
+    LayerTrace {
+        mac_x: Vec::new(),
+        mac_acc: Vec::new(),
+        check_x: Vec::new(),
+        rescale: rescale_trace((op.shift, bound.q_bits), hints, op.activate(0), rescale_len),
+        add: AddTrace {
+            a: scalar_column(a, 0, main_len),
+            b: scalar_column(b, 0, main_len),
+            ..AddTrace::default()
+        },
         pool: MaxPoolTrace::default(),
         activation_mult: zeros(BYTE_TABLE_ROWS),
     }
@@ -1172,6 +1266,8 @@ fn build_traces_on(
         let n = op.n_out();
         let (rescale, saturate, select) = match op {
             Op::Linear(_) => (n, n, 0),
+            // An add that shifts rescales, as a layer does.
+            Op::Add(add) if add.is_scaled() => (n, n, 0),
             Op::Add(_) => (0, n, 0),
             Op::MaxPool(_) => (0, 0, n),
         };
@@ -1225,6 +1321,14 @@ fn build_traces_on(
                 Op::Linear(op) => linear_trace(
                     op,
                     witness.tensor(inputs[0]),
+                    hints,
+                    layout.main(k).len,
+                    layout.rescale(k).len,
+                ),
+                Op::Add(op) if op.is_scaled() => scaled_add_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    witness.tensor(inputs[1]),
                     hints,
                     layout.main(k).len,
                     layout.rescale(k).len,
@@ -1684,6 +1788,10 @@ fn main_columns<'a>(
             across(blocks, |op| &layer(op).add.y_sat),
             across(blocks, |op| &layer(op).add.y),
         ],
+        TableSpec::ScaledAdd { .. } => vec![
+            across(blocks, |op| &layer(op).add.a),
+            across(blocks, |op| &layer(op).add.b),
+        ],
         TableSpec::MaxPool { window, .. } => {
             let window = window as usize;
             let mut columns: Vec<_> = (0..window)
@@ -1859,6 +1967,40 @@ fn bus_entries(
                 y,
             ));
             entries
+        }
+        TableSpec::ScaledAdd {
+            shift_a, shift_b, ..
+        } => {
+            let [a, b] = main else {
+                unreachable!("a scaled add table has two columns")
+            };
+            // The sum the constraints state as an expression.
+            let (scale_a, scale_b) = (m31(1 << shift_a), m31(1 << shift_b));
+            let sum: Vec<M31> = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&a, &b)| a * scale_a + b * scale_b)
+                .collect();
+            vec![
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("a_tensor")),
+                    pre.col("idx"),
+                    a,
+                ),
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("b_tensor")),
+                    pre.col("idx"),
+                    b,
+                ),
+                Entry::new(
+                    emit(pre.col("is_real")),
+                    col(pre.col("acc_bus")),
+                    pre.col("idx"),
+                    &sum,
+                ),
+            ]
         }
         TableSpec::MaxPool { window, .. } => {
             let window = window as usize;
@@ -2065,7 +2207,7 @@ impl<'a> ModelProver<'a> {
                 .ops
                 .iter()
                 .map(|op| {
-                    let linear = op.as_linear();
+                    let rescale = op.rescale();
                     OpInfo {
                         name: op.name().into(),
                         kind: match op {
@@ -2077,8 +2219,8 @@ impl<'a> ModelProver<'a> {
                         .into(),
                         n_in: op.n_in(),
                         n_out: op.n_out(),
-                        shift: linear.map(|op| op.shift),
-                        q_bits: linear.map(|op| op.bound.q_bits),
+                        shift: rescale.map(|(shift, _)| shift),
+                        q_bits: rescale.map(|(_, q_bits)| q_bits),
                     }
                 })
                 .collect(),
@@ -2361,7 +2503,22 @@ mod tests {
         let rescales: BTreeSet<_> = linear()
             .map(|op| (op.matmul == Matmul::Check, op.shift, op.bound.q_bits))
             .collect();
-        let adds = model.ops.iter().any(|op| matches!(op, Op::Add(_))) as usize;
+        let plain = |op: &&Op| matches!(op, Op::Add(add) if !add.is_scaled());
+        let adds = model.ops.iter().any(|op| plain(&op)) as usize;
+        let scaled: BTreeSet<[u32; 2]> = model
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Add(add) if add.is_scaled() => Some(add.input_shifts),
+                _ => None,
+            })
+            .collect();
+        let scaled_rescales: BTreeSet<(u32, u32)> = model
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Add(_)))
+            .filter_map(|op| op.rescale())
+            .collect();
         let pools: BTreeSet<usize> = model
             .ops
             .iter()
@@ -2371,6 +2528,10 @@ mod tests {
             })
             .collect();
         let activations: BTreeSet<&[i8]> = model.ops.iter().map(|op| op.table()).collect();
+        // An add's rescale table may also be a dense layer's, so this may
+        // count a table twice; it is only ever compared as a lower bound
+        // where no model has both.
+        let adds = adds + scaled.len() + scaled_rescales.len();
         2 + by_rows + checks.len() + rescales.len() + adds + pools.len() + activations.len()
     }
 
@@ -5227,6 +5388,442 @@ mod tests {
             let io = forged.public_io();
             let outcome = f.attempt(&io, &traces);
             assert!(sum_check_rejects(&outcome), "{matmul:?}: {outcome:?}");
+        }
+    }
+
+    // ---- add with shifts ----------------------------------------------------
+
+    /// One add of the input to itself with input shifts of 1 and 3 and a
+    /// rescale by 2: 10 x / 4, rounded half up. The input covers a quotient
+    /// in range, halves of both signs, saturation both ways and the values
+    /// next to each bound.
+    fn scaling_with(table: Vec<i8>) -> Fixture {
+        let x: Vec<i8> = vec![63, 100, -100, 5, -7, 127, -128, 0, 1, 50, -51, 3, -3];
+        let add = AddOp::scaled("add", "x", "x", "y", x.len(), [1, 3], 2, table).unwrap();
+        fixture_of(Model::new(vec![add]).unwrap(), x)
+    }
+
+    fn scaling() -> Fixture {
+        scaling_with(identity_table())
+    }
+
+    /// A dense layer, then its output and its input added with different
+    /// shifts: `t2 = relu(round((t1 + 4 t0) / 4))`. The add reads two
+    /// different tensors, so which column reads which, and which shift goes
+    /// with which, can be told apart.
+    fn scaled_residual_with(matmul: Matmul, input_shifts: [u32; 2]) -> Fixture {
+        (1..400)
+            .map(|seed| {
+                let mut rng = Lcg(seed);
+                let n = 9;
+                let weight: Vec<i8> = (0..n * n).map(|_| rng.int8()).collect();
+                let bias: Vec<i32> = (0..n).map(|_| (rng.next() % 2001) as i32 - 1000).collect();
+                let x: Vec<i8> = (0..n).map(|_| rng.int8()).collect();
+                let mut dense =
+                    LinearOp::dense("fc", n, n, 8, weight, bias, identity_table()).unwrap();
+                (dense.input, dense.output) = ("t0".into(), "t1".into());
+                dense.matmul = matmul;
+                let add = AddOp::scaled("add", "t1", "t0", "t2", n, input_shifts, 2, relu_table())
+                    .unwrap();
+                let ops: Vec<Op> = vec![dense.into(), add.into()];
+                fixture_of(Model::new(ops).unwrap(), x)
+            })
+            .find(|f| {
+                let q = &f.witness.layers[1].q;
+                q.iter().any(|&q| q > 127)
+                    && q.iter().any(|&q| q < -128)
+                    && q.iter().any(|&q| (2..100).contains(&q))
+                    && f.witness.tensor(0) != f.witness.tensor(1)
+            })
+            .expect("some seed covers every branch")
+    }
+
+    fn scaled_residual(matmul: Matmul) -> Fixture {
+        scaled_residual_with(matmul, [0, 2])
+    }
+
+    #[test]
+    fn honest_scaled_adds_verify() {
+        let f = scaling();
+        let w = &f.witness.layers[0];
+        // 10 x, and a rounded quarter of it, worked by hand.
+        assert_eq!(
+            w.acc,
+            vec![630, 1000, -1000, 50, -70, 1270, -1280, 0, 10, 500, -510, 30, -30]
+        );
+        assert_eq!(
+            w.q,
+            vec![158, 250, -250, 13, -17, 318, -320, 0, 3, 125, -127, 8, -7]
+        );
+        assert_eq!(
+            w.pre,
+            vec![127, 127, -128, 13, -17, 127, -128, 0, 3, 125, -127, 8, -7]
+        );
+        // The remainders of 10 x + 2 by 4.
+        assert_eq!(w.r, vec![0, 2, 2, 0, 0, 0, 2, 2, 0, 2, 0, 0, 0]);
+        for (j, &acc) in w.acc.iter().enumerate() {
+            assert_eq!(acc + 2, 4 * w.q[j] + w.r[j]);
+        }
+        assert_eq!(
+            f.commitment.tables,
+            vec![
+                TableSpec::Input { log_size: 4 },
+                TableSpec::ScaledAdd {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift_a: 1,
+                    shift_b: 3,
+                },
+                TableSpec::Rescale {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift: 2,
+                    q_bits: 10,
+                    matmul: Matmul::Rows,
+                },
+                TableSpec::Activation { id: 0 },
+                TableSpec::Range {},
+            ]
+        );
+        let info = &f.commitment.info[0];
+        assert_eq!(
+            (info.kind.as_str(), info.shift, info.q_bits),
+            ("add", Some(2), Some(10))
+        );
+        assert_eq!(f.model.read_counts(0), vec![2; 13]);
+        for table in [identity_table(), relu_table(), random_table(5)] {
+            let f = scaling_with(table);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{outcome:?}");
+            assert_eq!(f.prove_honest().claimed_sums.len(), 5);
+        }
+        for matmul in Matmul::ALL {
+            let f = scaled_residual(matmul);
+            // The add's rescale table takes accumulators over the bus
+            // however the dense layer is proved.
+            let rows_mode: Vec<&[u32]> = f
+                .commitment
+                .tables
+                .iter()
+                .filter_map(|table| match table {
+                    TableSpec::Rescale {
+                        ops,
+                        matmul: Matmul::Rows,
+                        ..
+                    } => Some(ops.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            assert!(rows_mode.iter().any(|ops| ops.contains(&1)), "{matmul:?}");
+            assert!(f.commitment.tables.len() >= fewest_tables(&f.model));
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{matmul:?}: {outcome:?}");
+            // What was proved is the spec: t1 + 4 t0, a rounded quarter of
+            // it, saturated, through the ReLU.
+            let (t0, t1) = (f.witness.tensor(0), f.witness.tensor(1));
+            let want: Vec<i64> = t0
+                .iter()
+                .zip(t1)
+                .map(|(&x, &y)| (y + 4 * x + 2).div_euclid(4).clamp(-128, 127).max(0))
+                .collect();
+            assert_eq!(f.witness.tensor(2), want);
+        }
+    }
+
+    #[test]
+    fn any_altered_value_of_a_scaled_add_is_not_accepted() {
+        let f = scaling();
+        type Edit = fn(&mut LayerWitness);
+        let edits: [(&str, Edit); 8] = [
+            ("acc", |w| w.acc[3] += 1),
+            ("q", |w| w.q[3] += 1),
+            ("r", |w| w.r[3] += 1),
+            ("b_lo", |w| w.b_lo[3] ^= 1),
+            ("b_hi", |w| w.b_hi[3] ^= 1),
+            ("d", |w| w.d[3] += 1),
+            ("pre", |w| w.pre[3] += 1),
+            ("y", |w| w.y[3] += 1),
+        ];
+        for (what, edit) in edits {
+            let outcome = f.attempt_edit(|w, _| edit(w));
+            assert!(!matches!(outcome, Accepted), "{what}: {outcome:?}");
+        }
+        // An altered addend in the add's own table, with everything else as
+        // it was: neither its read of the tensor nor the sum it hands on is
+        // right.
+        for column in 0..2 {
+            let outcome = f.attempt_traces(|t| {
+                let add = &mut t.layers[0].add;
+                [&mut add.a, &mut add.b][column][3] += m31(1);
+            });
+            assert!(sum_check_rejects(&outcome), "addend {column}: {outcome:?}");
+        }
+    }
+
+    /// An accumulator that is not the sum of the shifted addends, with the
+    /// rescale that follows from it and the false output claimed. Every
+    /// constraint holds; the sum the add's table puts on the bus is not the
+    /// one the rescale table reads.
+    #[test]
+    fn a_false_scaled_sum_is_rejected() {
+        let f = scaling();
+        // Row 3 is 10 * 5 = 50, a quarter of which rounds to 13. Claim 14.
+        let outcome = f.attempt_edit(|w, io| {
+            w.acc[3] += 4;
+            w.q[3] += 1;
+            w.pre[3] += 1;
+            w.y[3] += 1;
+            io.output[3] += 1;
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // The same with an addend altered in the add's table to make the
+        // sum come out: 2 a + 8 b = 54 with b = 5.5 has no solution, so a
+        // is altered: 2 * 7 + 8 * 5 = 54.
+        let mut witness = f.witness.clone();
+        let w = &mut witness.layers[0];
+        (w.acc[3], w.q[3], w.pre[3], w.y[3]) = (54, 14, 14, 14);
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        traces.layers[0].add.a[3] = m31(7);
+        let io = witness.public_io();
+        assert_eq!(io.output[3], 14);
+        let outcome = f.attempt(&io, &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_scaled_add_must_rescale_and_saturate_as_the_spec_says() {
+        let f = scaling();
+        // Row 3: acc 50, q 13, r 0, in range. Row 0: q 158, saturated.
+        type Edit = fn(&mut LayerWitness, &mut PublicIo);
+        let edits: [(&str, Edit); 5] = [
+            // 50 + 2 = 12 * 4 + 4: a remainder that is not below the divisor.
+            ("quotient one less, remainder a whole step more", |w, io| {
+                w.q[3] = 12;
+                w.r[3] = 4;
+                w.pre[3] = 12;
+                w.y[3] = 12;
+                io.output[3] = 12;
+            }),
+            ("quotient one more, remainder negative", |w, io| {
+                w.q[3] = 14;
+                w.r[3] = -4;
+                w.pre[3] = 14;
+                w.y[3] = 14;
+                io.output[3] = 14;
+            }),
+            ("not saturating a quotient out of range", |w, _| {
+                w.b_hi[0] = 0;
+                w.d[0] = 0;
+                w.pre[0] = 158;
+            }),
+            ("saturating a quotient in range", |w, io| {
+                w.b_hi[3] = 1;
+                w.d[3] = 13 - 128;
+                w.pre[3] = 127;
+                w.y[3] = 127;
+                io.output[3] = 127;
+            }),
+            ("distance one too large", |w, _| w.d[0] += 1),
+        ];
+        for (what, edit) in edits {
+            let outcome = f.attempt_edit(edit);
+            assert!(!matches!(outcome, Accepted), "{what}: {outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_scaled_add_reads_each_tensor_with_its_own_shift() {
+        for matmul in Matmul::ALL {
+            let f = scaled_residual(matmul);
+            // The two addends exchanged between the columns: each column
+            // reads the wrong tensor, and the sum is 4 t1 + t0.
+            let outcome = f.attempt_traces(|t| {
+                let add = &mut t.layers[1].add;
+                std::mem::swap(&mut add.a, &mut add.b);
+            });
+            assert!(sum_check_rejects(&outcome), "{matmul:?}: {outcome:?}");
+            // The add computed, honestly and completely, with the two
+            // shifts exchanged, and its output claimed: 4 t1 + t0 in place
+            // of t1 + 4 t0. The reads are right; the sum handed on is not
+            // the one the rescale table was given.
+            let other = scaled_residual_with(matmul, [2, 0]);
+            assert_eq!(other.x, f.x);
+            assert_ne!(other.witness.layers[1].acc, f.witness.layers[1].acc);
+            assert_ne!(other.io.output, f.io.output);
+            let traces = build_traces(&f.model, &other.witness).unwrap();
+            let outcome = f.attempt(&other.io, &traces);
+            assert!(
+                sum_check_rejects(&outcome),
+                "{matmul:?}, shifts: {outcome:?}"
+            );
+            // And the other model's own proof is not accepted under this
+            // model's commitment, whose table list has other shifts.
+            assert_ne!(other.commitment.tables, f.commitment.tables);
+            assert!(verify(&f.commitment, &other.io, other.prove_honest()).is_err());
+        }
+    }
+
+    /// The dense layer is honest. The add is run, honestly and completely,
+    /// on a tensor that differs from the dense layer's output in one
+    /// element, and its output is claimed.
+    #[test]
+    fn a_scaled_add_run_on_a_different_tensor_is_rejected() {
+        for matmul in Matmul::ALL {
+            let f = scaled_residual(matmul);
+            let forged = (0..9)
+                .map(|j| {
+                    let mut first = f.witness.layers[0].clone();
+                    first.y[j] += if first.y[j] < 100 { 8 } else { -8 };
+                    ModelWitness::honest_from(&f.model, &f.x, 1, &[first])
+                })
+                .find(|forged| forged.public_io().output != f.io.output)
+                .expect("some element reaches the output");
+            let mut traces = build_traces(&f.model, &forged).unwrap();
+            traces.layers[0] = f.traces.layers[0].clone();
+            traces.recount_multiplicities(&f.model);
+            let io = forged.public_io();
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{matmul:?}: {outcome:?}");
+        }
+    }
+
+    /// Three adds, all rescaled alike: the first and the third with one pair
+    /// of input shifts and the second with the pair the other way round.
+    /// The first and the third share a scaled add table. A rescale table
+    /// does not ask about input shifts: the first two share one, which is
+    /// then as tall as a shared table may be, and the third has another.
+    fn three_scaled_adds() -> Fixture {
+        let x: Vec<i8> = vec![63, 100, -100, 5, -7, 127, -128, 0, 1, 50, -51, 3, -3];
+        let n = x.len();
+        let add = |name: &str, tensors: [&str; 3], shifts: [u32; 2], table: Vec<i8>| -> Op {
+            AddOp::scaled(
+                name, tensors[0], tensors[1], tensors[2], n, shifts, 2, table,
+            )
+            .unwrap()
+            .into()
+        };
+        let ops = vec![
+            add("first", ["t0", "t0", "t1"], [1, 3], identity_table()),
+            add("second", ["t1", "t0", "t2"], [3, 1], relu_table()),
+            add("third", ["t2", "t1", "t3"], [1, 3], identity_table()),
+        ];
+        fixture_of(Model::new(ops).unwrap(), x)
+    }
+
+    #[test]
+    fn scaled_adds_share_tables_by_their_shifts() {
+        let f = three_scaled_adds();
+        assert_eq!(
+            f.commitment.tables[1..5],
+            [
+                TableSpec::ScaledAdd {
+                    ops: vec![0, 2],
+                    log_size: 5,
+                    shift_a: 1,
+                    shift_b: 3,
+                },
+                TableSpec::ScaledAdd {
+                    ops: vec![1],
+                    log_size: 4,
+                    shift_a: 3,
+                    shift_b: 1,
+                },
+                TableSpec::Rescale {
+                    ops: vec![0, 1],
+                    log_size: 5,
+                    shift: 2,
+                    q_bits: 10,
+                    matmul: Matmul::Rows,
+                },
+                TableSpec::Rescale {
+                    ops: vec![2],
+                    log_size: 4,
+                    shift: 2,
+                    q_bits: 10,
+                    matmul: Matmul::Rows,
+                },
+            ]
+        );
+        assert!(f.commitment.tables.len() >= fewest_tables(&f.model));
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        // The second add's rows of the rescale table given the first add's
+        // accumulators, with everything that follows from them. Each is a
+        // true sum of the model, under another operation's number.
+        let honest = &f.witness.layers;
+        assert_ne!(honest[0].acc, honest[1].acc);
+        let mut second = honest[0].clone();
+        second.y = second
+            .pre
+            .iter()
+            .map(|&v| f.model.ops[1].activate(v as i8) as i64)
+            .collect();
+        let forged = ModelWitness::honest_from(&f.model, &f.x, 2, &[honest[0].clone(), second]);
+        assert_ne!(forged.public_io().output, f.io.output);
+        let traces = build_traces(&f.model, &forged).unwrap();
+        let outcome = f.attempt(&forged.public_io(), &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_commitment_with_other_shifts_for_a_scaled_add_is_refused() {
+        let f = scaling();
+        type Edit = fn(&mut Vec<TableSpec>);
+        let edits: [(&str, Edit); 6] = [
+            ("the input shifts exchanged", |t| {
+                t[1] = TableSpec::ScaledAdd {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift_a: 3,
+                    shift_b: 1,
+                }
+            }),
+            ("another input shift", |t| {
+                t[1] = TableSpec::ScaledAdd {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift_a: 1,
+                    shift_b: 2,
+                }
+            }),
+            ("another rescale shift", |t| {
+                t[2] = TableSpec::Rescale {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift: 3,
+                    q_bits: 10,
+                    matmul: Matmul::Rows,
+                }
+            }),
+            ("a rescale that waits for a matmul sum", |t| {
+                t[2] = TableSpec::Rescale {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift: 2,
+                    q_bits: 10,
+                    matmul: Matmul::Check,
+                }
+            }),
+            ("no rescale", |t| {
+                t.remove(2);
+            }),
+            ("an input shift outside the spec", |t| {
+                t[1] = TableSpec::ScaledAdd {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift_a: 1,
+                    shift_b: 22,
+                }
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment.tables);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            assert!(
+                verify(&commitment, &f.io, f.prove_honest()).is_err(),
+                "{what} was accepted"
+            );
         }
     }
 

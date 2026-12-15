@@ -1101,6 +1101,83 @@ One of these showed a second gap. **The batch evaluation without saturation** pa
 - `--download` was not exercised against the network. A test puts a stand-in in place of tinygrad's loader.
 - The times are single runs, and include starting the prover as a program.
 
+## Milestone 14: an add at two scales
+
+The owner chose the add at two scales as the next step and approved, before anything was built, the addition to the quantization spec and the additions to the file formats. Both are stated in DESIGN.md. Until now a residual add needed both its inputs at one scale, which is the first thing a trained residual network runs into.
+
+### What was built
+
+- **The add's three shifts**, in the Rust model (`AddOp::scaled`) and the Python package (`AddParams`, `st.add(a, b, input_shifts=..., shift=...)`). With none it is the add as it was.
+- **A scaled add table** (`ScaledAddEval`): a row for each element, the two values read, and their shifted sum put on the bus as an accumulator. It has no constraint beyond its lookups.
+- **No new rescale.** The sum goes to a rescale table that takes accumulators over the bus one at a time. That table was built for dense layers proved with a row per multiply, and is unchanged.
+- **`ptq.add_shifts`**: the shifts that three scales call for.
+- **A `resnetq` family in the measurement program**: the residual networks with an add at two scales on every residual connection.
+
+### The exit test
+
+A network with two adds that shift and one that does not is proved from Python on every working backend but the emulator, and a false sum with everything after it consistent is not accepted.
+
+- The proved tensors are compared with the reference and, for the first add, with plain integers written out in the test.
+- The reference itself is held against exact fractions, and against the real values the scales stand for: the add's output is the sum of the two real values to within half a step of the output's scale.
+- The five example scripts are still accepted.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. `cargo test`, in both profiles: 240 and 3 pass. 13 of the 240 are new.
+- `cargo check --no-default-features --lib`: the verifier still builds without the prover.
+- `uv run pytest`: 992 passed, 13 skipped, all thirteen "too slow on the emulator". 72 of the passes are new, in `tests/test_scaled_add.py`.
+- Measured with the draft parameters (`docs/measurements/m14.jsonl`), the same layers with the plain add and with an add at two scales on every residual connection:
+
+| Model | Adds | Tables | Columns | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `resnetp:3:16:32`, the layers of ResNet-20 | plain | 24 | 1,086 | 420 ms | 12.0 ms | 918 kB | 654 MB |
+| `resnetq:3:16:32` | at two scales | 29 | 1,228 | 436 ms | 12.3 ms | 990 kB | 695 MB |
+| `resnetp:9:16:32`, of ResNet-56 | plain | 47 | 2,467 | 825 ms | 19.6 ms | 1,714 kB | 1,485 MB |
+| `resnetq:9:16:32` | at two scales | 57 | 2,754 | 897 ms | 21.1 ms | 1,846 kB | 1,632 MB |
+| `resnetq:3:64:32`, four times as wide | at two scales | 30 | 1,328 | 1,599 ms | 15.5 ms | 1,155 kB | 2,770 MB |
+
+- **An add at two scales on every residual connection costs 4 to 9% in time, 8% in proof size and 6 to 10% in memory.** The family uses two pairs of input shifts and two rescale shifts, so it has four more kinds of table than the plain one. A network whose adds need more different shifts would have more.
+
+### Things learned
+
+- **A scaled add is a layer of two weights.** Its sum is an accumulator, and everything a layer does to an accumulator applies. Seeing that left nothing to build but a table of two columns.
+- **The table for dense layers proved by rows was the one to reuse.** It takes one accumulator a row over the bus, which is what an add produces. The matmul check's way, a random combination of a whole layer's products, has nothing to save on a sum of two terms.
+- **The sum needs no column and no constraint.** It is a linear expression over two values that the bus has already tied to their tensors.
+- **The verifier has to bound the input shifts itself.** They are table parameters. The model refuses large ones, but the verifier sees only the table list, and a rescale table's own limits say nothing about what is put on the bus for it.
+- **Forbidding a rescale of 0 with shifted inputs costs nothing.** An output as fine as the finer input is reached by shifting both inputs one bit further.
+
+### What changed for the existing tests
+
+- **One negative test changed meaning, and is not weaker for it.** `test_setup_refuses_descriptions_that_are_not_a_graph_of_layers` had a case that required setup to refuse an add with a `shift`, which was an unknown field. The approved spec gives an add a shift, so that description is now a valid model. The case was replaced by eight that are still refused: an add that shifts an input without rescaling, an input shift of 22, three input shifts, a negative shift, a shift too large to prove, a description with no shift or no input shifts stated, and one with a field an add does not have.
+- Three tests write or read an add's description, which now states its shifts.
+- Three tests name the arithmetizer.
+
+### Checking that the tests bite
+
+19 removals or alterations (`mutate_m14.py`, outside the repository). All 19 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| The table's sum ignoring the second shift, in the constraints and the prover alike | The honest proofs: the rescale table's accumulator is no longer the sum |
+| A scaled add whose rescale waits for a matmul sum, or that has none; a table list with any input shift | The table-list tests |
+| The model's sum using one shift for both; its rescale rounding down | The by-hand tests |
+| Every scaled add's sums under the first operation's number | The models with more than one such add |
+| A scaled add's witness file with no accumulator | The end-to-end model, through the command line |
+| The reference ignoring a shift or not rescaling; tinygrad doing either | The by-hand test; tinygrad against the reference |
+| A scaled add recorded as one that does not shift; the re-evaluation treating it so; its hints an add's | The end-to-end model and export's own check |
+| A description read back without its shifts; a run not comparing an add's shifts | The round trip; the run test |
+| The common scale without its extra bit; the two input shifts exchanged | The test of the shifts three scales call for |
+
+Two alterations were not run because they change nothing: the model's own refusal of an input shift above 21, and of a rescale of 0 with shifted inputs. Both are also refused by the accumulator bound, which fails for such shifts. The verifier's check of the input shifts is not redundant in that way, and its removal was caught.
+
+### Not covered
+
+- A trained network with adds at two scales. The scales here are chosen by hand; milestone 13's quantizer does not yet choose scales for a network with residual adds.
+- Input shifts above 5 in a proof, and above 21 anywhere: larger ones are tested in the reference and as limits.
+- An add of more than two tensors, and a concatenation.
+- Memory and time are single runs.
+- The removal checks were run on the prover's library tests or on `tests/test_scaled_add.py` and `tests/test_cnn_proof.py`, whichever covers the altered code.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
@@ -1109,7 +1186,7 @@ One of these showed a second gap. **The batch evaluation without saturation** pa
 - **The proof carries a value the design did not mention**, the claim that links a checked layer's two tables. This is the one format change since the freeze, agreed by the owner beforehand.
 - **Padding is not forced to zero.** DESIGN.md gave a padding row "a preprocessed flag that forces its input value to zero". As built the flag leaves the cell out of the sum and out of the lookups.
 - **The matmul check became two-sided with one challenge**, where the design's formula had two. The powers of one challenge do both jobs.
-- **"Elementwise add with rescale"** in the milestone table is not what the quantization spec says, and the spec was followed: no rescale.
+- **"Elementwise add with rescale"** in the milestone table is not what the quantization spec said at milestone 6, and the spec was followed: no rescale. An add that rescales was added to the spec at milestone 14.
 - **The model stopped being a chain** one milestone later than the exporter design implied: the design's description of layer functions already included `add`, which needs a graph.
 - **"Sharing tables so that columns stop growing with depth"** was the proposal. Built, they grow at about a quarter of the rate: sharing without limit made the prover 70% slower, which the proposal did not foresee.
 - **A layer's claim left the proof** one milestone after DESIGN.md recorded it as the one format change since the freeze. The link it made is on the bus.

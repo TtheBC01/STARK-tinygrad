@@ -31,7 +31,7 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 
 from . import quant
-from .quant import ConvParams, LinearParams, MaxPoolParams, QuantError
+from .quant import AddParams, ConvParams, LinearParams, MaxPoolParams, QuantError
 
 LINEAR, CONV2D, ADD, MAX_POOL2D = "linear", "conv2d", "add", "max_pool2d"
 
@@ -42,9 +42,8 @@ class RecordedOp:
     each realized so that its buffer stays readable."""
 
     kind: str
-    #: ``LinearParams``, ``ConvParams``, ``MaxPoolParams``, or None for an
-    #: add.
-    params: LinearParams | ConvParams | MaxPoolParams | None
+    #: ``LinearParams``, ``ConvParams``, ``MaxPoolParams`` or ``AddParams``.
+    params: LinearParams | ConvParams | MaxPoolParams | AddParams
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
     #: The tensors the layer read, as indices: 0 is the model's input and
@@ -52,7 +51,8 @@ class RecordedOp:
     inputs: tuple[int, ...]
     #: The same tensors, as the layer read them.
     input_tensors: tuple[Tensor, ...]
-    #: The accumulators. None for an add and for a max pooling.
+    #: The accumulators. None for a max pooling and for an add that does
+    #: not shift; for an add that does, the sum of its shifted inputs.
     acc: Tensor | None
     #: The value that is saturated: the rescaled accumulator, or for an add
     #: the sum of its inputs. For a max pooling it is the maximum, which is
@@ -143,10 +143,14 @@ class Recorder:
         q = quant.rescale(acc, params.shift).realize()
         return self._append(CONV2D, params, (index,), (x,), acc, q)
 
-    def add(self, a: Tensor, b: Tensor) -> Tensor:
+    def add(self, a: Tensor, b: Tensor, params: AddParams) -> Tensor:
         ia, ib = self._require(a, "an add"), self._require(b, "an add")
-        q = quant.add_sum(a, b).realize()
-        return self._append(ADD, None, (ia, ib), (a, b), None, q)
+        total = quant.add_sum(a, b, params.input_shifts).realize()
+        if not params.scaled:
+            return self._append(ADD, params, (ia, ib), (a, b), None, total)
+        # The sum is an accumulator, rescaled as a layer's is.
+        q = quant.rescale(total, params.shift).realize()
+        return self._append(ADD, params, (ia, ib), (a, b), total, q)
 
     def max_pool2d(self, x: Tensor, params: MaxPoolParams) -> Tensor:
         index = self._require(x, "a max pooling")
@@ -204,13 +208,23 @@ def conv2d(x: Tensor, params: ConvParams) -> Tensor:
     return recorder.conv2d(x, params)
 
 
-def add(a: Tensor, b: Tensor) -> Tensor:
-    """An elementwise add of two tensors of the same shape and scale,
-    saturated. This is what a residual connection is made of."""
+def add(
+    a: Tensor, b: Tensor, *, input_shifts: tuple[int, int] = (0, 0), shift: int = 0
+) -> Tensor:
+    """An elementwise add of two tensors of the same shape, saturated. This
+    is what a residual connection is made of.
+
+    With no shifts the two tensors are at one scale, and so is the output.
+    For tensors at different scales, or an output at another, each input is
+    shifted left by its own input shift and the sum is rescaled by ``shift``:
+    see `quant.AddParams`, and `ptq.add_shifts` for the shifts that three
+    scales call for.
+    """
+    params = AddParams(input_shifts, shift)
     recorder = _active.get()
     if recorder is None:
-        return quant.add(a, b)
-    return recorder.add(a, b)
+        return quant.add(a, b, params.input_shifts, params.shift)
+    return recorder.add(a, b, params)
 
 
 def activation(x: Tensor, table: np.ndarray) -> Tensor:

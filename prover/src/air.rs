@@ -11,6 +11,7 @@
 //! | Matmul check | a few per column of a weight matrix | takes the place of multiply-accumulate: reads each input element and proves a random combination of a layer's products |
 //! | Rescale | one per output element | takes an accumulator, proves the rescale, saturates, applies the activation, and emits the output element |
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
+//! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
 //! | Max pooling | one per output element | reads the elements of a window, proves which is the largest, applies the activation, and emits the output element |
 //! | Activation | 256 | an activation table |
 //! | Range | 256 | the values 0 to 255 |
@@ -27,6 +28,7 @@
 //! * A rescale table holds layers with the same shift and quotient width,
 //!   proved the same way.
 //! * An add table holds adds.
+//! * A scaled add table holds the adds with one pair of input shifts.
 //! * A max pooling table holds poolings with windows of one size.
 //! * An activation table is one table of 256 entries; operations that use
 //!   the same entries use the same table.
@@ -169,7 +171,8 @@ pub mod bus {
     }
 
     /// `(accumulator(op), output index, acc)`: an output element's final
-    /// accumulator, on its way from the multiply table to the rescale table.
+    /// accumulator, on its way from the multiply table, or from a scaled add
+    /// table, to the rescale table.
     pub const fn accumulator(op: u32) -> u32 {
         17 + 4 * op
     }
@@ -237,6 +240,15 @@ pub enum TableSpec {
         ops: Vec<u32>,
         log_size: u32,
     },
+    /// The adds that shift their inputs by one pair of shifts. A row emits
+    /// `a * 2^shift_a + b * 2^shift_b` as an accumulator, and the add's
+    /// rescale table, which takes accumulators over the bus, does the rest.
+    ScaledAdd {
+        ops: Vec<u32>,
+        log_size: u32,
+        shift_a: u32,
+        shift_b: u32,
+    },
     /// The max poolings with one size of window, each with its activation.
     MaxPool {
         ops: Vec<u32>,
@@ -299,6 +311,10 @@ pub const ADD_PREPROCESSED: [&str; 7] = [
     "tensor",
     "act",
 ];
+/// `acc_bus` is the bus id the row's sum goes under, which is where the
+/// add's rescale table reads it.
+pub const SCALED_ADD_PREPROCESSED: [&str; 5] =
+    ["idx", "is_real", "a_tensor", "b_tensor", "acc_bus"];
 /// A max pooling table's columns before those of its window: `src` is the
 /// bus id of the tensor a row reads. After them come, for each element of
 /// the window, the index of the input element it reads and whether it reads
@@ -358,6 +374,7 @@ impl TableSpec {
             | TableSpec::MatmulCheck { log_size, .. }
             | TableSpec::Rescale { log_size, .. }
             | TableSpec::Add { log_size, .. }
+            | TableSpec::ScaledAdd { log_size, .. }
             | TableSpec::MaxPool { log_size, .. } => log_size,
             TableSpec::Activation { .. } | TableSpec::Range {} => LOG_BYTE_TABLE,
         }
@@ -371,6 +388,7 @@ impl TableSpec {
             TableSpec::MatmulCheck { ops, .. }
             | TableSpec::Rescale { ops, .. }
             | TableSpec::Add { ops, .. }
+            | TableSpec::ScaledAdd { ops, .. }
             | TableSpec::MaxPool { ops, .. } => ops,
             TableSpec::Input { .. } | TableSpec::Activation { .. } | TableSpec::Range {} => &[],
         }
@@ -405,6 +423,7 @@ impl TableSpec {
                 Matmul::Check => &RESCALE_CHECK_PREPROCESSED,
             },
             TableSpec::Add { .. } => &ADD_PREPROCESSED,
+            TableSpec::ScaledAdd { .. } => &SCALED_ADD_PREPROCESSED,
             TableSpec::MaxPool { .. } => &MAX_POOL_PREPROCESSED,
             TableSpec::Activation { .. } => &ACTIVATION_PREPROCESSED,
             TableSpec::Range {} => &RANGE_PREPROCESSED,
@@ -437,6 +456,7 @@ impl TableSpec {
             TableSpec::MatmulCheck { .. } => format!("op{}/matmul", first()),
             TableSpec::Rescale { .. } => format!("op{}/rescale", first()),
             TableSpec::Add { .. } => format!("op{}/add", first()),
+            TableSpec::ScaledAdd { .. } => format!("op{}/scaled_add", first()),
             TableSpec::MaxPool { .. } => format!("op{}/max_pool", first()),
             TableSpec::Activation { id } => format!("activation{id}"),
             TableSpec::Range {} => "range".into(),
@@ -1136,6 +1156,66 @@ impl FrameworkEval for AddEval {
 }
 
 // ---------------------------------------------------------------------------
+// Scaled add
+// ---------------------------------------------------------------------------
+
+/// One row per output element. The row reads `a` and `b` from their
+/// tensors and puts `a * 2^shift_a + b * 2^shift_b` on the bus as the
+/// element's accumulator. The add's rescale table reads it there and
+/// proves the rescale, the saturation and the activation, exactly as it
+/// does for a dense layer proved with a row per multiply.
+///
+/// There is no constraint besides the lookups: the sum is not a column but
+/// an expression over the two values read. Both are int8, because they are
+/// read from tensors, and the shifts are small enough that the sum is the
+/// integer sum (see `MAX_INPUT_SHIFT`).
+#[derive(Clone)]
+pub struct ScaledAddEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for ScaledAddEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::ScaledAdd {
+            shift_a, shift_b, ..
+        } = self.spec
+        else {
+            unreachable!("a ScaledAddEval is built from a ScaledAdd spec")
+        };
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let is_real = pre(&mut eval, "is_real");
+        let tensor_a = pre(&mut eval, "a_tensor");
+        let tensor_b = pre(&mut eval, "b_tensor");
+        let acc_bus = pre(&mut eval, "acc_bus");
+
+        let a = eval.next_trace_mask();
+        let b = eval.next_trace_mask();
+        let sum = a.clone() * m31(1 << shift_a) + b.clone() * m31(1 << shift_b);
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(E::EF::from(is_real.clone()), tensor_a, idx.clone(), a);
+        entries.add(E::EF::from(is_real.clone()), tensor_b, idx.clone(), b);
+        // The accumulator, for the rescale table to read once.
+        entries.add(-E::EF::from(is_real), acc_bus, idx, sum);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Max pooling
 // ---------------------------------------------------------------------------
 
@@ -1323,6 +1403,7 @@ pub enum TableComponent {
     MatmulCheck(FrameworkComponent<MatmulCheckEval>),
     Rescale(FrameworkComponent<RescaleEval>),
     Add(FrameworkComponent<AddEval>),
+    ScaledAdd(FrameworkComponent<ScaledAddEval>),
     MaxPool(FrameworkComponent<MaxPoolEval>),
     Activation(FrameworkComponent<ActivationEval>),
     Range(FrameworkComponent<RangeEval>),
@@ -1336,6 +1417,7 @@ impl TableComponent {
             TableComponent::MatmulCheck(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
+            TableComponent::ScaledAdd(c) => c,
             TableComponent::MaxPool(c) => c,
             TableComponent::Activation(c) => c,
             TableComponent::Range(c) => c,
@@ -1352,6 +1434,7 @@ impl TableComponent {
             TableComponent::MatmulCheck(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
+            TableComponent::ScaledAdd(c) => c,
             TableComponent::MaxPool(c) => c,
             TableComponent::Activation(c) => c,
             TableComponent::Range(c) => c,
@@ -1396,6 +1479,11 @@ pub fn components(
                 TableSpec::Add { .. } => {
                     TableComponent::Add(FrameworkComponent::new(a, AddEval { spec, relation }, sum))
                 }
+                TableSpec::ScaledAdd { .. } => TableComponent::ScaledAdd(FrameworkComponent::new(
+                    a,
+                    ScaledAddEval { spec, relation },
+                    sum,
+                )),
                 TableSpec::MaxPool { .. } => TableComponent::MaxPool(FrameworkComponent::new(
                     a,
                     MaxPoolEval { spec, relation },
@@ -1576,6 +1664,58 @@ mod tests {
         assert_eq!(tables(vec![0], 8)[2].column_id("act").id, "op0/rescale/act");
         assert_eq!(tables(vec![0], 8)[3].column_id("idx").id, "op10/add/idx");
         assert_eq!(tables(vec![0], 8)[4].column_id("y").id, "activation0/y");
+    }
+
+    #[test]
+    fn a_scaled_add_table_holds_two_values_and_no_constraint_of_its_own() {
+        let tables = |ops: Vec<u32>, shifts: [u32; 2]| {
+            vec![
+                TableSpec::Input { log_size: 4 },
+                TableSpec::ScaledAdd {
+                    ops,
+                    log_size: 6,
+                    shift_a: shifts[0],
+                    shift_b: shifts[1],
+                },
+                TableSpec::Activation { id: 0 },
+                TableSpec::Range {},
+            ]
+        };
+        let without = size(&[
+            TableSpec::Input { log_size: 4 },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Range {},
+        ]);
+        let list = tables(vec![3], [1, 3]);
+        let with = size(&list);
+        let own: [usize; 3] =
+            std::array::from_fn(|tree| with.columns[tree] - without.columns[tree]);
+        // Five preprocessed columns, the two addends, and three bus entries
+        // in two columns of four coordinates.
+        assert_eq!(own, [5, 2, 8]);
+        // Nothing but the two lookup columns' constraints.
+        assert_eq!(
+            constraint_count(&list) - constraint_count(&list[..1]) - 2,
+            2
+        );
+        // The shifts are constants of the table: they change no column.
+        assert_eq!(size(&tables(vec![3, 5, 8], [0, 21])), with);
+        let table = &list[1];
+        assert_eq!(
+            table.preprocessed_names(),
+            ["idx", "is_real", "a_tensor", "b_tensor", "acc_bus"]
+        );
+        assert_eq!(table.column_id("acc_bus").id, "op3/scaled_add/acc_bus");
+        let json = serde_json::to_string(table).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"scaled_add","ops":[3],"log_size":6,"shift_a":1,"shift_b":3}"#
+        );
+        assert_eq!(serde_json::from_str::<TableSpec>(&json).unwrap(), *table);
+        assert!(serde_json::from_str::<TableSpec>(
+            r#"{"kind":"scaled_add","ops":[3],"log_size":6,"shift_a":1,"shift_b":3,"shift":2}"#
+        )
+        .is_err());
     }
 
     #[test]

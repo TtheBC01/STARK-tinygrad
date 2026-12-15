@@ -13,7 +13,7 @@ def test_rust_tests_pass(cargo):
 
     # Guard against a silently empty run: the probes must actually have run.
     passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", output))
-    assert passed >= 227, f"expected at least 227 Rust tests, saw {passed}\n{output[-2000:]}"
+    assert passed >= 240, f"expected at least 240 Rust tests, saw {passed}\n{output[-2000:]}"
     assert "0 failed" in output
     for probe in (
         "two_tables::tests::honest_proof_verifies",
@@ -74,6 +74,13 @@ def test_rust_tests_pass(cargo):
         "prove::tests::groups_cannot_exchange_their_products",
         "prove::tests::a_running_sum_that_mistreats_a_groups_step_is_refused",
         "prove::tests::a_grouped_convolution_shares_a_table_with_layers_of_its_groups_shape",
+        "prove::tests::honest_scaled_adds_verify",
+        "prove::tests::a_false_scaled_sum_is_rejected",
+        "prove::tests::a_scaled_add_reads_each_tensor_with_its_own_shift",
+        "prove::tests::a_scaled_add_run_on_a_different_tensor_is_rejected",
+        "prove::tests::scaled_adds_share_tables_by_their_shifts",
+        "prove::tests::a_commitment_with_other_shifts_for_a_scaled_add_is_refused",
+        "commitment::tests::table_lists_with_scaled_adds",
     ):
         assert re.search(rf"{re.escape(probe)} \.\.\. ok", output), f"{probe} did not run"
 

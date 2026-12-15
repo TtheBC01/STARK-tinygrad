@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m12";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m14";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -52,6 +52,12 @@ pub const MAX_LOG_TABLE_SIZE: u32 = 26;
 
 /// Most operations a model may have.
 pub const MAX_OPS: usize = 1024;
+
+/// The largest left shift an add may give an input. With it the sum of two
+/// shifted int8 values is at most 2^29 in size, so that the rescale's
+/// equation, whose other side is below 2^29 as well, cannot hold in the
+/// field without holding over the integers.
+pub const MAX_INPUT_SHIFT: u32 = 21;
 
 /// The most elements a max pooling's window may have. A max pooling table
 /// has a handful of columns for each.
@@ -638,8 +644,16 @@ impl LinearOp {
     }
 }
 
-/// An elementwise add of two tensors of the same length, saturated, then a
-/// table activation: `y[i] = table[saturate(a[i] + b[i])]`.
+/// An elementwise add of two tensors of the same length, then a table
+/// activation.
+///
+/// With no shifts: `y[i] = table[saturate(a[i] + b[i])]`, for two tensors
+/// at one scale.
+///
+/// With shifts, for tensors at different scales or an output at another:
+/// `acc[i] = a[i] * 2^shift_a + b[i] * 2^shift_b`, which is rescaled by
+/// `shift`, saturated and passed through the table as a layer's
+/// accumulator is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddOp {
     pub name: String,
@@ -648,17 +662,41 @@ pub struct AddOp {
     pub output: String,
     /// Elements of each tensor.
     pub n: usize,
+    /// How far each input is shifted left before the two are added.
+    pub input_shifts: [u32; 2],
+    /// The rescale shift. 0 when there is no rescale, which is only when
+    /// both input shifts are 0 too.
+    pub shift: u32,
+    /// The bounds of the rescale. None when there is none.
+    pub bound: Option<AccumulatorBound>,
     /// The activation table: entry `x + 128` is the output for input `x`.
     pub table: Vec<i8>,
 }
 
 impl AddOp {
+    /// An add of two tensors at one scale, with no rescale.
     pub fn new(
         name: &str,
         a: &str,
         b: &str,
         output: &str,
         n: usize,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        Self::scaled(name, a, b, output, n, [0, 0], 0, table)
+    }
+
+    /// An add with shifts. All three zero is the add with no rescale;
+    /// otherwise `shift` must be at least 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scaled(
+        name: &str,
+        a: &str,
+        b: &str,
+        output: &str,
+        n: usize,
+        input_shifts: [u32; 2],
+        shift: u32,
         table: Vec<i8>,
     ) -> Result<Self, ModelError> {
         for (what, text) in [
@@ -673,14 +711,44 @@ impl AddOp {
             return err("an add needs at least one element and not absurdly many");
         }
         check_table(&table)?;
+        let bound = if input_shifts == [0, 0] && shift == 0 {
+            None
+        } else {
+            if input_shifts.iter().any(|&s| s > MAX_INPUT_SHIFT) {
+                return err(format!(
+                    "{name}: an add's input shifts are at most {MAX_INPUT_SHIFT}"
+                ));
+            }
+            if shift == 0 {
+                return err(format!(
+                    "{name}: an add that shifts an input must rescale by a shift of at least 1"
+                ));
+            }
+            // Each input is an int8, at most 128 in size.
+            let abs_acc = 128 * ((1u64 << input_shifts[0]) + (1u64 << input_shifts[1]));
+            Some(rescale_bound(abs_acc, shift)?)
+        };
         Ok(Self {
             name: name.into(),
             a: a.into(),
             b: b.into(),
             output: output.into(),
             n,
+            input_shifts,
+            shift,
+            bound,
             table,
         })
+    }
+
+    /// Whether the add shifts and rescales.
+    pub fn is_scaled(&self) -> bool {
+        self.bound.is_some()
+    }
+
+    /// The value before any rescale: the sum of the two shifted inputs.
+    pub fn sum(&self, a: i8, b: i8) -> i64 {
+        ((a as i64) << self.input_shifts[0]) + ((b as i64) << self.input_shifts[1])
     }
 
     pub fn activate(&self, x: i8) -> i8 {
@@ -882,6 +950,16 @@ impl Op {
         self.table()[(x as i16 + 128) as usize]
     }
 
+    /// The rescale shift and quotient width of an operation that rescales:
+    /// a dense layer, a convolution, or an add with shifts.
+    pub fn rescale(&self) -> Option<(u32, u32)> {
+        match self {
+            Op::Linear(op) => Some((op.shift, op.bound.q_bits)),
+            Op::Add(op) => op.bound.map(|bound| (op.shift, bound.q_bits)),
+            Op::MaxPool(_) => None,
+        }
+    }
+
     pub fn as_linear(&self) -> Option<&LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
@@ -951,6 +1029,18 @@ pub fn accumulator_bound(
         })
         .max()
         .unwrap_or(0);
+    rescale_bound(abs_acc, shift)
+}
+
+/// The bounds of a rescale by `shift` of a value of size at most `abs_acc`,
+/// or an error if it cannot be proved.
+pub fn rescale_bound(abs_acc: u64, shift: u32) -> Result<AccumulatorBound, ModelError> {
+    if !(1..MAX_RESCALE_BITS).contains(&shift) {
+        return err(format!(
+            "shift must be between 1 and {}, got {shift}",
+            MAX_RESCALE_BITS - 1
+        ));
+    }
     let abs_shifted = abs_acc + (1u64 << (shift - 1));
     let abs_q = abs_shifted.div_ceil(1u64 << shift);
     let q_bits = (u64::BITS - abs_q.leading_zeros()) + 1;
@@ -1227,6 +1317,8 @@ enum OperationJson {
         inputs: [String; 2],
         output: String,
         table: Vec<i64>,
+        input_shifts: [u32; 2],
+        shift: u32,
     },
     MaxPool2d {
         name: String,
@@ -1490,6 +1582,8 @@ impl Model {
                     inputs: [a, b],
                     output,
                     table,
+                    input_shifts,
+                    shift,
                 } => {
                     let shape = shape_of(a)?;
                     if shape_of(b)? != shape {
@@ -1501,7 +1595,10 @@ impl Model {
                         .iter()
                         .try_fold(1usize, |n, &d| n.checked_mul(d))
                         .ok_or_else(|| ModelError("tensor is too large".into()))?;
-                    ops.push(AddOp::new(name, a, b, output, n, int8_table(table)?)?.into());
+                    let table = int8_table(table)?;
+                    ops.push(
+                        AddOp::scaled(name, a, b, output, n, *input_shifts, *shift, table)?.into(),
+                    );
                     output_shapes.push(shape.to_vec());
                 }
                 OperationJson::MaxPool2d {
@@ -1694,9 +1791,17 @@ impl LayerWitness {
                 let sums: Vec<i64> = inputs[0]
                     .iter()
                     .zip(inputs[1])
-                    .map(|(&a, &b)| a as i64 + b as i64)
+                    .map(|(&a, &b)| add.sum(a, b))
                     .collect();
-                Self::from_values(op, vec![], vec![], vec![], &sums)
+                if !add.is_scaled() {
+                    return Self::from_values(op, vec![], vec![], vec![], &sums);
+                }
+                // The sum is an accumulator, rescaled as a layer's is.
+                let half = 1i64 << (add.shift - 1);
+                let scale = 1i64 << add.shift;
+                let q: Vec<i64> = sums.iter().map(|&a| (a + half).div_euclid(scale)).collect();
+                let r: Vec<i64> = sums.iter().map(|&a| (a + half).rem_euclid(scale)).collect();
+                Self::from_values(op, sums, q.clone(), r, &q)
             }
             Op::MaxPool(pool) => {
                 let (pre, arg) = pool.pool(inputs[0]);
@@ -1780,6 +1885,8 @@ impl ModelWitness {
         let hints = |op: &Op| -> &'static [&'static str] {
             match op {
                 Op::Linear(_) => &LINEAR_HINTS,
+                // An add with shifts has an accumulator and a rescale.
+                Op::Add(add) if add.is_scaled() => &LINEAR_HINTS,
                 Op::Add(_) => &ADD_HINTS,
                 Op::MaxPool(_) => &MAX_POOL_HINTS,
             }
@@ -2720,5 +2827,89 @@ mod tests {
         // The weights of another number of groups.
         assert!(build(2, 24).is_err());
         assert!(build(1, 12).is_err());
+    }
+
+    // ---- add with shifts ---------------------------------------------------
+
+    fn scaled(input_shifts: [u32; 2], shift: u32) -> Result<AddOp, ModelError> {
+        AddOp::scaled("s", "a", "b", "y", 4, input_shifts, shift, identity_table())
+    }
+
+    #[test]
+    fn a_scaled_add_by_hand() {
+        // a + 4 b, then a shift of 3: a rounded eighth of it.
+        let op: Op = scaled([0, 2], 3).unwrap().into();
+        let (a, b) = ([10i8, -7, 127, -128], [3i8, 5, 127, -128]);
+        let w = LayerWitness::honest(&op, &[&a, &b]);
+        assert_eq!(w.acc, vec![22, 13, 635, -640]);
+        // 22/8 = 2.75, 13/8 = 1.625, 635/8 = 79.375, -640/8 = -80.
+        assert_eq!(w.q, vec![3, 2, 79, -80]);
+        assert_eq!(w.r, vec![2, 1, 7, 4]);
+        assert_eq!((w.pre.clone(), w.y.clone()), (w.q.clone(), w.q.clone()));
+        assert_eq!(w.d, vec![0; 4]);
+        for (j, &acc) in w.acc.iter().enumerate() {
+            assert_eq!(acc + 4, w.q[j] * 8 + w.r[j]);
+        }
+        // A half rounds up, for either sign: 20/8 = 2.5 and -20/8 = -2.5.
+        let w = LayerWitness::honest(&op, &[&[20, -20, 0, 0], &[0, 0, 5, -5]]);
+        assert_eq!(w.acc, vec![20, -20, 20, -20]);
+        assert_eq!(w.q, vec![3, -2, 3, -2]);
+        // Saturation: 8 a + b, halved.
+        let op: Op = scaled([3, 0], 1).unwrap().into();
+        let w = LayerWitness::honest(&op, &[&[127, -128, 1, 0], &[127, -128, -9, 1]]);
+        assert_eq!(w.acc, vec![1143, -1152, -1, 1]);
+        assert_eq!(w.q, vec![572, -576, 0, 1]);
+        assert_eq!(w.pre, vec![127, -128, 0, 1]);
+        assert_eq!(
+            (w.b_hi.clone(), w.b_lo.clone()),
+            (vec![1, 0, 0, 0], vec![0, 1, 0, 0])
+        );
+        assert_eq!(w.d, vec![572 - 128, -129 + 576, 0, 0]);
+        // Two tensors at one scale and an output at half of it.
+        let op: Op = scaled([0, 0], 1).unwrap().into();
+        let w = LayerWitness::honest(&op, &[&[127, -128, 1, 0], &[127, -128, 0, -1]]);
+        assert_eq!(w.pre, vec![127, -128, 1, 0]);
+        assert_eq!(op.rescale(), Some((1, 9)));
+    }
+
+    #[test]
+    fn an_add_with_no_shifts_is_the_add_without_a_rescale() {
+        let plain = AddOp::new("s", "a", "b", "y", 4, identity_table()).unwrap();
+        assert_eq!(scaled([0, 0], 0).unwrap(), plain);
+        assert!(!plain.is_scaled() && plain.bound.is_none());
+        let op: Op = plain.into();
+        assert_eq!(op.rescale(), None);
+        let w = LayerWitness::honest(&op, &[&[100, -100, 1, 0], &[100, -100, 2, 0]]);
+        assert!(w.acc.is_empty() && w.q.is_empty() && w.r.is_empty());
+        assert_eq!(w.pre, vec![127, -128, 3, 0]);
+    }
+
+    #[test]
+    fn a_scaled_adds_shifts_are_checked() {
+        // The bound is the layer's, for two inputs of size up to 128.
+        let op = scaled([1, 3], 2).unwrap();
+        let bound = op.bound.unwrap();
+        assert_eq!(bound.abs_acc, 128 * (2 + 8));
+        assert_eq!(bound.abs_shifted, 1282);
+        assert_eq!((bound.abs_q, bound.q_bits), (321, 10));
+        assert!(op.is_scaled());
+        // An add that shifts an input must rescale.
+        assert!(scaled([1, 0], 0).is_err());
+        assert!(scaled([0, 3], 0).is_err());
+        // The largest input shift, and one more.
+        assert!(scaled([MAX_INPUT_SHIFT, 0], 5).is_ok());
+        assert!(scaled([MAX_INPUT_SHIFT + 1, 0], 5).is_err());
+        assert!(scaled([0, MAX_INPUT_SHIFT + 1], 5).is_err());
+        assert!(scaled([0, 40], 5).is_err());
+        // Two inputs at the largest shift pass the accumulator bound.
+        assert!(scaled([MAX_INPUT_SHIFT, MAX_INPUT_SHIFT], 5).is_err());
+        assert!(scaled([20, 20], 5).is_ok());
+        // A rescale shift outside the spec: the quotient takes two bits at
+        // the least, and the two together at most thirty.
+        assert!(scaled([0, 0], 30).is_err());
+        assert!(scaled([0, 0], 29).is_err());
+        assert!(scaled([0, 0], 28).is_ok());
+        assert!(AddOp::scaled("s", "a", "b", "y", 0, [0, 1], 1, identity_table()).is_err());
+        assert!(AddOp::scaled("s", "a", "b", "y", 4, [0, 1], 1, vec![0; 3]).is_err());
     }
 }

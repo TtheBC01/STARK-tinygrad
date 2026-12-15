@@ -108,3 +108,23 @@ def quantize_layer(
         f_w=f_w,
         f_y=f_y,
     )
+
+
+def add_shifts(f_a: int, f_b: int, f_y: int) -> tuple[tuple[int, int], int]:
+    """The shifts of an add of tensors at scales ``f_a`` and ``f_b`` whose
+    output is at scale ``f_y``: ``(input_shifts, shift)``, as `st.add` takes
+    them.
+
+    Three equal scales need no shifts. Otherwise both inputs are shifted
+    left to a common scale, the larger of their own and one more than the
+    output's, and the sum is shifted right from there to the output's. The
+    extra bit is what gives the rescale a shift of at least 1, which the
+    spec requires, where the output is as fine as the finer input.
+    """
+    for name, f in (("f_a", f_a), ("f_b", f_b), ("f_y", f_y)):
+        if not isinstance(f, (int, np.integer)) or isinstance(f, bool) or f < 0:
+            raise QuantError(f"{name} must be a non-negative integer, got {f!r}")
+    if f_a == f_b == f_y:
+        return (0, 0), 0
+    common = max(f_a, f_b, f_y + 1)
+    return (int(common - f_a), int(common - f_b)), int(common - f_y)

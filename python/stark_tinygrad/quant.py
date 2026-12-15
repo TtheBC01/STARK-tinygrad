@@ -32,6 +32,9 @@ Operations
 * Activation: ``y = T[x + 128]`` for a 256-entry int8 table ``T``.
 * Elementwise add of two tensors at the same scale: ``q = a + b``, then
   saturate.
+* Elementwise add with shifts, for tensors at different scales or an output
+  at another: ``acc = a * 2**s_a + b * 2**s_b``, then rescale by ``s >= 1``
+  and saturate, as for a linear layer.
 """
 
 from __future__ import annotations
@@ -55,6 +58,10 @@ ACTIVATION_TABLE_SIZE = 256
 #: absolute value, so their difference is below the field modulus 2**31 - 1
 #: and equality in the field implies equality over the integers.
 MAX_RESCALE_BITS = 30
+
+#: The largest left shift an add may give an input. The sum of two int8
+#: values shifted this far is at most 2**29 in size.
+MAX_INPUT_SHIFT = 21
 
 
 class QuantError(ValueError):
@@ -105,17 +112,24 @@ def accumulator_bound(weight: np.ndarray, bias: np.ndarray, shift: int) -> Accum
     """
     _check_weight_bias(weight, bias)
     _check_shift(shift)
-    half = 1 << (shift - 1)
     abs_w = np.abs(weight.astype(np.int64)).sum(axis=1)
     abs_b = np.abs(bias.astype(np.int64))
     # Python ints from here on: the bound itself must not be able to wrap.
     abs_acc = max(INT8_ABS_MAX * int(w) + int(b) for w, b in zip(abs_w, abs_b))
+    return rescale_bound(abs_acc, shift)
+
+
+def rescale_bound(abs_acc: int, shift: int, what: str = "layer") -> AccumulatorBound:
+    """The bounds of a rescale by ``shift`` of a value of size at most
+    ``abs_acc``, or an error if it cannot be proved."""
+    _check_shift(shift)
+    half = 1 << (shift - 1)
     abs_shifted = abs_acc + half
     abs_q = -((-abs_shifted) // (1 << shift))  # ceil
     q_bits = abs_q.bit_length() + 1
     if q_bits + shift > MAX_RESCALE_BITS:
         raise QuantError(
-            f"layer cannot be proved: q needs {q_bits} signed bits and the shift is "
+            f"{what} cannot be proved: q needs {q_bits} signed bits and the shift is "
             f"{shift}, total {q_bits + shift} > {MAX_RESCALE_BITS}. "
             f"|acc| can reach {abs_acc}. Reduce the fan-in, the weights or the bias."
         )
@@ -241,6 +255,66 @@ class ConvParams:
                 raise QuantError("the kernel is larger than the padded input")
             spatial.append((size + 2 * p - k) // s + 1)
         return (self.c_out, spatial[0], spatial[1])
+
+
+# --------------------------------------------------------------------------
+# Add
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AddParams:
+    """The shifts of an elementwise add.
+
+    With all three 0 the add is of two tensors at one scale:
+    ``y = saturate(a + b)``.
+
+    Otherwise each input is shifted left by its own input shift, which
+    brings two tensors at different scales to one, and the sum is rescaled
+    by ``shift``, which must then be at least 1:
+    ``y = saturate(rescale(a * 2**s_a + b * 2**s_b, shift))``. The sum is an
+    accumulator like a layer's, and the same bound applies to it.
+    """
+
+    input_shifts: tuple[int, int] = (0, 0)
+    shift: int = 0
+    #: The bounds of the rescale. None when there is none.
+    bound: AccumulatorBound | None = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        def integer(value) -> bool:
+            return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+
+        try:
+            shifts = tuple(self.input_shifts)
+        except TypeError:
+            shifts = ()
+        if len(shifts) != 2 or not all(integer(s) and s >= 0 for s in shifts):
+            raise QuantError(
+                f"an add has two input shifts of 0 or more, got {self.input_shifts!r}"
+            )
+        if not integer(self.shift) or self.shift < 0:
+            raise QuantError(f"an add's shift is 0 or more, got {self.shift!r}")
+        shifts = (int(shifts[0]), int(shifts[1]))
+        object.__setattr__(self, "input_shifts", shifts)
+        object.__setattr__(self, "shift", int(self.shift))
+        if shifts == (0, 0) and self.shift == 0:
+            object.__setattr__(self, "bound", None)
+            return
+        if max(shifts) > MAX_INPUT_SHIFT:
+            raise QuantError(f"an add's input shifts are at most {MAX_INPUT_SHIFT}")
+        if self.shift == 0:
+            raise QuantError(
+                "an add that shifts an input must rescale by a shift of at least 1"
+            )
+        # Each input is an int8, at most 128 in size.
+        abs_acc = INT8_ABS_MAX * ((1 << shifts[0]) + (1 << shifts[1]))
+        object.__setattr__(self, "bound", rescale_bound(abs_acc, self.shift, "add"))
+
+    @property
+    def scaled(self) -> bool:
+        """Whether the add shifts and rescales."""
+        return self.bound is not None
 
 
 # --------------------------------------------------------------------------
@@ -563,13 +637,31 @@ def activation_ref(x: np.ndarray, table: np.ndarray) -> np.ndarray:
     return table[x.astype(np.int64) + INT8_ABS_MAX]
 
 
-def add_ref(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Elementwise add of two tensors at the same scale, saturated."""
+def add_sum_ref(
+    a: np.ndarray, b: np.ndarray, input_shifts: tuple[int, int] = (0, 0)
+) -> np.ndarray:
+    """``a * 2**s_a + b * 2**s_b`` in int64: the value an add saturates, or
+    with shifts the accumulator it rescales."""
     _check_int8_array(a, "a")
     _check_int8_array(b, "b")
     if a.shape != b.shape:
         raise QuantError(f"add needs equal shapes in v0, got {a.shape} and {b.shape}")
-    return saturate_ref(a.astype(np.int64) + b.astype(np.int64))
+    s_a, s_b = input_shifts
+    return a.astype(np.int64) * (1 << s_a) + b.astype(np.int64) * (1 << s_b)
+
+
+def add_ref(
+    a: np.ndarray,
+    b: np.ndarray,
+    input_shifts: tuple[int, int] = (0, 0),
+    shift: int = 0,
+) -> np.ndarray:
+    """Elementwise add, saturated. With no shifts the two tensors are at one
+    scale and their sum is saturated as it is. With shifts each input is
+    shifted left by its own, and the sum is rescaled by ``shift`` first."""
+    params = AddParams(input_shifts, shift)
+    total = add_sum_ref(a, b, params.input_shifts)
+    return saturate_ref(rescale_ref(total, params.shift) if params.scaled else total)
 
 
 # --------------------------------------------------------------------------
@@ -739,18 +831,25 @@ def activation(x: Tensor, table: np.ndarray) -> Tensor:
     return Tensor(table, device=x.device)[x.cast(dtypes.int32) + INT8_ABS_MAX]
 
 
-def add_sum(a: Tensor, b: Tensor) -> Tensor:
-    """a + b as int32, before saturation."""
+def add_sum(a: Tensor, b: Tensor, input_shifts: tuple[int, int] = (0, 0)) -> Tensor:
+    """``a * 2**s_a + b * 2**s_b`` as int32, before any rescale or
+    saturation. `AddParams` guarantees the result fits."""
     _require_dtype(a, dtypes.int8, "a")
     _require_dtype(b, dtypes.int8, "b")
     if a.shape != b.shape:
         raise QuantError(f"add needs equal shapes in v0, got {a.shape} and {b.shape}")
-    return a.cast(dtypes.int32) + b.cast(dtypes.int32)
+    s_a, s_b = input_shifts
+    return a.cast(dtypes.int32) * (1 << s_a) + b.cast(dtypes.int32) * (1 << s_b)
 
 
-def add(a: Tensor, b: Tensor) -> Tensor:
-    """Elementwise add of two tensors at the same scale, saturated."""
-    return saturate(add_sum(a, b))
+def add(
+    a: Tensor, b: Tensor, input_shifts: tuple[int, int] = (0, 0), shift: int = 0
+) -> Tensor:
+    """Elementwise add, saturated: of two tensors at one scale, or with
+    shifts, of each input shifted left and the sum rescaled."""
+    params = AddParams(input_shifts, shift)
+    total = add_sum(a, b, params.input_shifts)
+    return saturate(rescale(total, params.shift) if params.scaled else total)
 
 
 # --------------------------------------------------------------------------
@@ -786,13 +885,21 @@ class ConvLayer:
 @dataclass(frozen=True)
 class AddLayer:
     """An elementwise add of two tensors, saturated, followed by an optional
-    table activation."""
+    table activation. With shifts, see `AddParams`."""
 
     table: np.ndarray | None = None
+    input_shifts: tuple[int, int] = (0, 0)
+    shift: int = 0
 
     def __post_init__(self) -> None:
         if self.table is not None:
             validate_table(self.table)
+        params = AddParams(self.input_shifts, self.shift)
+        object.__setattr__(self, "input_shifts", params.input_shifts)
+
+    @property
+    def params(self) -> AddParams:
+        return AddParams(self.input_shifts, self.shift)
 
 
 @dataclass(frozen=True)

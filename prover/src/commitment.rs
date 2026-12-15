@@ -6,8 +6,8 @@ use stwo::core::vcs::blake2_hash::Blake2sHash;
 
 use crate::air::TableSpec;
 use crate::model::{
-    Matmul, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_POOL_WINDOW, MAX_RESCALE_BITS,
-    QUANTIZATION, SCHEMA_VERSION,
+    Matmul, ARITHMETIZER, FIELD, MAX_INPUT_SHIFT, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_POOL_WINDOW,
+    MAX_RESCALE_BITS, QUANTIZATION, SCHEMA_VERSION,
 };
 use crate::util::{insecure_test_pcs_config, unreviewed_draft_1_pcs_config};
 
@@ -51,13 +51,14 @@ pub struct PublicTensor {
 #[serde(deny_unknown_fields)]
 pub struct OpInfo {
     pub name: String,
-    /// `linear`, `conv2d`, `add` or `max_pool2d`.
+    /// `linear`, `conv2d`, `add` or `max_pool2d`. An add that shifts its
+    /// inputs is an `add` with a rescale.
     pub kind: String,
     /// Elements of each tensor read, and of the tensor written.
     pub n_in: usize,
     pub n_out: usize,
-    /// The rescale shift and quotient width. An add and a max pooling have
-    /// neither.
+    /// The rescale shift and quotient width. A max pooling has neither, nor
+    /// has an add that does not shift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shift: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +135,9 @@ pub enum OpKind {
     /// A dense layer or a convolution, with how its products are proved.
     Linear(Matmul),
     Add,
+    /// An add that shifts its inputs: a scaled add table and a rescale
+    /// table that takes its accumulators over the bus.
+    ScaledAdd,
     MaxPool,
 }
 
@@ -155,10 +159,11 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
     match table {
         TableSpec::Mac { .. } => Some(0),
         TableSpec::MatmulCheck { .. } => Some(1),
-        TableSpec::Rescale { .. } => Some(2),
-        TableSpec::Add { .. } => Some(3),
-        TableSpec::MaxPool { .. } => Some(4),
-        TableSpec::Activation { .. } => Some(5),
+        TableSpec::ScaledAdd { .. } => Some(2),
+        TableSpec::Rescale { .. } => Some(3),
+        TableSpec::Add { .. } => Some(4),
+        TableSpec::MaxPool { .. } => Some(5),
+        TableSpec::Activation { .. } => Some(6),
         TableSpec::Input { .. } | TableSpec::Range {} => None,
     }
 }
@@ -166,13 +171,15 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 /// Where each operation is in a table list, if the list is well formed.
 ///
 /// A well-formed list is: the Input table; the multiply tables, one for each
-/// dense layer proved by rows; the matmul check tables; the rescale tables;
-/// the add tables; the max pooling tables; the activation tables; the Range
-/// table. Within a kind, tables come in the order of their first operation,
-/// and a table lists its operations in increasing order. Every operation
-/// from 0 to the last is in exactly one multiply, matmul check, add or max
-/// pooling table, and a dense layer or convolution is also in exactly one
-/// rescale table, which proves its products the same way.
+/// dense layer proved by rows; the matmul check tables; the scaled add
+/// tables; the rescale tables; the add tables; the max pooling tables; the
+/// activation tables; the Range table. Within a kind, tables come in the
+/// order of their first operation, and a table lists its operations in
+/// increasing order. Every operation from 0 to the last is in exactly one
+/// multiply, matmul check, scaled add, add or max pooling table. A dense
+/// layer or convolution is also in exactly one rescale table, which proves
+/// its products the same way, and an add that shifts its inputs is in one
+/// rescale table that takes its accumulators over the bus.
 ///
 /// Which operations share a table is not constrained further. Two tables may
 /// have the same parameters: a prover splits a table that would grow too
@@ -181,8 +188,8 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     let malformed = |why: &str| {
         Err(format!(
             "malformed table list ({why}). Tables must be: input; a mac table for each layer \
-             proved by rows; the matmul_check tables; the rescale tables; the add tables; the \
-             max_pool tables; the activation tables; range"
+             proved by rows; the matmul_check tables; the scaled_add tables; the rescale tables; \
+             the add tables; the max_pool tables; the activation tables; range"
         ))
     };
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
@@ -252,6 +259,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 }
                 TableSpec::MatmulCheck { .. } => Some(OpKind::Linear(Matmul::Check)),
                 TableSpec::Add { .. } => Some(OpKind::Add),
+                TableSpec::ScaledAdd { .. } => Some(OpKind::ScaledAdd),
                 TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
                 TableSpec::Rescale { matmul, .. } => {
                     if rescale[op].replace((index, position, matmul)).is_some() {
@@ -282,6 +290,9 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
             (OpKind::Linear(matmul), Some((table, position, way))) if way == matmul => {
                 Some((table, position))
             }
+            // A scaled add's sums cross the bus one at a time, as a multiply
+            // table's accumulators do.
+            (OpKind::ScaledAdd, Some((table, position, Matmul::Rows))) => Some((table, position)),
             (OpKind::Add | OpKind::MaxPool, None) => None,
             _ => return malformed("an operation's rescale table does not match it"),
         };
@@ -306,7 +317,7 @@ pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, Strin
         .into_iter()
         .map(|op| match op.kind {
             OpKind::Linear(matmul) => Some(matmul),
-            OpKind::Add | OpKind::MaxPool => None,
+            OpKind::Add | OpKind::ScaledAdd | OpKind::MaxPool => None,
         })
         .collect())
 }
@@ -345,6 +356,17 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                     return Err(format!(
                         "a matmul check table of {w_cols} weights and {x_cols} values to a row \
                          does not fit {c_out} outputs and {positions} positions"
+                    ));
+                }
+            }
+            // With larger shifts the sum of two shifted int8 values could
+            // pass for another in the field.
+            TableSpec::ScaledAdd {
+                shift_a, shift_b, ..
+            } => {
+                if shift_a > MAX_INPUT_SHIFT || shift_b > MAX_INPUT_SHIFT {
+                    return Err(format!(
+                        "a scaled add's input shifts {shift_a} and {shift_b} are outside the spec"
                     ));
                 }
             }
@@ -1148,6 +1170,85 @@ mod tests {
             serde_json::to_string(&pool).unwrap(),
             r#"{"name":"pool","kind":"max_pool2d","n_in":32,"n_out":8}"#
         );
+    }
+
+    #[test]
+    fn table_lists_with_scaled_adds() {
+        let scaled_of = |ops: &[u32], shifts: [u32; 2]| TableSpec::ScaledAdd {
+            ops: ops.to_vec(),
+            log_size: 4,
+            shift_a: shifts[0],
+            shift_b: shifts[1],
+        };
+        // The graph's three operations, then two adds that shift. Their
+        // sums go to the rescale table that takes accumulators over the
+        // bus, which the dense layer proved by rows already has.
+        let mut tables = graph_tables();
+        tables.insert(3, scaled_of(&[3, 4], [0, 2]));
+        tables[4] = rescale_of(&[0, 3, 4], Matmul::Rows);
+        assert_eq!(validate_tables(&tables), Ok(()));
+        let places = op_places(&tables).unwrap();
+        assert_eq!(places.len(), 5);
+        assert_eq!(
+            places[3..],
+            [
+                OpPlace {
+                    kind: OpKind::ScaledAdd,
+                    main: (3, 0),
+                    rescale: Some((4, 1)),
+                },
+                OpPlace {
+                    kind: OpKind::ScaledAdd,
+                    main: (3, 1),
+                    rescale: Some((4, 2)),
+                },
+            ]
+        );
+        assert_eq!(matmul_choices(&tables).unwrap()[3..], [None, None]);
+
+        type Edit = fn(&mut Vec<TableSpec>);
+        let bad: [(&str, Edit); 7] = [
+            ("scaled adds after the rescales", |t| t.swap(3, 4)),
+            ("scaled adds before the matmul checks", |t| t.swap(2, 3)),
+            ("a scaled add with no rescale", |t| {
+                t[4] = rescale_of(&[0, 3], Matmul::Rows)
+            }),
+            ("a scaled add whose rescale waits for a matmul sum", |t| {
+                t[4] = rescale_of(&[0, 3], Matmul::Rows);
+                t[5] = rescale_of(&[1, 4], Matmul::Check);
+            }),
+            ("a scaled add that is also an add", |t| {
+                t[6] = TableSpec::Add {
+                    ops: vec![2, 4],
+                    log_size: 4,
+                }
+            }),
+            ("an add that does not shift, with a rescale", |t| {
+                t[4] = rescale_of(&[0, 2, 3, 4], Matmul::Rows)
+            }),
+            ("an input shift of 22", |t| {
+                t[3] = TableSpec::ScaledAdd {
+                    ops: vec![3, 4],
+                    log_size: 4,
+                    shift_a: 22,
+                    shift_b: 0,
+                }
+            }),
+        ];
+        for (what, edit) in bad {
+            let mut list = tables.clone();
+            edit(&mut list);
+            assert!(validate_tables(&list).is_err(), "{what} was accepted");
+        }
+        // The largest input shifts.
+        let mut list = tables.clone();
+        list[3] = scaled_of(&[3, 4], [21, 21]);
+        assert_eq!(validate_tables(&list), Ok(()));
+        // Two tables for two pairs of shifts.
+        let mut list = tables.clone();
+        list[3] = scaled_of(&[3], [0, 2]);
+        list.insert(4, scaled_of(&[4], [2, 0]));
+        assert_eq!(validate_tables(&list), Ok(()));
     }
 
     #[test]

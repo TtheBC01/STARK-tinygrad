@@ -23,6 +23,7 @@ from .bridge import MATMUL_CHECK, MATMUL_ROWS, Prover, ProverError, prove, setup
 from .export import ModelDescription, evaluate_ref, export
 from .quant import (
     AddLayer,
+    AddParams,
     ConvLayer,
     ConvParams,
     DenseLayer,
@@ -42,6 +43,7 @@ __version__ = "0.0.0"
 
 __all__ = [
     "AddLayer",
+    "AddParams",
     "ConvLayer",
     "ConvParams",
     "DenseLayer",

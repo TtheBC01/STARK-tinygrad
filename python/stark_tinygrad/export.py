@@ -38,7 +38,7 @@ from .quant import (
 from .trace import ADD, CONV2D, LINEAR, MAX_POOL2D, record
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m12"
+ARITHMETIZER = "stark-tinygrad-air/m14"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
@@ -196,6 +196,8 @@ class ModelDescription:
             if op.kind == ADD:
                 entry["inputs"] = list(op.inputs)
                 entry["output"] = op.output
+                entry["input_shifts"] = list(op.layer.input_shifts)
+                entry["shift"] = int(op.layer.shift)
             elif op.kind == MAX_POOL2D:
                 # No weights and no rescale: there is nothing to shift.
                 entry["input"] = op.input
@@ -244,7 +246,9 @@ class ModelDescription:
                 name, kind = op["name"], op["type"]
                 table = np.array(op["table"], dtype=np.int8)
                 if kind == ADD:
-                    layer = AddLayer(table=table)
+                    layer = AddLayer(
+                        table=table, input_shifts=tuple(op["input_shifts"]), shift=op["shift"]
+                    )
                 elif kind == MAX_POOL2D:
                     layer = MaxPoolLayer(
                         pool=MaxPoolParams(
@@ -386,6 +390,24 @@ class AddValues:
 
 
 @dataclass
+class ScaledAddValues:
+    """Every value of one add that shifts its inputs. ``a``, ``b``, ``pre``
+    and ``y`` are int8. ``acc`` is the sum of the shifted inputs, and the
+    rest are the hints of its rescale and saturation, as a layer has them."""
+
+    a: np.ndarray
+    b: np.ndarray
+    pre: np.ndarray
+    y: np.ndarray
+    acc: np.ndarray
+    q: np.ndarray
+    r: np.ndarray
+    b_lo: np.ndarray
+    b_hi: np.ndarray
+    d: np.ndarray
+
+
+@dataclass
 class PoolValues:
     """Every value of one max pooling. ``x``, ``pre`` and ``y`` are int8:
     ``pre`` is the maximum of each window. ``q`` is the same in int64, and
@@ -415,6 +437,14 @@ HINT_PARTS_BY_KIND = {
 ALL_HINT_PARTS = HINT_PARTS + MAX_POOL_HINT_PARTS
 
 
+def hint_parts(op: OpDescription) -> tuple[str, ...]:
+    """The hints an operation supplies. An add that shifts its inputs has an
+    accumulator and a rescale, so it supplies what a layer does."""
+    if op.kind == ADD and op.layer.params.scaled:
+        return HINT_PARTS
+    return HINT_PARTS_BY_KIND[op.kind]
+
+
 def layer_values(op: OpDescription, x: np.ndarray, acc: np.ndarray, q: np.ndarray) -> LayerValues:
     """Fills in everything that follows from a layer's accumulator and
     quotient: the remainder, the saturate hints, and the output."""
@@ -432,6 +462,21 @@ def add_values(op: OpDescription, a: np.ndarray, b: np.ndarray, q: np.ndarray) -
     pre, b_lo, b_hi, d = quant.saturate_hints_ref(q)
     y = quant.activation_ref(pre, op.table)
     return AddValues(a=a, b=b, pre=pre, y=y, q=q, b_lo=b_lo, b_hi=b_hi, d=d)
+
+
+def scaled_add_values(
+    op: OpDescription, a: np.ndarray, b: np.ndarray, acc: np.ndarray, q: np.ndarray
+) -> ScaledAddValues:
+    """Fills in everything that follows from the accumulator and quotient of
+    an add that shifts its inputs."""
+    shift = op.layer.shift
+    a, b, acc, q = a.reshape(-1), b.reshape(-1), acc.reshape(-1), q.reshape(-1)
+    r = acc + (1 << (shift - 1)) - q * (1 << shift)
+    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q)
+    y = quant.activation_ref(pre, op.table)
+    return ScaledAddValues(
+        a=a, b=b, pre=pre, y=y, acc=acc, q=q, r=r, b_lo=b_lo, b_hi=b_hi, d=d
+    )
 
 
 def pool_values(op: OpDescription, x: np.ndarray, input_shape: tuple[int, ...]) -> PoolValues:
@@ -455,7 +500,7 @@ def pool_values(op: OpDescription, x: np.ndarray, input_shape: tuple[int, ...]) 
 
 def evaluate_ref(
     description: ModelDescription, x: np.ndarray
-) -> list[LayerValues | AddValues | PoolValues]:
+) -> list[LayerValues | AddValues | ScaledAddValues | PoolValues]:
     """Evaluates a description in numpy, from its exported arrays alone.
 
     The accumulators are gathered through the wiring: nothing here knows what
@@ -471,7 +516,14 @@ def evaluate_ref(
         inputs = [tensors[name] for name in op.inputs]
         if op.kind == ADD:
             a, b = inputs
-            layer = add_values(op, a, b, a.astype(np.int64) + b.astype(np.int64))
+            params = op.layer.params
+            total = quant.add_sum_ref(a, b, params.input_shifts)
+            if params.scaled:
+                layer = scaled_add_values(
+                    op, a, b, total, quant.rescale_ref(total, params.shift)
+                )
+            else:
+                layer = add_values(op, a, b, total)
         elif op.kind == MAX_POOL2D:
             layer = pool_values(op, inputs[0], description.shapes[op.input])
         else:
@@ -539,7 +591,10 @@ def export(
             layer = MaxPoolLayer(pool=op.params, table=op.table)
             wiring = max_pool_wiring(op.params, tuple(op.input_tensors[0].shape), device)
         else:
-            layer, wiring = AddLayer(table=op.table), {}
+            layer = AddLayer(
+                table=op.table, input_shifts=op.params.input_shifts, shift=op.params.shift
+            )
+            wiring = {}
         ops.append(OpDescription(layer=layer, wiring=wiring, **common))
     description = ModelDescription(ops=tuple(ops), input_shape=shape)
 

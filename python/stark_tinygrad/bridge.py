@@ -22,7 +22,7 @@ members, so they must be written with ``numpy.savez``, never
                                 <op>.pre           int8   before the activation: the
                                                           saturated value, or a max
                                                           pooling's maximum
-                                dense layer and convolution:
+                                dense layer, convolution and add that shifts:
                                 <op>.acc           int64  accumulators
                                 <op>.q, .r         int64  rescale hints
                                 dense layer, convolution and add:
