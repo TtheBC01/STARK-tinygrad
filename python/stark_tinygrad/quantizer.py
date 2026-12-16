@@ -5,8 +5,9 @@
 ``model`` is written with `stark_tinygrad.real`, and ``samples`` are some of
 the inputs it will see. The steps:
 
-1. Record the model's layers on one batch of the samples, with batch normalizations
-   folded into the layers before them.
+1. Record the model's layers on one batch of the samples, with batch
+   normalizations, and the offsets of layer normalizations, folded into the
+   layers beside them.
 2. Check the record: run from its own weights, it must give the model's
    outputs. A mistake in recording or folding stops here.
 3. Run all the samples and note how large each tensor gets.
@@ -25,7 +26,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -39,15 +40,34 @@ from .quant import (
     INT8_MAX,
     INT8_MIN,
     AddLayer,
+    ConstantLayer,
     ConvLayer,
     ConvParams,
     DenseLayer,
+    DotLayer,
+    DotParams,
+    LayerNormLayer,
     LinearParams,
     MaxPoolLayer,
     MaxPoolParams,
     QuantError,
+    SoftmaxLayer,
+    SoftmaxParams,
 )
-from .real import ADD, AVG_POOL2D, CONV2D, LINEAR, MAX_POOL2D, RealOp
+from .real import (
+    ADD,
+    AVG_POOL2D,
+    CHANNEL_DOT,
+    CONCAT,
+    CONSTANT,
+    CONV2D,
+    LAYER_NORM,
+    LINEAR,
+    MAX_POOL2D,
+    SOFTMAX_AVERAGE,
+    TAKE,
+    RealOp,
+)
 
 #: The version of ``quantized.json``.
 QUANTIZED_SCHEMA_VERSION = 1
@@ -68,7 +88,9 @@ CHECK_TOLERANCE = 1e-3
 @dataclass(frozen=True)
 class TensorReport:
     """One layer of the int8 model: the scales it was given, and how its
-    output on the samples compares with the real model's."""
+    output on the samples compares with the real model's. A rescale that was
+    put in between two layers is not one of the real model's, and is not
+    reported."""
 
     #: The tensor the layer writes, and the layer's kind, as in the exported
     #: description but for an average pooling, which is exported as a
@@ -328,50 +350,145 @@ def _table(op: RealOp, f_in: int, size_out: float) -> tuple[np.ndarray | None, i
 class _Choice:
     """The int8 layer a real one became, and the scales chosen for it."""
 
-    step: Step
+    #: The number of the tensor it writes in the int8 model, which may have
+    #: layers the real one does not.
+    tensor: int
     weight_scale: int | None
     shift: int
     pre_scale: int
     scale: int
 
 
-def _choose(ops: list[RealOp], sizes: list[tuple[float, float]], input_scale: int) -> list[_Choice]:
-    scales, choices = [input_scale], []
+class _Conversion:
+    """The int8 model, built a layer at a time."""
+
+    def __init__(self, ops: list[RealOp], input_shape: tuple[int, ...], input_scale: int) -> None:
+        self.ops = ops
+        self.shapes = [tuple(input_shape)] + [op.shape for op in ops]
+        self.steps: list[Step] = []
+        #: The scale of each tensor of the int8 model.
+        self.scales = [input_scale]
+        self.choices: list[_Choice] = []
+        #: For each tensor of the real model, its number in the int8 one.
+        self.place = [0]
+        self.readers = [0] * (len(ops) + 1)
+        for op in ops:
+            for t in op.inputs:
+                self.readers[t] += 1
+
+    def scale(self, t: int) -> int:
+        """The scale of tensor ``t`` of the real model."""
+        return self.scales[self.place[t]]
+
+    def step(self, layer, inputs: tuple[int, ...], scale: int) -> int:
+        self.steps.append((layer, inputs))
+        self.scales.append(int(scale))
+        return len(self.steps)
+
+    def at_scale(self, t: int, scale: int) -> int:
+        """The int8 tensor that holds tensor ``t`` at ``scale``, which is at
+        most its own."""
+        held = self.place[t]
+        finer = self.scales[held] - scale
+        if finer == 0:
+            return held
+        op = self.ops[t - 1] if t > 0 else None
+        if op is not None and op.kind == CONSTANT and self.readers[t] == 1:
+            # Nothing else has seen it, so it is simply rounded again.
+            self.steps[held - 1] = (ConstantLayer(ptq.quantize_values(op.value, scale)), ())
+            self.scales[held] = scale
+            at = t - 1
+            self.choices[at] = replace(self.choices[at], pre_scale=scale, scale=scale)
+            return held
+        # A rescale: a convolution that does nothing else.
+        channels = self.shapes[t][0]
+        params = ConvParams(
+            np.ones((channels, 1, 1, 1), dtype=np.int8),
+            np.zeros(channels, dtype=np.int32),
+            finer,
+            groups=channels,
+        )
+        return self.step(ConvLayer(params), (held,), scale)
+
+
+def _choose(
+    ops: list[RealOp],
+    sizes: list[tuple[float, float]],
+    input_shape: tuple[int, ...],
+    input_scale: int,
+) -> _Conversion:
+    c = _Conversion(ops, input_shape, input_scale)
     for k, (op, (size, size_out)) in enumerate(zip(ops, sizes)):
-        f_x = scales[op.inputs[0]]
-        f_w, shift = None, 0
         try:
-            if op.kind in (CONV2D, LINEAR):
-                q = ptq.quantize_layer(op.weight, op.bias, f_x, size)
-                f_w, shift, f_pre = q.f_w, q.shift, q.f_y
-                table, f_y = _table(op, f_pre, size_out)
-                if op.kind == LINEAR:
-                    layer = DenseLayer(LinearParams(q.weight, q.bias, q.shift), table)
-                else:
-                    params = ConvParams(
-                        q.weight, q.bias, q.shift, op.stride, op.padding, op.groups
-                    )
-                    layer = ConvLayer(params, table)
-            elif op.kind == ADD:
-                f_pre = ptq.scale_for(size)
-                input_shifts, shift = ptq.add_shifts(f_x, scales[op.inputs[1]], f_pre)
-                table, f_y = _table(op, f_pre, size_out)
-                layer = AddLayer(table, input_shifts, shift)
-            else:
-                # A pooling leaves the scale as it is.
-                f_pre = f_x
-                table, f_y = _table(op, f_pre, size_out)
-                if op.kind == MAX_POOL2D:
-                    layer = MaxPoolLayer(MaxPoolParams(op.kernel, op.stride, op.padding), table)
-                else:
-                    assert op.kind == AVG_POOL2D
-                    params = quant.avg_pool_params(op.channels, op.kernel, op.stride, op.padding)
-                    layer, shift = ConvLayer(params, table), params.shift
+            _convert(c, op, size, size_out)
         except QuantError as error:
             raise QuantError(f"{_name(k, op)} cannot be quantized: {error}") from error
-        scales.append(f_y)
-        choices.append(_Choice((layer, op.inputs), f_w, shift, f_pre, f_y))
-    return choices
+    return c
+
+
+def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
+    """Adds the int8 layer that does what ``op`` does. ``size`` is how large
+    its value gets before its activation, and ``size_out`` after."""
+    inputs = tuple(c.place[t] for t in op.inputs)
+    given = [c.scale(t) for t in op.inputs]
+    f_x = given[0] if given else 0
+    f_w, shift, table = None, 0, None
+    if op.kind in (CONV2D, LINEAR):
+        q = ptq.quantize_layer(op.weight, op.bias, f_x, size)
+        f_w, shift, f_pre = q.f_w, q.shift, q.f_y
+        table, f_y = _table(op, f_pre, size_out)
+        if op.kind == LINEAR:
+            layer = DenseLayer(LinearParams(q.weight, q.bias, q.shift), table)
+        else:
+            params = ConvParams(q.weight, q.bias, q.shift, op.stride, op.padding, op.groups)
+            layer = ConvLayer(params, table)
+    elif op.kind == ADD:
+        f_pre = ptq.scale_for(size)
+        input_shifts, shift = ptq.add_shifts(*given, f_pre)
+        table, f_y = _table(op, f_pre, size_out)
+        layer = AddLayer(table, input_shifts, shift)
+    elif op.kind == CHANNEL_DOT:
+        # A product of two values has both their scales, and a rescale shifts
+        # by at least one bit.
+        f_pre = min(ptq.scale_for(size), sum(given) - 1)
+        if f_pre < 0:
+            raise QuantError("both of its inputs are at scale 0, which leaves no shift")
+        shift = sum(given) - f_pre
+        table, f_y = _table(op, f_pre, size_out)
+        layer = DotLayer(DotParams(op.channels, shift, op.groups), table)
+    elif op.kind == SOFTMAX_AVERAGE:
+        # An average of the values has the values' scale.
+        f_pre = given[1]
+        table, f_y = _table(op, f_pre, size_out)
+        weights = quant.softmax_weights(f_x, op.temperature)
+        layer = SoftmaxLayer(SoftmaxParams(weights, op.shape[1:]), table)
+    elif op.kind == LAYER_NORM:
+        f_pre = ptq.scale_for(size)
+        table, f_y = _table(op, f_pre, size_out)
+        layer = LayerNormLayer(ptq.quantize_layer_norm(op.gain, f_pre), table)
+    elif op.kind == CONSTANT:
+        f_pre = f_y = ptq.scale_for(size)
+        layer = ConstantLayer(ptq.quantize_values(op.value, f_pre))
+    elif op.kind == CONCAT:
+        # The coarsest of what is joined holds them all.
+        f_pre = f_y = min(given)
+        inputs = tuple(c.at_scale(t, f_pre) for t in op.inputs)
+        layer = op.move
+    elif op.kind == TAKE:
+        f_pre = f_y = f_x
+        layer = op.move
+    else:
+        # A pooling leaves the scale as it is.
+        f_pre = f_x
+        table, f_y = _table(op, f_pre, size_out)
+        if op.kind == MAX_POOL2D:
+            layer = MaxPoolLayer(MaxPoolParams(op.kernel, op.stride, op.padding), table)
+        else:
+            assert op.kind == AVG_POOL2D
+            params = quant.avg_pool_params(op.channels, op.kernel, op.stride, op.padding)
+            layer, shift = ConvLayer(params, table), params.shift
+    c.place.append(c.step(layer, inputs, f_y))
+    c.choices.append(_Choice(c.place[-1], f_w, shift, f_pre, f_y))
 
 
 # --------------------------------------------------------------------------
@@ -379,10 +496,15 @@ def _choose(ops: list[RealOp], sizes: list[tuple[float, float]], input_scale: in
 # --------------------------------------------------------------------------
 
 
-def _compare(ops, run, choices, sizes, samples, input_scale, device) -> tuple[TensorReport, ...]:
+def _compare(ops, run, converted, sizes, samples, device) -> tuple[TensorReport, ...]:
     """Runs both models on the samples and compares them, tensor by tensor."""
-    steps = [choice.step for choice in choices]
-    run_int8 = Batched(lambda x: evaluate_steps(steps, x), run.batch)
+    choices, input_scale = converted.choices, converted.scales[0]
+
+    def held(x: Tensor) -> list[tuple[Tensor, Tensor]]:
+        values = evaluate_steps(converted.steps, x)
+        return [values[choice.tensor - 1] for choice in choices]
+
+    run_int8 = Batched(held, run.batch)
     counts = np.zeros(len(ops))
     saturated, squares, magnitudes = (np.zeros(len(ops)) for _ in range(3))
     for start in range(0, len(samples), run.batch):
@@ -399,7 +521,7 @@ def _compare(ops, run, choices, sizes, samples, input_scale, device) -> tuple[Te
             magnitudes[k] += np.square(want).sum()
     return tuple(
         TensorReport(
-            tensor=f"t{k + 1}",
+            tensor=f"t{choice.tensor}",
             kind=op.kind,
             weight_scale=choice.weight_scale,
             shift=choice.shift,
@@ -514,9 +636,9 @@ def quantize(
     shape = tuple(samples.shape[1:])
     best, best_score, scores = None, None, {}
     for p in percentiles:
-        choices = _choose(ops, sizes[p], input_scale)
-        description = export(model_from_steps([c.step for c in choices]), shape, device=device)
-        scales = dict(zip(description.shapes, [input_scale] + [c.scale for c in choices]))
+        converted = _choose(ops, sizes[p], shape, input_scale)
+        description = export(model_from_steps(converted.steps), shape, device=device)
+        scales = dict(zip(description.shapes, converted.scales, strict=True))
         candidate = Quantized(description, scales, Report(len(samples), p, {}, ()))
         if score is not None:
             value = float(score(candidate))
@@ -526,10 +648,10 @@ def quantize(
             if best is not None and value <= best_score:
                 continue
             best_score = value
-        best = (candidate, choices)
-    candidate, choices = best
+        best = (candidate, converted)
+    candidate, converted = best
     p = candidate.report.percentile
-    tensors = _compare(ops, run, choices, sizes[p], samples, input_scale, device)
+    tensors = _compare(ops, run, converted, sizes[p], samples, device)
     return Quantized(candidate.description, candidate.scales, Report(len(samples), p, scores, tensors))
 
 

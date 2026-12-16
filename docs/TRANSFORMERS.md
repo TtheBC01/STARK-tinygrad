@@ -1,6 +1,6 @@
 # Transformers: milestones 18 to 22
 
-**Status: proposed and approved on December 15, 2026, with all four recommendations.** Milestones 18 to 20 are built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
+**Status: proposed and approved on December 15, 2026, with all four recommendations.** Milestones 18 to 21 are built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
 
 ## The goal
 
@@ -169,3 +169,12 @@ Each milestone stops for the owner, as before, and each new constraint gets its 
 - **The gains are signed and the root is rounded down, with one added.** That is the proposal's root rounded up, but for perfect squares.
 - **The limit of 362 channels is gone.** The variance may have 36 bits, which allows 2,047 channels with every scale 1. It took one more equation, modulo 256, and not V split into limbs.
 - **The cost at DeiT-Tiny's shape is measured**, with every operation the real one, random weights and the draft parameters: 8.1 s, 12.2 GB, a 1.55 MB proof and 42 ms to verify. The estimate above was 13.5 s and 15.3 GB. What is still missing from the shape is the class token and the position embedding.
+
+**Milestone 21.**
+
+- **Joining and taking are two operations of the spec and one table of the prover.** The proposal called them wiring. They are: a row copies one element, and which one is preprocessed. The table costs under a hundredth of DeiT-Tiny's committed cells.
+- **A constant needed no witness at all.** Its values are preprocessed and nothing else is in its table.
+- **Batch normalization may now come after any layer.** The small transformer has it before the layers it could be folded into, where the quantizer had taken it only after one. Where it goes is now decided once the whole model is recorded, and the offset of a layer normalization goes the same way.
+- **The small transformers were trained again**, because their weights in real numbers had not been kept. The quantizer gives them the same accuracy as the conversion written by hand, at every percentile tried to within 0.03 points.
+- **The whole numbers for each channel are not chosen by the quantizer yet.** The small transformers do not need them. DeiT-Tiny lost 4.4 points without them in the prototype, which is within milestone 22's limit of 5, and 1.7 with them.
+- **DeiT-Tiny's shape is complete**, with random weights: with its class token and position embedding it proves in 8.2 s and 12.4 GB, with a 1.61 MB proof that verifies in 40 ms.

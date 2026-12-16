@@ -19,21 +19,45 @@ They accept what the int8 functions can follow and refuse the rest, when the
 model is first called and not only when it is quantized: a network that
 cannot be proved is better found out before it is trained.
 
+A block of a transformer, on tokens that are the places of a
+(n, channels, height, width) batch:
+
+    h = real.layer_norm(x, net.norm1)
+    q, k, v = (real.conv2d(h, layer) for layer in (net.query, net.key, net.value))
+    scores = real.channel_dot(q, k, groups=HEADS)
+    average = real.softmax_average(scores, v, temperature=math.sqrt(HEAD_CHANNELS))
+    x = real.add(x, real.conv2d(average, net.out))
+    h = real.layer_norm(x, net.norm2)
+    h = real.activation(real.conv2d(h, net.up), Tensor.gelu)
+    x = real.add(x, real.conv2d(h, net.down))
+
 Nothing here is part of what a proof certifies.
 """
 
 from __future__ import annotations
 
 import contextvars
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 from tinygrad import Tensor, dtypes, nn
 
-from .quant import MaxPoolParams, QuantError, _pair
+from .quant import (
+    CHANNELS,
+    ConcatLayer,
+    MaxPoolParams,
+    QuantError,
+    TakeLayer,
+    _pair,
+)
 
 LINEAR, CONV2D, ADD, MAX_POOL2D, AVG_POOL2D = "linear", "conv2d", "add", "max_pool2d", "avg_pool2d"
+CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM = "channel_dot", "softmax_average", "layer_norm"
+CONCAT, TAKE, CONSTANT = "concat", "take", "constant"
+#: A gain and an offset for each channel: a batch normalization, or the offset
+#: of a layer normalization. `fold_affines` leaves none in a record.
+AFFINE = "affine"
 
 
 @dataclass
@@ -53,11 +77,24 @@ class RealOp:
     stride: tuple[int, int] = (1, 1)
     padding: tuple[int, int] = (0, 0)
     groups: int = 1
-    #: The channels of an average pooling's input.
+    #: The channels of what an average pooling or a channel dot reads.
     channels: int = 0
     #: The activation that followed, or None.
     activation: Callable[[Tensor], Tensor] | None = None
     normalized: bool = False
+    #: The shape of the output, less the batch.
+    shape: tuple[int, ...] = ()
+    #: A layer normalization's gain for each channel, and what it adds to the
+    #: variance. An affine's gain and offset.
+    gain: np.ndarray | None = None
+    offset: np.ndarray | None = None
+    eps: float = 0.0
+    #: What a softmax divides its scores by.
+    temperature: float = 1.0
+    #: How a join joins, or which part is taken.
+    move: ConcatLayer | TakeLayer | None = None
+    #: A constant's values, in float64, of shape (channels, height, width).
+    value: np.ndarray | None = None
 
 
 def _relu(x: Tensor) -> Tensor:
@@ -90,10 +127,18 @@ class RealRecorder:
         return index
 
     def append(self, op: RealOp, out: Tensor) -> None:
+        op.shape = tuple(int(n) for n in out.shape[1:])
         self.ops.append(op)
         self._read.update(op.inputs)
         self._register(out, len(self.ops))
         self._direct[id(out)] = len(self.ops)
+
+    def append_before(self, op: RealOp, like: Tensor) -> None:
+        """A layer whose output, of the shape of ``like``, is only the next
+        one's input. The model has no Tensor for it."""
+        op.shape = tuple(int(n) for n in like.shape[1:])
+        self.ops.append(op)
+        self._read.update(op.inputs)
 
     def alias(self, x: Tensor, out: Tensor, what: str) -> None:
         self._register(out, self.index(x, what))
@@ -143,8 +188,8 @@ _active: contextvars.ContextVar[RealRecorder | None] = contextvars.ContextVar(
 
 
 def record_real(model: Callable[[Tensor], Tensor], x: Tensor) -> tuple[list[RealOp], Tensor]:
-    """Runs ``model`` on the batch ``x`` and returns its layers and its
-    output."""
+    """Runs ``model`` on the batch ``x`` and returns its layers, with every
+    normalization that can be folded into others folded, and its output."""
     if _active.get() is not None:
         raise QuantError("a model is already being recorded")
     recorder = RealRecorder(x)
@@ -154,7 +199,142 @@ def record_real(model: Callable[[Tensor], Tensor], x: Tensor) -> tuple[list[Real
     finally:
         _active.reset(token)
     recorder.finish(result)
-    return recorder.ops, result
+    return fold_affines(recorder.ops), result
+
+
+# --------------------------------------------------------------------------
+# Folding gains and offsets into the layers that read them
+# --------------------------------------------------------------------------
+
+
+def _absorbs(op: RealOp, offset: np.ndarray) -> bool:
+    """Whether a layer can take a gain and offset of its input into its own
+    weights. Padding is zero after the offset is added, so a layer that pads
+    can take a gain alone."""
+    if op.kind in (LINEAR, AFFINE):
+        return True
+    return op.kind == CONV2D and (op.padding == (0, 0) or not offset.any())
+
+
+def _absorbed(op: RealOp, gain: np.ndarray, offset: np.ndarray) -> RealOp:
+    """The layer that does to ``x`` what ``op`` does to ``gain * x +
+    offset``."""
+    if op.kind in (LINEAR, AFFINE):
+        # What it reads may be flattened: channels, each with as many
+        # elements in a row.
+        reads = op.weight.shape[1] if op.kind == LINEAR else len(op.gain)
+        each = reads // len(gain)
+        gain, offset = np.repeat(gain, each), np.repeat(offset, each)
+        if op.kind == AFFINE:
+            return replace(op, gain=op.gain * gain, offset=op.offset + op.gain * offset)
+        return replace(op, weight=op.weight * gain, bias=op.bias + op.weight @ offset)
+    c_out, c_in = op.weight.shape[:2]
+    # The input channels of each output channel's group.
+    group = np.arange(c_out) // (c_out // op.groups)
+    channel = group[:, None] * c_in + np.arange(c_in)
+    bias = op.bias + (op.weight.sum(axis=(2, 3)) * offset[channel]).sum(axis=1)
+    return replace(op, weight=op.weight * gain[channel][:, :, None, None], bias=bias)
+
+
+def _as_layer(op: RealOp) -> RealOp:
+    """An affine as the layer it is, where nothing can take it in: a 1 x 1
+    convolution with a group for each channel, or of a (n, features) batch a
+    dense layer."""
+    channels = len(op.gain)
+    if len(op.shape) == 1:
+        weight = np.diag(op.gain)
+        return replace(op, kind=LINEAR, weight=weight, bias=op.offset, gain=None, offset=None)
+    return replace(
+        op,
+        kind=CONV2D,
+        weight=op.gain.reshape(channels, 1, 1, 1),
+        bias=op.offset,
+        gain=None,
+        offset=None,
+        kernel=(1, 1),
+        groups=channels,
+    )
+
+
+def fold_affines(ops: list[RealOp]) -> list[RealOp]:
+    """The same layers with no affine among them.
+
+    An affine goes into the convolution or dense layer whose output it reads,
+    if it alone reads that. Otherwise it goes into the convolutions, dense
+    layers and other affines that read it. An average pooling without padding is in the way of nothing: the average of
+    ``gain * x + offset`` is that of the average, so the affine moves past
+    it. Where any reader can do neither, or an activation follows, or it is
+    the model's output, the affine becomes a layer of its own.
+    """
+    ops = list(ops)
+    while True:
+        k = next((k for k, op in enumerate(ops) if op.kind == AFFINE), None)
+        if k is None:
+            return ops
+        affine, tensor = ops[k], k + 1
+        readers = [j for j, op in enumerate(ops) if tensor in op.inputs]
+        source = affine.inputs[0]
+        before = ops[source - 1] if source > 0 else None
+        if (
+            before is not None
+            and before.weight is not None
+            and before.activation is None
+            # Of a flattened tensor each element has a gain, and not each channel.
+            and before.weight.shape[0] == len(affine.gain)
+            and [j for j, op in enumerate(ops) if source in op.inputs] == [k]
+        ):
+            ops[source - 1] = replace(
+                before,
+                weight=before.weight * affine.gain.reshape(-1, *[1] * (before.weight.ndim - 1)),
+                bias=before.bias * affine.gain + affine.offset,
+                activation=affine.activation,
+                normalized=True,
+            )
+            ops = _without(ops, k, lambda op, reads: [op])
+            continue
+
+        def passes(op: RealOp) -> bool:
+            return op.kind == AVG_POOL2D and op.padding == (0, 0) and op.activation is None
+
+        if (
+            affine.activation is not None
+            or not readers
+            or not all(_absorbs(ops[j], affine.offset) or passes(ops[j]) for j in readers)
+        ):
+            ops[k] = _as_layer(affine)
+            continue
+
+        def follow(op: RealOp, reads: bool) -> list[RealOp]:
+            if not reads:
+                return [op]
+            if passes(op):
+                # Where the affine reads is filled in by `_without`.
+                return [op, replace(affine, shape=op.shape)]
+            return [_absorbed(op, affine.gain, affine.offset)]
+
+        ops = _without(ops, k, follow)
+
+
+def _without(
+    ops: list[RealOp], k: int, follow: Callable[[RealOp, bool], list[RealOp]]
+) -> list[RealOp]:
+    """The layers less layer ``k``, whose readers read what it read. Each
+    other layer becomes what ``follow`` makes of it, given whether it read
+    layer ``k``: one layer, or one and another that reads it alone."""
+    out: list[RealOp] = []
+    # Where each tensor of the old list is in the new one.
+    place = {0: 0}
+    for j, op in enumerate(ops):
+        if j == k:
+            place[j + 1] = place[op.inputs[0]]
+            continue
+        reads = k + 1 in op.inputs
+        first, *rest = follow(replace(op, inputs=tuple(place[t] for t in op.inputs)), reads)
+        out.append(first)
+        for op in rest:
+            out.append(replace(op, inputs=(len(out),)))
+        place[j + 1] = len(out)
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -250,31 +430,195 @@ def linear(x: Tensor, layer: nn.Linear) -> Tensor:
 
 
 def batch_norm(x: Tensor, layer: nn.BatchNorm) -> Tensor:
-    """Batch normalization, directly after a convolution or a dense layer.
+    """Batch normalization of a (n, channels, height, width) or (n, features)
+    batch.
 
-    In training this is tinygrad's. In the quantized model it is gone: with
-    the statistics it has gathered it scales and shifts each channel, and is
-    folded into the weights and bias of the layer before it.
+    In training this is tinygrad's. With the statistics it has gathered it
+    scales and shifts each channel, so in the quantized model it is gone:
+    folded into the weights and bias of the convolution or dense layer before
+    it, or where it does not follow one that nothing else reads, of those
+    that read it. Where neither will do it becomes a layer of its own.
     """
     what = "a batch normalization"
     _layer(layer, nn.BatchNorm, "nn.BatchNorm", what)
     if not layer.track_running_stats:
         raise QuantError("a batch normalization must keep running statistics to be quantized")
-    recorder = _active.get()
-    op = None if recorder is None else recorder.follow(x, what)
-    if op is not None and (op.weight is None or op.normalized or op.activation is not None):
-        raise QuantError(
-            "a batch normalization must directly follow a convolution or a linear layer"
-        )
     out = layer(x)
-    if op is not None:
+    recorder = _active.get()
+    if recorder is not None:
         variance = _numpy(layer.running_var) + layer.eps
         scale = (1.0 if layer.weight is None else _numpy(layer.weight)) / np.sqrt(variance)
         shift = 0.0 if layer.bias is None else _numpy(layer.bias)
-        op.weight = op.weight * scale.reshape(-1, *[1] * (op.weight.ndim - 1))
-        op.bias = op.bias * scale + shift - _numpy(layer.running_mean) * scale
-        op.normalized = True
-        recorder.replace(x, out)
+        op = RealOp(
+            kind=AFFINE,
+            inputs=(recorder.index(x, what),),
+            gain=scale,
+            offset=shift - _numpy(layer.running_mean) * scale,
+        )
+        recorder.append(op, out)
+    return out
+
+
+def layer_norm(x: Tensor, layer: nn.LayerNorm | nn.LayerNorm2d) -> Tensor:
+    """Layer normalization over the channels of each place of a
+    (n, channels, height, width) batch, by an ``nn.LayerNorm`` or an
+    ``nn.LayerNorm2d`` made for that many channels.
+
+    Its gains are part of the int8 operation. Its offsets are folded into the
+    layers that read it.
+    """
+    what = "a layer normalization"
+    kinds = (nn.LayerNorm, nn.LayerNorm2d)
+    if not any(isinstance(layer, k) and type(layer).__call__ is k.__call__ for k in kinds):
+        raise QuantError(f"{what} takes an nn.LayerNorm, got {type(layer).__name__}")
+    _batch(x, 4, what)
+    channels = int(x.shape[1])
+    if tuple(layer.normalized_shape) != (channels,):
+        raise QuantError(
+            f"{what} is over the {channels} channels alone, not {tuple(layer.normalized_shape)}"
+        )
+    if isinstance(layer, nn.LayerNorm2d):
+        out = layer(x)
+    else:
+        out = layer(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+    recorder = _active.get()
+    if recorder is not None:
+        gain = np.ones(channels) if layer.weight is None else _numpy(layer.weight)
+        op = RealOp(
+            kind=LAYER_NORM, inputs=(recorder.index(x, what),), gain=gain, eps=float(layer.eps)
+        )
+        if layer.bias is None:
+            recorder.append(op, out)
+        else:
+            recorder.append_before(op, out)
+            affine = RealOp(
+                kind=AFFINE,
+                inputs=(len(recorder.ops),),
+                gain=np.ones(channels),
+                offset=_numpy(layer.bias),
+            )
+            recorder.append(affine, out)
+    return out
+
+
+def channel_dot(a: Tensor, b: Tensor, *, groups: int = 1) -> Tensor:
+    """The dot product, over the channels, of every place of ``a`` with every
+    place of ``b``, as `st.channel_dot`: attention scores, with ``groups`` the
+    number of heads. Both are (n, channels, height, width); the result is
+    (n, groups, places of a, places of b)."""
+    what = "a channel dot"
+    _batch(a, 4, what)
+    _batch(b, 4, what)
+    n, channels = a.shape[:2]
+    if tuple(b.shape[:2]) != (n, channels):
+        raise QuantError(f"{what} reads two batches of as many channels")
+    if not isinstance(groups, int) or isinstance(groups, bool) or groups < 1 or channels % groups:
+        raise QuantError(f"{what}'s groups must divide its {channels} channels, got {groups!r}")
+    left = a.reshape(n, groups, channels // groups, -1)
+    right = b.reshape(n, groups, channels // groups, -1)
+    out = left.transpose(2, 3) @ right
+    recorder = _active.get()
+    if recorder is not None:
+        inputs = (recorder.index(a, what), recorder.index(b, what))
+        op = RealOp(kind=CHANNEL_DOT, inputs=inputs, groups=groups, channels=int(channels))
+        recorder.append(op, out)
+    return out
+
+
+def softmax_average(
+    scores: Tensor,
+    values: Tensor,
+    *,
+    temperature: float = 1.0,
+    shape: tuple[int, int] | None = None,
+) -> Tensor:
+    """Softmax over each row of ``scores / temperature``, and the average of
+    ``values`` with the probabilities it gives, as `st.softmax_average`.
+
+    ``scores`` are what `channel_dot` returns, of queries with keys, and
+    ``values`` a (n, channels, height, width) batch with a place for each
+    key. The output has a place for each query; ``shape`` is its height and
+    width, and the values' if left out. The temperature of attention is the
+    square root of the channels of a head.
+    """
+    what = "a softmax"
+    _batch(scores, 4, what)
+    _batch(values, 4, what)
+    n, groups, queries, keys = scores.shape
+    channels, h, w = values.shape[1:]
+    if values.shape[0] != n or channels % groups or h * w != keys:
+        raise QuantError(
+            f"{what} over {keys} scores in {groups} groups needs values at as many places, of "
+            f"channels the groups divide, not {tuple(values.shape)}"
+        )
+    shape = (int(h), int(w)) if shape is None else _pair(shape, "a softmax's shape", 1)
+    if shape[0] * shape[1] != queries:
+        raise QuantError(f"{what} with {queries} rows of scores cannot write places of shape {shape}")
+    if not isinstance(temperature, (int, float)) or not 0 < temperature < float("inf"):
+        raise QuantError(f"a softmax's temperature must be a positive number, got {temperature!r}")
+    probabilities = (scores / temperature).softmax(-1)
+    out = values.reshape(n, groups, channels // groups, keys) @ probabilities.transpose(2, 3)
+    out = out.reshape(n, channels, *shape)
+    recorder = _active.get()
+    if recorder is not None:
+        inputs = (recorder.index(scores, what), recorder.index(values, what))
+        op = RealOp(kind=SOFTMAX_AVERAGE, inputs=inputs, temperature=float(temperature))
+        recorder.append(op, out)
+    return out
+
+
+def concat(
+    tensors: Sequence[Tensor], *, axis: str, shape: tuple[int, int] | None = None
+) -> Tensor:
+    """Batches joined by their ``"channels"`` or by their ``"positions"``, as
+    `st.concat`. In the int8 model they are brought to one scale first."""
+    what = "a join"
+    tensors = [_batch(x, 4, what) for x in tensors]
+    move = ConcatLayer(axis, shape)
+    out_shape = move.output_shape([tuple(x.shape[1:]) for x in tensors])
+    n = tensors[0].shape[0]
+    if any(x.shape[0] != n for x in tensors):
+        raise QuantError(f"{what} reads batches of one size")
+    matrices = [x.reshape(n, x.shape[1], -1) for x in tensors]
+    out = matrices[0].cat(*matrices[1:], dim=1 if axis == CHANNELS else 2).reshape(n, *out_shape)
+    recorder = _active.get()
+    if recorder is not None:
+        inputs = tuple(recorder.index(x, what) for x in tensors)
+        recorder.append(RealOp(kind=CONCAT, inputs=inputs, move=move), out)
+    return out
+
+
+def take(
+    x: Tensor, start: int, stop: int, *, axis: str, shape: tuple[int, int] | None = None
+) -> Tensor:
+    """The channels, or the positions, of a batch from ``start`` up to but not
+    including ``stop``, as `st.take`."""
+    what = "taking a part"
+    _batch(x, 4, what)
+    move = TakeLayer(axis, start, stop, shape)
+    out_shape = move.output_shape(tuple(x.shape[1:]))
+    matrix = x.reshape(x.shape[0], x.shape[1], -1)
+    part = slice(move.start, move.stop)
+    out = matrix[:, part] if axis == CHANNELS else matrix[:, :, part]
+    out = out.reshape(x.shape[0], *out_shape)
+    recorder = _active.get()
+    if recorder is not None:
+        recorder.append(RealOp(kind=TAKE, inputs=(recorder.index(x, what),), move=move), out)
+    return out
+
+
+def constant(value: Tensor, like: Tensor) -> Tensor:
+    """A tensor that is the same for every input, such as a class token or a
+    position embedding: ``value``, of shape (channels, height, width), for
+    each sample of the batch ``like``. It can be trained."""
+    if not isinstance(value, Tensor) or not dtypes.is_float(value.dtype) or len(value.shape) != 3:
+        raise QuantError("a constant is a Tensor of real numbers of shape (channels, height, width)")
+    if not isinstance(like, Tensor) or len(like.shape) < 2:
+        raise QuantError("a constant needs a batch to be as long as")
+    out = value.unsqueeze(0).expand(like.shape[0], *value.shape)
+    recorder = _active.get()
+    if recorder is not None:
+        recorder.append(RealOp(kind=CONSTANT, inputs=(), value=_numpy(value)), out)
     return out
 
 
@@ -287,6 +631,11 @@ def activation(x: Tensor, fn: Callable[[Tensor], Tensor]) -> Tensor:
     op = None if recorder is None else recorder.follow(x, what)
     if op is not None and op.activation is not None:
         raise QuantError("a layer has one activation; combine the two into one function")
+    if op is not None and op.kind in (CONCAT, TAKE, CONSTANT):
+        raise QuantError(
+            f"{what} cannot follow a join, a part or a constant, which compute nothing; apply it "
+            "to the layers whose outputs they read"
+        )
     out = fn(x)
     if not isinstance(out, Tensor) or out.shape != x.shape:
         raise QuantError("an activation must return a tensor of the shape it was given")
@@ -393,7 +742,7 @@ def run_ops(ops: list[RealOp], x: Tensor) -> list[tuple[Tensor, Tensor]]:
         return Tensor(a.astype(np.float32), device=x.device)
 
     for op in ops:
-        h = values[op.inputs[0]]
+        h = values[op.inputs[0]] if op.inputs else x
         if op.kind == CONV2D:
             pre = h.conv2d(
                 float32(op.weight), float32(op.bias), op.groups, op.stride, 1, op.padding
@@ -402,6 +751,23 @@ def run_ops(ops: list[RealOp], x: Tensor) -> list[tuple[Tensor, Tensor]]:
             pre = h.flatten(1).linear(float32(op.weight).transpose(), float32(op.bias))
         elif op.kind == ADD:
             pre = h + values[op.inputs[1]]
+        elif op.kind == LAYER_NORM:
+            centred = h - h.mean(axis=1, keepdim=True)
+            variance = (centred * centred).mean(axis=1, keepdim=True)
+            pre = centred / (variance + op.eps).sqrt() * float32(op.gain).reshape(1, -1, 1, 1)
+        elif op.kind == CHANNEL_DOT:
+            pre = channel_dot(h, values[op.inputs[1]], groups=op.groups)
+        elif op.kind == SOFTMAX_AVERAGE:
+            pre = softmax_average(
+                h, values[op.inputs[1]], temperature=op.temperature, shape=op.shape[1:]
+            )
+        elif op.kind == CONCAT:
+            pre = concat([values[t] for t in op.inputs], axis=op.move.axis, shape=op.move.shape)
+        elif op.kind == TAKE:
+            move = op.move
+            pre = take(h, move.start, move.stop, axis=move.axis, shape=move.shape)
+        elif op.kind == CONSTANT:
+            pre = constant(float32(op.value), x).contiguous()
         elif op.kind == MAX_POOL2D:
             pre = h.max_pool2d(op.kernel, op.stride, padding=op.padding)
         else:
@@ -418,9 +784,15 @@ __all__ = [
     "add",
     "avg_pool2d",
     "batch_norm",
+    "channel_dot",
+    "concat",
+    "constant",
     "conv2d",
     "flatten",
+    "layer_norm",
     "linear",
     "max_pool2d",
     "relu",
+    "softmax_average",
+    "take",
 ]

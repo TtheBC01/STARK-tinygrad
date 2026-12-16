@@ -18,6 +18,8 @@
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
 //! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
 //! | Max pooling | one per output element | reads the elements of a window, proves which is the largest, applies the activation, and emits the output element |
+//! | Copy | one per output element | reads an element of some tensor and emits it as an element of another: tensors joined, or a part of one |
+//! | Constant | one per element | emits the elements of a tensor that is part of the model |
 //! | Activation | 256 | an activation table |
 //! | Exponential | 256 | a softmax's weights, by distance from the largest score |
 //! | Range | 256 | the values 0 to 255 |
@@ -39,6 +41,7 @@
 //! * An add table holds adds.
 //! * A scaled add table holds the adds with one pair of input shifts.
 //! * A max pooling table holds poolings with windows of one size.
+//! * A copy table holds any joins and parts, and a constant table any constants.
 //! * A softmax table holds softmaxes whatever their shapes, as long as a row
 //!   holds as many scores.
 //! * A division table holds divisions with remainders of one width.
@@ -368,6 +371,16 @@ pub enum TableSpec {
         /// Elements of a window: kernel height times kernel width.
         window: u32,
     },
+    /// Every join of tensors and every part taken of one.
+    Copy {
+        ops: Vec<u32>,
+        log_size: u32,
+    },
+    /// Every tensor that is part of the model. It has no witness columns.
+    Constant {
+        ops: Vec<u32>,
+        log_size: u32,
+    },
     /// Activation table `id`. Which operations use it is in their own
     /// tables' preprocessed columns.
     Activation {
@@ -506,6 +519,11 @@ pub const SCALED_ADD_PREPROCESSED: [&str; 5] =
 /// one at all.
 pub const MAX_POOL_PREPROCESSED: [&str; 6] =
     ["idx", "is_real", "read_count", "src", "tensor", "act"];
+/// `src` and `src_idx` say which element of which tensor a row copies, and
+/// `tensor` and `idx` which element of which it writes.
+pub const COPY_PREPROCESSED: [&str; 6] =
+    ["idx", "is_real", "read_count", "src", "src_idx", "tensor"];
+pub const CONSTANT_PREPROCESSED: [&str; 4] = ["idx", "read_count", "tensor", "value"];
 pub const ACTIVATION_PREPROCESSED: [&str; 2] = ["x", "y"];
 pub const EXPONENTIAL_PREPROCESSED: [&str; 2] = ["distance", "weight"];
 pub const RANGE_PREPROCESSED: [&str; 1] = ["value"];
@@ -568,7 +586,9 @@ impl TableSpec {
             | TableSpec::Rescale { log_size, .. }
             | TableSpec::Add { log_size, .. }
             | TableSpec::ScaledAdd { log_size, .. }
-            | TableSpec::MaxPool { log_size, .. } => log_size,
+            | TableSpec::MaxPool { log_size, .. }
+            | TableSpec::Copy { log_size, .. }
+            | TableSpec::Constant { log_size, .. } => log_size,
             TableSpec::Activation { .. } | TableSpec::Exponential { .. } | TableSpec::Range {} => {
                 LOG_BYTE_TABLE
             }
@@ -589,7 +609,9 @@ impl TableSpec {
             | TableSpec::Rescale { ops, .. }
             | TableSpec::Add { ops, .. }
             | TableSpec::ScaledAdd { ops, .. }
-            | TableSpec::MaxPool { ops, .. } => ops,
+            | TableSpec::MaxPool { ops, .. }
+            | TableSpec::Copy { ops, .. }
+            | TableSpec::Constant { ops, .. } => ops,
             TableSpec::Input { .. }
             | TableSpec::Activation { .. }
             | TableSpec::Exponential { .. }
@@ -652,6 +674,8 @@ impl TableSpec {
             TableSpec::Add { .. } => &ADD_PREPROCESSED,
             TableSpec::ScaledAdd { .. } => &SCALED_ADD_PREPROCESSED,
             TableSpec::MaxPool { .. } => &MAX_POOL_PREPROCESSED,
+            TableSpec::Copy { .. } => &COPY_PREPROCESSED,
+            TableSpec::Constant { .. } => &CONSTANT_PREPROCESSED,
             TableSpec::Activation { .. } => &ACTIVATION_PREPROCESSED,
             TableSpec::Range {} => &RANGE_PREPROCESSED,
         };
@@ -701,6 +725,8 @@ impl TableSpec {
             TableSpec::Add { .. } => format!("op{}/add", first()),
             TableSpec::ScaledAdd { .. } => format!("op{}/scaled_add", first()),
             TableSpec::MaxPool { .. } => format!("op{}/max_pool", first()),
+            TableSpec::Copy { .. } => format!("op{}/copy", first()),
+            TableSpec::Constant { .. } => format!("op{}/constant", first()),
             TableSpec::Activation { id } => format!("activation{id}"),
             TableSpec::Range {} => "range".into(),
         }
@@ -2164,6 +2190,88 @@ impl FrameworkEval for MaxPoolEval {
 }
 
 // ---------------------------------------------------------------------------
+// Copy and Constant
+// ---------------------------------------------------------------------------
+
+/// One row per output element. The row reads one element of one tensor and
+/// emits the same value as an element of another, as often as it is read.
+///
+/// There is no constraint besides the two lookups, and one column: the value
+/// is the one the row reads because it is the same cell. Which element of
+/// which tensor a row reads is preprocessed, so it is part of the model.
+#[derive(Clone)]
+pub struct CopyEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for CopyEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        assert!(matches!(self.spec, TableSpec::Copy { .. }));
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let is_real = pre(&mut eval, "is_real");
+        let read_count = pre(&mut eval, "read_count");
+        let src = pre(&mut eval, "src");
+        let src_idx = pre(&mut eval, "src_idx");
+        let tensor = pre(&mut eval, "tensor");
+        let value = eval.next_trace_mask();
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(E::EF::from(is_real), src, src_idx, value.clone());
+        entries.add(-E::EF::from(read_count), tensor, idx, value);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+/// One row per element of a tensor that is part of the model. Everything in
+/// it is preprocessed, the values too, so there is nothing for a prover to
+/// choose.
+#[derive(Clone)]
+pub struct ConstantEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for ConstantEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        assert!(matches!(self.spec, TableSpec::Constant { .. }));
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let read_count = pre(&mut eval, "read_count");
+        let tensor = pre(&mut eval, "tensor");
+        let value = pre(&mut eval, "value");
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(-E::EF::from(read_count), tensor, idx, value);
+        eval.finalize_logup();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Activation and Range
 // ---------------------------------------------------------------------------
 
@@ -2297,6 +2405,8 @@ pub enum TableComponent {
     Add(FrameworkComponent<AddEval>),
     ScaledAdd(FrameworkComponent<ScaledAddEval>),
     MaxPool(FrameworkComponent<MaxPoolEval>),
+    Copy(FrameworkComponent<CopyEval>),
+    Constant(FrameworkComponent<ConstantEval>),
     Activation(FrameworkComponent<ActivationEval>),
     Exponential(FrameworkComponent<ExponentialEval>),
     Range(FrameworkComponent<RangeEval>),
@@ -2318,6 +2428,8 @@ impl TableComponent {
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
             TableComponent::MaxPool(c) => c,
+            TableComponent::Copy(c) => c,
+            TableComponent::Constant(c) => c,
             TableComponent::Activation(c) => c,
             TableComponent::Range(c) => c,
         }
@@ -2341,6 +2453,8 @@ impl TableComponent {
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
             TableComponent::MaxPool(c) => c,
+            TableComponent::Copy(c) => c,
+            TableComponent::Constant(c) => c,
             TableComponent::Activation(c) => c,
             TableComponent::Range(c) => c,
         }
@@ -2424,6 +2538,16 @@ pub fn components(
                 TableSpec::MaxPool { .. } => TableComponent::MaxPool(FrameworkComponent::new(
                     a,
                     MaxPoolEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Copy { .. } => TableComponent::Copy(FrameworkComponent::new(
+                    a,
+                    CopyEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Constant { .. } => TableComponent::Constant(FrameworkComponent::new(
+                    a,
+                    ConstantEval { spec, relation },
                     sum,
                 )),
                 TableSpec::Activation { .. } => TableComponent::Activation(
@@ -2901,6 +3025,44 @@ mod tests {
         );
         assert_eq!(table.column_id("real1").id, "op3/max_pool/real1");
         assert_eq!(table.ops(), [3, 5]);
+    }
+
+    #[test]
+    fn a_copy_table_has_one_witness_column_and_a_constant_table_none() {
+        let without = [
+            TableSpec::Input { log_size: 4 },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Range {},
+        ];
+        let (ops, log_size) = (vec![3, 5], 6);
+        for (table, own, name) in [
+            (
+                TableSpec::Copy {
+                    ops: ops.clone(),
+                    log_size,
+                },
+                [6, 1, 4],
+                r#"{"kind":"copy","ops":[3,5],"log_size":6}"#,
+            ),
+            (
+                TableSpec::Constant { ops, log_size },
+                [4, 0, 4],
+                r#"{"kind":"constant","ops":[3,5],"log_size":6}"#,
+            ),
+        ] {
+            let mut list = without.to_vec();
+            list.insert(1, table.clone());
+            let (with, before) = (size(&list), size(&without));
+            let gained: [usize; 3] =
+                std::array::from_fn(|tree| with.columns[tree] - before.columns[tree]);
+            assert_eq!(gained, own, "{table:?}");
+            // Nothing but the lookups.
+            assert_eq!(constraint_count(&list) - constraint_count(&without), 1);
+            assert_eq!(serde_json::to_string(&table).unwrap(), name);
+            assert_eq!(serde_json::from_str::<TableSpec>(name).unwrap(), table);
+            let extra = name.replace('}', r#","extra":1}"#);
+            assert!(serde_json::from_str::<TableSpec>(&extra).is_err());
+        }
     }
 
     #[test]

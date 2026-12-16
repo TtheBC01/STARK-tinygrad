@@ -58,8 +58,6 @@ import resnet20_cifar10 as resnet  # noqa: E402
 
 import stark_tinygrad as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
 from stark_tinygrad.bridge import INSECURE_TEST_PARAMETERS, Prover  # noqa: E402
-from stark_tinygrad.evaluate import model_from_steps  # noqa: E402
-from stark_tinygrad.export import read_layers  # noqa: E402
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "transformer_cifar10"
 FACTS_PATH = MODEL_PATH.with_suffix(".json")
@@ -74,15 +72,10 @@ HIDDEN = 256
 GRID = 8
 
 
-def load_model(path: Path | None = None, *, device: str | None = None):
-    """A stored model, the first unless told: a function made of the package's layer functions,
-    and its description. The layers are checked against the spec as they are
-    read, and exporting checks the model against what tinygrad computes."""
-    input_shape, entries = read_layers(MODEL_PATH if path is None else path)
-    index = {"t0": 0} | {entry["output"]: k + 1 for k, entry in enumerate(entries)}
-    steps = [(entry["layer"], tuple(index[name] for name in entry["inputs"])) for entry in entries]
-    model = model_from_steps(steps)
-    return model, st.export(model, input_shape, device=device)
+def load_model(path: Path | None = None, *, device: str | None = None) -> st.Quantized:
+    """A stored model, the first unless told. The layers are checked against
+    the spec as they are read, and the model against what tinygrad computes."""
+    return st.load_quantized(MODEL_PATH if path is None else path, device=device)
 
 
 def main(
@@ -108,7 +101,8 @@ def main(
         return result
 
     # Once per model. Loading it exports it.
-    model, description = timed("load", lambda: load_model(path, device=device))
+    quantized = timed("load", lambda: load_model(path, device=device))
+    model, description = quantized.model, quantized.description
     commitment = timed("setup", lambda: st.setup(description, model_dir, parameters=parameters))
 
     # Per inference: run each image, then prove them all with one call, which

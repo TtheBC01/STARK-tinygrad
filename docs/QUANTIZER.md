@@ -1,6 +1,6 @@
 # Quantizer: the design of milestone 16
 
-**Status: built.** The owner approved the design on December 15, 2026, with its three recommendations. [What differs as built](#what-differs-as-built) is at the end; the rest is the design as approved.
+**Status: built.** The owner approved the design on December 15, 2026, with its three recommendations. [What differs as built](#what-differs-as-built) is at the end, and after it [what milestone 21 added for transformers](#transformers-since-milestone-21); the rest is the design as approved.
 
 ## The goal
 
@@ -52,7 +52,7 @@ Everything from `st.export` on is as it is now.
 | Function | Takes |
 | --- | --- |
 | `real.conv2d`, `real.linear` | An `nn.Conv2d` or `nn.Linear`, with or without a bias |
-| `real.batch_norm` | An `nn.BatchNorm`, directly after a convolution or dense layer |
+| `real.batch_norm` | An `nn.BatchNorm`, directly after a convolution or dense layer. Since milestone 21, after anything |
 | `real.relu`, `real.activation` | ReLU, or any tinygrad function of one value, such as `Tensor.relu6`, which becomes a table. Only ReLU was in the trial |
 | `real.add` | Two tensors of one shape |
 | `real.max_pool2d`, `real.avg_pool2d`, `real.flatten` | As the `st` functions of those names |
@@ -129,4 +129,32 @@ Choosing without labels, by how close the outputs come to the real model's, was 
 
 - Reading a model written in plain tinygrad, or an ONNX file. The first would depend on tinygrad's internals, which change.
 - A scale for each channel, and training that knows about the quantization.
-- Anything for transformers.
+- Anything for transformers. [Milestone 21](#transformers-since-milestone-21) added it.
+
+## Transformers, since milestone 21
+
+A model may now also use these. Tokens are the places of a (n, channels, height, width) batch.
+
+| Function | Takes | In the int8 model |
+| --- | --- | --- |
+| `real.layer_norm` | An `nn.LayerNorm` or `nn.LayerNorm2d` over the channels | `st.layer_norm` with the learned gains. The learned offsets are folded into the layers that read it |
+| `real.channel_dot` | Two batches of as many channels, and a number of groups | `st.channel_dot`: attention scores, one group for each head |
+| `real.softmax_average` | Scores, values, and a temperature | `st.softmax_average`, with the table of exponentials the temperature and the scores' scale call for |
+| `real.constant` | A `Tensor` that may be trained, and a batch to be as long as | `st.constant` |
+| `real.concat`, `real.take` | As the `st` functions of those names | The same |
+| `real.batch_norm` | An `nn.BatchNorm`, now after any layer | Nothing, where it can be folded |
+
+**Where a normalization goes.** A batch normalization is a gain and an offset for each channel, and so is what is left of a layer normalization once its gains are in the int8 operation. Where these go is decided once the whole model is recorded:
+
+1. Into the convolution or dense layer whose output it reads, if nothing else reads that. This is all there was before.
+2. Otherwise into every convolution and dense layer that reads it. A layer that pads can take a gain but not an offset, because what it pads with is zero after the offset is added.
+3. An average pooling that does not pad is in the way of neither. The normalization moves past it, to what reads the average.
+4. Where none of these will do, it becomes a layer of its own, a 1 x 1 convolution with a group for each channel.
+
+The check of the record covers all of it: the folded layers must give the model's own outputs.
+
+**Scales.** An average weighted by a softmax has the scale of its values. Scores have the largest scale that holds them, but at least one bit less than the product's, because the spec's shift is at least 1. A layer normalization's output has a scale of its own, whatever its input's.
+
+**A join needs one scale.** It is the coarsest among the tensors joined. A constant that only the join reads is rounded again at that scale. Anything else at a finer one gets a layer before the join that rescales it, again a 1 x 1 convolution with a group for each channel. Such a layer is in the int8 model and not in the report, because the real model has nothing to compare it with.
+
+**What it does not do.** It gives every channel of a tensor one scale. `st.layer_norm` takes a whole number for each channel, which is worth 2.7 points on DeiT-Tiny, and `ptq.channel_scales` chooses them, but the quantizer does not use them yet.

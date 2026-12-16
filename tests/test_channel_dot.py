@@ -285,7 +285,7 @@ def test_the_proved_tensor_is_the_attention_scores(scores):
 def test_what_setup_writes_for_a_channel_dot(scores):
     s = scores
     commitment = json.loads(s.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m20"
+    assert commitment["arithmetizer"] == "stark-tinygrad-air/m21"
     tables = commitment["tables"]
     assert [table for table in tables if table["kind"] == "dot_check"] == [
         {

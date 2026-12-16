@@ -128,10 +128,14 @@ Feed-forward int8 models with public weights, built from:
 | Softmax, and the average of values it weights | `st.softmax_average` * |
 | Layer normalization | `st.layer_norm` * |
 | Any activation of one value, as a table of 256 entries | `st.activation` |
+| Joining tensors, and taking part of one | `st.concat`, `st.take` * |
+| A tensor that is the same for every input | `st.constant` * |
 
 \* Not in the 0.1.0a1 release.
 
-Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, pre-trained transformers without conversion by hand ([planned](docs/TRANSFORMERS.md)), batches, and tinygrad operations of your own between layers.
+`st.quantize` takes all of these, written with the functions of `stark_tinygrad.real`. A transformer needs nothing more: [the script that trains one](examples/train_transformer_cifar10.py) is a model and a call to `st.quantize`.
+
+Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers. No pre-trained transformer has been tried yet ([the next milestone](docs/TRANSFORMERS.md)).
 
 Five trained models are in the repository, with the scripts that trained and quantized them:
 
@@ -140,8 +144,8 @@ Five trained models are in the repository, with the scripts that trained and qua
 | [LeNet-5 on MNIST](examples/lenet5_mnist.py) | 98.88% (98.89%) | 0.13 s | 17 ms | 650 kB |
 | [ResNet-20 on CIFAR-10](examples/resnet20_cifar10.py) | 90.26% (90.47%) | 0.39 s | 25 ms | 1.06 MB |
 | [A small MobileNet on CIFAR-10](examples/mobilenet_cifar10.py) | 89.47% (89.62%) | 1.27 s | 40 ms | 1.91 MB |
-| [A small transformer on CIFAR-10](examples/transformer_cifar10.py), batch normalization | 88.63% (88.97%) | 0.60 s | 33 ms | 1.59 MB |
-| The same with layer normalization | 87.17% (87.70%) | 0.64 s | 37 ms | 1.69 MB |
+| [A small transformer on CIFAR-10](examples/transformer_cifar10.py), batch normalization | 87.81% (88.72%) | 0.60 s | 33 ms | 1.57 MB |
+| The same with layer normalization | 87.54% (87.63%) | 0.65 s | 35 ms | 1.67 MB |
 
 Times are for one image out of sixteen proved in one call, with the `unreviewed-draft-1` parameters, on a 16-thread desktop processor. They are single runs. The scripts read their dataset from tinygrad's download cache, and fetch it only if you pass `--download`.
 

@@ -69,6 +69,11 @@
 //!                         normalization, the mean of the tokens and a dense
 //!                         layer to 1,000. vit:192:3:14:12:16 is DeiT-Tiny,
 //!                         but for its class token and position embedding.
+//! deit:WIDTH:HEADS:SIDE:DEPTH:PATCH  the same with both: a class token
+//!                         joined to the patches, a position embedding added,
+//!                         and the dense layer reading the class token alone
+//!                         in place of the mean. deit:192:3:14:12:16 is
+//!                         DeiT-Tiny, with random weights.
 //! ```
 //!
 //! The weights are random. Nothing here is a trained model. The `resnet`
@@ -96,8 +101,8 @@ use serde_json::{json, Value};
 use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, TableSpec};
 use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::{
-    identity_table, relu_table, AddOp, ConvShape, DotOp, LinearOp, MacWiring, Matmul, MaxPoolOp,
-    Model, ModelWitness, NormOp, Op, SoftmaxOp,
+    identity_table, relu_table, AddOp, Axis, ConstantOp, ConvShape, CopyOp, DotOp, LinearOp,
+    MacWiring, Matmul, MaxPoolOp, Model, ModelWitness, NormOp, Op, SoftmaxOp,
 };
 use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
 use stark_tinygrad_prover::verify::verify;
@@ -172,7 +177,18 @@ impl Builder {
         stride: usize,
         relu: bool,
     ) -> usize {
-        self.conv_padded(input, channels, hw, kernel, stride, kernel / 2, relu)
+        self.conv_padded(input, channels, [hw, hw], kernel, stride, kernel / 2, relu)
+    }
+
+    /// A linear layer applied to every token: a 1 x 1 convolution.
+    fn per_token(
+        &mut self,
+        input: usize,
+        channels: (usize, usize),
+        tokens: usize,
+        relu: bool,
+    ) -> usize {
+        self.conv_padded(input, channels, [tokens, 1], 1, 1, 0, relu)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -180,7 +196,7 @@ impl Builder {
         &mut self,
         input: usize,
         channels: (usize, usize),
-        hw: usize,
+        [h, w]: [usize; 2],
         kernel: usize,
         stride: usize,
         padding: usize,
@@ -188,8 +204,8 @@ impl Builder {
     ) -> usize {
         let shape = ConvShape {
             c_in: channels.0,
-            h: hw,
-            w: hw,
+            h,
+            w,
             c_out: channels.1,
             kernel: [kernel, kernel],
             stride: [stride, stride],
@@ -360,10 +376,16 @@ impl Builder {
         output
     }
 
-    /// The channel dot of two `channels` x `side` x `side` tensors.
-    fn dot(&mut self, a: usize, b: usize, channels: usize, groups: usize, side: usize) -> usize {
+    /// The channel dot of two tensors of `channels` by `positions`.
+    fn dot(
+        &mut self,
+        a: usize,
+        b: usize,
+        channels: usize,
+        groups: usize,
+        positions: usize,
+    ) -> usize {
         let output = self.next_tensor();
-        let positions = side * side;
         let op = DotOp::new(
             &format!("op{}", self.ops.len()),
             &Self::tensor(a),
@@ -381,9 +403,9 @@ impl Builder {
         output
     }
 
-    /// A layer normalization of `channels` x `side` x `side`, with one channel
-    /// at a scale of 4 and gains that spread the result over int8.
-    fn norm(&mut self, input: usize, channels: usize, side: usize) -> usize {
+    /// A layer normalization of `channels` by `positions`, with one channel at
+    /// a scale of 4 and gains that spread the result over int8.
+    fn norm(&mut self, input: usize, channels: usize, positions: usize) -> usize {
         let output = self.next_tensor();
         let mut scale = vec![1; channels];
         scale[channels / 2] = 4;
@@ -394,7 +416,7 @@ impl Builder {
             &format!("op{}", self.ops.len()),
             &Self::tensor(input),
             &Self::tensor(output),
-            side * side,
+            positions,
             scale,
             gain,
             5,
@@ -407,32 +429,73 @@ impl Builder {
     }
 
     /// A block of a transformer with layer normalization before each half.
-    fn block(&mut self, input: usize, width: usize, heads: usize, side: usize) -> usize {
-        let n = width * side * side;
-        let h = self.norm(input, width, side);
-        let [q, k, v] = [0, 1, 2].map(|_| self.conv(h, (width, width), side, 1, 1, false));
-        let scores = self.dot(q, k, width, heads, side);
-        let average = self.softmax(scores, v, width, heads, side);
-        let out = self.conv(average, (width, width), side, 1, 1, false);
+    fn block(&mut self, input: usize, width: usize, heads: usize, tokens: usize) -> usize {
+        let n = width * tokens;
+        let h = self.norm(input, width, tokens);
+        let [q, k, v] = [0, 1, 2].map(|_| self.per_token(h, (width, width), tokens, false));
+        let scores = self.dot(q, k, width, heads, tokens);
+        let average = self.softmax(scores, v, width, heads, tokens);
+        let out = self.per_token(average, (width, width), tokens, false);
         let x = self.add_scaled(input, out, n, [0, 1], 1);
-        let h = self.norm(x, width, side);
-        let h = self.conv(h, (width, 4 * width), side, 1, 1, true);
-        let down = self.conv(h, (4 * width, width), side, 1, 1, false);
+        let h = self.norm(x, width, tokens);
+        let h = self.per_token(h, (width, 4 * width), tokens, true);
+        let down = self.per_token(h, (4 * width, width), tokens, false);
         self.add_scaled(x, down, n, [0, 1], 1)
     }
 
-    /// The softmax average of `channels` x `side` x `side` values, by scores
-    /// of as many queries as keys.
+    /// A tensor that is part of the model.
+    fn constant(&mut self, len: usize) -> usize {
+        let output = self.next_tensor();
+        let values = (0..len).map(|_| self.rng.int8()).collect();
+        let name = format!("op{}", self.ops.len());
+        let op = ConstantOp::new(&name, &Self::tensor(output), values).expect("a constant");
+        self.parameters += len as u64;
+        self.ops.push(op.into());
+        output
+    }
+
+    /// The positions of `a` and then those of `b`.
+    fn join(&mut self, channels: usize, a: (usize, usize), b: (usize, usize)) -> usize {
+        let output = self.next_tensor();
+        let (first, second) = (Self::tensor(a.0), Self::tensor(b.0));
+        let op = CopyOp::concat(
+            &format!("op{}", self.ops.len()),
+            &[(&first, channels, a.1), (&second, channels, b.1)],
+            &Self::tensor(output),
+            Axis::Positions,
+        )
+        .expect("two tensors of as many channels");
+        self.ops.push(op.into());
+        output
+    }
+
+    /// The first position of a tensor.
+    fn first(&mut self, input: usize, channels: usize, positions: usize) -> usize {
+        let output = self.next_tensor();
+        let op = CopyOp::take(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            [channels, positions],
+            &Self::tensor(output),
+            Axis::Positions,
+            0..1,
+        )
+        .expect("a tensor has a first position");
+        self.ops.push(op.into());
+        output
+    }
+
+    /// The softmax average of values of `channels` by `tokens`, by scores of as
+    /// many queries as keys.
     fn softmax(
         &mut self,
         scores: usize,
         values: usize,
         channels: usize,
         groups: usize,
-        side: usize,
+        tokens: usize,
     ) -> usize {
         let output = self.next_tensor();
-        let tokens = side * side;
         // The exponentials of scores at scale 4.
         let weights = (0..256)
             .map(|d| (255.0 * (-d as f64 / 16.0).exp()).round() as u8)
@@ -591,9 +654,9 @@ fn build(spec: &str) -> Result<Built, String> {
             )
         }
         "lenet" => {
-            let first = b.conv_padded(0, (1, 6), 32, 5, 1, 0, true);
+            let first = b.conv_padded(0, (1, 6), [32, 32], 5, 1, 0, true);
             let pooled = b.max_pool(first, 6, 28, 2);
-            let second = b.conv_padded(pooled, (6, 16), 14, 5, 1, 0, true);
+            let second = b.conv_padded(pooled, (6, 16), [14, 14], 5, 1, 0, true);
             let pooled = b.max_pool(second, 16, 10, 2);
             let fc1 = b.dense(pooled, 400, 120, true);
             let fc2 = b.dense(fc1, 120, 84, true);
@@ -646,31 +709,42 @@ fn build(spec: &str) -> Result<Built, String> {
         }
         "norm" => {
             let (width, side) = (number(1)?, number(2)?);
-            b.norm(0, width, side);
             let tokens = side * side;
+            b.norm(0, width, tokens);
             (
                 width * tokens,
                 format!("layer normalization, {width} channels, {tokens} positions"),
             )
         }
-        "vit" => {
+        family @ ("vit" | "deit") => {
             let (width, heads, side) = (number(1)?, number(2)?, number(3)?);
             let (depth, patch) = (number(4)?, number(5)?);
             if width % heads != 0 {
                 return Err(format!("{spec:?}: the heads must divide the width"));
             }
-            let mut at = b.conv_padded(0, (3, width), side * patch, patch, patch, 0, false);
-            for _ in 0..depth {
-                at = b.block(at, width, heads, side);
+            let image = [side * patch; 2];
+            let mut at = b.conv_padded(0, (3, width), image, patch, patch, 0, false);
+            let mut tokens = side * side;
+            if family == "deit" {
+                let class = b.constant(width);
+                at = b.join(width, (class, 1), (at, tokens));
+                tokens += 1;
+                let position = b.constant(width * tokens);
+                at = b.add_scaled(at, position, width * tokens, [1, 0], 1);
             }
-            at = b.norm(at, width, side);
-            at = b.token_mean(at, width, side);
+            for _ in 0..depth {
+                at = b.block(at, width, heads, tokens);
+            }
+            at = b.norm(at, width, tokens);
+            at = match family {
+                "deit" => b.first(at, width, tokens),
+                _ => b.token_mean(at, width, side),
+            };
             b.dense(at, width, 1000, false);
             (
                 3 * (side * patch).pow(2),
                 format!(
-                    "vision transformer, {depth} blocks, {width} channels, {heads} heads, {} tokens",
-                    side * side
+                    "vision transformer, {depth} blocks, {width} channels, {heads} heads, {tokens} tokens"
                 ),
             )
         }
@@ -687,12 +761,12 @@ fn build(spec: &str) -> Result<Built, String> {
                     b.add(queries, keys, width * tokens);
                 }
                 "scores" => {
-                    b.dot(queries, keys, width, heads, side);
+                    b.dot(queries, keys, width, heads, tokens);
                 }
                 _ => {
                     let values = b.conv(0, (width, width), side, 1, 1, false);
-                    let scores = b.dot(queries, keys, width, heads, side);
-                    b.softmax(scores, values, width, heads, side);
+                    let scores = b.dot(queries, keys, width, heads, tokens);
+                    b.softmax(scores, values, width, heads, tokens);
                 }
             }
             let what = match family {
@@ -754,6 +828,8 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::Add { .. } => "add",
         TableSpec::ScaledAdd { .. } => "scaled_add",
         TableSpec::MaxPool { .. } => "max_pool",
+        TableSpec::Copy { .. } => "copy",
+        TableSpec::Constant { .. } => "constant",
         TableSpec::Activation { .. } => "activation",
         TableSpec::Range { .. } => "range",
     }
@@ -913,7 +989,7 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         .iter()
         .map(|op| match op {
             Op::Linear(_) | Op::Dot(_) | Op::Softmax(_) => op.n_out() as u64 - 1,
-            Op::Add(_) | Op::MaxPool(_) | Op::Norm(_) => 0,
+            Op::Add(_) | Op::MaxPool(_) | Op::Norm(_) | Op::Copy(_) | Op::Constant(_) => 0,
         })
         .sum();
     let total = size(&commitment.tables);

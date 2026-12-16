@@ -1,9 +1,10 @@
-"""The exit tests of milestones 19 and 20: trained transformers.
+"""The exit tests of milestones 19 to 21: trained transformers.
 
 One small vision transformer trained on CIFAR-10 twice, with batch
 normalization (milestone 19) and with layer normalization (milestone 20),
-quantized and proved. `st.quantize` does not take attention yet, so the
-conversion is in the training script, and is tested here with it.
+quantized by `st.quantize` (milestone 21) and proved. What the quantizer
+does with a transformer is tested in `test_quantize_transformers.py`; these
+tests are about the stored models and the script that made them.
 
 CIFAR-10 is read from tinygrad's download cache and never fetched. Where it
 is not there, the tests that need real images are skipped and the rest run
@@ -12,15 +13,15 @@ on made-up images.
 
 import json
 import math
+import re
+from pathlib import Path
 
 import numpy as np
 import pytest
-from test_cnn_proof import export_mod
 from test_trained_mobilenet import load_example, made_up_images, resnet
 
 import stark_tinygrad as st
 from stark_tinygrad import ptq
-from stark_tinygrad.evaluate import model_from_steps
 
 transformer = load_example("transformer_cifar10")
 
@@ -57,7 +58,7 @@ def cifar():
 
 
 def test_the_stored_model_is_a_transformer(stored, facts, normalization):
-    _, description = stored
+    description = stored.description
     ops, shapes = description.ops, description.shapes
     kinds = [op.kind for op in ops]
     assert kinds.count("channel_dot") == kinds.count("softmax_average") == transformer.DEPTH
@@ -82,16 +83,14 @@ def test_the_stored_model_is_a_transformer(stored, facts, normalization):
             assert scores.kind == "channel_dot" and values.kind == "conv2d"
             assert values.input == producer[scores.inputs[0]].input
     trainer = load_example("train_transformer_cifar10")
-    assert sum(a.size for a in trainer.weight_arrays(description)) == facts["weights_and_biases"]
+    assert trainer.weight_count(stored) == facts["weights_and_biases"]
     assert description.input_shape == resnet.INPUT_SHAPE
 
 
-def test_the_stored_scales_are_the_ones_the_shifts_call_for(stored, facts):
-    _, description = stored
-    scales = facts["quantization"]["scales"]
-    by_tensor = dict(zip(description.shapes, scales.values(), strict=True))
-    assert scales["input"] == resnet.INPUT_SCALE
-    for op in description.ops:
+def test_the_stored_scales_are_the_ones_the_shifts_call_for(stored):
+    by_tensor = stored.scales
+    assert stored.input_scale == resnet.INPUT_SCALE
+    for op in stored.description.ops:
         f = [by_tensor[name] for name in op.inputs]
         if op.kind == "add":
             wanted = ptq.add_shifts(*f, by_tensor[op.output])
@@ -122,8 +121,7 @@ def test_the_record_says_quantizing_cost_at_most_a_point(facts):
 def test_the_stored_model_has_the_accuracy_recorded_for_it(stored, facts, cifar):
     """The whole test set, in the integer arithmetic the proofs are about.
     This is exact: the model and the data are fixed."""
-    _, description = stored
-    scores = st.evaluate_batch(description, resnet.preprocess(cifar["test_images"]))
+    scores = stored.evaluate(resnet.preprocess(cifar["test_images"]))
     predicted = scores.argmax(axis=1)
     assert int((predicted == cifar["test_labels"]).sum()) == facts["int8_test_correct"]
     assert facts["test_images"] == 10000
@@ -183,7 +181,7 @@ def test_the_trained_transformer_is_proved_on_real_images(
 
 
 # --------------------------------------------------------------------------
-# The training script and its conversion
+# The training script
 # --------------------------------------------------------------------------
 
 
@@ -192,86 +190,14 @@ def trainer():
     return load_example("train_transformer_cifar10")
 
 
-def small_net(trainer, monkeypatch, blocks=1, normalization="batch normalization"):
-    monkeypatch.setattr(trainer.transformer, "DEPTH", blocks)
-    return trainer.FloatTransformer(normalization)
-
-
-def test_folding_a_normalization_changes_nothing(trainer, monkeypatch):
-    """Into the convolution before it, and into the layer that reads it."""
-    from tinygrad import Tensor
-
-    net = small_net(trainer, monkeypatch)
-    rng = np.random.default_rng(3)
-    for bn in (net.bn1, net.blocks[0].norm1):
-        n = bn.weight.shape[0]
-        for name, low, high in [("weight", 0.5, 2), ("bias", -1, 1), ("running_mean", -1, 1), ("running_var", 0.2, 3)]:
-            getattr(bn, name).assign(Tensor(rng.uniform(low, high, n).astype(np.float32))).realize()
-    x = Tensor(rng.normal(size=(2, 3, 32, 32)).astype(np.float32))
-    weight, bias = trainer.normalized_after(net.conv1, net.bn1)
-    folded = x.conv2d(Tensor(weight.astype(np.float32)), Tensor(bias.astype(np.float32)), stride=2, padding=1)
-    assert np.allclose(folded.numpy(), net.bn1(net.conv1(x)).numpy(), atol=1e-4)
-    block = net.blocks[0]
-    x = Tensor(rng.normal(size=(2, trainer.CHANNELS, 8, 8)).astype(np.float32))
-    weight, bias = trainer.normalized_before(block.query, block.norm1)
-    folded = x.conv2d(Tensor(weight.astype(np.float32)), Tensor(bias.astype(np.float32)))
-    assert np.allclose(folded.numpy(), block.query(block.norm1(x)).numpy(), atol=1e-4)
-
-
-def test_folding_a_layer_normalizations_offset_changes_nothing(trainer, monkeypatch):
-    """All that can be folded of one. What is left is what is measured."""
-    from tinygrad import Tensor
-
-    block = small_net(trainer, monkeypatch, normalization="layer normalization").blocks[0]
-    rng = np.random.default_rng(4)
-    norm, n = block.norm1, trainer.CHANNELS
-    norm.weight.assign(Tensor(rng.uniform(0.5, 2, n).astype(np.float32))).realize()
-    norm.bias.assign(Tensor(rng.uniform(-1, 1, n).astype(np.float32))).realize()
-    x = Tensor(rng.normal(size=(2, n, 8, 8)).astype(np.float32))
-    seen = []
-    whole = block.query(norm(x, lambda value: seen.append(value) or value))
-    weight, bias = trainer.normalized_before(block.query, norm)
-    assert np.allclose(weight, block.query.weight.numpy())
-    folded = seen[0].conv2d(Tensor(weight.astype(np.float32)), Tensor(bias.astype(np.float32)))
-    assert np.allclose(folded.numpy(), whole.numpy(), atol=1e-4)
-    # And it is a layer normalization.
-    values = x.numpy()
-    centred = values - values.mean(1, keepdims=True)
-    want = centred / values.std(1, keepdims=True) * norm.weight.numpy()[:, None, None]
-    assert np.allclose(seen[0].numpy(), want, atol=1e-4)
-
-
-def test_the_converted_model_follows_the_real_one(trainer, monkeypatch, normalization):
-    """Every tensor of an untrained network with two blocks, converted: the
-    int8 tensors are the real ones to within their rounding and what they
-    inherit."""
-    from tinygrad import Tensor
-
-    net = small_net(trainer, monkeypatch, blocks=2, normalization=normalization)
-    images = made_up_images(5, 20)
-    sizes = trainer.sizes_of(net, images)[100.0]
-    c = trainer.convert(net, sizes)
-    description = st.export(model_from_steps(c.steps), resnet.INPUT_SHAPE)
-    real = {}
-
-    def see(name, value):
-        real[name] = value.numpy()[0].reshape(-1)
-        return value
-
-    net(Tensor(trainer.resnet_trainer.real_input(images[:1])), see)
-    values = export_mod.evaluate_ref(description, resnet.preprocess(images[0]))
-    compared = 0
-    for name, layer, scale in zip(c.names, values, c.scales[1:], strict=True):
-        # A layer with GELU writes what is measured as its GELU's output.
-        want = real.get(name.replace(".up", ".gelu"))
-        if want is None:
-            assert name.endswith(".average"), name
-            continue
-        got = ptq.dequantize(layer.y, scale)
-        spread = want.std() + 2.0**-scale
-        assert np.abs(got - want).mean() < 0.25 * spread, name
-        compared += 1
-    assert compared == len(c.names) - 2
+def test_the_script_has_no_conversion_of_its_own(trainer):
+    """The exit test of milestone 21. It makes no int8 layer and chooses no
+    scale: it trains a network and hands it over."""
+    source = (Path(trainer.__file__)).read_text()
+    assert "st.quantize(" in source
+    used = set(re.findall(r"\bst\.(\w+)", source))
+    assert used == {"quantize", "Quantized"}
+    assert "ptq" not in source
 
 
 def test_augmentation_blanks_a_square(trainer):
@@ -312,6 +238,6 @@ def test_the_training_script_trains_quantizes_and_measures(
     assert facts["training"]["images"] == 400 and facts["test_images"] == 100
     tried = facts["quantization"]["held_out_accuracy_by_percentile"]
     assert set(tried) == {"100.0", "99.9"}
-    _, description = transformer.load_model(tmp_path / "model")
-    scores = st.evaluate_batch(description, resnet.preprocess(data["test_images"]))
+    stored = transformer.load_model(tmp_path / "model")
+    scores = stored.evaluate(resnet.preprocess(data["test_images"]))
     assert int((scores.argmax(axis=1) == data["test_labels"]).sum()) == facts["int8_test_correct"]

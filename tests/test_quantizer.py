@@ -141,42 +141,39 @@ def test_a_tensor_that_went_through_anything_else_is_refused():
     refused(lambda x: x, "no stark_tinygrad.real layer")
 
 
-def test_an_activation_and_a_normalization_directly_follow_a_layer():
-    """Each is folded into the layer before it. The value before it is then
-    not a tensor of the int8 model, so nothing else may read it."""
+def test_an_activation_directly_follows_a_layer():
+    """It is folded into the layer before it. The value before it is then not
+    a tensor of the int8 model, so nothing else may read it."""
     conv, other, bn = nn.Conv2d(3, 3, 3, padding=1), nn.Conv2d(3, 3, 1), nn.BatchNorm(3)
 
-    def read_first(then):
-        def model(x):
-            h = real.conv2d(x, conv)
-            r = real.conv2d(h, other)
-            return real.add(then(h), r)
+    def read_first(x):
+        h = real.conv2d(x, conv)
+        r = real.conv2d(h, other)
+        return real.add(real.relu(h), r)
 
-        return model
-
-    def read_after(then):
-        def model(x):
-            h = real.conv2d(x, conv)
-            return real.add(then(h), h)
-
-        return model
-
-    def norm(h):
-        return real.batch_norm(h, bn)
+    def read_after(x):
+        h = real.conv2d(x, conv)
+        return real.add(real.relu(h), h)
 
     follow = "directly follow"
-    for then in (real.relu, norm):
-        refused(read_first(then), follow)
-        refused(read_after(then), "unchanged")
-        refused(lambda x: real.conv2d(then(x), conv), follow)
-        refused(lambda x: then(real.flatten(real.conv2d(x, conv))), follow)
+    refused(read_first, follow)
+    refused(read_after, "unchanged")
+    refused(lambda x: real.conv2d(real.relu(x), conv), follow)
+    refused(lambda x: real.relu(real.flatten(real.conv2d(x, conv))), follow)
     refused(lambda x: real.relu(real.relu(real.conv2d(x, conv))), "one activation")
-    refused(lambda x: norm(real.relu(real.conv2d(x, conv))), follow)
-    refused(lambda x: norm(norm(real.conv2d(x, conv))), follow)
-    refused(lambda x: norm(real.max_pool2d(real.conv2d(x, conv), 2)), follow)
-    refused(lambda x: norm(real.add(real.conv2d(x, conv), x)), follow)
+    nothing = "compute nothing"
+    refused(lambda x: real.conv2d(real.relu(real.take(x, 0, 4, axis="positions")), conv), nothing)
+    refused(lambda x: real.relu(real.concat([x, x], axis="channels")), nothing)
+    refused(lambda x: real.add(x, real.relu(real.constant(x[0], x))), nothing)
     forgetful = nn.BatchNorm(3, track_running_stats=False)
     refused(lambda x: real.batch_norm(real.conv2d(x, conv), forgetful), "running statistics")
+    # A normalization has no such rule: see tests/test_quantize_transformers.py.
+    quantized = st.quantize(lambda x: real.relu(real.batch_norm(read_after_add(x, conv), bn)), normal(0, 8, 3, 8, 8))
+    assert [op.kind for op in quantized.description.ops] == ["conv2d", "add", "conv2d"]
+
+
+def read_after_add(x, conv):
+    return real.add(real.conv2d(x, conv), x)
 
 
 def test_layers_the_int8_model_has_no_counterpart_for_are_refused():

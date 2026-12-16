@@ -52,11 +52,12 @@ pub struct PublicTensor {
 pub struct OpInfo {
     pub name: String,
     /// `linear`, `conv2d`, `add`, `max_pool2d`, `channel_dot`,
-    /// `softmax_average` or `layer_norm`. An add that
-    /// shifts its inputs is an `add` with a rescale.
+    /// `softmax_average`, `layer_norm`, `concat`, `take` or `constant`. An add
+    /// that shifts its inputs is an `add` with a rescale.
     pub kind: String,
-    /// Elements of the tensor read, of either tensor an add reads, or of the
-    /// first a channel dot or a softmax reads.
+    /// Elements of the tensor read, of either tensor an add reads, of the
+    /// first a channel dot or a softmax reads, or of all that a `concat` joins.
+    /// A constant reads none.
     pub n_in: usize,
     /// Elements of the second tensor a channel dot or a softmax reads, which
     /// may have another number of them.
@@ -153,6 +154,9 @@ pub enum OpKind {
     /// table that takes its accumulators over the bus.
     ScaledAdd,
     MaxPool,
+    /// Tensors joined, or a part of one: a copy table.
+    Copy,
+    Constant,
 }
 
 /// Where one operation's rows are in a table list: which tables, and the
@@ -187,8 +191,10 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
         TableSpec::Root { .. } => Some(8),
         TableSpec::Add { .. } => Some(9),
         TableSpec::MaxPool { .. } => Some(10),
-        TableSpec::Activation { .. } => Some(11),
-        TableSpec::Exponential { .. } => Some(12),
+        TableSpec::Copy { .. } => Some(11),
+        TableSpec::Constant { .. } => Some(12),
+        TableSpec::Activation { .. } => Some(13),
+        TableSpec::Exponential { .. } => Some(14),
         TableSpec::Input { .. } | TableSpec::Range {} => None,
     }
 }
@@ -199,10 +205,12 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 /// dense layer proved by rows; the matmul check tables; the dot check tables;
 /// the scaled add tables; the softmax tables; the rescale tables; the division
 /// tables; the layer norm tables; the root tables; the add tables; the max
-/// pooling tables; the activation tables; the exponential tables, if there is a softmax; the Range table. Within a kind, tables come in the
-/// order of their first operation, and a table lists its operations in
-/// increasing order. Every operation from 0 to the last is in exactly one
-/// multiply, matmul check, dot check, scaled add, add or max pooling table. A
+/// pooling tables; the copy tables; the constant tables; the activation
+/// tables; the exponential tables, if there is a softmax; the Range table.
+/// Within a kind, tables come in the order of their first operation, and a
+/// table lists its operations in increasing order. Every operation from 0 to
+/// the last is in exactly one multiply, matmul check, dot check, scaled add,
+/// add, max pooling, copy or constant table. A
 /// dense layer or convolution is also in exactly one rescale table, which
 /// proves its products the same way; a channel dot is in one that takes the
 /// sum of a check; and an add that shifts its inputs is in one rescale table
@@ -219,7 +227,8 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
             "malformed table list ({why}). Tables must be: input; a mac table for each layer \
              proved by rows; the matmul_check tables; the dot_check tables; the scaled_add tables; \
              the softmax tables; the rescale tables; the division tables; the layer_norm \
-             tables; the root tables; the add tables; the max_pool tables; the activation tables; the exponential tables; range"
+             tables; the root tables; the add tables; the max_pool tables; the copy tables; the constant \
+             tables; the activation tables; the exponential tables; range"
         ))
     };
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
@@ -308,6 +317,8 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 TableSpec::Add { .. } => Some(OpKind::Add),
                 TableSpec::ScaledAdd { .. } => Some(OpKind::ScaledAdd),
                 TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
+                TableSpec::Copy { .. } => Some(OpKind::Copy),
+                TableSpec::Constant { .. } => Some(OpKind::Constant),
                 TableSpec::Rescale { .. } | TableSpec::Division { .. } => {
                     let way = match *table {
                         TableSpec::Rescale { matmul, .. } => Taker::Rescale(matmul),
@@ -374,7 +385,9 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 None,
                 None,
             ) => (kind, Some((table, position))),
-            (OpKind::Add | OpKind::MaxPool, None, None, None) => (kind, None),
+            (OpKind::Add | OpKind::MaxPool | OpKind::Copy | OpKind::Constant, None, None, None) => {
+                (kind, None)
+            }
             (OpKind::LayerNorm, None, None, Some(_)) => (kind, None),
             _ => return malformed("an operation's tables do not match each other"),
         };
@@ -398,7 +411,7 @@ pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
 }
 
 /// How each operation's products are proved, read back from a table list.
-/// None for an add or a max pooling, which has no products, and for a channel
+/// None for an add, a max pooling, a copy or a constant, which has no products, and for a channel
 /// dot or a softmax, where there is no choice.
 pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, String> {
     Ok(op_places(tables)?
@@ -410,7 +423,9 @@ pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, Strin
             | OpKind::LayerNorm
             | OpKind::Add
             | OpKind::ScaledAdd
-            | OpKind::MaxPool => None,
+            | OpKind::MaxPool
+            | OpKind::Copy
+            | OpKind::Constant => None,
         })
         .collect())
 }

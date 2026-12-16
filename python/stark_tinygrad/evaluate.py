@@ -18,23 +18,29 @@ from . import quant
 from .export import Layer, ModelDescription
 from .quant import (
     AddLayer,
+    ConcatLayer,
+    ConstantLayer,
     ConvLayer,
     DenseLayer,
     DotLayer,
     LayerNormLayer,
     QuantError,
     SoftmaxLayer,
+    TakeLayer,
 )
 from .trace import (
     activation,
     add,
     channel_dot,
+    concat,
+    constant,
     conv2d,
     flatten,
     layer_norm,
     linear,
     max_pool2d,
     softmax_average,
+    take,
 )
 
 #: An operation as the functions here read it: its layer, and the tensors it
@@ -61,6 +67,9 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
     def model(x: Tensor) -> Tensor:
         values = [x]
         for layer, inputs in steps:
+            if isinstance(layer, ConstantLayer):
+                values.append(constant(layer.value, device=x.device))
+                continue
             h = values[inputs[0]]
             if isinstance(layer, DenseLayer):
                 y = linear(h if len(h.shape) == 1 else flatten(h), layer.linear)
@@ -78,6 +87,10 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
                 y = softmax_average(h, values[inputs[1]], softmax.weights, shape=softmax.shape)
             elif isinstance(layer, LayerNormLayer):
                 y = layer_norm(h, layer.norm)
+            elif isinstance(layer, ConcatLayer):
+                y = concat([values[i] for i in inputs], axis=layer.axis, shape=layer.shape)
+            elif isinstance(layer, TakeLayer):
+                y = take(h, layer.start, layer.stop, axis=layer.axis, shape=layer.shape)
             else:
                 pool = layer.pool
                 y = max_pool2d(h, pool.kernel, pool.stride, pool.padding)
@@ -146,6 +159,19 @@ def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
     return _windows(h, pool.kernel, pool.stride, pool.padding, quant.INT8_MIN).max(axis=(4, 5))
 
 
+def _move(layer: Layer, inputs: list[Tensor], x: Tensor) -> Tensor | None:
+    """The output of a layer that computes nothing, for the batch ``x``. None
+    for any other."""
+    if isinstance(layer, ConcatLayer):
+        return quant.concat(inputs, layer)
+    if isinstance(layer, TakeLayer):
+        return quant.take(inputs[0], layer)
+    if isinstance(layer, ConstantLayer):
+        value = Tensor(layer.value, device=x.device)
+        return value.unsqueeze(0).expand(x.shape[0], *value.shape).contiguous()
+    return None
+
+
 def _shift(layer: Layer) -> int:
     if isinstance(layer, DenseLayer):
         return layer.linear.shift
@@ -167,9 +193,15 @@ def _activate(pre: Tensor, table: np.ndarray | None) -> Tensor:
 
 def evaluate_steps(steps: Sequence[Step], x: Tensor) -> list[tuple[Tensor, Tensor]]:
     """Every operation on the int8 batch ``x``: the value it saturates, and
-    its output."""
+    its output. For one that computes nothing the two are the same."""
     values, out = [x], []
     for layer, inputs in steps:
+        moved = _move(layer, [values[i] for i in inputs], x)
+        if moved is not None:
+            moved = moved.realize()
+            out.append((moved, moved))
+            values.append(moved)
+            continue
         q = _accumulate(layer, [values[i] for i in inputs])
         shift = _shift(layer)
         q = (quant.rescale(q, shift) if shift else q).realize()

@@ -16,6 +16,7 @@ from .export import (
     DotValues,
     LayerValues,
     ModelDescription,
+    MovedValues,
     NormValues,
     PoolValues,
     ScaledAddValues,
@@ -36,6 +37,7 @@ from .trace import (
     CONV2D,
     LAYER_NORM,
     MAX_POOL2D,
+    MOVING_KINDS,
     SOFTMAX_AVERAGE,
     record,
 )
@@ -56,6 +58,7 @@ class Witness:
         | DotValues
         | SoftmaxValues
         | NormValues
+        | MovedValues
     ]
 
     @property
@@ -74,7 +77,8 @@ class Witness:
         arrays = {description.input_name: x}
         for op, layer in zip(description.ops, self.layers):
             arrays[op.output] = layer.y
-            arrays[f"{op.name}.pre"] = layer.pre
+            if op.kind not in MOVING_KINDS:
+                arrays[f"{op.name}.pre"] = layer.pre
             for part in hint_parts(op):
                 arrays[f"{op.name}.{part}"] = getattr(layer, part)
         for key, array in arrays.items():
@@ -93,7 +97,7 @@ class Witness:
 def _same_params(a, b, kind: str) -> bool:
     if a is b:
         return True
-    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM):
+    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM, *MOVING_KINDS):
         return a == b
     if kind == MAX_POOL2D:
         return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
@@ -142,6 +146,9 @@ def run(
     for got, op in zip(recorded.ops, description.ops):
         if not _same_layer(got, op, tensor_index):
             raise QuantError(f"layer {op.name} ran differently from the exported one")
+        if op.kind in MOVING_KINDS:
+            layers.append(MovedValues(got.output.numpy().reshape(-1)))
+            continue
         q = got.q.numpy().astype(np.int64)
         inputs = [t.numpy() for t in got.input_tensors]
         if op.kind == ADD and op.layer.params.scaled:

@@ -1647,6 +1647,91 @@ Inferences of that transformer on images of the test set are proved from Python,
 - One training run.
 - The removal checks were run on the prover's library tests and on `tests/test_layer_norm.py`, not on the whole suite.
 
+## Milestone 21: the quantizer takes transformers
+
+The fourth of the five milestones in [`TRANSFORMERS.md`](TRANSFORMERS.md). Until now each small transformer had a conversion to int8 of its own, two hundred lines in its training script.
+
+### What was built
+
+- **Three operations that compute nothing**, in the spec, the Rust model (`CopyOp`, `ConstantOp`) and the package: `st.concat`, `st.take` and `st.constant`.
+- **A copy table and a constant table.** The first has one witness column and the second none. Neither has a constraint but its lookups.
+- **`real.layer_norm`, `real.channel_dot`, `real.softmax_average`, `real.concat`, `real.take` and `real.constant`**, which compute in real numbers, can be trained, and are recorded for the quantizer.
+- **Folding, decided once the model is recorded** (`real.fold_affines`): a batch normalization, or the offset of a layer normalization, goes back into the layer before it, forward into those that read it, past an average, or into a layer of its own.
+- **`st.quantize` for all of these**, with a rescale put in where tensors at different scales are joined. How it works is in [`QUANTIZER.md`](QUANTIZER.md#transformers-since-milestone-21).
+- **The training script of the small transformers** has no conversion left. The one it had is in `tests/transformer_conversion.py`.
+- **A `deit` family in the measurement program**: `vit` with a class token and a position embedding.
+
+### The exit test
+
+`st.quantize` reproduces both small transformers. Two things were checked.
+
+On untrained networks of two blocks, with either normalization and at two percentiles, every scale, weight, bias, gain, shift, table and wire is the one the conversion by hand gives. The reference differs from the script's old code in two places, both of them choices of the quantizer's: the stem is measured before its ReLU and not after, and the mean over the tokens keeps the tokens' scale.
+
+On trained networks, with the reference still keeping the mean at a finer scale, and the stem measured before its ReLU in both. What measuring it after would have given these networks was not tried:
+
+| | Real | By `st.quantize` | By hand |
+| --- | --- | --- | --- |
+| Batch normalization, 10,000 test images | 88.72% | 87.81% | 87.81% |
+| 5,000 images kept out of training | 89.06% | 88.48% | 88.48% |
+| Layer normalization, 10,000 test images | 87.63% | 87.54% | 87.54% |
+| 5,000 images kept out of training | 87.86% | 87.98% | 87.98% |
+
+Both are at the 99.9th percentile, which did best on the images kept out. There the two conversions chose the same scales. At the other three percentiles the two differ by at most 0.03 points.
+
+### The trained models
+
+The networks of milestones 19 and 20 were not kept in real numbers, so both were trained again, with the rewritten script and the same settings: 21 to 22 minutes each. They are not the same networks. The one with batch normalization lost 0.9 points to quantization where the last one lost 0.3, by either conversion, and is 0.8 points less accurate in int8 than the model it replaces. Each is a single run.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. `cargo test`, in both profiles: 316 and 3 pass.
+- `cargo check --no-default-features --lib`: the verifier still builds without the prover.
+- `uv run pytest`: 1,337 passed, 20 skipped, all twenty "too slow on the emulator", in eleven minutes.
+- The trained transformers, sixteen test images proved in one call with the draft parameters, all accepted. Batch normalization: 0.60 s to prove each, 33 ms to verify, proofs of 1.57 MB. Layer normalization: 0.65 s, 35 ms, 1.67 MB.
+- With random weights and the draft parameters (`docs/measurements/m21.jsonl`), best of three runs:
+
+| Shape | Operations | Multiplies | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| `vit:192:3:14:12:16`: as at milestone 20 | 148 | 1,247 million | 8.2 s | 39 ms | 1,560 kB | 12.3 GB |
+| `deit:192:3:14:12:16`: DeiT-Tiny's, complete | 152 | 1,254 million | 8.2 s | 40 ms | 1,609 kB | 12.4 GB |
+
+### Things learned
+
+- **A check that always runs second hides the one before it.** Three of the loader's checks on shapes could be removed unnoticed. The tests did see a refusal, from a later layer that could not read the misshapen tensor. A test now has models in which nothing later would notice.
+- **A test model in which everything is read once cannot tell a count from a one.** A constant's read count could be fixed at 1. A constant is now read twice in a test.
+- **Saving is part of an experiment.** The first training run was lost because its weights could not be saved on a machine with no clang. The next one saved and read back an untrained network before it began.
+
+### What changed for the existing tests
+
+- Seven test files and the stored MobileNet's `model.json` name the arithmetizer.
+- `test_an_activation_and_a_normalization_directly_follow_a_layer` had half its cases lifted: a batch normalization may now follow anything. That half is replaced by tests of where one is folded. The half about activations stands.
+- The trained transformers' tests read the stored models with `st.load_quantized`. Their tests of the conversion by hand are gone with it, and the comparison with the quantizer is in their place.
+- No test of a dishonest prover was changed or removed.
+
+### Checking that the tests bite
+
+58 removals or alterations, made in copies of the repository: 19 in the prover and 39 in the Python package.
+
+| Altered | Caught by |
+| --- | --- |
+| A copy that does not read its source, or reads another tensor or element | False copies, copies from another place, any altered cell |
+| A constant taken from the witness | A false constant |
+| Read counts; the table list's order and kinds; the limits on joins, parts and models | Honest models of other shapes, the table-list test, the limits by hand |
+| Declared shapes not checked | Models in which nothing later would notice |
+| The reference or tinygrad's version along another axis, in another order or one element on; what is refused, compared, read back or batched | By hand, tinygrad against the reference, the run and round-trip tests |
+| Folding: an offset lost, groups ignored, past a layer that pads or has an activation, back into a layer others read, two composed wrongly | The record against the model's own outputs, for each case |
+| The quantizer's scales, weights and rescales | The parameters each layer should have, and the conversion by hand |
+
+Six were not caught at first: the four above, a join's height and width read back from a saved model, and the limit on the scale of small scores. Each now has a test that fails without the rule.
+
+### Not covered
+
+- **A pre-trained transformer.** That is milestone 22.
+- **The whole number for each channel** that `st.layer_norm` takes. The quantizer gives every channel 1.
+- **tinygrad's CPU backend** with the new functions, which the development machine cannot run. CI covers it.
+- **A join of tensors whose sizes differ by much.** It is held at the coarsest scale, and the small ones lose precision. The report shows it.
+- **The soundness of the new tables** has had no review but this one, as with all the others.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

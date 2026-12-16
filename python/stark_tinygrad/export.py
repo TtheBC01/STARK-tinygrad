@@ -26,7 +26,10 @@ from tinygrad import Tensor, dtypes
 
 from . import quant
 from .quant import (
+    POSITIONS,
     AddLayer,
+    ConcatLayer,
+    ConstantLayer,
     ConvLayer,
     ConvParams,
     DenseLayer,
@@ -40,20 +43,25 @@ from .quant import (
     QuantError,
     SoftmaxLayer,
     SoftmaxParams,
+    TakeLayer,
 )
 from .trace import (
     ADD,
     CHANNEL_DOT,
+    CONCAT,
+    CONSTANT,
     CONV2D,
     LAYER_NORM,
     LINEAR,
     MAX_POOL2D,
+    MOVING_KINDS,
     SOFTMAX_AVERAGE,
+    TAKE,
     record,
 )
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m20"
+ARITHMETIZER = "stark-tinygrad-air/m21"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
@@ -67,10 +75,22 @@ WIRING_PARTS_BY_KIND = {
     CHANNEL_DOT: (),
     SOFTMAX_AVERAGE: (),
     LAYER_NORM: (),
+    CONCAT: (),
+    TAKE: (),
+    CONSTANT: (),
 }
 
 Layer = (
-    DenseLayer | ConvLayer | AddLayer | MaxPoolLayer | DotLayer | SoftmaxLayer | LayerNormLayer
+    DenseLayer
+    | ConvLayer
+    | AddLayer
+    | MaxPoolLayer
+    | DotLayer
+    | SoftmaxLayer
+    | LayerNormLayer
+    | ConcatLayer
+    | TakeLayer
+    | ConstantLayer
 )
 KIND_OF_LAYER = {
     DenseLayer: LINEAR,
@@ -80,6 +100,9 @@ KIND_OF_LAYER = {
     DotLayer: CHANNEL_DOT,
     SoftmaxLayer: SOFTMAX_AVERAGE,
     LayerNormLayer: LAYER_NORM,
+    ConcatLayer: CONCAT,
+    TakeLayer: TAKE,
+    ConstantLayer: CONSTANT,
 }
 #: The kinds of operation that read two tensors.
 TWO_INPUT_KINDS = (ADD, CHANNEL_DOT, SOFTMAX_AVERAGE)
@@ -91,9 +114,10 @@ class OpDescription:
 
     ``layer`` says what kind it is: a :class:`DenseLayer`, a
     :class:`ConvLayer`, an :class:`AddLayer`, a :class:`MaxPoolLayer`, a
-    :class:`DotLayer`, a :class:`SoftmaxLayer` or a :class:`LayerNormLayer`.
-    An add, a channel dot and a softmax read two tensors; the others read
-    one.
+    :class:`DotLayer`, a :class:`SoftmaxLayer`, a :class:`LayerNormLayer`, a
+    :class:`ConcatLayer`, a :class:`TakeLayer` or a :class:`ConstantLayer`.
+    An add, a channel dot and a softmax read two tensors, a join two or more,
+    and a constant none; the others read one.
     """
 
     name: str
@@ -105,8 +129,8 @@ class OpDescription:
     #: channel's window and each output position the input element read, or
     #: -1 for padding. It does not depend on the convolution's groups.
     #: An add has no wiring: element ``i`` reads element ``i`` of each input.
-    #: A channel dot, a softmax and a layer normalization have none either:
-    #: their shapes say what they read.
+    #: A channel dot, a softmax, a layer normalization, a join and a part have
+    #: none either: their shapes say what they read.
     #: Max pooling: ``unfold_index`` (int64), as a convolution's, for a
     #: kernel that reads each channel on its own.
     wiring: dict[str, np.ndarray] = field(default_factory=dict)
@@ -117,10 +141,13 @@ class OpDescription:
 
     def __post_init__(self) -> None:
         inputs = tuple(self.inputs) or ((self.input,) if self.input else ())
-        if len(inputs) != (2 if self.kind in TWO_INPUT_KINDS else 1):
+        count = {CONSTANT: 0, CONCAT: max(len(inputs), 2)}.get(
+            self.kind, 2 if self.kind in TWO_INPUT_KINDS else 1
+        )
+        if len(inputs) != count:
             raise QuantError(f"operation {self.name!r} reads the wrong number of tensors")
         object.__setattr__(self, "inputs", inputs)
-        object.__setattr__(self, "input", inputs[0])
+        object.__setattr__(self, "input", inputs[0] if inputs else "")
 
     @property
     def kind(self) -> str:
@@ -136,9 +163,15 @@ class OpDescription:
         | DotParams
         | SoftmaxParams
         | LayerNormParams
+        | ConcatLayer
+        | TakeLayer
+        | ConstantLayer
         | None
     ):
-        """The parameters of the layer; None for an add."""
+        """The parameters of the layer; None for an add. A layer that computes
+        nothing is its own."""
+        if self.kind in MOVING_KINDS:
+            return self.layer
         return {
             LINEAR: lambda: self.layer.linear,
             CONV2D: lambda: self.layer.conv,
@@ -151,7 +184,8 @@ class OpDescription:
     @property
     def table(self) -> np.ndarray:
         """The activation table. An operation with no activation has the
-        identity table, so that the prover knows one kind of each."""
+        identity table, so that the prover knows one kind of each. One that
+        computes nothing has none, and this is not used."""
         return quant.identity_table() if self.layer.table is None else self.layer.table
 
     def output_shape(self, input_shapes: list[tuple[int, ...]]) -> tuple[int, ...]:
@@ -175,6 +209,12 @@ class OpDescription:
             return self.layer.softmax.output_shape(*input_shapes)
         if self.kind == LAYER_NORM:
             return self.layer.norm.output_shape(input_shapes[0])
+        if self.kind == CONCAT:
+            return self.layer.output_shape(input_shapes)
+        if self.kind == TAKE:
+            return self.layer.output_shape(input_shapes[0])
+        if self.kind == CONSTANT:
+            return self.layer.value.shape
         if input_shapes[0] != input_shapes[1]:
             raise QuantError(f"{self.name}: an add needs two tensors of the same shape")
         return input_shapes[0]
@@ -187,16 +227,30 @@ class ModelDescription:
     the model's."""
 
     ops: tuple[OpDescription, ...]
-    #: The shape of the model's input. Left out, it is the input count of a
-    #: first operation that is a dense layer.
+    #: The shape of the model's input. Left out, it is the input count of the
+    #: first operation that reads it, which must be a dense layer.
     input_shape: tuple[int, ...] | None = None
     #: The shape of every tensor, by name, in the order they are produced.
     shapes: dict[str, tuple[int, ...]] = field(init=False, compare=False)
+    #: The name of the model's input: the first tensor read that no operation
+    #: before its reader has written.
+    input_name: str = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.ops:
             raise QuantError("a model has at least one operation")
-        first = self.ops[0]
+        first, written = None, set()
+        for op in self.ops:
+            unknown = [name for name in op.inputs if name not in written]
+            if unknown:
+                first = op
+                object.__setattr__(self, "input_name", unknown[0])
+                break
+            written.add(op.output)
+        if first is None:
+            raise QuantError("a model must read its input")
+        if all(op.kind in MOVING_KINDS for op in self.ops):
+            raise QuantError("a model needs a layer that computes something")
         shape = self.input_shape
         if shape is None:
             if first.kind != LINEAR:
@@ -204,7 +258,7 @@ class ModelDescription:
             shape = (first.layer.linear.n_in,)
         shape = tuple(int(n) for n in shape)
         object.__setattr__(self, "input_shape", shape)
-        shapes = {first.inputs[0]: shape}
+        shapes = {self.input_name: shape}
         for op in self.ops:
             for name in op.inputs:
                 if name not in shapes:
@@ -213,10 +267,6 @@ class ModelDescription:
                 raise QuantError(f"tensor {op.output!r} is produced twice")
             shapes[op.output] = op.output_shape([shapes[name] for name in op.inputs])
         object.__setattr__(self, "shapes", shapes)
-
-    @property
-    def input_name(self) -> str:
-        return self.ops[0].inputs[0]
 
     @property
     def output_name(self) -> str:
@@ -274,6 +324,19 @@ class ModelDescription:
                 entry["shift"] = int(op.params.shift)
                 weights[f"{op.name}.scale"] = op.params.scale
                 weights[f"{op.name}.gain"] = op.params.gain
+            elif op.kind == CONCAT:
+                # The output's height and width are in its tensor's shape.
+                entry["inputs"] = list(op.inputs)
+                entry["output"] = op.output
+                entry["axis"] = op.layer.axis
+            elif op.kind == TAKE:
+                entry["input"] = op.input
+                entry["output"] = op.output
+                entry["axis"] = op.layer.axis
+                entry["start"], entry["stop"] = op.layer.start, op.layer.stop
+            elif op.kind == CONSTANT:
+                entry["output"] = op.output
+                weights[f"{op.name}.value"] = op.layer.value
             elif op.kind == MAX_POOL2D:
                 # No weights and no rescale: there is nothing to shift.
                 entry["input"] = op.input
@@ -284,7 +347,8 @@ class ModelDescription:
                 entry["shift"] = int(op.params.shift)
                 weights[f"{op.name}.weight"] = op.params.weight
                 weights[f"{op.name}.bias"] = op.params.bias
-            entry["table"] = [int(v) for v in op.table]
+            if op.kind not in MOVING_KINDS:
+                entry["table"] = [int(v) for v in op.table]
             if op.kind in (CONV2D, MAX_POOL2D):
                 entry["kernel"] = list(op.params.kernel)
                 entry["stride"] = list(op.params.stride)
@@ -337,8 +401,17 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
     with np.load(model_dir / "weights.npz") as weights:
         for op in description["operations"]:
             name, kind = op["name"], op["type"]
-            table = np.array(op["table"], dtype=np.int8)
-            if kind == ADD:
+            table = None if kind in MOVING_KINDS else np.array(op["table"], dtype=np.int8)
+            if kind in (CONCAT, TAKE):
+                # Along the channels the positions are the input's.
+                shape = shapes[op["output"]][1:] if op["axis"] == POSITIONS else None
+                if kind == CONCAT:
+                    layer = ConcatLayer(op["axis"], shape)
+                else:
+                    layer = TakeLayer(op["axis"], op["start"], op["stop"], shape)
+            elif kind == CONSTANT:
+                layer = ConstantLayer(weights[f"{name}.value"])
+            elif kind == ADD:
                 layer = AddLayer(
                     table=table, input_shifts=tuple(op["input_shifts"]), shift=op["shift"]
                 )
@@ -387,7 +460,12 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 )
             else:
                 raise QuantError(f"unknown operation type {kind!r}")
-            inputs = tuple(op["inputs"]) if kind in TWO_INPUT_KINDS else (op["input"],)
+            if kind == CONSTANT:
+                inputs = ()
+            elif kind in (*TWO_INPUT_KINDS, CONCAT):
+                inputs = tuple(op["inputs"])
+            else:
+                inputs = (op["input"],)
             entries.append(dict(name=name, inputs=inputs, output=op["output"], layer=layer))
     return tuple(description["tensors"][0]["shape"]), entries
 
@@ -558,6 +636,14 @@ class PoolValues:
     arg: np.ndarray
 
 
+@dataclass
+class MovedValues:
+    """The one value of a join, of a part, and of a constant: its output,
+    int8."""
+
+    y: np.ndarray
+
+
 TENSOR_PARTS = ("x", "pre", "y")
 HINT_PARTS = ("acc", "q", "r", "b_lo", "b_hi", "d")
 #: The hints an add supplies. Its sum is not one: it follows from its inputs.
@@ -576,6 +662,9 @@ HINT_PARTS_BY_KIND = {
     CHANNEL_DOT: HINT_PARTS,
     SOFTMAX_AVERAGE: SOFTMAX_HINT_PARTS,
     LAYER_NORM: LAYER_NORM_HINT_PARTS,
+    CONCAT: (),
+    TAKE: (),
+    CONSTANT: (),
 }
 #: Every hint, of any operation. These are int64 in ``witness.npz``.
 ALL_HINT_PARTS = (
@@ -696,14 +785,16 @@ def evaluate_ref(
     | DotValues
     | SoftmaxValues
     | NormValues
+    | MovedValues
 ]:
     """Evaluates a description in numpy, from its exported arrays alone.
 
     The accumulators are gathered through the wiring: nothing here knows what
     a dense layer or a convolution is, only which input element each multiply
     reads, and for a max pooling which elements each window holds. A channel
-    dot, a softmax and a layer normalization have no wiring, and are the
-    spec's reference on tensors of the declared shapes. This is the independent re-evaluation that an exported model is checked against.
+    dot, a softmax, a layer normalization, a join and a part have no wiring,
+    and are the spec's reference on tensors of the declared shapes. This is
+    the independent re-evaluation that an exported model is checked against.
     """
     if x.dtype != np.int8 or x.size != description.n_in:
         raise QuantError(f"x must be an int8 array of {description.n_in} elements")
@@ -730,6 +821,14 @@ def evaluate_ref(
         elif op.kind == SOFTMAX_AVERAGE:
             a, b = (x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs))
             layer = softmax_values(op, a, b)
+        elif op.kind == CONCAT:
+            shaped = [x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs)]
+            layer = MovedValues(quant.concat_ref(shaped, op.layer).reshape(-1))
+        elif op.kind == TAKE:
+            x = inputs[0].reshape(description.shapes[op.input])
+            layer = MovedValues(quant.take_ref(x, op.layer).reshape(-1))
+        elif op.kind == CONSTANT:
+            layer = MovedValues(op.layer.value.reshape(-1))
         elif op.kind == LAYER_NORM:
             layer = norm_values(op, inputs[0].reshape(description.shapes[op.input]))
         else:
@@ -802,6 +901,8 @@ def export(
             layer, wiring = SoftmaxLayer(softmax=op.params, table=op.table), {}
         elif op.kind == LAYER_NORM:
             layer, wiring = LayerNormLayer(norm=op.params, table=op.table), {}
+        elif op.kind in MOVING_KINDS:
+            layer, wiring = op.params, {}
         else:
             layer = AddLayer(
                 table=op.table, input_shifts=op.params.input_shifts, shift=op.params.shift
@@ -811,11 +912,12 @@ def export(
     description = ModelDescription(ops=tuple(ops), input_shape=shape)
 
     for k, (got, want) in enumerate(zip(recorded.ops, evaluate_ref(description, probe))):
-        checks = [
-            ("value before saturation", got.q.numpy().astype(np.int64), want.q),
-            ("saturated value", got.pre.numpy(), want.pre),
-            ("output", got.output.numpy(), want.y),
-        ]
+        checks = [("output", got.output.numpy(), want.y)]
+        if got.kind not in MOVING_KINDS:
+            checks += [
+                ("value before saturation", got.q.numpy().astype(np.int64), want.q),
+                ("saturated value", got.pre.numpy(), want.pre),
+            ]
         if got.acc is not None:
             checks.append(("accumulator", got.acc.numpy().astype(np.int64), want.acc))
         for what, tinygrad_value, exported_value in checks:

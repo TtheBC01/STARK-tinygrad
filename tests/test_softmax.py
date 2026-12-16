@@ -361,7 +361,7 @@ def test_the_proved_tensor_is_the_weighted_average(attention):
 def test_what_setup_writes_for_a_softmax(attention):
     s = attention
     commitment = json.loads(s.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m20"
+    assert commitment["arithmetizer"] == "stark-tinygrad-air/m21"
     tables = commitment["tables"]
     own = [t for t in tables if t["kind"] in ("softmax", "division", "exponential")]
     assert own == [

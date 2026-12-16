@@ -46,6 +46,10 @@ Operations
   integers ``a_k``, with ``m`` their sum, ``v = n * sum_k (a_k * x_k)**2 -
   m**2`` and ``d = (isqrt(v) + 1) * 2**s``: the quotient of
   ``(n * a_k * x_k - m) * g_k`` by ``d``, rounded half up, then saturate.
+
+Three more compute nothing: joining tensors, taking part of one, and a
+constant, a tensor that is the same for every input. Their elements are
+other tensors' elements, or the model's own, unchanged.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import numpy as np
 from tinygrad import Tensor, dtypes
@@ -652,6 +657,124 @@ class MaxPoolParams:
 
 
 # --------------------------------------------------------------------------
+# Joining tensors, taking part of one, and constants
+# --------------------------------------------------------------------------
+
+#: A (channels, height, width) tensor is a matrix of channels by positions.
+#: These say along which of the two tensors are joined or cut.
+CHANNELS, POSITIONS = "channels", "positions"
+
+
+def _check_axis(axis: str, shape: tuple[int, int] | None) -> tuple[int, int] | None:
+    if axis not in (CHANNELS, POSITIONS):
+        raise QuantError(f"an axis is {CHANNELS!r} or {POSITIONS!r}, got {axis!r}")
+    if shape is None:
+        return None
+    if axis == CHANNELS:
+        raise QuantError("a shape is for new positions; along the channels they stay as they are")
+    return _pair(shape, "shape", 1)
+
+
+def _arranged(shape: tuple[int, int] | None, positions: int) -> tuple[int, int]:
+    """The height and width of an output of that many positions: one row,
+    unless the model says otherwise."""
+    if shape is None:
+        return (1, positions)
+    if shape[0] * shape[1] != positions:
+        raise QuantError(f"{positions} positions cannot have height and width {shape}")
+    return shape
+
+
+def _matrix_shape(shape: tuple[int, ...], what: str) -> tuple[int, int, int]:
+    if len(shape) != 3:
+        raise QuantError(f"{what} reads (channels, height, width) tensors, not {tuple(shape)}")
+    return tuple(int(n) for n in shape)
+
+
+@dataclass(frozen=True)
+class ConcatLayer:
+    """Two or more tensors joined, in order, by their channels or by their
+    positions. They must be at one scale: nothing is computed."""
+
+    axis: str
+    #: The height and width of the output, where positions are joined. Left
+    #: out, its positions are one row.
+    shape: tuple[int, int] | None = None
+    #: A join has no activation. Give it to the layers that are joined.
+    table: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shape", _check_axis(self.axis, self.shape))
+
+    def output_shape(self, shapes: Sequence[tuple[int, ...]]) -> tuple[int, int, int]:
+        shapes = [_matrix_shape(shape, "a join") for shape in shapes]
+        if len(shapes) < 2:
+            raise QuantError("a join reads two tensors or more")
+        channels, h, w = shapes[0]
+        if self.axis == CHANNELS:
+            if any(shape[1:] != (h, w) for shape in shapes):
+                raise QuantError("tensors joined by their channels must have one height and width")
+            return (sum(shape[0] for shape in shapes), h, w)
+        if any(shape[0] != channels for shape in shapes):
+            raise QuantError("tensors joined by their positions must have as many channels")
+        return (channels, *_arranged(self.shape, sum(a * b for _, a, b in shapes)))
+
+
+@dataclass(frozen=True)
+class TakeLayer:
+    """The channels, or the positions, of a tensor from ``start`` up to but not
+    including ``stop``."""
+
+    axis: str
+    start: int
+    stop: int
+    #: As a join's.
+    shape: tuple[int, int] | None = None
+    table: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shape", _check_axis(self.axis, self.shape))
+        for name in ("start", "stop"):
+            value = getattr(self, name)
+            if not isinstance(value, (int, np.integer)) or isinstance(value, bool) or value < 0:
+                raise QuantError(f"{name} must be a non-negative integer, got {value!r}")
+            object.__setattr__(self, name, int(value))
+        if self.start >= self.stop:
+            raise QuantError(f"there is nothing from {self.start} up to {self.stop}")
+
+    def output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, int, int]:
+        channels, h, w = _matrix_shape(input_shape, "taking a part")
+        whole = channels if self.axis == CHANNELS else h * w
+        if self.stop > whole:
+            raise QuantError(f"cannot take up to {self.stop} of {whole} {self.axis}")
+        taken = self.stop - self.start
+        if self.axis == CHANNELS:
+            return (taken, h, w)
+        return (channels, *_arranged(self.shape, taken))
+
+
+@dataclass(frozen=True, eq=False)
+class ConstantLayer:
+    """A tensor that is part of the model: the same for every input."""
+
+    #: int8, shape (channels, height, width).
+    value: np.ndarray
+    table: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        value = self.value
+        if not isinstance(value, np.ndarray) or value.dtype != np.int8:
+            raise QuantError("a constant must be an int8 numpy array")
+        if value.ndim != 3 or value.size == 0:
+            raise QuantError(f"a constant has shape (channels, height, width), got {value.shape}")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ConstantLayer):
+            return NotImplemented
+        return np.array_equal(self.value, other.value)
+
+
+# --------------------------------------------------------------------------
 # Average pooling
 # --------------------------------------------------------------------------
 
@@ -1074,6 +1197,24 @@ def layer_norm_ref(x: np.ndarray, params: LayerNormParams) -> np.ndarray:
 # --------------------------------------------------------------------------
 
 
+def concat_ref(tensors: Sequence[np.ndarray], layer: ConcatLayer) -> np.ndarray:
+    """The tensors' channels one after another, or for each channel its
+    positions from every tensor in turn."""
+    for x in tensors:
+        _check_int8_array(x, "a joined tensor")
+    shape = layer.output_shape([x.shape for x in tensors])
+    matrices = [x.reshape(x.shape[0], -1) for x in tensors]
+    return np.concatenate(matrices, axis=0 if layer.axis == CHANNELS else 1).reshape(shape)
+
+
+def take_ref(x: np.ndarray, layer: TakeLayer) -> np.ndarray:
+    _check_int8_array(x, "x")
+    shape = layer.output_shape(x.shape)
+    matrix = x.reshape(x.shape[0], -1)
+    part = slice(layer.start, layer.stop)
+    return (matrix[part] if layer.axis == CHANNELS else matrix[:, part]).reshape(shape)
+
+
 def rescale_hints_ref(acc: np.ndarray, shift: int) -> tuple[np.ndarray, np.ndarray]:
     """The quotient and remainder the prover supplies for a rescale.
 
@@ -1306,6 +1447,28 @@ def rounded_quotient(acc: Tensor, total: Tensor) -> Tensor:
 def softmax_average(scores: Tensor, values: Tensor, params: SoftmaxParams) -> Tensor:
     """Softmax and the product after it. int8 in, int8 out."""
     return rounded_quotient(*softmax_sums(scores, values, params)).cast(dtypes.int8)
+
+
+def concat(tensors: Sequence[Tensor], layer: ConcatLayer) -> Tensor:
+    """Joins (channels, height, width) tensors, or batches of them."""
+    for x in tensors:
+        _require_dtype(x, dtypes.int8, "a joined tensor")
+    shape = layer.output_shape([tuple(x.shape[-3:]) for x in tensors])
+    batch = tuple(tensors[0].shape[:-3])
+    matrices = [x.reshape(*batch, x.shape[-3], -1) for x in tensors]
+    joined = matrices[0].cat(*matrices[1:], dim=-2 if layer.axis == CHANNELS else -1)
+    return joined.reshape(*batch, *shape)
+
+
+def take(x: Tensor, layer: TakeLayer) -> Tensor:
+    """Takes part of a (channels, height, width) tensor, or of a batch."""
+    _require_dtype(x, dtypes.int8, "x")
+    shape = layer.output_shape(tuple(x.shape[-3:]))
+    batch = tuple(x.shape[:-3])
+    matrix = x.reshape(*batch, x.shape[-3], -1)
+    part = slice(layer.start, layer.stop)
+    taken = matrix[..., part, :] if layer.axis == CHANNELS else matrix[..., part]
+    return taken.reshape(*batch, *shape)
 
 
 def integer_root(v: Tensor) -> Tensor:

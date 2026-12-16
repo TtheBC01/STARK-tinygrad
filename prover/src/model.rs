@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m20";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m21";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -1404,6 +1404,178 @@ impl NormOp {
     }
 }
 
+/// Which of the two operations that move elements about a [`CopyOp`] is. The
+/// prover does not treat them differently: what each output element is a copy
+/// of says everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyKind {
+    Concat,
+    Take,
+}
+
+/// A tensor whose elements are elements of other tensors, unchanged: several
+/// tensors joined, or a part of one.
+///
+/// There is no arithmetic and no activation in it. A tensor's shape has no
+/// meaning here either: elements are counted in row-major order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyOp {
+    pub name: String,
+    pub kind: CopyKind,
+    /// The tensors read, and how many elements each has.
+    pub inputs: Vec<String>,
+    pub input_lens: Vec<usize>,
+    pub output: String,
+    /// For each output element, which input it is from and which element of
+    /// it.
+    pub sources: Vec<(usize, usize)>,
+}
+
+/// Which way tensors are joined or cut: by channels, or by positions. A
+/// (channels, height, width) tensor is a matrix of channels by positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Axis {
+    Channels,
+    Positions,
+}
+
+impl CopyOp {
+    fn new(
+        name: &str,
+        kind: CopyKind,
+        inputs: &[&str],
+        input_lens: Vec<usize>,
+        output: &str,
+        sources: Vec<(usize, usize)>,
+    ) -> Result<Self, ModelError> {
+        check_name("operation", name)?;
+        for tensor in inputs.iter().chain([&output]) {
+            check_name("tensor", tensor)?;
+        }
+        debug_assert!(sources.iter().all(|&(i, at)| at < input_lens[i]));
+        Ok(Self {
+            name: name.into(),
+            kind,
+            inputs: inputs.iter().map(|&tensor| tensor.into()).collect(),
+            input_lens,
+            output: output.into(),
+            sources,
+        })
+    }
+
+    /// Two or more tensors joined along `axis`, in order. Each is given by
+    /// its name, channels and positions; they must agree in the other one.
+    pub fn concat(
+        name: &str,
+        inputs: &[(&str, usize, usize)],
+        output: &str,
+        axis: Axis,
+    ) -> Result<Self, ModelError> {
+        if inputs.len() < 2 {
+            return err(format!("{name}: a join reads two tensors or more"));
+        }
+        let (_, channels, positions) = inputs[0];
+        let agree = inputs.iter().all(|&(_, c, p)| match axis {
+            Axis::Channels => p == positions,
+            Axis::Positions => c == channels,
+        });
+        if !agree {
+            return err(format!(
+                "{name}: tensors joined along one axis must be alike in the other"
+            ));
+        }
+        let lens = inputs
+            .iter()
+            .map(|&(_, c, p)| check_tensor_len(name, c, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        check_tensor_len(name, lens.iter().sum(), 1)?;
+        let sources = match axis {
+            // Channels are whole runs of elements, one after another.
+            Axis::Channels => (0..inputs.len())
+                .flat_map(|i| (0..lens[i]).map(move |at| (i, at)))
+                .collect(),
+            // Each channel has its positions from every tensor in turn.
+            Axis::Positions => (0..channels)
+                .flat_map(|c| {
+                    inputs
+                        .iter()
+                        .enumerate()
+                        .flat_map(move |(i, &(_, _, p))| (0..p).map(move |at| (i, c * p + at)))
+                })
+                .collect(),
+        };
+        let names: Vec<&str> = inputs.iter().map(|&(tensor, _, _)| tensor).collect();
+        Self::new(name, CopyKind::Concat, &names, lens, output, sources)
+    }
+
+    /// The channels, or the positions, from `range.start` up to but not
+    /// including `range.end` of one tensor of `channels` by `positions`.
+    pub fn take(
+        name: &str,
+        input: &str,
+        [channels, positions]: [usize; 2],
+        output: &str,
+        axis: Axis,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self, ModelError> {
+        let len = check_tensor_len(name, channels, positions)?;
+        let whole = match axis {
+            Axis::Channels => channels,
+            Axis::Positions => positions,
+        };
+        if range.is_empty() || range.end > whole {
+            return err(format!(
+                "{name}: cannot take from {} up to {} of {whole}",
+                range.start, range.end
+            ));
+        }
+        let sources = match axis {
+            Axis::Channels => (range.start * positions..range.end * positions)
+                .map(|at| (0, at))
+                .collect(),
+            Axis::Positions => (0..channels)
+                .flat_map(|c| range.clone().map(move |p| (0, c * positions + p)))
+                .collect(),
+        };
+        Self::new(name, CopyKind::Take, &[input], vec![len], output, sources)
+    }
+}
+
+/// How many elements a tensor has, if it has some and not absurdly many.
+fn check_tensor_len(name: &str, channels: usize, positions: usize) -> Result<usize, ModelError> {
+    channels
+        .checked_mul(positions)
+        .filter(|&n| (1..=1 << MAX_LOG_TABLE_SIZE).contains(&n))
+        .ok_or_else(|| {
+            ModelError(format!(
+                "{name}: a tensor needs at least one element and not absurdly many"
+            ))
+        })
+}
+
+/// A tensor that is the same for every input: part of the model, like a
+/// weight, but read by other operations as a computed tensor is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstantOp {
+    pub name: String,
+    pub output: String,
+    pub values: Vec<i8>,
+}
+
+impl ConstantOp {
+    pub fn new(name: &str, output: &str, values: Vec<i8>) -> Result<Self, ModelError> {
+        check_name("operation", name)?;
+        check_name("tensor", output)?;
+        check_tensor_len(name, values.len(), 1)?;
+        Ok(Self {
+            name: name.into(),
+            output: output.into(),
+            values,
+        })
+    }
+}
+
 /// One operation of a model.
 // A model has at most a few dozen of these, so the layers are held inline.
 #[allow(clippy::large_enum_variant)]
@@ -1416,6 +1588,21 @@ pub enum Op {
     Dot(DotOp),
     Softmax(SoftmaxOp),
     Norm(NormOp),
+    /// Tensors joined, or a part of one.
+    Copy(CopyOp),
+    Constant(ConstantOp),
+}
+
+impl From<CopyOp> for Op {
+    fn from(op: CopyOp) -> Self {
+        Op::Copy(op)
+    }
+}
+
+impl From<ConstantOp> for Op {
+    fn from(op: ConstantOp) -> Self {
+        Op::Constant(op)
+    }
 }
 
 impl From<LinearOp> for Op {
@@ -1463,6 +1650,8 @@ impl Op {
             Op::Dot(op) => &op.name,
             Op::Softmax(op) => &op.name,
             Op::Norm(op) => &op.name,
+            Op::Copy(op) => &op.name,
+            Op::Constant(op) => &op.name,
         }
     }
 
@@ -1474,10 +1663,12 @@ impl Op {
             Op::Dot(op) => &op.output,
             Op::Softmax(op) => &op.output,
             Op::Norm(op) => &op.output,
+            Op::Copy(op) => &op.output,
+            Op::Constant(op) => &op.output,
         }
     }
 
-    /// The tensors read, in order.
+    /// The tensors read, in order. A constant reads none.
     pub fn input_names(&self) -> Vec<&str> {
         match self {
             Op::Linear(op) => vec![&op.input],
@@ -1486,6 +1677,8 @@ impl Op {
             Op::Dot(op) => vec![&op.a, &op.b],
             Op::Softmax(op) => vec![&op.scores, &op.values],
             Op::Norm(op) => vec![&op.input],
+            Op::Copy(op) => op.inputs.iter().map(String::as_str).collect(),
+            Op::Constant(_) => vec![],
         }
     }
 
@@ -1498,6 +1691,8 @@ impl Op {
             Op::Dot(op) => vec![op.channels * op.a_positions, op.channels * op.b_positions],
             Op::Softmax(op) => vec![op.runs() * op.keys, op.channels * op.keys],
             Op::Norm(op) => vec![op.n()],
+            Op::Copy(op) => op.input_lens.clone(),
+            Op::Constant(_) => vec![],
         }
     }
 
@@ -1510,23 +1705,29 @@ impl Op {
             Op::Dot(op) => op.n_out,
             Op::Softmax(op) => op.n_out(),
             Op::Norm(op) => op.n(),
+            Op::Copy(op) => op.sources.len(),
+            Op::Constant(op) => op.values.len(),
         }
     }
 
-    pub fn table(&self) -> &[i8] {
+    /// The activation table. None for an operation that computes nothing: a
+    /// join, a part, or a constant.
+    pub fn table(&self) -> Option<&[i8]> {
         match self {
-            Op::Linear(op) => &op.table,
-            Op::Add(op) => &op.table,
-            Op::MaxPool(op) => &op.table,
-            Op::Dot(op) => &op.table,
-            Op::Softmax(op) => &op.table,
-            Op::Norm(op) => &op.table,
+            Op::Linear(op) => Some(&op.table),
+            Op::Add(op) => Some(&op.table),
+            Op::MaxPool(op) => Some(&op.table),
+            Op::Dot(op) => Some(&op.table),
+            Op::Softmax(op) => Some(&op.table),
+            Op::Norm(op) => Some(&op.table),
+            Op::Copy(_) | Op::Constant(_) => None,
         }
     }
 
-    /// The activation's output for a saturated value.
+    /// The activation's output for a saturated value. Panics for an
+    /// operation with no activation.
     pub fn activate(&self, x: i8) -> i8 {
-        self.table()[(x as i16 + 128) as usize]
+        self.table().expect("an operation with an activation")[(x as i16 + 128) as usize]
     }
 
     /// The rescale shift and quotient width of an operation that rescales:
@@ -1535,7 +1736,7 @@ impl Op {
         match self {
             Op::Linear(op) => Some((op.shift, op.bound.q_bits)),
             Op::Add(op) => op.bound.map(|bound| (op.shift, bound.q_bits)),
-            Op::MaxPool(_) | Op::Softmax(_) | Op::Norm(_) => None,
+            Op::MaxPool(_) | Op::Softmax(_) | Op::Norm(_) | Op::Copy(_) | Op::Constant(_) => None,
             Op::Dot(op) => Some((op.shift, op.bound.q_bits)),
         }
     }
@@ -1543,14 +1744,14 @@ impl Op {
     pub fn as_linear(&self) -> Option<&LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => None,
+            _ => None,
         }
     }
 
     pub fn as_linear_mut(&mut self) -> Option<&mut LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => None,
+            _ => None,
         }
     }
 
@@ -1703,6 +1904,8 @@ pub struct Model {
     inputs: Vec<Vec<usize>>,
     /// The element count of each tensor.
     tensor_lens: Vec<usize>,
+    /// The name of tensor 0.
+    input_name: String,
 }
 
 impl Model {
@@ -1712,9 +1915,29 @@ impl Model {
         if ops.is_empty() || ops.len() > MAX_OPS {
             return err(format!("a model has between 1 and {MAX_OPS} operations"));
         }
-        // The model's input is what the first operation reads.
-        let mut names: Vec<&str> = vec![ops[0].input_names()[0]];
-        let mut tensor_lens = vec![ops[0].input_lens()[0]];
+        // The model's input is the first tensor read that no operation has
+        // written. That is what the first operation reads, unless it is a
+        // constant.
+        let mut written: Vec<&str> = Vec::new();
+        let mut found = None;
+        for op in &ops {
+            let mut reads = op.input_names().into_iter().zip(op.input_lens());
+            found = reads.find(|(name, _)| !written.contains(name));
+            if found.is_some() {
+                break;
+            }
+            written.push(op.output());
+        }
+        let Some((input_name, input_len)) = found else {
+            return err("a model must read its input");
+        };
+        // Every proof has a table for the activations, and a model that only
+        // moves elements about would have nothing to put in it.
+        if ops.iter().all(|op| op.table().is_none()) {
+            return err("a model needs an operation that computes something");
+        }
+        let mut names: Vec<&str> = vec![input_name];
+        let mut tensor_lens = vec![input_len];
         let mut inputs = Vec::with_capacity(ops.len());
         let mut read = vec![false; ops.len() + 1];
         for op in &ops {
@@ -1756,10 +1979,12 @@ impl Model {
                 names[unread]
             ));
         }
+        let input_name = input_name.to_string();
         Ok(Self {
             ops,
             inputs,
             tensor_lens,
+            input_name,
         })
     }
 
@@ -1782,7 +2007,7 @@ impl Model {
     }
 
     pub fn input_name(&self) -> &str {
-        self.ops[0].input_names()[0]
+        &self.input_name
     }
 
     pub fn output_name(&self) -> &str {
@@ -1819,13 +2044,14 @@ impl Model {
     /// that reads it. A table with a row per multiply reads an element once
     /// per multiply; a matmul check table reads it once for every place it
     /// has in the layer's unfold; an add reads it once, and so does each side
-    /// of a channel dot or of a softmax, and a layer normalization; a max pooling reads it once for every window it is
-    /// in. The last tensor is the model's
+    /// of a channel dot or of a softmax, and a layer normalization; a max
+    /// pooling reads it once for every window it is in; a join or a part reads
+    /// it once for every copy it makes of it, which may be none. The last tensor is the model's
     /// output, read once per element by the verifier.
     pub fn read_counts(&self, tensor: usize) -> Vec<u32> {
         let mut counts = vec![0u32; self.tensor_lens[tensor]];
         for (op, inputs) in self.ops.iter().zip(&self.inputs) {
-            for _ in inputs.iter().filter(|&&t| t == tensor) {
+            for (which, _) in inputs.iter().enumerate().filter(|(_, &t)| t == tensor) {
                 match op {
                     Op::Linear(op) if op.matmul == Matmul::Rows => {
                         for &input in &op.wiring.input_index {
@@ -1842,6 +2068,12 @@ impl Model {
                     Op::Add(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => {
                         counts.iter_mut().for_each(|c| *c += 1)
                     }
+                    Op::Copy(op) => {
+                        for &(_, at) in op.sources.iter().filter(|&&(i, _)| i == which) {
+                            counts[at] += 1;
+                        }
+                    }
+                    Op::Constant(_) => unreachable!("a constant reads nothing"),
                     Op::MaxPool(op) => {
                         for &input in &op.unfold {
                             if let Ok(input) = usize::try_from(input) {
@@ -1940,6 +2172,24 @@ enum OperationJson {
         shift: u32,
         table: Vec<i64>,
     },
+    Concat {
+        name: String,
+        inputs: Vec<String>,
+        output: String,
+        axis: Axis,
+    },
+    Take {
+        name: String,
+        input: String,
+        output: String,
+        axis: Axis,
+        start: usize,
+        stop: usize,
+    },
+    Constant {
+        name: String,
+        output: String,
+    },
 }
 
 impl OperationJson {
@@ -1951,7 +2201,10 @@ impl OperationJson {
             | OperationJson::MaxPool2d { name, .. }
             | OperationJson::ChannelDot { name, .. }
             | OperationJson::SoftmaxAverage { name, .. }
-            | OperationJson::LayerNorm { name, .. } => name,
+            | OperationJson::LayerNorm { name, .. }
+            | OperationJson::Concat { name, .. }
+            | OperationJson::Take { name, .. }
+            | OperationJson::Constant { name, .. } => name,
         }
     }
 }
@@ -1976,6 +2229,24 @@ fn int8_table(table: &[i64]) -> Result<Vec<i8>, ModelError> {
                 .map_err(|_| ModelError(format!("activation table entry {v} is not int8")))
         })
         .collect()
+}
+
+const THREE_AXES: &str = "reads (channels, height, width) tensors";
+
+/// The shape an output is declared with, where an operation says only how
+/// many positions it has. How they are arranged is for its readers.
+fn arranged(
+    name: &str,
+    declared: &[usize],
+    channels: usize,
+    positions: usize,
+) -> Result<Vec<usize>, ModelError> {
+    match *declared {
+        [_, h, w] if h.checked_mul(w) == Some(positions) => Ok(vec![channels, h, w]),
+        _ => err(format!(
+            "{name}: the output must be declared with {positions} positions"
+        )),
+    }
 }
 
 impl Model {
@@ -2032,7 +2303,14 @@ impl Model {
                 // shapes'.
                 OperationJson::Add { .. }
                 | OperationJson::ChannelDot { .. }
-                | OperationJson::SoftmaxAverage { .. } => continue,
+                | OperationJson::SoftmaxAverage { .. }
+                | OperationJson::Concat { .. }
+                | OperationJson::Take { .. } => continue,
+                // A constant is its values.
+                OperationJson::Constant { .. } => {
+                    weight_keys.push(format!("{name}.value"));
+                    continue;
+                }
                 // No wiring either, but two integers for each channel.
                 OperationJson::LayerNorm { .. } => {
                     weight_keys.extend(["scale", "gain"].map(|part| format!("{name}.{part}")));
@@ -2373,6 +2651,81 @@ impl Model {
                     );
                     output_shapes.push(vec![channels, h, w]);
                 }
+                OperationJson::Concat {
+                    name,
+                    inputs,
+                    output,
+                    axis,
+                } => {
+                    let sides = inputs
+                        .iter()
+                        .map(|input| match shape_of(input)? {
+                            &[c, h, w] => Ok([c, h, w]),
+                            _ => err(format!("{name}: a join {THREE_AXES}")),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let matrices = inputs
+                        .iter()
+                        .zip(&sides)
+                        .map(|(input, &[c, h, w])| {
+                            let positions = check_tensor_len(name, h, w)?;
+                            Ok((input.as_str(), c, positions))
+                        })
+                        .collect::<Result<Vec<_>, ModelError>>()?;
+                    let copy = CopyOp::concat(name, &matrices, output, *axis)?;
+                    let shape = match axis {
+                        // The positions stay as they are, so they must be
+                        // arranged alike.
+                        Axis::Channels => {
+                            let [_, h, w] = sides[0];
+                            if sides.iter().any(|side| side[1..] != [h, w]) {
+                                return err(format!(
+                                    "{name}: tensors joined by their channels must have one \
+                                     height and width"
+                                ));
+                            }
+                            vec![sides.iter().map(|side| side[0]).sum(), h, w]
+                        }
+                        Axis::Positions => {
+                            let positions = matrices.iter().map(|&(_, _, p)| p).sum();
+                            arranged(name, shape_of(output)?, sides[0][0], positions)?
+                        }
+                    };
+                    ops.push(copy.into());
+                    output_shapes.push(shape);
+                }
+                OperationJson::Take {
+                    name,
+                    input,
+                    output,
+                    axis,
+                    start,
+                    stop,
+                } => {
+                    let [c, h, w] = shape_of(input)?[..] else {
+                        return err(format!("{name}: taking a part {THREE_AXES}"));
+                    };
+                    let matrix = [c, check_tensor_len(name, h, w)?];
+                    let copy = CopyOp::take(name, input, matrix, output, *axis, *start..*stop)?;
+                    let taken = stop - start;
+                    let shape = match axis {
+                        Axis::Channels => vec![taken, h, w],
+                        Axis::Positions => arranged(name, shape_of(output)?, c, taken)?,
+                    };
+                    ops.push(copy.into());
+                    output_shapes.push(shape);
+                }
+                OperationJson::Constant { name, output } => {
+                    let value = weights.array(&key("value"), DType::I8)?;
+                    if value.shape.len() != 3 {
+                        return err(format!(
+                            "{name}: a constant has shape (channels, height, width)"
+                        ));
+                    }
+                    let values = value.data.iter().map(|&v| v as i8).collect();
+                    ops.push(ConstantOp::new(name, output, values)?.into());
+                    output_shapes.push(value.shape.clone());
+                }
             }
         }
         let model = Self::new(ops)?;
@@ -2450,7 +2803,8 @@ impl PublicIo {
 ///
 /// An add has no accumulator and no rescale: its `acc`, `q` and `r` are
 /// empty. What it saturates is the sum of its inputs, which is not a value
-/// the prover supplies.
+/// the prover supplies. A join, a part and a constant have `y` and nothing
+/// else.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerWitness {
     /// The accumulators.
@@ -2657,6 +3011,18 @@ impl LayerWitness {
                     .collect();
                 Self::from_norm_sums(norm, inputs[0], sums)
             }
+            Op::Copy(copy) => Self {
+                y: copy
+                    .sources
+                    .iter()
+                    .map(|&(input, at)| inputs[input][at] as i64)
+                    .collect(),
+                ..Self::default()
+            },
+            Op::Constant(constant) => Self {
+                y: constant.values.iter().map(|&v| v as i64).collect(),
+                ..Self::default()
+            },
         }
     }
 }
@@ -2733,6 +3099,7 @@ impl ModelWitness {
                 Op::MaxPool(_) => &MAX_POOL_HINTS,
                 Op::Softmax(_) => &SOFTMAX_HINTS,
                 Op::Norm(_) => &NORM_HINTS,
+                Op::Copy(_) | Op::Constant(_) => &[],
             }
         };
         // A hint has an entry for each output element, but for some of a
@@ -2747,7 +3114,10 @@ impl ModelWitness {
         let mut expected = vec![model.input_name().to_string()];
         for op in &model.ops {
             expected.push(op.output().to_string());
-            expected.push(format!("{}.pre", op.name()));
+            // What an activation reads, for an operation that has one.
+            if op.table().is_some() {
+                expected.push(format!("{}.pre", op.name()));
+            }
             expected.extend(hints(op).iter().map(|part| format!("{}.{part}", op.name())));
         }
         witness.require_keys(&expected)?;
@@ -2777,7 +3147,10 @@ impl ModelWitness {
             let (sum, squares, root) = (hint("sum")?, hint("squares")?, hint("root")?);
             layers.push(LayerWitness {
                 y: read(op.output().to_string(), DType::I8, n)?,
-                pre: read(key("pre"), DType::I8, n)?,
+                pre: match op.table() {
+                    Some(_) => read(key("pre"), DType::I8, n)?,
+                    None => vec![],
+                },
                 acc,
                 q,
                 r,
@@ -4088,5 +4461,127 @@ mod tests {
         assert!(scaled([0, 0], 28).is_ok());
         assert!(AddOp::scaled("s", "a", "b", "y", 0, [0, 1], 1, identity_table()).is_err());
         assert!(AddOp::scaled("s", "a", "b", "y", 4, [0, 1], 1, vec![0; 3]).is_err());
+    }
+
+    #[test]
+    fn joins_and_parts_by_hand() {
+        let concat = |inputs: &[(&str, usize, usize)], axis| {
+            CopyOp::concat("join", inputs, "y", axis).map(|op| op.sources)
+        };
+        // Two channels, of one and two positions.
+        assert_eq!(
+            concat(&[("a", 2, 1), ("b", 2, 2)], Axis::Positions).unwrap(),
+            [(0, 0), (1, 0), (1, 1), (0, 1), (1, 2), (1, 3)]
+        );
+        assert_eq!(
+            concat(&[("a", 1, 2), ("b", 2, 2)], Axis::Channels).unwrap(),
+            [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)]
+        );
+        let huge = 1 << MAX_LOG_TABLE_SIZE;
+        for (inputs, axis) in [
+            (vec![("a", 2, 1)], Axis::Positions),
+            (vec![], Axis::Channels),
+            (vec![("a", 2, 1), ("b", 3, 1)], Axis::Positions),
+            (vec![("a", 2, 1), ("b", 2, 2)], Axis::Channels),
+            (vec![("a", 2, 0), ("b", 2, 1)], Axis::Positions),
+            (vec![("a", 1, huge), ("b", 1, 1)], Axis::Positions),
+            (vec![("a", usize::MAX, 2), ("b", 1, 2)], Axis::Channels),
+            (vec![("a/b", 2, 1), ("b", 2, 1)], Axis::Positions),
+        ] {
+            assert!(concat(&inputs, axis).is_err(), "{inputs:?}");
+        }
+
+        let take =
+            |range, axis| CopyOp::take("part", "x", [2, 3], "y", axis, range).map(|op| op.sources);
+        assert_eq!(
+            take(1..3, Axis::Positions).unwrap(),
+            [(0, 1), (0, 2), (0, 4), (0, 5)]
+        );
+        assert_eq!(
+            take(1..2, Axis::Channels).unwrap(),
+            [(0, 3), (0, 4), (0, 5)]
+        );
+        assert_eq!(take(0..2, Axis::Channels).unwrap().len(), 6);
+        #[allow(clippy::reversed_empty_ranges)]
+        for (range, axis) in [
+            (0..4, Axis::Positions),
+            (0..3, Axis::Channels),
+            (1..1, Axis::Positions),
+            (2..1, Axis::Positions),
+            (3..usize::MAX, Axis::Positions),
+        ] {
+            assert!(take(range.clone(), axis).is_err(), "{range:?}");
+        }
+        assert!(ConstantOp::new("c", "y", vec![]).is_err());
+    }
+
+    #[test]
+    fn a_model_may_begin_with_constants() {
+        let constant = |name: &str, output: &str| -> Op {
+            ConstantOp::new(name, output, vec![1, 2]).unwrap().into()
+        };
+        let add = |name: &str, a: &str, b: &str, output: &str| -> Op {
+            AddOp::new(name, a, b, output, 2, identity_table())
+                .unwrap()
+                .into()
+        };
+        let ops = vec![
+            constant("a", "p"),
+            constant("b", "q"),
+            add("first", "p", "q", "r"),
+            add("second", "r", "x", "y"),
+        ];
+        let model = Model::new(ops).unwrap();
+        assert_eq!(model.input_name(), "x");
+        assert_eq!((model.inputs(0), model.inputs(3)), (&[][..], &[3, 0][..]));
+        assert_eq!(model.tensor_name(0), "x");
+        let witness = ModelWitness::honest(&model, &[10, 20]);
+        assert_eq!(witness.layers[3].y, [12, 24]);
+        // No input; a constant nothing reads; a tensor read before it is
+        // written; and a model that only moves its input about.
+        let part = || -> Op {
+            CopyOp::take("part", "x", [1, 2], "y", Axis::Positions, 0..1)
+                .unwrap()
+                .into()
+        };
+        for bad in [
+            vec![constant("a", "p")],
+            vec![constant("a", "p"), add("first", "p", "p", "y")],
+            vec![constant("a", "p"), add("first", "x", "x", "y")],
+            vec![add("first", "x", "p", "y"), constant("a", "p")],
+            vec![part()],
+        ] {
+            assert!(Model::new(bad.clone()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// How often an element is read depends on how often it is copied, which
+    /// may be never.
+    #[test]
+    fn copies_count_as_reads() {
+        let ops: Vec<Op> = vec![
+            CopyOp::take("part", "x", [2, 3], "p", Axis::Positions, 1..2)
+                .unwrap()
+                .into(),
+            CopyOp::concat(
+                "join",
+                &[("p", 2, 1), ("x", 2, 3), ("p", 2, 1)],
+                "j",
+                Axis::Positions,
+            )
+            .unwrap()
+            .into(),
+            CopyOp::take("end", "j", [2, 5], "e", Axis::Positions, 3..5)
+                .unwrap()
+                .into(),
+            AddOp::new("add", "e", "e", "y", 4, identity_table())
+                .unwrap()
+                .into(),
+        ];
+        let model = Model::new(ops).unwrap();
+        assert_eq!(model.read_counts(0), [1, 2, 1, 1, 2, 1]);
+        assert_eq!(model.read_counts(1), [2, 2]);
+        assert_eq!(model.read_counts(2), [0, 0, 0, 1, 1, 0, 0, 0, 1, 1]);
+        assert_eq!(model.read_counts(3), [2; 4]);
     }
 }

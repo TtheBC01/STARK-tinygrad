@@ -24,7 +24,7 @@ is not one the recorder produced.
 from __future__ import annotations
 
 import contextvars
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,6 +33,8 @@ from tinygrad import Tensor, dtypes
 from . import quant
 from .quant import (
     AddParams,
+    ConcatLayer,
+    ConstantLayer,
     ConvParams,
     DotParams,
     LayerNormParams,
@@ -40,10 +42,15 @@ from .quant import (
     MaxPoolParams,
     QuantError,
     SoftmaxParams,
+    TakeLayer,
 )
 
 LINEAR, CONV2D, ADD, MAX_POOL2D = "linear", "conv2d", "add", "max_pool2d"
 CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM = "channel_dot", "softmax_average", "layer_norm"
+CONCAT, TAKE, CONSTANT = "concat", "take", "constant"
+#: The kinds that compute nothing. They have no activation, and no values but
+#: their output.
+MOVING_KINDS = (CONCAT, TAKE, CONSTANT)
 
 
 @dataclass
@@ -61,6 +68,9 @@ class RecordedOp:
         | DotParams
         | SoftmaxParams
         | LayerNormParams
+        | ConcatLayer
+        | TakeLayer
+        | ConstantLayer
     )
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
@@ -76,7 +86,8 @@ class RecordedOp:
     #: The value that is saturated: the rescaled accumulator, or for an add
     #: the sum of its inputs. For a max pooling it is the maximum, and for a
     #: softmax the average, which are int8 already. For a layer
-    #: normalization it is the rounded quotient.
+    #: normalization it is the rounded quotient. For a layer that computes
+    #: nothing this, and the next, are its output.
     q: Tensor
     #: The saturated value, before any activation.
     pre: Tensor
@@ -196,9 +207,45 @@ class Recorder:
         q = quant.max_pool_max(x, params).realize()
         return self._append(MAX_POOL2D, params, (index,), (x,), None, q)
 
+    def _append_moved(self, kind, layer, inputs, tensors, out: Tensor) -> Tensor:
+        out = out.realize()
+        self.ops.append(
+            RecordedOp(
+                kind=kind,
+                params=layer,
+                table=None,
+                inputs=inputs,
+                input_tensors=tensors,
+                acc=None,
+                q=out,
+                pre=out,
+                output=out,
+            )
+        )
+        self._read.update(inputs)
+        self._register(out, len(self.ops))
+        return out
+
+    def concat(self, tensors: tuple[Tensor, ...], layer: ConcatLayer) -> Tensor:
+        inputs = tuple(self._require(x, "a join") for x in tensors)
+        return self._append_moved(CONCAT, layer, inputs, tensors, quant.concat(tensors, layer))
+
+    def take(self, x: Tensor, layer: TakeLayer) -> Tensor:
+        index = self._require(x, "taking a part")
+        return self._append_moved(TAKE, layer, (index,), (x,), quant.take(x, layer))
+
+    def constant(self, layer: ConstantLayer) -> Tensor:
+        value = Tensor(layer.value, device=self.input.device)
+        return self._append_moved(CONSTANT, layer, (), (), value)
+
     def activation(self, x: Tensor, table: np.ndarray) -> Tensor:
         index = self._require(x, "an activation")
         op = self.ops[index - 1] if index > 0 else None
+        if op is not None and op.kind in MOVING_KINDS:
+            raise QuantError(
+                "an activation cannot follow a join, a part or a constant, which compute "
+                "nothing; apply it to the layers whose outputs they read"
+            )
         # The table is applied inside the layer that produced the value, so
         # the value must come straight from a layer, must not have a table
         # already, and must not have been read by anything else.
@@ -318,6 +365,62 @@ def layer_norm(x: Tensor, params: LayerNormParams) -> Tensor:
     if recorder is None:
         return quant.layer_norm(x, params)
     return recorder.layer_norm(x, params)
+
+
+def concat(
+    tensors: Sequence[Tensor], *, axis: str, shape: tuple[int, int] | None = None
+) -> Tensor:
+    """Two or more (channels, height, width) int8 tensors joined, in order.
+
+    With ``axis="channels"`` they have one height and width. With
+    ``axis="positions"`` they have as many channels, and any heights and
+    widths: each channel has its positions from every tensor in turn, in
+    row-major order. ``shape`` is then the output's height and width; left
+    out, the positions are one row.
+
+    Nothing is computed, so the tensors must be at one scale. A tensor may be
+    joined to itself.
+    """
+    tensors = tuple(tensors)
+    if any(not isinstance(x, Tensor) for x in tensors):
+        raise QuantError("a join reads Tensors")
+    layer = ConcatLayer(axis, shape)
+    layer.output_shape([tuple(x.shape) for x in tensors])
+    recorder = _active.get()
+    if recorder is None:
+        return quant.concat(tensors, layer)
+    return recorder.concat(tensors, layer)
+
+
+def take(
+    x: Tensor, start: int, stop: int, *, axis: str, shape: tuple[int, int] | None = None
+) -> Tensor:
+    """The channels, or the positions, of a (channels, height, width) int8
+    tensor from ``start`` up to but not including ``stop``. ``axis`` and
+    ``shape`` are as for `concat`."""
+    if not isinstance(x, Tensor):
+        raise QuantError("taking a part reads a Tensor")
+    layer = TakeLayer(axis, start, stop, shape)
+    layer.output_shape(tuple(x.shape))
+    recorder = _active.get()
+    if recorder is None:
+        return quant.take(x, layer)
+    return recorder.take(x, layer)
+
+
+def constant(value: np.ndarray, *, device: str | None = None) -> Tensor:
+    """A (channels, height, width) int8 tensor that is the same for every
+    input. It is part of the model, as a weight is, and other layers read it
+    like any tensor.
+
+    ``device`` matters only when the model is called outside of `export` and
+    `run`, where a constant goes to the model input's device by itself.
+    """
+    layer = ConstantLayer(value)
+    recorder = _active.get()
+    if recorder is None:
+        return Tensor(value, device=device)
+    return recorder.constant(layer)
 
 
 def activation(x: Tensor, table: np.ndarray) -> Tensor:

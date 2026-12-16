@@ -454,7 +454,7 @@ def test_the_proved_tensors_are_the_maxima(maxpooled):
 def test_what_setup_writes_for_a_max_pooling(maxpooled):
     p = maxpooled
     commitment = json.loads(p.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m20"
+    assert commitment["arithmetizer"] == "stark-tinygrad-air/m21"
     assert [info["kind"] for info in commitment["info"]] == [
         "conv2d",
         "max_pool2d",
@@ -475,7 +475,7 @@ def test_what_setup_writes_for_a_max_pooling(maxpooled):
     assert kinds.index("max_pool") < kinds.index("activation")
     # The description: a type of its own, with its shape and no shift.
     model = json.loads((p.model_dir / "model.json").read_text())
-    assert model["arithmetizer"] == "stark-tinygrad-air/m20"
+    assert model["arithmetizer"] == "stark-tinygrad-air/m21"
     described = model["operations"][3]
     assert described == {
         "name": "op3",

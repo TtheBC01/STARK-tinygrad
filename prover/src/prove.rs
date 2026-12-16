@@ -35,9 +35,9 @@ use crate::commitment::{
     MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
-    softmax_limbs, AddOp, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError, ModelWitness,
-    NormOp, NormSums, Op, PublicIo, SoftmaxOp, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE,
-    QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
+    softmax_limbs, AddOp, CopyKind, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError,
+    ModelWitness, NormOp, NormSums, Op, PublicIo, SoftmaxOp, ARITHMETIZER, FIELD,
+    MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
@@ -143,21 +143,22 @@ impl DotChecked for SoftmaxOp {
 /// Which activation table each operation uses, and for each activation
 /// table the first operation that uses it. Two operations with the same 256
 /// entries use the same table; tables are numbered in the order they first
-/// appear.
-fn activation_tables(model: &Model) -> (Vec<u32>, Vec<usize>) {
+/// appear. None for an operation with no activation.
+fn activation_tables(model: &Model) -> (Vec<Option<u32>>, Vec<usize>) {
     let mut first: Vec<usize> = Vec::new();
     let of_op = model
         .ops
         .iter()
         .enumerate()
         .map(|(k, op)| {
+            let own = op.table()?;
             let known = first
                 .iter()
-                .position(|&other| model.ops[other].table() == op.table());
-            known.unwrap_or_else(|| {
+                .position(|&other| model.ops[other].table() == Some(own));
+            Some(known.unwrap_or_else(|| {
                 first.push(k);
                 first.len() - 1
-            }) as u32
+            }) as u32)
         })
         .collect();
     (of_op, first)
@@ -199,8 +200,8 @@ fn helper_rows(op: &Op) -> usize {
     }
 }
 
-/// How many rows an operation has in the table of its multiplies, its add
-/// or its pooling, and in its rescale or division table.
+/// How many rows an operation has in the table of its multiplies, its add,
+/// its pooling, its copies or its constants, and in its rescale or division table.
 fn real_rows(op: &Op) -> (usize, usize) {
     match op {
         Op::Linear(op) => (
@@ -217,6 +218,7 @@ fn real_rows(op: &Op) -> (usize, usize) {
         Op::Dot(op) => (op.channels * dot_shape(op).rows_per_group(), op.n_out),
         Op::Softmax(op) => (op.terms() * op.shape().rows_per_group(), op.n_out()),
         Op::Norm(op) => (op.n(), 0),
+        Op::Copy(_) | Op::Constant(_) => (op.n_out(), 0),
     }
 }
 
@@ -260,7 +262,8 @@ fn shared_rows_cap(model: &Model, headroom: u32) -> usize {
 /// matmul check table for layers of one shape, a dot check table for channel
 /// dots of one shape, a rescale table for layers
 /// of one shift and quotient width proved one way, an add table for adds,
-/// a max pooling table for poolings with one size of window, and an
+/// a max pooling table for poolings with one size of window, a copy table
+/// for joins and parts, a constant table for constants, and an
 /// activation table for each different table of entries. A dense
 /// layer proved by rows keeps a multiply table of its own.
 ///
@@ -321,6 +324,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut adds: Vec<Group<()>> = Vec::new();
     let mut scaled_adds: Vec<Group<[u32; 2]>> = Vec::new();
     let mut pools: Vec<Group<u32>> = Vec::new();
+    let mut copies: Vec<Group<()>> = Vec::new();
+    let mut constants: Vec<Group<()>> = Vec::new();
     for (k, op) in model.ops.iter().enumerate() {
         let op_id = k as u32;
         let (main_rows, rescale_rows) = real_rows(op);
@@ -364,6 +369,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 join(&mut norms, norm.bound.bits, op_id, main_rows, cap);
                 join(&mut roots, (), op_id, helper_rows(op), cap);
             }
+            Op::Copy(_) => join(&mut copies, (), op_id, main_rows, cap),
+            Op::Constant(_) => join(&mut constants, (), op_id, main_rows, cap),
         }
     }
 
@@ -431,6 +438,14 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         log_size: log_table_size(group.rows),
         window: group.key,
     }));
+    tables.extend(copies.into_iter().map(|group| TableSpec::Copy {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+    }));
+    tables.extend(constants.into_iter().map(|group| TableSpec::Constant {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+    }));
     let (_, activation_first) = activation_tables(model);
     tables.extend((0..activation_first.len() as u32).map(|id| TableSpec::Activation { id }));
     let (_, exponential_first) = exponential_tables(model);
@@ -466,8 +481,8 @@ struct Layout {
     blocks: Vec<Vec<Block>>,
     /// For each operation, its tables and its position in each.
     places: Vec<OpPlace>,
-    /// For each operation, the number of its activation table.
-    activation: Vec<u32>,
+    /// For each operation, the number of its activation table, if it has one.
+    activation: Vec<Option<u32>>,
     /// For each activation table, the first operation that uses it.
     activation_first: Vec<usize>,
     /// The same for the exponential tables of softmaxes.
@@ -524,8 +539,8 @@ impl Layout {
         }
     }
 
-    /// An operation's block in the table of its multiplies, its add or its
-    /// pooling.
+    /// An operation's block in the table of its multiplies, its add, its
+    /// pooling, its copies or its constants.
     fn main(&self, op: usize) -> Block {
         let (table, position) = self.places[op].main;
         self.blocks[table][position]
@@ -1058,7 +1073,8 @@ impl Preprocessed {
                         element_columns(model.n_in(), 1 << log_size, &model.read_counts(0))
                     }
                     TableSpec::Activation { id } => {
-                        let table = model.ops[layout.activation_first[id as usize]].table();
+                        let first = &model.ops[layout.activation_first[id as usize]];
+                        let table = first.table().expect("an operation with an activation");
                         vec![
                             named("x", (-128i64..128).map(felt).collect()),
                             named("y", table.iter().map(|&y| felt(y as i64)).collect()),
@@ -1087,7 +1103,8 @@ impl Preprocessed {
             let (k, len) = (block.op, block.len);
             let inputs = model.inputs(k);
             let output = tensor_id(k + 1);
-            let act = bus::activation(layout.activation[k]);
+            // Read only for an operation that has one.
+            let act = layout.activation[k].map_or(0, bus::activation);
             match (spec, piece) {
                 (TableSpec::MatmulCheck { .. }, piece) => {
                     let linear = model.ops[k].linear();
@@ -1198,9 +1215,7 @@ impl Preprocessed {
                         Op::Linear(linear) => rescale_columns(linear, len, &counts),
                         Op::Add(add) => add_rescale_columns(add.n, len, &counts),
                         Op::Dot(dot) => dot_rescale_columns(dot.n_out, len, &counts),
-                        Op::MaxPool(_) | Op::Softmax(_) | Op::Norm(_) => {
-                            unreachable!("an operation with no rescale")
-                        }
+                        _ => unreachable!("an operation with no rescale"),
                     };
                     columns.push(named("tensor", constant_column(output, len)));
                     columns.push(named("act", constant_column(act, len)));
@@ -1258,6 +1273,39 @@ impl Preprocessed {
                         ));
                     }
                     columns
+                }
+                (TableSpec::Copy { .. }, _) => {
+                    let Op::Copy(copy) = &model.ops[k] else {
+                        unreachable!("a copy table holds copies")
+                    };
+                    let sources = || copy.sources.iter();
+                    let mut columns =
+                        element_columns(sources().len(), len, &model.read_counts(k + 1));
+                    columns.extend([
+                        named(
+                            "src",
+                            padded(sources().map(|&(i, _)| m31(tensor_id(inputs[i]))), len),
+                        ),
+                        named(
+                            "src_idx",
+                            padded(sources().map(|&(_, at)| M31::from(at)), len),
+                        ),
+                        named("tensor", constant_column(output, len)),
+                    ]);
+                    columns
+                }
+                (TableSpec::Constant { .. }, _) => {
+                    let Op::Constant(constant) = &model.ops[k] else {
+                        unreachable!("a constant table holds constants")
+                    };
+                    let values = &constant.values;
+                    let counts = model.read_counts(k + 1);
+                    vec![
+                        named("idx", padded((0..values.len()).map(M31::from), len)),
+                        named("read_count", padded(counts.iter().map(|&c| m31(c)), len)),
+                        named("tensor", constant_column(output, len)),
+                        named("value", padded(values.iter().map(|&v| felt(v as i64)), len)),
+                    ]
                 }
                 _ => unreachable!("a table with no operations has no block"),
             }
@@ -1412,7 +1460,8 @@ pub struct RootTrace {
 /// `dot_a` and `dot_b`, likewise for its two tensors. All have `rescale`.
 /// An add has `add`, and a max pooling has `pool`. A softmax has `dot_a` and
 /// `dot_b` too, and `softmax`, `division` and `exponential_mult`. A layer
-/// normalization has `norm` and `root`. The others are empty.
+/// normalization has `norm` and `root`, and a join or a part has `copy`. A
+/// constant has none. The others are empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerTrace {
     pub mac_x: Vec<M31>,
@@ -1427,6 +1476,7 @@ pub struct LayerTrace {
     pub division: DivisionTrace,
     pub norm: NormTrace,
     pub root: RootTrace,
+    pub copy: Vec<M31>,
     pub activation_mult: Vec<M31>,
     pub exponential_mult: Vec<M31>,
 }
@@ -1584,6 +1634,10 @@ impl Traces {
     pub fn recount_multiplicities(&mut self, model: &Model) {
         let mut range = vec![0u32; BYTE_TABLE_ROWS];
         for (op, layer) in model.ops.iter().zip(&mut self.layers) {
+            if op.table().is_none() {
+                // It looks nothing up.
+                continue;
+            }
             let (lookups, y_sat, y) = match (op, op.rescale()) {
                 // A layer, or an add that shifts: a rescale table's lookups.
                 (_, Some((shift, q_bits))) => {
@@ -2088,7 +2142,9 @@ fn build_traces_on(
             Op::Add(add) if add.is_scaled() => (n, n, 0),
             Op::Add(_) => (0, n, 0),
             Op::MaxPool(_) => (0, 0, n),
+            Op::Copy(_) | Op::Constant(_) => (0, 0, 0),
         };
+        let activated = if op.table().is_some() { n } else { 0 };
         for (what, values, want) in [
             ("acc", &layer.acc, rescale),
             ("q", &layer.q, if runs > 0 { 0 } else { rescale }),
@@ -2103,7 +2159,7 @@ fn build_traces_on(
             ("sum", &layer.sum, positions),
             ("squares", &layer.squares, positions),
             ("root", &layer.root, positions),
-            ("pre", &layer.pre, n),
+            ("pre", &layer.pre, activated),
             ("y", &layer.y, n),
         ] {
             if values.len() != want {
@@ -2166,6 +2222,13 @@ fn build_traces_on(
                 Op::MaxPool(op) => {
                     max_pool_trace(op, witness.tensor(inputs[0]), hints, layout.main(k).len)
                 }
+                // A copy is its output. A padding row copies a zero, and is
+                // neither read nor written.
+                Op::Copy(_) => LayerTrace {
+                    copy: scalar_column(&hints.y, 0, layout.main(k).len),
+                    ..LayerTrace::default()
+                },
+                Op::Constant(_) => LayerTrace::default(),
                 Op::Dot(op) => dot_trace(
                     op,
                     witness.tensor(inputs[0]),
@@ -2400,9 +2463,7 @@ impl CheckInputs {
                 // Always with running columns: see `DotCheckEval`.
                 (powers, row_a, row_b, false)
             }
-            Op::Add(_) | Op::MaxPool(_) | Op::Norm(_) => {
-                unreachable!("an operation with no check")
-            }
+            _ => unreachable!("an operation with no check"),
         };
         let selector = |name: &str| match single_row {
             true => Vec::new(),
@@ -2769,6 +2830,9 @@ fn main_columns<'a>(
             columns.push(across(blocks, |op| &layer(op).pool.y));
             columns
         }
+        TableSpec::Copy { .. } => vec![across(blocks, |op| &layer(op).copy)],
+        // Its values are preprocessed.
+        TableSpec::Constant { .. } => vec![],
         // How often each entry is used, over every operation that uses the
         // table.
         TableSpec::Activation { id } => vec![Cow::Owned(total_uses(
@@ -2776,7 +2840,7 @@ fn main_columns<'a>(
                 .layers
                 .iter()
                 .zip(&layout.activation)
-                .filter(|(_, &table)| table == id)
+                .filter(|(_, &table)| table == Some(id))
                 .map(|(layer, _)| &layer.activation_mult),
         ))],
         TableSpec::Exponential { id } => vec![Cow::Owned(total_uses(
@@ -3154,6 +3218,26 @@ fn bus_entries(
             }
             entries
         }
+        TableSpec::Copy { .. } => vec![
+            Entry::new(
+                read(pre.col("is_real")),
+                col(pre.col("src")),
+                pre.col("src_idx"),
+                &main[0],
+            ),
+            Entry::new(
+                emit(pre.col("read_count")),
+                col(pre.col("tensor")),
+                pre.col("idx"),
+                &main[0],
+            ),
+        ],
+        TableSpec::Constant { .. } => vec![Entry::new(
+            emit(pre.col("read_count")),
+            col(pre.col("tensor")),
+            pre.col("idx"),
+            pre.col("value"),
+        )],
         TableSpec::Exponential { id } => vec![Entry::new(
             emit(&main[0]),
             konst(bus::exponential(id)),
@@ -3344,9 +3428,18 @@ impl<'a> ModelProver<'a> {
                             Op::Dot(_) => "channel_dot",
                             Op::Softmax(_) => "softmax_average",
                             Op::Norm(_) => "layer_norm",
+                            Op::Copy(op) => match op.kind {
+                                CopyKind::Concat => "concat",
+                                CopyKind::Take => "take",
+                            },
+                            Op::Constant(_) => "constant",
                         }
                         .into(),
-                        n_in: op.input_lens()[0],
+                        n_in: match op {
+                            Op::Copy(op) => op.input_lens.iter().sum(),
+                            Op::Constant(_) => 0,
+                            _ => op.input_lens()[0],
+                        },
                         n_in_b: match op {
                             Op::Dot(_) | Op::Softmax(_) => Some(op.input_lens()[1]),
                             _ => None,
@@ -3573,7 +3666,9 @@ impl<'a> ModelProver<'a> {
 mod tests {
     use super::*;
     use crate::commitment::{PARAMETERS_INSECURE_TEST, PARAMETERS_UNREVIEWED_DRAFT_1};
-    use crate::model::{identity_table, relu_table, DotLayout, LayerWitness};
+    use crate::model::{
+        identity_table, relu_table, Axis, ConstantOp, CopyOp, DotLayout, LayerWitness,
+    };
     use crate::verify::{verify, VerifyError};
 
     /// A small deterministic generator, so tests need no random-number crate.
@@ -3670,7 +3765,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let activations: BTreeSet<&[i8]> = model.ops.iter().map(|op| op.table()).collect();
+        let activations: BTreeSet<&[i8]> = model.ops.iter().filter_map(Op::table).collect();
         // An add's rescale table may also be a dense layer's, so this may
         // count a table twice; it is only ever compared as a lower bound
         // where no model has both.
@@ -8961,7 +9056,7 @@ mod tests {
         assert_eq!(layout.main(3), block(3, 9, 23, 9));
         // ReLU is the first activation table to appear and the identity the
         // second.
-        assert_eq!(layout.activation, [0, 1, 1, 0]);
+        assert_eq!(layout.activation, [0, 1, 1, 0].map(Some));
         assert_eq!(layout.activation_first, [0, 1]);
         // Tables that belong to no operation have no blocks.
         for (table, blocks) in f.commitment.tables.iter().zip(&layout.blocks) {
@@ -11781,6 +11876,366 @@ mod tests {
             let mut commitment = f.commitment.clone();
             commitment.tables.iter_mut().for_each(edit);
             assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            let result = verify(&commitment, &f.io, f.prove_honest());
+            assert!(result.is_err(), "{what} was accepted");
+        }
+    }
+
+    // ---- joins, parts and constants ----------------------------------------------
+
+    /// Two channels at three positions, and in the first position a constant
+    /// is joined to them, as a class token is. Then a constant is added to
+    /// all, as a position embedding is; the first three positions are taken;
+    /// the result is joined to itself by its channels; and three of the four
+    /// channels are taken.
+    const CLASS: usize = 0;
+    const JOIN: usize = 1;
+    const EMBEDDING: usize = 2;
+    const PART: usize = 4;
+    const TWICE: usize = 5;
+    const LAST: usize = 6;
+
+    fn tokens_with(class: Vec<i8>, embedding: Vec<i8>, x: Vec<i8>) -> Fixture {
+        let (by_position, by_channel) = (Axis::Positions, Axis::Channels);
+        let ops: Vec<Op> = vec![
+            ConstantOp::new("class", "t1", class).unwrap().into(),
+            CopyOp::concat("join", &[("t1", 2, 1), ("t0", 2, 3)], "t2", by_position)
+                .unwrap()
+                .into(),
+            ConstantOp::new("embedding", "t3", embedding)
+                .unwrap()
+                .into(),
+            AddOp::new("add", "t2", "t3", "t4", 8, identity_table())
+                .unwrap()
+                .into(),
+            CopyOp::take("part", "t4", [2, 4], "t5", by_position, 0..3)
+                .unwrap()
+                .into(),
+            CopyOp::concat("twice", &[("t5", 2, 3), ("t5", 2, 3)], "t6", by_channel)
+                .unwrap()
+                .into(),
+            CopyOp::take("last", "t6", [4, 3], "t7", by_channel, 1..4)
+                .unwrap()
+                .into(),
+        ];
+        fixture_of(Model::new(ops).unwrap(), x)
+    }
+
+    fn tokens() -> Fixture {
+        tokens_with(
+            vec![11, -22],
+            vec![1, 2, 3, 4, -5, -6, -7, -8],
+            vec![10, 20, 30, -40, -50, -60],
+        )
+    }
+
+    #[test]
+    fn honest_joins_parts_and_constants_verify() {
+        let f = tokens();
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        // By hand.
+        let y = |k: usize| f.witness.layers[k].y.clone();
+        assert_eq!(y(JOIN), [11, 10, 20, 30, -22, -40, -50, -60]);
+        assert_eq!(y(3), [12, 12, 23, 34, -27, -46, -57, -68]);
+        assert_eq!(y(PART), [12, 12, 23, -27, -46, -57]);
+        assert_eq!(y(TWICE), [y(PART), y(PART)].concat());
+        assert_eq!(y(LAST), [-27, -46, -57, 12, 12, 23, -27, -46, -57]);
+        assert_eq!(f.io.output, int8s(&y(LAST)));
+        // The public input is what the first operation that reads one reads.
+        assert_eq!((f.model.input_name(), f.model.n_in()), ("t0", 6));
+        // No table here is taller than 16 rows, so the copies are in three.
+        // Both constants are in one.
+        let held = |want: fn(&TableSpec) -> bool| -> Vec<Vec<u32>> {
+            let tables = f.commitment.tables.iter().filter(|t| want(t));
+            tables.map(|t| t.ops().to_vec()).collect()
+        };
+        let copies = held(|t| matches!(t, TableSpec::Copy { .. }));
+        assert_eq!(
+            copies,
+            [
+                vec![JOIN as u32, PART as u32],
+                vec![TWICE as u32],
+                vec![LAST as u32]
+            ]
+        );
+        let constants = held(|t| matches!(t, TableSpec::Constant { .. }));
+        assert_eq!(constants, [[CLASS, EMBEDDING].map(|k| k as u32)]);
+        let kinds: Vec<&str> = f.commitment.info.iter().map(|i| i.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["constant", "concat", "constant", "add", "take", "concat", "take"]
+        );
+        assert_eq!(f.commitment.info[JOIN].n_in, 8);
+    }
+
+    /// Tensors of other shapes, a constant that is read more than once, and a
+    /// table of copies that is exactly full.
+    #[test]
+    fn copies_of_other_shapes_verify() {
+        for (channels, a, b) in [(1, 1, 1), (1, 7, 9), (4, 3, 1), (5, 16, 13)] {
+            let n = channels * (a + b);
+            let mut rng = Lcg(n as u64);
+            let values = (0..channels * b).map(|_| rng.int8()).collect();
+            let twice = [("x", channels, a), ("c", channels, b)].repeat(2);
+            let whole = 2 * n;
+            let ops: Vec<Op> = vec![
+                ConstantOp::new("constant", "c", values).unwrap().into(),
+                CopyOp::concat("join", &twice, "j", Axis::Positions)
+                    .unwrap()
+                    .into(),
+                AddOp::new("add", "j", "j", "y", whole, relu_table())
+                    .unwrap()
+                    .into(),
+            ];
+            let x = (0..channels * a).map(|_| rng.int8()).collect();
+            let f = fixture_of(Model::new(ops).unwrap(), x);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{channels}: {outcome:?}");
+            // The input and the constant are read twice, element by element.
+            assert_eq!(f.model.read_counts(0), vec![2; channels * a]);
+            assert_eq!(f.model.read_counts(1), vec![2; channels * b]);
+        }
+    }
+
+    /// The claim a false output of one operation leads to, with everything
+    /// after it honest.
+    fn forged_from(f: &Fixture, k: usize, y: Vec<i64>) -> ModelWitness {
+        let mut given = f.witness.layers[..=k].to_vec();
+        given[k].y = y;
+        ModelWitness::honest_from(&f.model, &f.x, k + 1, &given)
+    }
+
+    /// Any element of any join or part that says something other than what it
+    /// is a copy of.
+    #[test]
+    fn a_false_copy_is_rejected() {
+        let f = tokens();
+        for k in [JOIN, PART, TWICE, LAST] {
+            for at in 0..f.model.ops[k].n_out() {
+                for off in [1, -1, 37] {
+                    let mut y = f.witness.layers[k].y.clone();
+                    y[at] += off;
+                    let outcome = attempt_witness(&f, &forged_from(&f, k, y));
+                    assert!(sum_check_rejects(&outcome), "{k}, {at}: {outcome:?}");
+                }
+            }
+        }
+    }
+
+    /// The right values in the wrong places: two elements exchanged, the
+    /// tensors joined in the other order, and another part taken.
+    #[test]
+    fn a_copy_from_another_place_is_rejected() {
+        let f = tokens();
+        let joined = &f.witness.layers[JOIN].y;
+        let sum = &f.witness.layers[3].y;
+        let exchanged = |y: &[i64], a: usize, b: usize| {
+            let mut y = y.to_vec();
+            y.swap(a, b);
+            y
+        };
+        for (what, k, y) in [
+            ("neighbours", JOIN, exchanged(joined, 1, 2)),
+            ("constant and input", JOIN, exchanged(joined, 0, 3)),
+            ("channels", JOIN, exchanged(joined, 2, 6)),
+            (
+                "the other order",
+                JOIN,
+                vec![10, 20, 30, 11, -40, -50, -60, -22],
+            ),
+            (
+                "the part after",
+                PART,
+                [&sum[1..4], &sum[5..8]].concat().to_vec(),
+            ),
+        ] {
+            let witness = forged_from(&f, k, y);
+            assert_ne!(witness.public_io(), f.io, "{what}");
+            let outcome = attempt_witness(&f, &witness);
+            assert!(sum_check_rejects(&outcome), "{what}: {outcome:?}");
+        }
+    }
+
+    /// A constant is the model's, whatever the witness says it is. There is
+    /// no column for the prover to put another in, so a false one can only be
+    /// what its readers claim to have read.
+    #[test]
+    fn a_false_constant_is_rejected() {
+        let f = tokens();
+        for k in [CLASS, EMBEDDING] {
+            for at in 0..f.model.ops[k].n_out() {
+                let mut y = f.witness.layers[k].y.clone();
+                y[at] += 5;
+                let witness = forged_from(&f, k, y);
+                let outcome = attempt_witness(&f, &witness);
+                assert!(sum_check_rejects(&outcome), "{k}, {at}: {outcome:?}");
+            }
+        }
+    }
+
+    /// Every cell of the copy table, altered alone. On a padding row a cell
+    /// is neither read nor written, and may hold anything.
+    #[test]
+    fn any_altered_cell_of_a_copy_table_is_not_accepted() {
+        let f = tokens();
+        let mut padding = 0;
+        for k in [JOIN, PART, TWICE, LAST] {
+            let real = f.model.ops[k].n_out();
+            for row in 0..f.traces.layers[k].copy.len() {
+                let outcome = f.attempt_traces(|t| t.layers[k].copy[row] += m31(3));
+                if row < real {
+                    assert!(sum_check_rejects(&outcome), "{k}, {row}: {outcome:?}");
+                } else {
+                    assert!(matches!(outcome, Accepted), "{k}, {row}: {outcome:?}");
+                    padding += 1;
+                }
+            }
+        }
+        // 8 and 6, 12, and 9 copies, in tables of 16 rows.
+        assert_eq!(padding, 48 - 35);
+    }
+
+    /// Operations in one copy table have the same columns. One that puts its
+    /// values in another's rows is found out by the tensors the rows name.
+    #[test]
+    fn copies_that_share_a_table_cannot_exchange_their_rows() {
+        let x: Vec<i8> = (1..=8).collect();
+        let part = |name: &str, output: &str, start: usize| -> Op {
+            let range = start..start + 1;
+            CopyOp::take(name, "x", [2, 4], output, Axis::Channels, range)
+                .unwrap()
+                .into()
+        };
+        let join = CopyOp::concat("join", &[("a", 1, 4), ("b", 1, 4)], "j", Axis::Channels);
+        let constant = ConstantOp::new("c", "c", vec![0; 8]).unwrap();
+        let add = AddOp::new("add", "j", "c", "y", 8, identity_table()).unwrap();
+        let ops = vec![
+            part("first", "a", 0),
+            part("second", "b", 1),
+            join.unwrap().into(),
+            constant.into(),
+            add.into(),
+        ];
+        let f = fixture_of(Model::new(ops).unwrap(), x);
+        assert!(matches!(f.attempt(&f.io, &f.traces), Accepted));
+        let mut given = f.witness.layers[..2].to_vec();
+        given.swap(0, 1);
+        let witness = ModelWitness::honest_from(&f.model, &f.x, 2, &given);
+        assert_ne!(witness.public_io(), f.io);
+        let outcome = attempt_witness(&f, &witness);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// Which elements are copied, and what a constant holds, are part of the
+    /// committed model.
+    #[test]
+    fn a_proof_for_other_copies_or_constants_fails_against_the_commitment() {
+        let f = tokens();
+        let altered = |edit: &dyn Fn(&mut Vec<Op>)| {
+            let mut ops = f.model.ops.clone();
+            edit(&mut ops);
+            fixture_of(Model::new(ops).unwrap(), f.x.clone())
+        };
+        type Edit = fn(&mut Vec<Op>);
+        let edits: [(&str, Edit); 4] = [
+            ("a constant's element", |ops| {
+                let Op::Constant(op) = &mut ops[CLASS] else {
+                    unreachable!()
+                };
+                op.values[1] += 1;
+            }),
+            ("another part", |ops| {
+                let part = CopyOp::take("part", "t4", [2, 4], "t5", Axis::Positions, 1..4);
+                ops[PART] = part.unwrap().into();
+            }),
+            ("the other order", |ops| {
+                let inputs = [("t0", 2, 3), ("t1", 2, 1)];
+                let join = CopyOp::concat("join", &inputs, "t2", Axis::Positions);
+                ops[JOIN] = join.unwrap().into();
+            }),
+            ("two sources exchanged", |ops| {
+                let Op::Copy(op) = &mut ops[LAST] else {
+                    unreachable!()
+                };
+                op.sources.swap(0, 1);
+            }),
+        ];
+        for (what, edit) in edits {
+            let other = altered(&edit);
+            assert_eq!(other.commitment.tables, f.commitment.tables, "{what}");
+            let proof = other.prove_honest();
+            verify(&other.commitment, &other.io, proof.clone()).unwrap();
+            assert_ne!(other.io, f.io, "{what}");
+            let result = verify(&f.commitment, &other.io, proof);
+            assert!(
+                matches!(result, Err(VerifyError::RootMismatch)),
+                "{what}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_commitment_with_other_copy_or_constant_tables_is_refused() {
+        let f = tokens();
+        let at = |want: fn(&TableSpec) -> bool| f.commitment.tables.iter().position(want).unwrap();
+        let copy = at(|t| matches!(t, TableSpec::Copy { .. }));
+        let constant = at(|t| matches!(t, TableSpec::Constant { .. }));
+        assert_eq!(constant, copy + 3);
+        type Edit = Box<dyn Fn(&mut Vec<TableSpec>)>;
+        let edits: Vec<(&str, Edit)> = vec![
+            (
+                "height of the copy table",
+                Box::new(move |t| {
+                    if let TableSpec::Copy { log_size, .. } = &mut t[copy] {
+                        *log_size += 1
+                    }
+                }),
+            ),
+            (
+                "height of the constant table",
+                Box::new(move |t| {
+                    if let TableSpec::Constant { log_size, .. } = &mut t[constant] {
+                        *log_size += 1
+                    }
+                }),
+            ),
+            (
+                "the tables exchanged",
+                Box::new(move |t| t.swap(copy, constant)),
+            ),
+            (
+                "a copy called a constant",
+                Box::new(move |t| {
+                    t[copy] = TableSpec::Copy {
+                        ops: vec![1],
+                        log_size: 4,
+                    };
+                    t[constant] = TableSpec::Constant {
+                        ops: vec![0, 2, 4],
+                        log_size: 4,
+                    };
+                }),
+            ),
+            (
+                "an operation in both",
+                Box::new(move |t| {
+                    t[constant] = TableSpec::Constant {
+                        ops: vec![0, 1, 2],
+                        log_size: 4,
+                    };
+                }),
+            ),
+            (
+                "no constant table",
+                Box::new(move |t| {
+                    t.remove(constant);
+                }),
+            ),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment.tables);
             let result = verify(&commitment, &f.io, f.prove_honest());
             assert!(result.is_err(), "{what} was accepted");
         }
