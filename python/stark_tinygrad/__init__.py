@@ -47,9 +47,12 @@ from .quant import (
     MaxPoolLayer,
     MaxPoolParams,
     QuantError,
+    SoftmaxLayer,
+    SoftmaxParams,
     avg_pool_params,
     identity_table,
     relu_table,
+    softmax_weights,
     table_from_function,
 )
 from .quantizer import Quantized, load_quantized, quantize
@@ -63,6 +66,7 @@ from .trace import (
     flatten,
     linear,
     max_pool2d,
+    softmax_average,
 )
 
 #: As in pyproject.toml.
@@ -91,6 +95,8 @@ __all__ = [
     "ProverError",
     "QuantError",
     "Quantized",
+    "SoftmaxLayer",
+    "SoftmaxParams",
     "Witness",
     "activation",
     "evaluate_batch",
@@ -106,6 +112,8 @@ __all__ = [
     "relu_table",
     "run",
     "setup",
+    "softmax_average",
+    "softmax_weights",
     "MATMUL_CHECK",
     "MATMUL_ROWS",
     "table_from_function",

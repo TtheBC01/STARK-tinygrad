@@ -38,6 +38,10 @@ Operations
 * Channel dot of two tensors: ``acc = sum_k a[k][i] * b[k][j]`` over the
   channels ``k`` of one group, for every position ``i`` of one tensor and
   ``j`` of the other, then rescale and saturate, as for a linear layer.
+* Softmax average: for each row of scores, ``w_j = W[max - s_j]`` for a
+  256-entry table ``W``, and for each channel of the values
+  ``y = floor((2 * sum_j w_j * v_j + total) / (2 * total))`` with ``total``
+  the sum of the row's weights: their weighted average, rounded half up.
 """
 
 from __future__ import annotations
@@ -374,6 +378,109 @@ class DotParams:
                 )
         (_, ha, wa), (_, hb, wb) = a_shape, b_shape
         return (self.groups, int(ha * wa), int(hb * wb))
+
+
+# --------------------------------------------------------------------------
+# Softmax average
+# --------------------------------------------------------------------------
+
+#: Entries of a softmax's weight table: one for each distance between two
+#: int8 scores.
+SOFTMAX_WEIGHTS = 256
+#: The largest weight.
+SOFTMAX_WEIGHT_MAX = 255
+#: The most scores in a row of a softmax. The sums of so many weights and
+#: products keep the division's equation below the prover's field size.
+MAX_SOFTMAX_KEYS = 1 << 13
+
+
+def validate_softmax_weights(weights: np.ndarray) -> None:
+    if (
+        not isinstance(weights, np.ndarray)
+        or weights.dtype != np.uint8
+        or weights.shape != (SOFTMAX_WEIGHTS,)
+    ):
+        raise QuantError("a softmax's weights must be a uint8 numpy array of shape (256,)")
+    if weights[0] == 0:
+        raise QuantError("the weight of a row's largest score must be at least 1")
+
+
+def softmax_weights(scale: int, temperature: float = 1.0) -> np.ndarray:
+    """The weights of a softmax over scores at scale ``scale``: the entry for
+    a score ``d`` below the largest is ``floor(255 * exp(-d * 2**-scale /
+    temperature) + 0.5)``, computed in float64.
+
+    For attention with heads of ``k`` channels the temperature is
+    ``sqrt(k)``. The scale may be negative here: the scores are read as they
+    are, and only these weights depend on what they mean. The result is data,
+    as an activation table is: the stored weights are what a proof is about.
+    """
+    if not isinstance(scale, (int, np.integer)) or isinstance(scale, bool):
+        raise QuantError(f"a scale is an integer, got {scale!r}")
+    if not np.isfinite(temperature) or temperature <= 0:
+        raise QuantError(f"a temperature is above zero, got {temperature!r}")
+    distance = np.arange(SOFTMAX_WEIGHTS, dtype=np.float64) * 2.0 ** -int(scale)
+    weights = np.floor(SOFTMAX_WEIGHT_MAX * np.exp(-distance / temperature) + 0.5)
+    return weights.astype(np.uint8)
+
+
+@dataclass(frozen=True, eq=False)
+class SoftmaxParams:
+    """Softmax and the product after it: an average of values, weighted by
+    the exponentials of scores.
+
+    It reads scores of shape (groups, queries, keys), as a channel dot
+    writes them, and values of shape (channels, h, w) with a position for
+    each key. The channels are cut into ``groups`` equal runs, and each run
+    is averaged with its own scores. The output has the values' channels and
+    a position for each query.
+
+    The probabilities of a softmax are never rounded: the output is the
+    rounded quotient of two exact sums. An average of int8 values is an
+    int8, so nothing saturates, and the output has the values' scale.
+    """
+
+    #: uint8, shape (256,): the weight of a score by its distance below the
+    #: largest of its row. See `softmax_weights`.
+    weights: np.ndarray
+    #: The height and width of the output, whose product is the number of
+    #: queries.
+    shape: tuple[int, int]
+
+    def __post_init__(self) -> None:
+        validate_softmax_weights(self.weights)
+        object.__setattr__(self, "shape", _pair(self.shape, "shape", 1))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SoftmaxParams):
+            return NotImplemented
+        return self.shape == other.shape and np.array_equal(self.weights, other.weights)
+
+    def output_shape(
+        self, scores_shape: tuple[int, ...], values_shape: tuple[int, ...]
+    ) -> tuple[int, int, int]:
+        if len(scores_shape) != 3 or len(values_shape) != 3:
+            raise QuantError(
+                "a softmax reads (groups, queries, keys) scores and (channels, height, width) "
+                f"values, not tensors of shape {tuple(scores_shape)} and {tuple(values_shape)}"
+            )
+        (groups, queries, keys), (channels, h, w) = scores_shape, values_shape
+        if channels % groups:
+            raise QuantError(
+                f"a softmax's {groups} groups must divide its values' {channels} channels"
+            )
+        if h * w != keys:
+            raise QuantError(
+                f"a softmax over {keys} scores needs values at as many positions, not {h} x {w}"
+            )
+        if keys > MAX_SOFTMAX_KEYS:
+            raise QuantError(f"a softmax has at most {MAX_SOFTMAX_KEYS} scores in a row")
+        if self.shape[0] * self.shape[1] != queries:
+            raise QuantError(
+                f"a softmax with {queries} rows of scores cannot write a tensor of height and "
+                f"width {self.shape}"
+            )
+        return (int(channels), *self.shape)
 
 
 # --------------------------------------------------------------------------
@@ -749,6 +856,70 @@ def channel_dot_ref(a: np.ndarray, b: np.ndarray, params: DotParams) -> np.ndarr
     return saturate_ref(rescale_ref(channel_dot_accumulate_ref(a, b, params), params.shift))
 
 
+@dataclass
+class SoftmaxHints:
+    """Every value of a softmax average, in int64: what the prover supplies,
+    and the output. They satisfy, with ``total`` the one of the output
+    element's row, ``2 * acc + total == y * 2 * total + r`` and
+    ``0 <= r < 2 * total``."""
+
+    #: For each row of scores, shape (groups, queries): the largest score,
+    #: the first position that holds it, and the sum of the weights.
+    max: np.ndarray
+    arg: np.ndarray
+    total: np.ndarray
+    #: The weight of every score, in the scores' shape.
+    weight: np.ndarray
+    #: For each output element, in the output's shape: the weighted sum of
+    #: the values, the rounded average and the remainder of its division.
+    acc: np.ndarray
+    y: np.ndarray
+    r: np.ndarray
+
+
+def softmax_hints_ref(
+    scores: np.ndarray, values: np.ndarray, params: SoftmaxParams
+) -> SoftmaxHints:
+    """The softmax average by its definition, with every value on the way.
+
+    A loop over the rows of scores and the channels they weight. Inputs int8.
+    """
+    _check_int8_array(scores, "scores")
+    _check_int8_array(values, "values")
+    channels, oh, ow = params.output_shape(scores.shape, values.shape)
+    groups, queries, keys = scores.shape
+    per_group = channels // groups
+    s64, v64 = scores.astype(np.int64), values.astype(np.int64).reshape(channels, keys)
+    table = params.weights.astype(np.int64)
+    largest, arg, total = (np.empty((groups, queries), dtype=np.int64) for _ in range(3))
+    weight = np.empty((groups, queries, keys), dtype=np.int64)
+    acc, y, r = (np.empty((channels, queries), dtype=np.int64) for _ in range(3))
+    for g in range(groups):
+        for i in range(queries):
+            row = s64[g, i]
+            largest[g, i], arg[g, i] = row.max(), row.argmax()
+            weight[g, i] = table[row.max() - row]
+            total[g, i] = t = weight[g, i].sum()
+            for c in range(g * per_group, (g + 1) * per_group):
+                acc[c, i] = (weight[g, i] * v64[c]).sum()
+                # Floor division: Python's divmod rounds toward minus
+                # infinity, and leaves a remainder of the divisor's sign.
+                y[c, i], r[c, i] = divmod(2 * acc[c, i] + t, 2 * t)
+    shaped = (a.reshape(channels, oh, ow) for a in (acc, y, r))
+    return SoftmaxHints(largest, arg, total, weight, *shaped)
+
+
+def softmax_average_ref(
+    scores: np.ndarray, values: np.ndarray, params: SoftmaxParams
+) -> np.ndarray:
+    """The average, as int8. It is one without saturating: it lies between
+    the smallest value and the largest."""
+    y = softmax_hints_ref(scores, values, params).y
+    if y.min() < INT8_MIN or y.max() > INT8_MAX:
+        raise AssertionError("an average of int8 values is an int8")
+    return y.astype(np.int8)
+
+
 # --------------------------------------------------------------------------
 # Prover hints (reference)
 # --------------------------------------------------------------------------
@@ -955,6 +1126,39 @@ def channel_dot(a: Tensor, b: Tensor, params: DotParams) -> Tensor:
     return saturate(rescale(channel_dot_accumulate(a, b, params), params.shift))
 
 
+def softmax_sums(
+    scores: Tensor, values: Tensor, params: SoftmaxParams
+) -> tuple[Tensor, Tensor]:
+    """The weighted sums of the values, and for each the total of its
+    weights, both int32 and in the output's shape."""
+    _require_dtype(scores, dtypes.int8, "scores")
+    _require_dtype(values, dtypes.int8, "values")
+    channels, oh, ow = params.output_shape(tuple(scores.shape), tuple(values.shape))
+    groups, queries, keys = scores.shape
+    per_group = channels // groups
+    s = scores.cast(dtypes.int32)
+    table = Tensor(params.weights.astype(np.int32), device=scores.device)
+    weight = table[s.max(axis=2, keepdim=True) - s]
+    # (groups, k, 1, j) * (groups, 1, i, j), summed over the keys j.
+    v = values.cast(dtypes.int32).reshape(groups, per_group, 1, keys)
+    acc = (v * weight.reshape(groups, 1, queries, keys)).sum(axis=3)
+    total = weight.sum(axis=2).reshape(groups, 1, queries).expand(groups, per_group, queries)
+    return acc.reshape(channels, oh, ow), total.reshape(channels, oh, ow)
+
+
+def rounded_quotient(acc: Tensor, total: Tensor) -> Tensor:
+    """``floor((2 * acc + total) / (2 * total))``, as int32. ``//`` floors,
+    which tests pin down for negative sums."""
+    _require_dtype(acc, dtypes.int32, "acc")
+    _require_dtype(total, dtypes.int32, "total")
+    return (acc * 2 + total) // (total * 2)
+
+
+def softmax_average(scores: Tensor, values: Tensor, params: SoftmaxParams) -> Tensor:
+    """Softmax and the product after it. int8 in, int8 out."""
+    return rounded_quotient(*softmax_sums(scores, values, params)).cast(dtypes.int8)
+
+
 # --------------------------------------------------------------------------
 # A small MLP, both ways
 # --------------------------------------------------------------------------
@@ -1022,6 +1226,18 @@ class DotLayer:
     """A channel dot followed by an optional table activation."""
 
     dot: DotParams
+    table: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class SoftmaxLayer:
+    """A softmax average followed by an optional table activation."""
+
+    softmax: SoftmaxParams
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:

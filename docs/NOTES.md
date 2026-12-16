@@ -1431,7 +1431,7 @@ A network with attention scores in three heads is proved from Python on the NVID
 | `keys:192:3:14`: the same with the keys added to the queries in place of the product | 14.5 million | 264 | 269 ms | 17 ms | 508 kB | 445 MB |
 | `scores:128:4:8`: the scores of the small transformers, 64 tokens | 2.6 million | 312 | 144 ms | 10 ms | 429 kB | 110 MB |
 
-- **The product itself is cheap. Its outputs are not.** One block has 7.4 million products of two computed values and 115,248 scores. The dot check table is about a twentieth of the proof's committed cells, and the rescale table 87%. That rescale is what milestone 19 has to think about, because softmax replaces it.
+- **The product itself is cheap. Its outputs are not.** One block has 7.4 million products of two computed values and 115,248 scores. The dot check table is about a twentieth of the proof's committed cells, and the rescale table 87%. Softmax does not replace that rescale, because it reads the rescaled scores. An earlier version of this note said it does.
 - **A model without a channel dot is laid out as before**: the ResNet-20 shape has the columns and cells it had at milestone 14.
 
 ### Things learned
@@ -1470,6 +1470,90 @@ The first attempt at removing a read was no test of it: the tensor's read count 
 - A trained model with a channel dot. The weights are random.
 - The removal checks were run on the prover's library tests and on `tests/test_channel_dot.py`, not on the whole suite.
 - GPU backends other than the NVIDIA one, as before.
+
+## Milestone 19: softmax, and a trained transformer
+
+The second of the five milestones in [`TRANSFORMERS.md`](TRANSFORMERS.md). With milestone 18's product of two computed tensors it makes attention whole, and a transformer whose normalization can be folded into its layers can be proved from end to end.
+
+### What was built
+
+- **The softmax average**, in the spec, the Rust model (`SoftmaxOp`) and the Python package (`SoftmaxParams`, `st.softmax_average(scores, values, weights)`, `st.softmax_weights(scale, temperature)`): softmax over each row of scores and the average of values it weights, as one operation.
+- **A softmax table** (`SoftmaxEval`): reads the scores, proves each row's largest, looks up every score's weight in an exponential table, adds the weights up, and puts weights and totals on the bus.
+- **A division table** (`DivisionEval`): the first place the prover divides by something that depends on the input.
+- **No new check for the weighted sums.** They are a channel dot of the values with the weights, in milestone 18's table and unchanged.
+- **A trained transformer**: `examples/train_transformer_cifar10.py` trains and converts it, `examples/models/transformer_cifar10/` holds it, and `examples/transformer_cifar10.py` proves it.
+- **An `attention` family in the measurement program.**
+
+### The trained model
+
+Six blocks, 128 channels, four heads, 64 tokens, 876,426 weights and biases once its batch normalization is folded in, trained once on 45,000 images of CIFAR-10 for 50 epochs, in 22 minutes on the development machine's GPU.
+
+| | Real | int8 |
+| --- | --- | --- |
+| 5,000 images kept out of training | 89.32% | 89.34% |
+| 10,000 test images | 88.97% | 88.63% |
+
+The percentile was chosen on the images kept out, as before: 86.44% with the largest magnitude, 88.86% with the 99.99th percentile, 89.16% with the 99.9th and 89.34% with the 99.5th, which was taken.
+
+### The exit test
+
+Inferences of the trained transformer on images of the test set are proved from Python, with the insecure test parameters and with the draft ones. In a small network with attention, each of these claims is refused or rejected, with everything after it honest and the output that results: a maximum above every score, the second largest score as the maximum, a weight that is not the table's, all weights the same, a total that is not the weights', a sum that is not the products', and a quotient that is off by one or by 25.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. `cargo test`, in both profiles: 282 and 3 pass.
+- `cargo check --no-default-features --lib`: the verifier still builds without the prover.
+- `uv run pytest`: 1,192 passed, 16 skipped, all sixteen "too slow on the emulator". 67 of the passes are new, in `tests/test_softmax.py` and `tests/test_trained_transformer.py`.
+- The trained transformer, sixteen test images proved in one call with the draft parameters: 0.60 s to prove each, 33 ms to verify, proofs of 1.59 MB, all accepted. The run in tinygrad that makes the witness takes 1.05 s an image, longer than the proof.
+- One block's attention with random weights and the draft parameters (`docs/measurements/m19.jsonl`), best of three runs:
+
+| Shape | Columns | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| `scores:192:3:14`: DeiT-Tiny's, scores only | 295 | 471 ms | 28 ms | 592 kB | 773 MB |
+| `attention:192:3:14`: with values and softmax | 454 | 554 ms | 20 ms | 675 kB | 999 MB |
+| `scores:128:4:8`: the small transformer's, scores only | 312 | 143 ms | 10 ms | 435 kB | 104 MB |
+| `attention:128:4:8`: with values and softmax | 511 | 155 ms | 9 ms | 544 kB | 138 MB |
+
+- **Softmax adds 18% to the time of the scores and 29% to the memory** at DeiT-Tiny's shape. Of the committed cells there, the rescale tables hold 62%, the divisions 14%, the two dot checks 11% and the softmax table 9%.
+- **How many scores a row of the softmax table holds hardly matters**: with 2, 4, 8 and 16, proving takes 523 to 534 ms and the proof is 664, 675, 706 and 738 kB. The table uses 4. Two would make it twice as tall, which a deep model pays for in more tables.
+
+### Things learned
+
+- **A maximum that is too large does little harm to a true softmax.** Every weight of the row shrinks by one factor and the average stays, but for rounding. The first version of a negative test claimed such a maximum and found the model's output unchanged. The weights are a table, though, and may hold anything, so the constraint is needed. The tests use weights that are not exponential, with which a false maximum is a false output.
+- **The exponential table does a range check's work.** It has no entry for a negative distance, so the lookup alone says no score is above the maximum.
+- **A prover's own cells need their flag inside every sum.** The spare cells at the end of a row of scores are the prover's. In a sum of selected distances, one of them could cancel another.
+- **Witness generation is now the slower half.** The spec's reference finds the hints with loops over rows of scores. It is simple on purpose, and has not been made fast.
+
+### What changed for the existing tests
+
+- Five test files and the stored MobileNet's `model.json` name the arithmetizer.
+- The numbers that keep kinds of bus tuple apart were spread from four apart to eight, because the two new kinds did not fit. No test names them but the one that checks they do not collide, which covers the new ones.
+- No negative test was changed or removed.
+
+### Checking that the tests bite
+
+41 removals or alterations, made in a copy of the repository: 25 in the prover and 16 in the Python package. 40 were caught on the first run.
+
+| Altered | Caught by |
+| --- | --- |
+| Selectors that need not be bits; a maximum that may change along a row, or need not be the selected score; a count left free, or that need not be one | A maximum that is no score, claimed in each way that rule stands against |
+| Spare cells counted as selected, or their weights added | The spare cells |
+| Scores not read; weights not looked up, or not tied to the sums; totals not tied to the divisions | A softmax of other scores; false weights; sums of other weights; a division by another total |
+| The division's equation, its running sum, or the remainder's distance left free; either of the two limb lookups left out | False quotients, one too large and one too small |
+| The table list: any width, any number of limbs, no exponential table, a channel dot that is divided, a short division table | The table-list test |
+| Rows of any length; a first weight of zero; two limbs for 129 scores | The shape and bound tests |
+| The reference or tinygrad's version rounding or flooring wrongly, with the wrong largest score, or in int8 | The by-hand test, exact fractions, and tinygrad against the reference |
+| The scale or the temperature of the weights ignored; inputs exchanged; the output's shape read back wrong; a run not comparing parameters | The weights' test, the end-to-end model, the round trip and the run test |
+
+**The one that was missed**: a run that does not compare tinygrad's sums and averages with the spec's. Nothing tested it. A test with a backend that averages wrongly was added, and catches it.
+
+### Not covered
+
+- Layer normalization, which nearly every pre-trained transformer has.
+- `st.quantize` for attention. The conversion is in the training script, and is tested there.
+- Rows of more than 300 scores in a network, and above 8,192 anywhere. One row of 8,192 is proved, at both extremes.
+- One training run, so nothing is known of how the accuracy varies.
+- The removal checks were run on the prover's library tests and on `tests/test_softmax.py`, not on the whole suite.
 
 ## Discrepancies with DESIGN.md
 

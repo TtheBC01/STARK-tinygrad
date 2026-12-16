@@ -1,6 +1,6 @@
 # Transformers: milestones 18 to 22
 
-**Status: proposed and approved on December 15, 2026, with all four recommendations.** Milestone 18 is built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
+**Status: proposed and approved on December 15, 2026, with all four recommendations.** Milestones 18 and 19 are built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
 
 ## The goal
 
@@ -141,3 +141,11 @@ Each milestone stops for the owner, as before, and each new constraint gets its 
 - **The two tensors may have different numbers of positions**, and may be the same tensor. The proposal did not say.
 - **Both running columns are always there.** A layer's check leaves them out where a column of weights fits one row. With both sides read from tensors that would need a constraint of too high a degree.
 - The estimate for DeiT-Tiny above is not updated by what was measured of the product alone. Milestone 20 measures the whole.
+
+**Milestone 19.**
+
+- **The average is not scaled up before it is rounded.** The prototype could give the output a finer scale than the values', which needs a saturation. Measured first, on the prototype's exact integers: DeiT-Tiny gets 71.6% without it and 71.4% with it, and nothing is lost. So the quotient is always an int8 and there is nothing to saturate.
+- **The table of exponentials has 8 bits**, as proposed, and the weights are unsigned.
+- **The weighted sums needed nothing new.** They are milestone 18's check, with the softmax table's weights as one of the two tensors.
+- **Dividing by a computed number is the softmax's own table for now.** Milestone 20 needs it with another dividend.
+- **Rescaling the scores costs more than everything softmax adds.** At DeiT-Tiny's shape it is 62% of one attention block's committed cells, against 34% for the product, the weights and the division together. Doing the rescale and the weight lookup in one table was looked at on paper: it would save about a tenth, for an operation that is neither of the two, and was left.

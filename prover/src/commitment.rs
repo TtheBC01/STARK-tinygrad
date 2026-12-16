@@ -7,7 +7,7 @@ use stwo::core::vcs::blake2_hash::Blake2sHash;
 use crate::air::TableSpec;
 use crate::model::{
     Matmul, ARITHMETIZER, FIELD, MAX_INPUT_SHIFT, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_POOL_WINDOW,
-    MAX_RESCALE_BITS, QUANTIZATION, SCHEMA_VERSION,
+    MAX_RESCALE_BITS, MAX_SOFTMAX_KEYS, QUANTIZATION, SCHEMA_VERSION,
 };
 use crate::util::{insecure_test_pcs_config, unreviewed_draft_1_pcs_config};
 
@@ -51,20 +51,21 @@ pub struct PublicTensor {
 #[serde(deny_unknown_fields)]
 pub struct OpInfo {
     pub name: String,
-    /// `linear`, `conv2d`, `add`, `max_pool2d` or `channel_dot`. An add that
+    /// `linear`, `conv2d`, `add`, `max_pool2d`, `channel_dot` or
+    /// `softmax_average`. An add that
     /// shifts its inputs is an `add` with a rescale.
     pub kind: String,
     /// Elements of the tensor read, of either tensor an add reads, or of the
-    /// first a channel dot reads.
+    /// first a channel dot or a softmax reads.
     pub n_in: usize,
-    /// Elements of the second tensor a channel dot reads, which may have
-    /// another number of them.
+    /// Elements of the second tensor a channel dot or a softmax reads, which
+    /// may have another number of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n_in_b: Option<usize>,
     /// Elements of the tensor written.
     pub n_out: usize,
-    /// The rescale shift and quotient width. A max pooling has neither, nor
-    /// has an add that does not shift.
+    /// The rescale shift and quotient width. A max pooling and a softmax
+    /// have neither, nor has an add that does not shift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shift: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +143,9 @@ pub enum OpKind {
     Linear(Matmul),
     /// A channel dot, which is proved with the randomized check only.
     Dot,
+    /// A softmax average: a softmax table, a dot check table for its
+    /// weighted sums, and a division table that takes them.
+    Softmax,
     Add,
     /// An add that shifts its inputs: a scaled add table and a rescale
     /// table that takes its accumulators over the bus.
@@ -154,11 +158,15 @@ pub enum OpKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpPlace {
     pub kind: OpKind,
-    /// The table with the operation's multiplies, its add or its pooling.
+    /// The table with the operation's multiplies, its add or its pooling. For
+    /// a softmax, the dot check table of its weighted sums.
     pub main: (usize, usize),
     /// The rescale table of an operation that has one: a dense layer, a
-    /// convolution, a channel dot or a scaled add.
+    /// convolution, a channel dot or a scaled add; or the division table of a
+    /// softmax, which takes its accumulators the same way.
     pub rescale: Option<(usize, usize)>,
+    /// The softmax table of a softmax. Any other operation has none.
+    pub softmax: Option<(usize, usize)>,
 }
 
 /// The order tables of each kind come in, between the Input table and the
@@ -169,10 +177,13 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
         TableSpec::MatmulCheck { .. } => Some(1),
         TableSpec::DotCheck { .. } => Some(2),
         TableSpec::ScaledAdd { .. } => Some(3),
-        TableSpec::Rescale { .. } => Some(4),
-        TableSpec::Add { .. } => Some(5),
-        TableSpec::MaxPool { .. } => Some(6),
-        TableSpec::Activation { .. } => Some(7),
+        TableSpec::Softmax { .. } => Some(4),
+        TableSpec::Rescale { .. } => Some(5),
+        TableSpec::Division { .. } => Some(6),
+        TableSpec::Add { .. } => Some(7),
+        TableSpec::MaxPool { .. } => Some(8),
+        TableSpec::Activation { .. } => Some(9),
+        TableSpec::Exponential { .. } => Some(10),
         TableSpec::Input { .. } | TableSpec::Range {} => None,
     }
 }
@@ -181,15 +192,17 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 ///
 /// A well-formed list is: the Input table; the multiply tables, one for each
 /// dense layer proved by rows; the matmul check tables; the dot check tables;
-/// the scaled add tables; the rescale tables; the add tables; the max pooling tables; the
-/// activation tables; the Range table. Within a kind, tables come in the
+/// the scaled add tables; the softmax tables; the rescale tables; the division
+/// tables; the add tables; the max pooling tables; the activation tables; the
+/// exponential tables, if there is a softmax; the Range table. Within a kind, tables come in the
 /// order of their first operation, and a table lists its operations in
 /// increasing order. Every operation from 0 to the last is in exactly one
 /// multiply, matmul check, dot check, scaled add, add or max pooling table. A
 /// dense layer or convolution is also in exactly one rescale table, which
 /// proves its products the same way; a channel dot is in one that takes the
-/// sum of a check; and an add that shifts its inputs is in one
-/// rescale table that takes its accumulators over the bus.
+/// sum of a check; and an add that shifts its inputs is in one rescale table
+/// that takes its accumulators over the bus. A softmax is in one softmax
+/// table, one dot check table and one division table, and in no other.
 ///
 /// Which operations share a table is not constrained further. Two tables may
 /// have the same parameters: a prover splits a table that would grow too
@@ -199,8 +212,8 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         Err(format!(
             "malformed table list ({why}). Tables must be: input; a mac table for each layer \
              proved by rows; the matmul_check tables; the dot_check tables; the scaled_add tables; \
-             the rescale tables; the add tables; the max_pool tables; the activation tables; \
-             range"
+             the softmax tables; the rescale tables; the division tables; the add tables; the \
+             max_pool tables; the activation tables; the exponential tables; range"
         ))
     };
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
@@ -211,6 +224,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     // operation.
     let mut previous: Option<(u32, u32)> = None;
     let mut activations = 0u32;
+    let mut exponentials = 0u32;
     for table in middle {
         let Some(rank) = kind_rank(table) else {
             return malformed("an input or range table in the middle");
@@ -222,6 +236,13 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                     return malformed("activation tables are numbered from 0 in order");
                 }
                 activations += 1;
+                id
+            }
+            TableSpec::Exponential { id } => {
+                if id != exponentials {
+                    return malformed("exponential tables are numbered from 0 in order");
+                }
+                exponentials += 1;
                 id
             }
             _ => {
@@ -253,7 +274,14 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         return malformed("there are no operations");
     }
     let mut main: Vec<Option<(usize, usize, OpKind)>> = vec![None; n_ops];
-    let mut rescale: Vec<Option<(usize, usize, Matmul)>> = vec![None; n_ops];
+    /// What takes an operation's accumulators, and how they reach it.
+    #[derive(Clone, Copy)]
+    enum Taker {
+        Rescale(Matmul),
+        Division,
+    }
+    let mut taker: Vec<Option<(usize, usize, Taker)>> = vec![None; n_ops];
+    let mut softmax: Vec<Option<(usize, usize)>> = vec![None; n_ops];
     for (index, table) in middle.iter().enumerate() {
         // The index in the whole list, where the Input table is first.
         let index = index + 1;
@@ -273,9 +301,19 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 TableSpec::Add { .. } => Some(OpKind::Add),
                 TableSpec::ScaledAdd { .. } => Some(OpKind::ScaledAdd),
                 TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
-                TableSpec::Rescale { matmul, .. } => {
-                    if rescale[op].replace((index, position, matmul)).is_some() {
-                        return malformed("an operation is in two rescale tables");
+                TableSpec::Rescale { .. } | TableSpec::Division { .. } => {
+                    let way = match *table {
+                        TableSpec::Rescale { matmul, .. } => Taker::Rescale(matmul),
+                        _ => Taker::Division,
+                    };
+                    if taker[op].replace((index, position, way)).is_some() {
+                        return malformed("an operation is in two rescale or division tables");
+                    }
+                    None
+                }
+                TableSpec::Softmax { .. } => {
+                    if softmax[op].replace((index, position)).is_some() {
+                        return malformed("an operation is in two softmax tables");
                     }
                     None
                 }
@@ -291,30 +329,46 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         }
     }
     let mut places = Vec::with_capacity(n_ops);
-    for (main, rescale) in main.into_iter().zip(rescale) {
+    for ((main, taker), softmax) in main.into_iter().zip(taker).zip(softmax) {
         let Some((table, position, kind)) = main else {
             return malformed("an operation has no table");
         };
+        let main = (table, position);
         // The rescale table must take its accumulators from the table that
         // is actually there. A list pairing a multiply table with a rescale
         // that waits for a matmul sum, or the reverse, links nothing.
-        let rescale = match (kind, rescale) {
-            (OpKind::Linear(matmul), Some((table, position, way))) if way == matmul => {
-                Some((table, position))
+        let (kind, rescale) = match (kind, taker, softmax) {
+            (OpKind::Linear(matmul), Some((table, position, Taker::Rescale(way))), None)
+                if way == matmul =>
+            {
+                (kind, Some((table, position)))
             }
             // A channel dot's products are a check's sum.
-            (OpKind::Dot, Some((table, position, Matmul::Check))) => Some((table, position)),
+            (OpKind::Dot, Some((table, position, Taker::Rescale(Matmul::Check))), None) => {
+                (kind, Some((table, position)))
+            }
+            // A dot check table's operation is a softmax where its second
+            // side is a softmax table's weights.
+            (OpKind::Dot, Some((table, position, Taker::Division)), Some(_)) => {
+                (OpKind::Softmax, Some((table, position)))
+            }
             // A scaled add's sums cross the bus one at a time, as a multiply
             // table's accumulators do.
-            (OpKind::ScaledAdd, Some((table, position, Matmul::Rows))) => Some((table, position)),
-            (OpKind::Add | OpKind::MaxPool, None) => None,
-            _ => return malformed("an operation's rescale table does not match it"),
+            (OpKind::ScaledAdd, Some((table, position, Taker::Rescale(Matmul::Rows))), None) => {
+                (kind, Some((table, position)))
+            }
+            (OpKind::Add | OpKind::MaxPool, None, None) => (kind, None),
+            _ => return malformed("an operation's tables do not match each other"),
         };
         places.push(OpPlace {
             kind,
-            main: (table, position),
+            main,
             rescale,
+            softmax,
         });
+    }
+    if places.iter().any(|place| place.kind == OpKind::Softmax) != (exponentials > 0) {
+        return malformed("there are exponential tables where there is a softmax, and only there");
     }
     Ok(places)
 }
@@ -326,13 +380,15 @@ pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
 
 /// How each operation's products are proved, read back from a table list.
 /// None for an add or a max pooling, which has no products, and for a channel
-/// dot, where there is no choice.
+/// dot or a softmax, where there is no choice.
 pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, String> {
     Ok(op_places(tables)?
         .into_iter()
         .map(|op| match op.kind {
             OpKind::Linear(matmul) => Some(matmul),
-            OpKind::Dot | OpKind::Add | OpKind::ScaledAdd | OpKind::MaxPool => None,
+            OpKind::Dot | OpKind::Softmax | OpKind::Add | OpKind::ScaledAdd | OpKind::MaxPool => {
+                None
+            }
         })
         .collect())
 }
@@ -389,6 +445,23 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                     ));
                 }
             }
+            // The table's columns come from this number.
+            TableSpec::Softmax { cols, .. } => {
+                if !(1..=MAX_SOFTMAX_KEYS as u32).contains(&cols) {
+                    return Err(format!(
+                        "a softmax table with {cols} scores to a row is outside the spec"
+                    ));
+                }
+            }
+            // With more limbs the two sides of the division's equation could
+            // differ by the modulus.
+            TableSpec::Division { limbs, .. } => {
+                if !(1..=3).contains(&limbs) {
+                    return Err(format!(
+                        "a division's remainder of {limbs} byte limbs is outside the spec"
+                    ));
+                }
+            }
             // With larger shifts the sum of two shifted int8 values could
             // pass for another in the field.
             TableSpec::ScaledAdd {
@@ -411,12 +484,14 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
             _ => {}
         }
     }
-    // A rescale table has a row for every output element of every layer it
-    // holds. For a layer proved with the matmul check, or a channel dot, the
+    // A rescale table, or a division table, has a row for every output
+    // element of every layer it holds. For a layer proved with the matmul check, or a channel dot, the
     // table list gives that number, or with groups the number for one of them,
     // which is the least it can be.
     for (index, table) in tables.iter().enumerate() {
-        let TableSpec::Rescale { ops, log_size, .. } = table else {
+        let (TableSpec::Rescale { ops, log_size, .. } | TableSpec::Division { ops, log_size, .. }) =
+            table
+        else {
             continue;
         };
         let mut rows = 0u64;
@@ -430,7 +505,7 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
         }
         if rows > 1u64 << log_size {
             return Err(format!(
-                "a rescale table of 2^{log_size} rows cannot hold {rows} output elements"
+                "a rescale or division table of 2^{log_size} rows cannot hold {rows} output elements"
             ));
         }
     }
@@ -836,16 +911,19 @@ mod tests {
                     kind: OpKind::Linear(Matmul::Rows),
                     main: (1, 0),
                     rescale: Some((3, 0)),
+                    softmax: None,
                 },
                 OpPlace {
                     kind: OpKind::Linear(Matmul::Check),
                     main: (2, 0),
                     rescale: Some((4, 0)),
+                    softmax: None,
                 },
                 OpPlace {
                     kind: OpKind::Add,
                     main: (5, 0),
                     rescale: None,
+                    softmax: None,
                 },
             ]
         );
@@ -1128,6 +1206,7 @@ mod tests {
                     kind: OpKind::MaxPool,
                     main,
                     rescale: None,
+                    softmax: None,
                 }
             );
         }
@@ -1229,11 +1308,13 @@ mod tests {
                     kind: OpKind::ScaledAdd,
                     main: (3, 0),
                     rescale: Some((4, 1)),
+                    softmax: None,
                 },
                 OpPlace {
                     kind: OpKind::ScaledAdd,
                     main: (3, 1),
                     rescale: Some((4, 2)),
+                    softmax: None,
                 },
             ]
         );
@@ -1308,11 +1389,13 @@ mod tests {
                     kind: OpKind::Dot,
                     main: (3, 0),
                     rescale: Some((5, 1)),
+                    softmax: None,
                 },
                 OpPlace {
                     kind: OpKind::Dot,
                     main: (3, 1),
                     rescale: Some((5, 2)),
+                    softmax: None,
                 },
             ]
         );
@@ -1357,6 +1440,126 @@ mod tests {
             edit(&mut list);
             assert!(validate_tables(&list).is_err(), "{what} was accepted");
         }
+    }
+
+    /// A model of one layer, a channel dot of its output with itself, and a
+    /// softmax.
+    fn softmax_tables() -> Vec<TableSpec> {
+        let dot = |op: u32, a_positions, b_positions| TableSpec::DotCheck {
+            ops: vec![op],
+            log_size: 4,
+            a_positions,
+            b_positions,
+            a_cols: 2,
+            b_cols: 2,
+        };
+        vec![
+            TableSpec::Input { log_size: 4 },
+            check_of(&[0], 2),
+            dot(1, 4, 4),
+            dot(2, 2, 4),
+            TableSpec::Softmax {
+                ops: vec![2],
+                log_size: 5,
+                cols: 4,
+            },
+            rescale_of(&[0, 1], Matmul::Check),
+            TableSpec::Division {
+                ops: vec![2],
+                log_size: 4,
+                limbs: 2,
+            },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Exponential { id: 0 },
+            TableSpec::Range {},
+        ]
+    }
+
+    #[test]
+    fn table_lists_with_softmaxes() {
+        let tables = softmax_tables();
+        assert_eq!(validate_tables(&tables), Ok(()));
+        let places = op_places(&tables).unwrap();
+        assert_eq!(
+            places[1..],
+            [
+                OpPlace {
+                    kind: OpKind::Dot,
+                    main: (2, 0),
+                    rescale: Some((5, 1)),
+                    softmax: None,
+                },
+                OpPlace {
+                    kind: OpKind::Softmax,
+                    main: (3, 0),
+                    rescale: Some((6, 0)),
+                    softmax: Some((4, 0)),
+                },
+            ]
+        );
+        assert_eq!(matmul_choices(&tables).unwrap()[1..], [None, None]);
+
+        type Edit = fn(&mut Vec<TableSpec>);
+        let bad: [(&str, Edit); 14] = [
+            ("no softmax table", |t| drop(t.remove(4))),
+            ("no division", |t| drop(t.remove(6))),
+            ("no dot check", |t| drop(t.remove(3))),
+            ("no exponential table", |t| drop(t.remove(8))),
+            ("an exponential table numbered from 1", |t| {
+                t[8] = TableSpec::Exponential { id: 1 }
+            }),
+            ("an exponential table before the activations", |t| {
+                t.swap(7, 8)
+            }),
+            ("a softmax table after the rescales", |t| t.swap(4, 5)),
+            ("a division before the rescales", |t| t.swap(5, 6)),
+            // The sums would be rescaled and never divided.
+            ("a rescale in place of the division", |t| {
+                t[5] = rescale_of(&[0, 1, 2], Matmul::Check);
+                t.remove(6);
+            }),
+            ("a rescale and a division", |t| {
+                t[5] = rescale_of(&[0, 1, 2], Matmul::Check)
+            }),
+            ("a channel dot that is divided", |t| {
+                t[5] = rescale_of(&[0], Matmul::Check);
+                t[6] = TableSpec::Division {
+                    ops: vec![1, 2],
+                    log_size: 6,
+                    limbs: 2,
+                };
+            }),
+            ("no scores to a row", |t| {
+                t[4] = TableSpec::Softmax {
+                    ops: vec![2],
+                    log_size: 5,
+                    cols: 0,
+                }
+            }),
+            // Four limbs are more than the field holds.
+            ("four limbs", |t| {
+                t[6] = TableSpec::Division {
+                    ops: vec![2],
+                    log_size: 4,
+                    limbs: 4,
+                }
+            }),
+            // 8 outputs to a group, and at least one group to each of three.
+            ("a division table too short", |t| {
+                if let TableSpec::DotCheck { b_positions, .. } = &mut t[3] {
+                    *b_positions = 9
+                }
+            }),
+        ];
+        for (what, edit) in bad {
+            let mut list = tables.clone();
+            edit(&mut list);
+            assert!(validate_tables(&list).is_err(), "{what} was accepted");
+        }
+        // Exponential tables where nothing uses them.
+        let mut list = graph_tables();
+        list.insert(list.len() - 1, TableSpec::Exponential { id: 0 });
+        assert!(validate_tables(&list).is_err());
     }
 
     #[test]

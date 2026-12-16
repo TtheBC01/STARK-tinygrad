@@ -10,11 +10,14 @@
 //! | Multiply-accumulate | one per scalar multiply | reads an input element, accumulates `w * x`, and emits each output's final accumulator |
 //! | Matmul check | a few per column of a weight matrix | takes the place of multiply-accumulate: reads each input element and proves a random combination of a layer's products |
 //! | Dot check | a few per channel | reads each element of two tensors and proves a random combination of the products of one's positions with the other's |
+//! | Softmax | a few per row of scores | reads the scores, proves which is the largest, looks up each one's weight, and emits the weights and their sum |
+//! | Division | one per output element | takes a weighted sum and its row's total, proves the rounded quotient, applies the activation, and emits the output element |
 //! | Rescale | one per output element | takes an accumulator, proves the rescale, saturates, applies the activation, and emits the output element |
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
 //! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
 //! | Max pooling | one per output element | reads the elements of a window, proves which is the largest, applies the activation, and emits the output element |
 //! | Activation | 256 | an activation table |
+//! | Exponential | 256 | a softmax's weights, by distance from the largest score |
 //! | Range | 256 | the values 0 to 255 |
 //!
 //! # Tables are shared
@@ -34,6 +37,10 @@
 //! * An add table holds adds.
 //! * A scaled add table holds the adds with one pair of input shifts.
 //! * A max pooling table holds poolings with windows of one size.
+//! * A softmax table holds softmaxes whatever their shapes, as long as a row
+//!   holds as many scores.
+//! * A division table holds divisions with remainders of one width.
+//! * An exponential table is shared as an activation table is.
 //! * An activation table is one table of 256 entries; operations that use
 //!   the same entries use the same table.
 //! * A multiply-accumulate table is still one operation's own.
@@ -100,6 +107,15 @@
 //!
 //! Groups are a convolution's: the channels are cut into runs, and each run
 //! has a block of outputs of its own.
+//!
+//! # The softmax average
+//!
+//! One operation in three tables. The softmax table turns scores into
+//! weights, and puts each on the bus under the operation's own id, and each
+//! row's total. The dot check table proves the weighted sums of the values:
+//! they are a channel dot whose channels are the keys, of the values with
+//! the weights. The division table holds those sums, reads each one's total,
+//! and proves the quotient.
 //!
 //! Sign convention (Stwo's): reading a tuple is multiplicity `+1`, producing
 //! it `n` times is `-n`. A proof is a statement only if every table's claimed
@@ -181,23 +197,50 @@ pub mod bus {
     /// the layer's output tensor.
     pub const CLAIM: u32 = 2;
 
+    // Each id below is for one tensor, operation or table. They are kept
+    // apart by their remainder modulo `KINDS`.
+    const FIRST: u32 = 16;
+    const KINDS: u32 = 8;
+
+    const fn numbered(kind: u32, number: u32) -> u32 {
+        FIRST + KINDS * number + kind
+    }
+
     /// `(tensor(t), index, value)`: one element of tensor `t`. Tensor 0 is the
     /// model input as the model's tables read it; tensor `k + 1` is the output
     /// of operation `k`.
     pub const fn tensor(t: u32) -> u32 {
-        16 + 4 * t
+        numbered(0, t)
     }
 
     /// `(accumulator(op), output index, acc)`: an output element's final
     /// accumulator, on its way from the multiply table, or from a scaled add
     /// table, to the rescale table.
     pub const fn accumulator(op: u32) -> u32 {
-        17 + 4 * op
+        numbered(1, op)
     }
 
     /// `(activation(id), x, y)`: one entry of activation table `id`.
     pub const fn activation(id: u32) -> u32 {
-        18 + 4 * id
+        numbered(2, id)
+    }
+
+    /// `(weight(op), index, w)`: the weight of one score of a softmax, at the
+    /// score's own index, on its way from the softmax table to the dot check
+    /// table.
+    pub const fn weight(op: u32) -> u32 {
+        numbered(3, op)
+    }
+
+    /// `(total(op), run, total)`: the sum of the weights of one row of
+    /// scores, on its way from the softmax table to the division table.
+    pub const fn total(op: u32) -> u32 {
+        numbered(4, op)
+    }
+
+    /// `(exponential(id), distance, w)`: one entry of exponential table `id`.
+    pub const fn exponential(id: u32) -> u32 {
+        numbered(5, id)
     }
 }
 
@@ -252,6 +295,21 @@ pub enum TableSpec {
         a_cols: u32,
         b_cols: u32,
     },
+    /// The weights of softmaxes: for each row of scores the largest, every
+    /// score's weight, and their total.
+    Softmax {
+        ops: Vec<u32>,
+        log_size: u32,
+        /// Scores held by one row of the table.
+        cols: u32,
+    },
+    /// The divisions of softmaxes whose remainders have this many byte
+    /// limbs, each with its activation. The dividends come from a dot check.
+    Division {
+        ops: Vec<u32>,
+        log_size: u32,
+        limbs: u32,
+    },
     /// The rescale of every operation with one shift and quotient width,
     /// proved one way.
     Rescale {
@@ -291,6 +349,11 @@ pub enum TableSpec {
     Activation {
         id: u32,
     },
+    /// Exponential table `id`: the weights of a softmax's scores by their
+    /// distance from the largest.
+    Exponential {
+        id: u32,
+    },
     /// Written with braces so that serde refuses unknown fields on it too.
     Range {},
 }
@@ -313,6 +376,35 @@ pub const MATMUL_CHECK_LINK_PREPROCESSED: [&str; 5] = ["src", "start", "next", "
 /// check table's.
 pub const DOT_CHECK_LINK_PREPROCESSED: [&str; 8] = [
     "keep", "last", "a_tensor", "b_tensor", "start", "next", "end", "key",
+];
+/// A softmax table's columns before the flags of its cells. A row holds
+/// consecutive scores of one row of scores, a run: `idx` is the index of the
+/// first, `keep` is 0 on a run's first row and `run` is its number. `uses` is
+/// 0 but on a run's last row, where it is how many outputs the run's total
+/// divides. The rest are bus ids: of the scores, of the operation's weights
+/// and totals, and of its exponential table.
+pub const SOFTMAX_PREPROCESSED: [&str; 8] = [
+    "idx",
+    "keep",
+    "uses",
+    "run",
+    "src",
+    "weight_bus",
+    "total_bus",
+    "exponential",
+];
+/// `run` is the row of scores whose total divides a row's sum, read under
+/// `total_bus`. The others are a checked rescale table's.
+pub const DIVISION_PREPROCESSED: [&str; 9] = [
+    "out_idx",
+    "is_real",
+    "read_count",
+    "step",
+    "is_end",
+    "tensor",
+    "act",
+    "run",
+    "total_bus",
 ];
 /// `tensor` is the bus id of the tensor a row writes, `act` that of the
 /// activation table it uses, and `acc_bus` that of the multiply table its
@@ -359,6 +451,7 @@ pub const SCALED_ADD_PREPROCESSED: [&str; 5] =
 pub const MAX_POOL_PREPROCESSED: [&str; 6] =
     ["idx", "is_real", "read_count", "src", "tensor", "act"];
 pub const ACTIVATION_PREPROCESSED: [&str; 2] = ["x", "y"];
+pub const EXPONENTIAL_PREPROCESSED: [&str; 2] = ["distance", "weight"];
 pub const RANGE_PREPROCESSED: [&str; 1] = ["value"];
 
 /// The shape of a matmul check table, or of a dot check table, where the
@@ -412,11 +505,15 @@ impl TableSpec {
             | TableSpec::Mac { log_size, .. }
             | TableSpec::MatmulCheck { log_size, .. }
             | TableSpec::DotCheck { log_size, .. }
+            | TableSpec::Softmax { log_size, .. }
+            | TableSpec::Division { log_size, .. }
             | TableSpec::Rescale { log_size, .. }
             | TableSpec::Add { log_size, .. }
             | TableSpec::ScaledAdd { log_size, .. }
             | TableSpec::MaxPool { log_size, .. } => log_size,
-            TableSpec::Activation { .. } | TableSpec::Range {} => LOG_BYTE_TABLE,
+            TableSpec::Activation { .. } | TableSpec::Exponential { .. } | TableSpec::Range {} => {
+                LOG_BYTE_TABLE
+            }
         }
     }
 
@@ -427,11 +524,16 @@ impl TableSpec {
             TableSpec::Mac { op, .. } => std::slice::from_ref(op),
             TableSpec::MatmulCheck { ops, .. }
             | TableSpec::DotCheck { ops, .. }
+            | TableSpec::Softmax { ops, .. }
+            | TableSpec::Division { ops, .. }
             | TableSpec::Rescale { ops, .. }
             | TableSpec::Add { ops, .. }
             | TableSpec::ScaledAdd { ops, .. }
             | TableSpec::MaxPool { ops, .. } => ops,
-            TableSpec::Input { .. } | TableSpec::Activation { .. } | TableSpec::Range {} => &[],
+            TableSpec::Input { .. }
+            | TableSpec::Activation { .. }
+            | TableSpec::Exponential { .. }
+            | TableSpec::Range {} => &[],
         }
     }
 
@@ -478,6 +580,9 @@ impl TableSpec {
             TableSpec::Input { .. } => &INPUT_PREPROCESSED,
             TableSpec::Mac { .. } => &MAC_PREPROCESSED,
             TableSpec::MatmulCheck { .. } | TableSpec::DotCheck { .. } => &[],
+            TableSpec::Softmax { .. } => &SOFTMAX_PREPROCESSED,
+            TableSpec::Division { .. } => &DIVISION_PREPROCESSED,
+            TableSpec::Exponential { .. } => &EXPONENTIAL_PREPROCESSED,
             TableSpec::Rescale { matmul, .. } => match matmul {
                 Matmul::Rows => &RESCALE_PREPROCESSED,
                 Matmul::Check => &RESCALE_CHECK_PREPROCESSED,
@@ -505,6 +610,9 @@ impl TableSpec {
             }
             names.extend(DOT_CHECK_LINK_PREPROCESSED.map(String::from));
         }
+        if let TableSpec::Softmax { cols, .. } = *self {
+            names.extend((0..cols).map(real_column_name));
+        }
         if let TableSpec::MaxPool { window, .. } = *self {
             names.extend((0..window).map(index_column_name));
             names.extend((0..window).map(real_column_name));
@@ -522,6 +630,9 @@ impl TableSpec {
             TableSpec::Mac { .. } => format!("op{}/mac", first()),
             TableSpec::MatmulCheck { .. } => format!("op{}/matmul", first()),
             TableSpec::DotCheck { .. } => format!("op{}/dot", first()),
+            TableSpec::Softmax { .. } => format!("op{}/softmax", first()),
+            TableSpec::Division { .. } => format!("op{}/division", first()),
+            TableSpec::Exponential { id } => format!("exponential{id}"),
             TableSpec::Rescale { .. } => format!("op{}/rescale", first()),
             TableSpec::Add { .. } => format!("op{}/add", first()),
             TableSpec::ScaledAdd { .. } => format!("op{}/scaled_add", first()),
@@ -555,8 +666,9 @@ pub fn index_column_name(t: u32) -> String {
     format!("idx{t}")
 }
 
-/// The column saying whether value column `t` of a matmul check table, or
-/// window element `t` of a max pooling table, reads an input element. It is
+/// The column saying whether value column `t` of a matmul check table, window
+/// element `t` of a max pooling table, or cell `t` of a softmax table, reads
+/// an input element. It is
 /// 0 for padding and for a spare slot.
 pub fn real_column_name(t: u32) -> String {
     format!("real{t}")
@@ -1131,6 +1243,211 @@ impl FrameworkEval for DotCheckEval {
 }
 
 // ---------------------------------------------------------------------------
+// Softmax
+// ---------------------------------------------------------------------------
+
+/// A run of table rows for each row of scores. With `s_j` the scores of a
+/// run, `m` the claimed largest and `b_j` a selector for each:
+///
+/// * `(m - s_j, w_j)` is looked up in the operation's exponential table,
+///   which has entries for distances 0 to 255 only. So `w_j` is the weight of
+///   that distance, and `m` is at least every score;
+/// * each `b_j` is a bit, and over the run the bits of the scores add up to
+///   one;
+/// * `sum_j b_j * (m - s_j) = 0` on every table row. Every term is a bit
+///   times a value from 0 to 255, so each selected term is zero: `m` is the
+///   selected score.
+///
+/// The second and third together say `m` is one of the scores. Without them
+/// a prover could claim a larger one, and every weight would be another.
+///
+/// `m` is the same on all of a run's rows, and the bits and the weights are
+/// added up along them. A cell past the end of a run reads nothing, looks
+/// nothing up and counts for nothing.
+#[derive(Clone)]
+pub struct SoftmaxEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for SoftmaxEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::Softmax { cols, .. } = self.spec else {
+            unreachable!("a SoftmaxEval is built from a Softmax spec")
+        };
+        let pre =
+            |eval: &mut E, name: &str| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let keep = pre(&mut eval, "keep");
+        let uses = pre(&mut eval, "uses");
+        let run = pre(&mut eval, "run");
+        let src = pre(&mut eval, "src");
+        let weight_bus = pre(&mut eval, "weight_bus");
+        let total_bus = pre(&mut eval, "total_bus");
+        let exponential = pre(&mut eval, "exponential");
+        let real: Vec<E::F> = (0..cols)
+            .map(|t| pre(&mut eval, &real_column_name(t)))
+            .collect();
+
+        let score: Vec<E::F> = (0..cols).map(|_| eval.next_trace_mask()).collect();
+        let weight: Vec<E::F> = (0..cols).map(|_| eval.next_trace_mask()).collect();
+        let selector: Vec<E::F> = (0..cols).map(|_| eval.next_trace_mask()).collect();
+        let [max_prev, max] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
+        let [count_prev, count] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
+        let [total_prev, total] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
+
+        // Each selector is a bit. Left free, the sums below could be solved
+        // for field-valued selectors whatever the largest score is.
+        for b in &selector {
+            eval.add_constraint(b.clone() * (b.clone() - constant::<E>(1)));
+        }
+        // A run has one largest score.
+        eval.add_constraint(keep.clone() * (max.clone() - max_prev));
+        // It is every selected score. `real` is in the sum, so that a cell
+        // that reads nothing cannot cancel another's term.
+        let mut selected = E::F::zero();
+        let mut distance = E::F::zero();
+        let mut weights = E::F::zero();
+        for t in 0..cols as usize {
+            let chosen = selector[t].clone() * real[t].clone();
+            selected += chosen.clone();
+            distance += chosen * (max.clone() - score[t].clone());
+            weights += real[t].clone() * weight[t].clone();
+        }
+        eval.add_constraint(distance);
+        // Over a run the selected scores are counted and the weights added.
+        eval.add_constraint(count.clone() - keep.clone() * count_prev - selected);
+        eval.add_constraint(total.clone() - keep * total_prev - weights);
+        // On a run's last row, one score has been selected. `uses` is not
+        // zero there.
+        eval.add_constraint(uses.clone() * (count - constant::<E>(1)));
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        for (t, ((real, score), weight)) in real.into_iter().zip(score).zip(weight).enumerate() {
+            let index = idx.clone() + constant::<E>(t as i64);
+            let real = E::EF::from(real);
+            entries.add(real.clone(), src.clone(), index.clone(), score.clone());
+            entries.add(
+                real.clone(),
+                exponential.clone(),
+                max.clone() - score,
+                weight.clone(),
+            );
+            // The weight, for the dot check table to read once.
+            entries.add(-real, weight_bus.clone(), index, weight);
+        }
+        // The total, for every output it divides.
+        entries.add(-E::EF::from(uses), total_bus, run, total);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Division
+// ---------------------------------------------------------------------------
+
+/// The limb plan of a division table's remainder and of its distance from
+/// the divisor.
+pub const fn division_limb_plan(limbs: u32) -> LimbPlan {
+    LimbPlan::new(8 * limbs)
+}
+
+/// One row per output element, which divides a weighted sum `acc` by its
+/// `total` and rounds to nearest, halves up:
+///
+/// ```text
+/// 2 * acc + total = y_sat * 2 * total + r,    0 <= r < 2 * total
+/// ```
+///
+/// `r` is made of byte limbs, and so is `2 * total - 1 - r`. Both are
+/// therefore at least zero, which is the bound on `r`. The quotient is an
+/// int8 because the activation table has entries for nothing else: an
+/// average of int8 values is one, and there is nothing to saturate.
+///
+/// `total` is read from the softmax table. `acc` is tied to the dot check
+/// table as a checked rescale table's accumulators are: by a running sum
+/// against powers of the challenge, with no bias.
+#[derive(Clone)]
+pub struct DivisionEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+    pub challenge: SecureField,
+}
+
+impl FrameworkEval for DivisionEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::Division { limbs, .. } = self.spec else {
+            unreachable!("a DivisionEval is built from a Division spec")
+        };
+        let plan = division_limb_plan(limbs);
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let out_idx = pre(&mut eval, "out_idx");
+        let is_real = pre(&mut eval, "is_real");
+        let read_count = pre(&mut eval, "read_count");
+        let step = pre(&mut eval, "step");
+        let is_end = pre(&mut eval, "is_end");
+        let tensor = pre(&mut eval, "tensor");
+        let act = pre(&mut eval, "act");
+        let run = pre(&mut eval, "run");
+        let total_bus = pre(&mut eval, "total_bus");
+
+        let acc = eval.next_trace_mask();
+        let total = eval.next_trace_mask();
+        let r_limbs: Vec<E::F> = (0..plan.n_limbs).map(|_| eval.next_trace_mask()).collect();
+        let gap_limbs: Vec<E::F> = (0..plan.n_limbs).map(|_| eval.next_trace_mask()).collect();
+        let y_sat = eval.next_trace_mask();
+        let y = eval.next_trace_mask();
+
+        let r = recompose::<E>(&r_limbs);
+        let gap = recompose::<E>(&gap_limbs);
+        let divisor = total.clone() * m31(2);
+        eval.add_constraint(
+            acc.clone() * m31(2) + total.clone() - y_sat.clone() * divisor.clone() - r.clone(),
+        );
+        eval.add_constraint(r + gap + constant::<E>(1) - divisor);
+
+        // Fold the sums by Horner's rule, as a checked rescale table does.
+        let (sum_prev, sum, sum_coordinates) = running_column(&mut eval);
+        eval.add_constraint(sum - E::EF::from(acc) - sum_prev * self.challenge * step);
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(E::EF::from(is_real), total_bus, run, total);
+        entries.range_limbs(&r_limbs, plan);
+        entries.range_limbs(&gap_limbs, plan);
+        // The activation, which is also the quotient's range check.
+        entries.read(act, y_sat, y.clone());
+        entries.add(-E::EF::from(read_count), tensor.clone(), out_idx, y);
+        // On an operation's last row, take the dot check table's sum.
+        entries.claim(E::EF::from(is_end), tensor, sum_coordinates);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rescale, saturate and activation
 // ---------------------------------------------------------------------------
 
@@ -1580,6 +1897,47 @@ impl FrameworkEval for ActivationEval {
     }
 }
 
+/// The weights of a softmax's scores: 256 entries, by distance from the
+/// largest score.
+#[derive(Clone)]
+pub struct ExponentialEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for ExponentialEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::Exponential { id } = self.spec else {
+            unreachable!("an ExponentialEval is built from an Exponential spec")
+        };
+        let distance = eval.get_preprocessed_column(self.spec.column_id("distance"));
+        let weight = eval.get_preprocessed_column(self.spec.column_id("weight"));
+        // As for an activation table: how often an entry is used is a
+        // witness, and the entries are not.
+        let multiplicity = eval.next_trace_mask();
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(
+            -E::EF::from(multiplicity),
+            bus_id::<E>(bus::exponential(id)),
+            distance,
+            weight,
+        );
+        eval.finalize_logup();
+        eval
+    }
+}
+
 #[derive(Clone)]
 pub struct RangeEval {
     pub spec: TableSpec,
@@ -1622,11 +1980,14 @@ pub enum TableComponent {
     Mac(FrameworkComponent<MacEval>),
     MatmulCheck(FrameworkComponent<MatmulCheckEval>),
     DotCheck(FrameworkComponent<DotCheckEval>),
+    Softmax(FrameworkComponent<SoftmaxEval>),
+    Division(FrameworkComponent<DivisionEval>),
     Rescale(FrameworkComponent<RescaleEval>),
     Add(FrameworkComponent<AddEval>),
     ScaledAdd(FrameworkComponent<ScaledAddEval>),
     MaxPool(FrameworkComponent<MaxPoolEval>),
     Activation(FrameworkComponent<ActivationEval>),
+    Exponential(FrameworkComponent<ExponentialEval>),
     Range(FrameworkComponent<RangeEval>),
 }
 
@@ -1637,6 +1998,9 @@ impl TableComponent {
             TableComponent::Mac(c) => c,
             TableComponent::MatmulCheck(c) => c,
             TableComponent::DotCheck(c) => c,
+            TableComponent::Softmax(c) => c,
+            TableComponent::Division(c) => c,
+            TableComponent::Exponential(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
@@ -1655,6 +2019,9 @@ impl TableComponent {
             TableComponent::Mac(c) => c,
             TableComponent::MatmulCheck(c) => c,
             TableComponent::DotCheck(c) => c,
+            TableComponent::Softmax(c) => c,
+            TableComponent::Division(c) => c,
+            TableComponent::Exponential(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
@@ -1699,6 +2066,23 @@ pub fn components(
                     DotCheckEval::new(spec, challenges),
                     sum,
                 )),
+                TableSpec::Softmax { .. } => TableComponent::Softmax(FrameworkComponent::new(
+                    a,
+                    SoftmaxEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Division { .. } => TableComponent::Division(FrameworkComponent::new(
+                    a,
+                    DivisionEval {
+                        spec,
+                        relation,
+                        challenge: challenges.matmul,
+                    },
+                    sum,
+                )),
+                TableSpec::Exponential { .. } => TableComponent::Exponential(
+                    FrameworkComponent::new(a, ExponentialEval { spec, relation }, sum),
+                ),
                 TableSpec::Rescale { .. } => TableComponent::Rescale(FrameworkComponent::new(
                     a,
                     RescaleEval::new(spec, challenges),
@@ -2005,6 +2389,80 @@ mod tests {
     }
 
     #[test]
+    fn a_softmaxs_tables_have_the_columns_they_need() {
+        let base = [
+            TableSpec::Input { log_size: 4 },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Range {},
+        ];
+        // What one more table adds: its columns by tree, and its constraints.
+        let own = |table: &TableSpec| {
+            let mut list = base.to_vec();
+            list.insert(1, table.clone());
+            let (with, without) = (size(&list), size(&base));
+            let columns: [usize; 3] =
+                std::array::from_fn(|tree| with.columns[tree] - without.columns[tree]);
+            (columns, constraint_count(&list) - constraint_count(&base))
+        };
+        for cols in [1usize, 4, 5] {
+            let table = TableSpec::Softmax {
+                ops: vec![3],
+                log_size: 6,
+                cols: cols as u32,
+            };
+            // Eight, and a flag for each cell. A score, a weight and a
+            // selector for each, and the three that run along a row of
+            // scores. Three lookups for each cell and one for the total.
+            let lookups = (3 * cols + 1).div_ceil(2);
+            let columns = [8 + cols, 3 * cols + 3, 4 * lookups];
+            // A bit for each selector, the maximum's two, the count's two
+            // and the total's one.
+            assert_eq!(own(&table), (columns, cols + 5 + lookups));
+            assert_eq!(table.column_id("uses").id, "op3/softmax/uses");
+        }
+        for limbs in [2usize, 3] {
+            let table = TableSpec::Division {
+                ops: vec![3],
+                log_size: 6,
+                limbs: limbs as u32,
+            };
+            // A lookup for the total, the limbs, the activation, the output
+            // and the sum.
+            let lookups = (4 + 2 * limbs).div_ceil(2);
+            let columns = [9, 4 + 2 * limbs, 4 + 4 * lookups];
+            assert_eq!(own(&table), (columns, 3 + lookups));
+            assert_eq!(table.column_id("run").id, "op3/division/run");
+        }
+        let table = TableSpec::Exponential { id: 2 };
+        assert_eq!(own(&table), ([2, 1, 4], 1));
+        assert_eq!(table.column_id("weight").id, "exponential2/weight");
+        for (table, json) in [
+            (
+                TableSpec::Softmax {
+                    ops: vec![3],
+                    log_size: 6,
+                    cols: 4,
+                },
+                r#"{"kind":"softmax","ops":[3],"log_size":6,"cols":4}"#,
+            ),
+            (
+                TableSpec::Division {
+                    ops: vec![3],
+                    log_size: 6,
+                    limbs: 3,
+                },
+                r#"{"kind":"division","ops":[3],"log_size":6,"limbs":3}"#,
+            ),
+            (table, r#"{"kind":"exponential","id":2}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&table).unwrap(), json);
+            assert_eq!(serde_json::from_str::<TableSpec>(json).unwrap(), table);
+            let extra = json.replace('}', r#","extra":1}"#);
+            assert!(serde_json::from_str::<TableSpec>(&extra).is_err());
+        }
+    }
+
+    #[test]
     fn a_max_pooling_table_has_columns_for_each_element_of_its_window() {
         let tables = |ops: Vec<u32>, window: u32| {
             vec![
@@ -2099,6 +2557,7 @@ mod tests {
         let mut ids = vec![bus::PUBLIC_INPUT, bus::RANGE8, bus::CLAIM];
         for k in 0..50 {
             ids.extend([bus::tensor(k), bus::accumulator(k), bus::activation(k)]);
+            ids.extend([bus::weight(k), bus::total(k), bus::exponential(k)]);
         }
         let unique: std::collections::BTreeSet<u32> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len());

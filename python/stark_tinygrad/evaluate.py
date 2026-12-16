@@ -16,8 +16,17 @@ from tinygrad import Tensor, TinyJit, dtypes
 
 from . import quant
 from .export import Layer, ModelDescription
-from .quant import AddLayer, ConvLayer, DenseLayer, DotLayer, QuantError
-from .trace import activation, add, channel_dot, conv2d, flatten, linear, max_pool2d
+from .quant import AddLayer, ConvLayer, DenseLayer, DotLayer, QuantError, SoftmaxLayer
+from .trace import (
+    activation,
+    add,
+    channel_dot,
+    conv2d,
+    flatten,
+    linear,
+    max_pool2d,
+    softmax_average,
+)
 
 #: An operation as the functions here read it: its layer, and the tensors it
 #: reads as indices. 0 is the model's input and ``k + 1`` the output of
@@ -55,6 +64,9 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
                 y = channel_dot(
                     h, values[inputs[1]], shift=layer.dot.shift, groups=layer.dot.groups
                 )
+            elif isinstance(layer, SoftmaxLayer):
+                softmax = layer.softmax
+                y = softmax_average(h, values[inputs[1]], softmax.weights, shape=softmax.shape)
             else:
                 pool = layer.pool
                 y = max_pool2d(h, pool.kernel, pool.stride, pool.padding)
@@ -75,8 +87,8 @@ def _windows(x: Tensor, kernel, stride, padding, pad_value: int) -> Tensor:
 
 
 def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
-    """What a layer rescales, or for a layer with no rescale saturates, as
-    int32."""
+    """What a layer rescales, or for a layer with no rescale the value
+    before its activation, as int32."""
     h = inputs[0].cast(dtypes.int32)
     n = h.shape[0]
 
@@ -105,6 +117,18 @@ def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
         left = h.reshape(n, groups, -1, pa, 1)
         right = inputs[1].cast(dtypes.int32).reshape(n, groups, -1, 1, pb)
         return (left * right).sum(axis=2)
+    if isinstance(layer, SoftmaxLayer):
+        values = inputs[1].cast(dtypes.int32)
+        channels, oh, ow = layer.softmax.output_shape(
+            tuple(inputs[0].shape[1:]), tuple(values.shape[1:])
+        )
+        groups, queries, keys = inputs[0].shape[1:]
+        weight = int32(layer.softmax.weights)[h.max(axis=3, keepdim=True) - h]
+        # (n, groups, k, 1, j) * (n, groups, 1, i, j), summed over the keys.
+        products = values.reshape(n, groups, -1, 1, keys) * weight.unsqueeze(2)
+        total = weight.sum(axis=3).unsqueeze(2)
+        q = quant.rounded_quotient(products.sum(axis=4), total)
+        return q.reshape(n, channels, oh, ow)
     pool = layer.pool
     return _windows(h, pool.kernel, pool.stride, pool.padding, quant.INT8_MIN).max(axis=(4, 5))
 
@@ -116,6 +140,7 @@ def _shift(layer: Layer) -> int:
         return layer.conv.shift
     if isinstance(layer, DotLayer):
         return layer.dot.shift
+    # A max pooling and a softmax have none.
     return layer.shift if isinstance(layer, AddLayer) else 0
 
 

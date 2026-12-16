@@ -25,17 +25,18 @@ use stwo::prover::{
 use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 use crate::air::{
-    bus, components, index_column_name, real_column_name, rescale_limb_plans, weight_column_name,
-    Bus, Challenges, CheckPowers, CheckShape, LimbPlan, Side, TableSpec, ADD_DISTANCE_PLAN,
-    LOG_BYTE_TABLE,
+    bus, components, division_limb_plan, index_column_name, real_column_name, rescale_limb_plans,
+    weight_column_name, Bus, Challenges, CheckPowers, CheckShape, LimbPlan, Side, TableSpec,
+    ADD_DISTANCE_PLAN, LOG_BYTE_TABLE,
 };
 use crate::commitment::{
     named_parameters, op_places, Commitment, OpInfo, OpPlace, PublicTensor, HASH,
     MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
-    AddOp, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError, ModelWitness, Op, PublicIo,
-    ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION,
+    softmax_limbs, AddOp, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError, ModelWitness, Op,
+    PublicIo, SoftmaxOp, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION,
+    SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
@@ -73,6 +74,71 @@ fn dot_shape(op: &DotOp) -> CheckShape {
     }
 }
 
+/// An operation whose sums of products a dot check table proves: each output
+/// is a sum over `terms` of an element of one side times one of the other.
+trait DotChecked {
+    fn shape(&self) -> CheckShape;
+    /// The terms, over all the groups. Each is a group of table rows.
+    fn terms(&self) -> usize;
+    fn groups(&self) -> usize;
+    /// The element of a side's tensor that term `k` takes at `position`.
+    fn element(&self, side: Side, k: usize, position: usize) -> usize;
+}
+
+impl DotChecked for DotOp {
+    fn shape(&self) -> CheckShape {
+        dot_shape(self)
+    }
+
+    fn terms(&self) -> usize {
+        self.channels
+    }
+
+    fn groups(&self) -> usize {
+        self.groups
+    }
+
+    fn element(&self, side: Side, k: usize, position: usize) -> usize {
+        k * match side {
+            Side::A => self.a_positions,
+            Side::B => self.b_positions,
+        } + position
+    }
+}
+
+/// A softmax's weighted sums: a term for each key of each group. The first
+/// side is the values, with a group's channels as its positions, and the
+/// second the weights, with the queries.
+impl DotChecked for SoftmaxOp {
+    fn shape(&self) -> CheckShape {
+        CheckShape {
+            c_out: self.group_channels(),
+            positions: self.queries,
+            w_cols: self.layout.a_cols,
+            x_cols: self.layout.b_cols,
+        }
+    }
+
+    fn terms(&self) -> usize {
+        self.groups * self.keys
+    }
+
+    fn groups(&self) -> usize {
+        self.groups
+    }
+
+    fn element(&self, side: Side, k: usize, position: usize) -> usize {
+        let (group, key) = (k / self.keys, k % self.keys);
+        let row = match side {
+            // A channel of the values.
+            Side::A => group * self.group_channels() + position,
+            // A row of scores.
+            Side::B => group * self.queries + position,
+        };
+        row * self.keys + key
+    }
+}
+
 /// Which activation table each operation uses, and for each activation
 /// table the first operation that uses it. Two operations with the same 256
 /// entries use the same table; tables are numbered in the order they first
@@ -96,8 +162,34 @@ fn activation_tables(model: &Model) -> (Vec<u32>, Vec<usize>) {
     (of_op, first)
 }
 
+/// The same for the softmaxes' exponential tables. None for any other
+/// operation.
+fn exponential_tables(model: &Model) -> (Vec<Option<u32>>, Vec<usize>) {
+    let weights = |k: usize| match &model.ops[k] {
+        Op::Softmax(op) => Some(&op.weights),
+        _ => None,
+    };
+    let mut first: Vec<usize> = Vec::new();
+    let of_op = (0..model.ops.len())
+        .map(|k| {
+            let own = weights(k)?;
+            let known = first.iter().position(|&other| weights(other) == Some(own));
+            Some(known.unwrap_or_else(|| {
+                first.push(k);
+                first.len() - 1
+            }) as u32)
+        })
+        .collect();
+    (of_op, first)
+}
+
+/// How many rows a softmax has in its softmax table.
+fn softmax_rows(op: &SoftmaxOp) -> usize {
+    op.runs() * op.keys.div_ceil(op.score_cols)
+}
+
 /// How many rows an operation has in the table of its multiplies, its add
-/// or its pooling, and in its rescale table.
+/// or its pooling, and in its rescale or division table.
 fn real_rows(op: &Op) -> (usize, usize) {
     match op {
         Op::Linear(op) => (
@@ -112,6 +204,7 @@ fn real_rows(op: &Op) -> (usize, usize) {
         Op::Add(op) => (op.n, 0),
         Op::MaxPool(op) => (op.n_out, 0),
         Op::Dot(op) => (op.channels * dot_shape(op).rows_per_group(), op.n_out),
+        Op::Softmax(op) => (op.terms() * op.shape().rows_per_group(), op.n_out()),
     }
 }
 
@@ -141,7 +234,11 @@ fn shared_rows_cap(model: &Model, headroom: u32) -> usize {
         .iter()
         .map(|op| {
             let (main, rescale) = real_rows(op);
-            log_table_size(main).max(log_table_size(rescale))
+            let softmax = match op {
+                Op::Softmax(op) => softmax_rows(op),
+                _ => 0,
+            };
+            log_table_size(main.max(rescale).max(softmax))
         })
         .max()
         .expect("a model has an operation");
@@ -208,6 +305,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut mac = Vec::new();
     let mut checks: Vec<Group<CheckShape>> = Vec::new();
     let mut dots: Vec<Group<CheckShape>> = Vec::new();
+    let mut softmaxes: Vec<Group<u32>> = Vec::new();
+    let mut divisions: Vec<Group<u32>> = Vec::new();
     let mut rescales: Vec<Group<(Matmul, u32, u32)>> = Vec::new();
     let mut adds: Vec<Group<()>> = Vec::new();
     let mut scaled_adds: Vec<Group<[u32; 2]>> = Vec::new();
@@ -244,6 +343,13 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 let key = (Matmul::Check, op.shift, op.bound.q_bits);
                 join(&mut rescales, key, op_id, rescale_rows, cap);
             }
+            Op::Softmax(op) => {
+                let cols = op.score_cols as u32;
+                join(&mut softmaxes, cols, op_id, softmax_rows(op), cap);
+                join(&mut dots, op.shape(), op_id, main_rows, cap);
+                let limbs = softmax_limbs(op.keys);
+                join(&mut divisions, limbs, op_id, rescale_rows, cap);
+            }
         }
     }
 
@@ -273,6 +379,11 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         shift_a: group.key[0],
         shift_b: group.key[1],
     }));
+    tables.extend(softmaxes.into_iter().map(|group| TableSpec::Softmax {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+        cols: group.key,
+    }));
     tables.extend(rescales.into_iter().map(|group| {
         let (matmul, shift, q_bits) = group.key;
         TableSpec::Rescale {
@@ -282,6 +393,11 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
             q_bits,
             matmul,
         }
+    }));
+    tables.extend(divisions.into_iter().map(|group| TableSpec::Division {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+        limbs: group.key,
     }));
     tables.extend(adds.into_iter().map(|group| TableSpec::Add {
         ops: group.ops,
@@ -294,6 +410,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     }));
     let (_, activation_first) = activation_tables(model);
     tables.extend((0..activation_first.len() as u32).map(|id| TableSpec::Activation { id }));
+    let (_, exponential_first) = exponential_tables(model);
+    tables.extend((0..exponential_first.len() as u32).map(|id| TableSpec::Exponential { id }));
     tables.push(TableSpec::Range {});
     tables
 }
@@ -329,6 +447,9 @@ struct Layout {
     activation: Vec<u32>,
     /// For each activation table, the first operation that uses it.
     activation_first: Vec<usize>,
+    /// The same for the exponential tables of softmaxes.
+    exponential: Vec<Option<u32>>,
+    exponential_first: Vec<usize>,
 }
 
 impl Layout {
@@ -339,14 +460,18 @@ impl Layout {
             .iter()
             .map(|table| {
                 let len = 1usize << table.log_size();
-                let is_rescale = matches!(table, TableSpec::Rescale { .. });
                 let ops = table.ops();
                 let mut offset = 0;
                 ops.iter()
                     .enumerate()
                     .map(|(position, &op)| {
-                        let (main, rescale) = real_rows(&model.ops[op as usize]);
-                        let real = if is_rescale { rescale } else { main };
+                        let held = &model.ops[op as usize];
+                        let (main, rescale) = real_rows(held);
+                        let real = match (table, held) {
+                            (TableSpec::Rescale { .. } | TableSpec::Division { .. }, _) => rescale,
+                            (TableSpec::Softmax { .. }, Op::Softmax(op)) => softmax_rows(op),
+                            _ => main,
+                        };
                         let block = Block {
                             op: op as usize,
                             offset,
@@ -365,11 +490,14 @@ impl Layout {
             })
             .collect();
         let (activation, activation_first) = activation_tables(model);
+        let (exponential, exponential_first) = exponential_tables(model);
         Self {
             blocks,
             places,
             activation,
             activation_first,
+            exponential,
+            exponential_first,
         }
     }
 
@@ -380,7 +508,14 @@ impl Layout {
         self.blocks[table][position]
     }
 
-    /// A dense layer's or convolution's block in its rescale table.
+    /// A softmax's block in its softmax table.
+    fn softmax(&self, op: usize) -> Block {
+        let (table, position) = self.places[op].softmax.expect("a softmax");
+        self.blocks[table][position]
+    }
+
+    /// The block of an operation that has one in its rescale or division
+    /// table.
     fn rescale(&self, op: usize) -> Block {
         let (table, position) = self.places[op].rescale.expect("a layer with a rescale");
         self.blocks[table][position]
@@ -571,25 +706,27 @@ fn check_next_column(
     next
 }
 
-/// For one tensor a channel dot reads: the elements its rows hold. Channel
-/// `k` of the table is on rows `k * rows_per_group ..`, and its positions are
-/// in the slots a matmul check table has its weights or its values in.
-struct DotReads {
-    channels: usize,
+/// For one side of a dot check: the elements its rows hold. Term `k` of the
+/// operation is on rows `k * rows_per_group ..`, and its positions are in the
+/// slots a matmul check table has its weights or its values in.
+struct DotReads<'a, T> {
+    op: &'a T,
+    side: Side,
     positions: usize,
     cols: usize,
     rows: usize,
 }
 
-impl DotReads {
-    fn new(op: &DotOp, side: Side) -> Self {
-        let shape = dot_shape(op);
+impl<'a, T: DotChecked> DotReads<'a, T> {
+    fn new(op: &'a T, side: Side) -> Self {
+        let shape = op.shape();
         let (positions, cols) = match side {
             Side::A => (shape.c_out, shape.w_cols),
             Side::B => (shape.positions, shape.x_cols),
         };
         Self {
-            channels: op.channels,
+            op,
+            side,
             positions,
             cols,
             rows: shape.rows_per_group(),
@@ -599,17 +736,36 @@ impl DotReads {
     /// `(row, element)` for every row on which value column `t` reads one.
     fn column(&self, t: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         let spare = self.rows * self.cols - self.positions;
-        (0..self.channels).flat_map(move |k| {
+        (0..self.op.terms()).flat_map(move |k| {
             (0..self.rows).filter_map(move |c| {
                 let position = (c * self.cols + t).checked_sub(spare)?;
-                Some((k * self.rows + c, k * self.positions + position))
+                let element = self.op.element(self.side, k, position);
+                Some((k * self.rows + c, element))
             })
         })
+    }
+
+    /// The side's cells, from the tensor it reads. A cell that reads nothing
+    /// is left at zero; the constraints ignore it.
+    fn cells(&self, tensor: &[i64], len: usize) -> Vec<Vec<M31>> {
+        (0..self.cols)
+            .map(|t| {
+                let mut column = zeros(len);
+                for (row, element) in self.column(t) {
+                    column[row] = felt(tensor[element]);
+                }
+                column
+            })
+            .collect()
     }
 }
 
 /// A dot check table's columns for one operation, but for the bus ids.
-fn dot_check_columns(op: &DotOp, real_rows: usize, len: usize) -> Vec<(String, Vec<M31>)> {
+fn dot_check_columns<T: DotChecked>(
+    op: &T,
+    real_rows: usize,
+    len: usize,
+) -> Vec<(String, Vec<M31>)> {
     let mut columns = Vec::new();
     for side in [Side::A, Side::B] {
         let reads = DotReads::new(op, side);
@@ -623,9 +779,9 @@ fn dot_check_columns(op: &DotOp, real_rows: usize, len: usize) -> Vec<(String, V
             columns.push((side.real_column(t as u32), real));
         }
     }
-    let shape = dot_shape(op);
-    let (keep, last) = check_flag_columns(op.channels, &shape, len);
-    let next = check_next_column(op.groups, op.group_channels(), &shape, len);
+    let shape = op.shape();
+    let (keep, last) = check_flag_columns(op.terms(), &shape, len);
+    let next = check_next_column(op.groups(), op.terms() / op.groups(), &shape, len);
     columns.extend([
         named("keep", keep),
         named("last", last),
@@ -690,6 +846,54 @@ fn dot_rescale_columns(n: usize, len: usize, read_counts: &[u32]) -> Vec<(String
         ),
     ];
     columns.extend(check_sum_columns(n, len, |_| 0));
+    columns
+}
+
+/// A softmax table's columns for one operation, but for the bus ids. Row of
+/// scores `run` is on rows `run * rows_per_run ..`, its scores in order and
+/// any spare cells last.
+fn softmax_columns(op: &SoftmaxOp, len: usize) -> Vec<(String, Vec<M31>)> {
+    let rows = op.keys.div_ceil(op.score_cols);
+    let (mut idx, mut keep, mut uses, mut run_number) =
+        (zeros(len), zeros(len), zeros(len), zeros(len));
+    let mut real = vec![zeros(len); op.score_cols];
+    for run in 0..op.runs() {
+        for c in 0..rows {
+            let row = run * rows + c;
+            idx[row] = M31::from(run * op.keys + c * op.score_cols);
+            keep[row] = m31((c > 0) as u32);
+            run_number[row] = M31::from(run);
+            if c + 1 == rows {
+                uses[row] = M31::from(op.group_channels());
+            }
+            for (t, column) in real.iter_mut().enumerate() {
+                column[row] = m31((c * op.score_cols + t < op.keys) as u32);
+            }
+        }
+    }
+    let mut columns = vec![
+        named("idx", idx),
+        named("keep", keep),
+        named("uses", uses),
+        named("run", run_number),
+    ];
+    columns.extend(
+        real.into_iter()
+            .enumerate()
+            .map(|(t, column)| (real_column_name(t as u32), column)),
+    );
+    columns
+}
+
+/// A division table's columns for one operation, but for the bus ids.
+fn division_columns(op: &SoftmaxOp, len: usize, counts: &[u32]) -> Vec<(String, Vec<M31>)> {
+    let n = op.n_out();
+    // A checked rescale table's, less the bias: there is none.
+    let mut columns = dot_rescale_columns(n, len, counts);
+    columns.retain(|(name, _)| name != "bias");
+    columns.push(named("is_real", padded((0..n).map(|_| m31(1)), len)));
+    let runs = (0..n).map(|out| M31::from(op.run_of(out)));
+    columns.push(named("run", padded(runs, len)));
     columns
 }
 
@@ -792,6 +996,17 @@ impl Preprocessed {
                             named("y", table.iter().map(|&y| felt(y as i64)).collect()),
                         ]
                     }
+                    TableSpec::Exponential { id } => {
+                        let first = &model.ops[layout.exponential_first[id as usize]];
+                        let Op::Softmax(softmax) = first else {
+                            unreachable!("only a softmax has an exponential table")
+                        };
+                        let weights = softmax.weights.iter().map(|&w| m31(w as u32)).collect();
+                        vec![
+                            named("distance", (0..SOFTMAX_WEIGHTS as u32).map(m31).collect()),
+                            named("weight", weights),
+                        ]
+                    }
                     TableSpec::Range {} => {
                         vec![named(
                             "value",
@@ -841,14 +1056,49 @@ impl Preprocessed {
                     }
                 }
                 (TableSpec::DotCheck { .. }, _) => {
-                    let Op::Dot(dot) = &model.ops[k] else {
-                        unreachable!("a dot check table holds channel dots")
+                    // The bus ids of the two sides: two tensors, or a
+                    // softmax's values and its own weights.
+                    let (mut columns, a, b) = match &model.ops[k] {
+                        Op::Dot(dot) => (
+                            dot_check_columns(dot, block.real, len),
+                            tensor_id(inputs[0]),
+                            tensor_id(inputs[1]),
+                        ),
+                        Op::Softmax(softmax) => (
+                            dot_check_columns(softmax, block.real, len),
+                            tensor_id(inputs[1]),
+                            bus::weight(k as u32),
+                        ),
+                        _ => unreachable!("a dot check table holds channel dots and softmaxes"),
                     };
-                    let mut columns = dot_check_columns(dot, block.real, len);
                     columns.extend([
-                        named("a_tensor", constant_column(tensor_id(inputs[0]), len)),
-                        named("b_tensor", constant_column(tensor_id(inputs[1]), len)),
+                        named("a_tensor", constant_column(a, len)),
+                        named("b_tensor", constant_column(b, len)),
                         named("key", constant_column(output, len)),
+                    ]);
+                    columns
+                }
+                (TableSpec::Softmax { .. } | TableSpec::Division { .. }, _) => {
+                    let Op::Softmax(softmax) = &model.ops[k] else {
+                        unreachable!("a softmax or division table holds softmaxes")
+                    };
+                    let total = named("total_bus", constant_column(bus::total(k as u32), len));
+                    if matches!(spec, TableSpec::Division { .. }) {
+                        let mut columns = division_columns(softmax, len, &model.read_counts(k + 1));
+                        columns.extend([
+                            named("tensor", constant_column(output, len)),
+                            named("act", constant_column(act, len)),
+                            total,
+                        ]);
+                        return columns;
+                    }
+                    let table = layout.exponential[k].expect("a softmax has an exponential table");
+                    let mut columns = softmax_columns(softmax, len);
+                    columns.extend([
+                        named("src", constant_column(tensor_id(inputs[0]), len)),
+                        named("weight_bus", constant_column(bus::weight(k as u32), len)),
+                        total,
+                        named("exponential", constant_column(bus::exponential(table), len)),
                     ]);
                     columns
                 }
@@ -859,7 +1109,9 @@ impl Preprocessed {
                         Op::Linear(linear) => rescale_columns(linear, len, &counts),
                         Op::Add(add) => add_rescale_columns(add.n, len, &counts),
                         Op::Dot(dot) => dot_rescale_columns(dot.n_out, len, &counts),
-                        Op::MaxPool(_) => unreachable!("a max pooling has no rescale"),
+                        Op::MaxPool(_) | Op::Softmax(_) => {
+                            unreachable!("an operation with no rescale")
+                        }
                     };
                     columns.push(named("tensor", constant_column(output, len)));
                     columns.push(named("act", constant_column(act, len)));
@@ -1005,13 +1257,41 @@ pub struct MaxPoolTrace {
     pub y: Vec<M31>,
 }
 
+/// The witness columns of a softmax table, in row order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SoftmaxTrace {
+    /// For each cell of a row: a score, its weight, and 1 where it is the one
+    /// selected as the largest.
+    pub score: Vec<Vec<M31>>,
+    pub weight: Vec<Vec<M31>>,
+    pub selector: Vec<Vec<M31>>,
+    pub max: Vec<M31>,
+    /// The selected scores and the weights of a run so far.
+    pub count: Vec<M31>,
+    pub total: Vec<M31>,
+}
+
+/// The witness columns of a division table, in row order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DivisionTrace {
+    pub acc: Vec<M31>,
+    pub total: Vec<M31>,
+    pub r_limbs: Vec<Vec<M31>>,
+    /// Limbs of how far the remainder is from its bound.
+    pub gap_limbs: Vec<Vec<M31>>,
+    pub y_sat: Vec<M31>,
+    pub y: Vec<M31>,
+}
+
 /// The witness columns of one operation's tables, in row order.
 ///
 /// Which are filled depends on the operation. A dense layer proved by rows
 /// has `mac_x` and `mac_acc`; a layer proved with the matmul check has
 /// `check_x`, one column per value column of its table; a channel dot has
 /// `dot_a` and `dot_b`, likewise for its two tensors. All have `rescale`.
-/// An add has `add`, and a max pooling has `pool`. The others are empty.
+/// An add has `add`, and a max pooling has `pool`. A softmax has `dot_a` and
+/// `dot_b` too, and `softmax`, `division` and `exponential_mult`. The others
+/// are empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerTrace {
     pub mac_x: Vec<M31>,
@@ -1022,7 +1302,10 @@ pub struct LayerTrace {
     pub rescale: RescaleTrace,
     pub add: AddTrace,
     pub pool: MaxPoolTrace,
+    pub softmax: SoftmaxTrace,
+    pub division: DivisionTrace,
     pub activation_mult: Vec<M31>,
+    pub exponential_mult: Vec<M31>,
 }
 
 /// The witness columns of every table, in row order and padded to the table
@@ -1105,9 +1388,44 @@ impl MaxPoolTrace {
     }
 }
 
+impl DivisionTrace {
+    fn range_lookups(&self) -> Vec<Vec<M31>> {
+        [&self.r_limbs, &self.gap_limbs]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+}
+
+impl SoftmaxTrace {
+    /// How often each entry of the exponential table is used. `rows` is how
+    /// many of the table's rows are the operation's.
+    fn exponential_uses(&self, op: &SoftmaxOp, rows: usize) -> Vec<u32> {
+        let mut uses = vec![0u32; SOFTMAX_WEIGHTS];
+        let run_rows = op.keys.div_ceil(op.score_cols);
+        for row in 0..rows {
+            for (t, (score, weight)) in self.score.iter().zip(&self.weight).enumerate() {
+                if row % run_rows * op.score_cols + t >= op.keys {
+                    continue;
+                }
+                let distance = (self.max[row] - score[row]).0 as usize;
+                if op
+                    .weights
+                    .get(distance)
+                    .is_some_and(|&w| m31(w as u32) == weight[row])
+                {
+                    uses[distance] += 1;
+                }
+            }
+        }
+        uses
+    }
+}
+
 impl Traces {
     /// Recomputes the Range table's multiplicities, and every Activation
-    /// table's, from the rescale, add and max pooling tables as they stand. A looked-up
+    /// and Exponential table's, from the tables that use them as they stand. A looked-up
     /// value that is not in a table is not counted, which leaves the lookup
     /// unbalanced.
     pub fn recount_multiplicities(&mut self, model: &Model) {
@@ -1122,6 +1440,14 @@ impl Traces {
                 }
                 (Op::MaxPool(_), None) => {
                     (layer.pool.range_lookups(), &layer.pool.max, &layer.pool.y)
+                }
+                (Op::Softmax(softmax), None) => {
+                    let uses = layer
+                        .softmax
+                        .exponential_uses(softmax, softmax_rows(softmax));
+                    layer.exponential_mult = uses.into_iter().map(m31).collect();
+                    let division = &layer.division;
+                    (division.range_lookups(), &division.y_sat, &division.y)
                 }
                 (_, None) => (layer.add.range_lookups(), &layer.add.y_sat, &layer.add.y),
             };
@@ -1239,22 +1565,9 @@ fn dot_trace(
     main_len: usize,
     rescale_len: usize,
 ) -> LayerTrace {
-    // A cell that reads nothing is left at zero; the constraints ignore it.
-    let cells = |side: Side, values: &[i64]| -> Vec<Vec<M31>> {
-        let reads = DotReads::new(op, side);
-        (0..reads.cols)
-            .map(|t| {
-                let mut column = zeros(main_len);
-                for (row, element) in reads.column(t) {
-                    column[row] = felt(values[element]);
-                }
-                column
-            })
-            .collect()
-    };
     LayerTrace {
-        dot_a: cells(Side::A, a),
-        dot_b: cells(Side::B, b),
+        dot_a: DotReads::new(op, Side::A).cells(a, main_len),
+        dot_b: DotReads::new(op, Side::B).cells(b, main_len),
         rescale: rescale_trace(
             (op.shift, op.bound.q_bits),
             hints,
@@ -1378,6 +1691,72 @@ fn max_pool_trace(
     }
 }
 
+/// A softmax: its scores, weights and largest scores in a softmax table, its
+/// values and weights in a dot check table, and the division from the hints
+/// as given. Only the running count and total of each row of scores are
+/// computed here, from the cells they add up.
+///
+/// `lens` is how many rows the operation has in each, in that order.
+fn softmax_trace(
+    op: &SoftmaxOp,
+    scores: &[i64],
+    values: &[i64],
+    hints: &crate::model::LayerWitness,
+    [softmax_len, dot_len, division_len]: [usize; 3],
+) -> LayerTrace {
+    let rows = op.keys.div_ceil(op.score_cols);
+    let blank = || vec![zeros(softmax_len); op.score_cols];
+    let mut softmax = SoftmaxTrace {
+        score: blank(),
+        weight: blank(),
+        selector: blank(),
+        max: zeros(softmax_len),
+        count: zeros(softmax_len),
+        total: zeros(softmax_len),
+    };
+    for run in 0..op.runs() {
+        let (mut count, mut total) = (M31::zero(), M31::zero());
+        for c in 0..rows {
+            let row = run * rows + c;
+            softmax.max[row] = felt(hints.max[run]);
+            for t in 0..op.score_cols.min(op.keys - c * op.score_cols) {
+                let key = c * op.score_cols + t;
+                let (at, selected) = (run * op.keys + key, hints.arg[run] as usize == key);
+                softmax.score[t][row] = felt(scores[at]);
+                softmax.weight[t][row] = felt(hints.weight[at]);
+                softmax.selector[t][row] = m31(selected as u32);
+                count += m31(selected as u32);
+                total += felt(hints.weight[at]);
+            }
+            softmax.count[row] = count;
+            softmax.total[row] = total;
+        }
+    }
+
+    // A padding row of the division table divides zero by one: an average of
+    // zero and a remainder of one, with real lookups.
+    let plan = division_limb_plan(softmax_limbs(op.keys));
+    let n = op.n_out();
+    let total = |j: usize| if j < n { hints.total[op.run_of(j)] } else { 1 };
+    let r = |j: usize| hints.r.get(j).copied().unwrap_or(1);
+    LayerTrace {
+        softmax,
+        dot_a: DotReads::new(op, Side::A).cells(values, dot_len),
+        dot_b: DotReads::new(op, Side::B).cells(&hints.weight, dot_len),
+        division: DivisionTrace {
+            acc: scalar_column(&hints.acc, 0, division_len),
+            total: (0..division_len).map(|j| felt(total(j))).collect(),
+            r_limbs: limb_columns(plan, division_len, &r),
+            gap_limbs: limb_columns(plan, division_len, &|j| 2 * total(j) - 1 - r(j)),
+            y_sat: scalar_column(&hints.pre, 0, division_len),
+            y: scalar_column(&hints.y, op.table[128] as i64, division_len),
+        },
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+        exponential_mult: zeros(SOFTMAX_WEIGHTS),
+        ..LayerTrace::default()
+    }
+}
+
 /// Lays a witness into table rows.
 ///
 /// Each operation's rows read the tensors the witness holds for that
@@ -1420,8 +1799,14 @@ fn build_traces_on(
         // An add has no accumulator and no rescale. A max pooling has
         // neither, and nothing to saturate; it has a selection.
         let n = op.n_out();
+        // A softmax divides instead, and has three hints of its own.
+        let (runs, scores) = match op {
+            Op::Softmax(op) => (op.runs(), op.runs() * op.keys),
+            _ => (0, 0),
+        };
         let (rescale, saturate, select) = match op {
             Op::Linear(_) | Op::Dot(_) => (n, n, 0),
+            Op::Softmax(_) => (n, 0, runs),
             // An add that shifts rescales, as a layer does.
             Op::Add(add) if add.is_scaled() => (n, n, 0),
             Op::Add(_) => (0, n, 0),
@@ -1429,12 +1814,15 @@ fn build_traces_on(
         };
         for (what, values, want) in [
             ("acc", &layer.acc, rescale),
-            ("q", &layer.q, rescale),
+            ("q", &layer.q, if runs > 0 { 0 } else { rescale }),
             ("r", &layer.r, rescale),
             ("b_lo", &layer.b_lo, saturate),
             ("b_hi", &layer.b_hi, saturate),
             ("d", &layer.d, saturate),
             ("arg", &layer.arg, select),
+            ("max", &layer.max, runs),
+            ("weight", &layer.weight, scores),
+            ("total", &layer.total, runs),
             ("pre", &layer.pre, n),
             ("y", &layer.y, n),
         ] {
@@ -1446,18 +1834,17 @@ fn build_traces_on(
                 ));
             }
         }
-        if let Op::MaxPool(pool) = op {
-            if let Some(arg) = layer
-                .arg
-                .iter()
-                .find(|&&a| a < 0 || a >= pool.window as i64)
-            {
-                return Err(ModelError(format!(
-                    "witness {}.arg has {arg}, which is no element of a window of {}",
-                    op.name(),
-                    pool.window
-                )));
-            }
+        // What a selection is among.
+        let (choices, whole) = match op {
+            Op::MaxPool(pool) => (pool.window, "window"),
+            Op::Softmax(softmax) => (softmax.keys, "row"),
+            _ => (0, ""),
+        };
+        if let Some(arg) = layer.arg.iter().find(|&&a| a < 0 || a >= choices as i64) {
+            return Err(ModelError(format!(
+                "witness {}.arg has {arg}, which is no element of a {whole} of {choices}",
+                op.name(),
+            )));
         }
     }
     let tables = table_specs(model);
@@ -1506,6 +1893,17 @@ fn build_traces_on(
                     hints,
                     layout.main(k).len,
                     layout.rescale(k).len,
+                ),
+                Op::Softmax(op) => softmax_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    witness.tensor(inputs[1]),
+                    hints,
+                    [
+                        layout.softmax(k).len,
+                        layout.main(k).len,
+                        layout.rescale(k).len,
+                    ],
                 ),
             }
         },
@@ -1668,7 +2066,12 @@ impl CheckInputs {
         challenge: SecureField,
     ) -> Self {
         let len = check_rows.len;
-        assert_eq!(layer.rescale.acc.len(), rescale_rows.len);
+        // A softmax's sums are in its division table, and have no bias.
+        let acc = match op {
+            Op::Softmax(_) => &layer.division.acc,
+            _ => &layer.rescale.acc,
+        };
+        assert_eq!(acc.len(), rescale_rows.len);
         let of_check = |name: &str| &check.col(name)[check_rows.rows()];
         let of_rescale = |name: &str| &rescale.col(name)[rescale_rows.rows()];
         // The cells of one side, folded. A cell counts only where it reads an
@@ -1698,8 +2101,13 @@ impl CheckInputs {
                 let row_values = fold_read(&layer.check_x, &real_column_name, &powers.x);
                 (powers, row_weights, row_values, shape.single_row())
             }
-            Op::Dot(op) => {
-                let powers = CheckPowers::new(challenge, dot_shape(op));
+            Op::Dot(_) | Op::Softmax(_) => {
+                let shape = match op {
+                    Op::Dot(op) => op.shape(),
+                    Op::Softmax(op) => op.shape(),
+                    _ => unreachable!("matched above"),
+                };
+                let powers = CheckPowers::new(challenge, shape);
                 let row_a = fold_read(&layer.dot_a, &|t| Side::A.real_column(t), &powers.w);
                 let row_b = fold_read(&layer.dot_b, &|t| Side::B.real_column(t), &powers.x);
                 // Always with running columns: see `DotCheckEval`.
@@ -1723,13 +2131,14 @@ impl CheckInputs {
             next: of_check("next").to_vec(),
             group_step: powers.group_step,
             products: Vec::new(),
-            terms: layer
-                .rescale
-                .acc
-                .iter()
-                .zip(of_rescale("bias"))
-                .map(|(&acc, &bias)| acc - bias)
-                .collect(),
+            terms: match op {
+                Op::Softmax(_) => acc.clone(),
+                _ => acc
+                    .iter()
+                    .zip(of_rescale("bias"))
+                    .map(|(&acc, &bias)| acc - bias)
+                    .collect(),
+            },
             step: of_rescale("step").to_vec(),
             matmul_end: check_rows.real - 1,
             rescale_end: rescale_rows.real - 1,
@@ -1924,6 +2333,17 @@ fn across<'a>(blocks: &[Block], of_op: impl Fn(usize) -> &'a Vec<M31>) -> Cow<'a
     }
 }
 
+/// How often each entry of a table of 256 is used, over its operations.
+fn total_uses<'a>(uses: impl Iterator<Item = &'a Vec<M31>>) -> Vec<M31> {
+    let mut total = zeros(BYTE_TABLE_ROWS);
+    for of_op in uses {
+        for (sum, &count) in total.iter_mut().zip(of_op) {
+            *sum += count;
+        }
+    }
+    total
+}
+
 /// One table's main-trace columns, in the order its constraints ask for
 /// them.
 fn main_columns<'a>(
@@ -1946,6 +2366,37 @@ fn main_columns<'a>(
             let a = (0..a_cols as usize).map(|t| across(blocks, move |op| &layer(op).dot_a[t]));
             let b = (0..b_cols as usize).map(|t| across(blocks, move |op| &layer(op).dot_b[t]));
             a.chain(b).collect()
+        }
+        TableSpec::Softmax { cols, .. } => {
+            let cols = cols as usize;
+            let mut columns = Vec::with_capacity(3 * cols + 3);
+            columns
+                .extend((0..cols).map(|t| across(blocks, move |op| &layer(op).softmax.score[t])));
+            columns
+                .extend((0..cols).map(|t| across(blocks, move |op| &layer(op).softmax.weight[t])));
+            columns.extend(
+                (0..cols).map(|t| across(blocks, move |op| &layer(op).softmax.selector[t])),
+            );
+            columns.push(across(blocks, |op| &layer(op).softmax.max));
+            columns.push(across(blocks, |op| &layer(op).softmax.count));
+            columns.push(across(blocks, |op| &layer(op).softmax.total));
+            columns
+        }
+        TableSpec::Division { limbs, .. } => {
+            let limbs = limbs as usize;
+            let mut columns = vec![
+                across(blocks, |op| &layer(op).division.acc),
+                across(blocks, |op| &layer(op).division.total),
+            ];
+            columns.extend(
+                (0..limbs).map(|i| across(blocks, move |op| &layer(op).division.r_limbs[i])),
+            );
+            columns.extend(
+                (0..limbs).map(|i| across(blocks, move |op| &layer(op).division.gap_limbs[i])),
+            );
+            columns.push(across(blocks, |op| &layer(op).division.y_sat));
+            columns.push(across(blocks, |op| &layer(op).division.y));
+            columns
         }
         TableSpec::Rescale { shift, q_bits, .. } => {
             let (r_plan, q_plan) = rescale_limb_plans(shift, q_bits);
@@ -1994,20 +2445,22 @@ fn main_columns<'a>(
         }
         // How often each entry is used, over every operation that uses the
         // table.
-        TableSpec::Activation { id } => {
-            let mut total = zeros(BYTE_TABLE_ROWS);
-            for (op, _) in layout
-                .activation
+        TableSpec::Activation { id } => vec![Cow::Owned(total_uses(
+            traces
+                .layers
                 .iter()
-                .enumerate()
+                .zip(&layout.activation)
                 .filter(|(_, &table)| table == id)
-            {
-                for (sum, &count) in total.iter_mut().zip(&layer(op).activation_mult) {
-                    *sum += count;
-                }
-            }
-            vec![Cow::Owned(total)]
-        }
+                .map(|(layer, _)| &layer.activation_mult),
+        ))],
+        TableSpec::Exponential { id } => vec![Cow::Owned(total_uses(
+            traces
+                .layers
+                .iter()
+                .zip(&layout.exponential)
+                .filter(|(_, &table)| table == Some(id))
+                .map(|(layer, _)| &layer.exponential_mult),
+        ))],
         TableSpec::Range {} => vec![Cow::Borrowed(traces.range_mult.as_slice())],
     }
 }
@@ -2244,6 +2697,74 @@ fn bus_entries(
             ));
             entries
         }
+        TableSpec::Softmax { cols, .. } => {
+            // The order of `main_columns`.
+            let cols = cols as usize;
+            let (score, weight) = (&main[..cols], &main[cols..2 * cols]);
+            let (max, total) = (&main[3 * cols], &main[3 * cols + 2]);
+            assert_eq!(main.len(), 3 * cols + 3);
+            let mut entries = Vec::with_capacity(3 * cols + 1);
+            for t in 0..cols {
+                let real = pre.col(&real_column_name(t as u32));
+                let index: Vec<M31> = pre.col("idx").iter().map(|&i| i + M31::from(t)).collect();
+                let distance: Vec<M31> = max
+                    .iter()
+                    .zip(score[t].iter())
+                    .map(|(&m, &s)| m - s)
+                    .collect();
+                entries.extend([
+                    Entry::new(read(real), col(pre.col("src")), &index, &score[t]),
+                    Entry::new(
+                        read(real),
+                        col(pre.col("exponential")),
+                        &distance,
+                        &weight[t],
+                    ),
+                    Entry::new(emit(real), col(pre.col("weight_bus")), &index, &weight[t]),
+                ]);
+            }
+            entries.push(Entry::new(
+                emit(pre.col("uses")),
+                col(pre.col("total_bus")),
+                pre.col("run"),
+                total,
+            ));
+            entries
+        }
+        TableSpec::Division { limbs, .. } => {
+            let plan = division_limb_plan(limbs);
+            let n = plan.n_limbs;
+            // The order of `main_columns`.
+            let (y_sat, y) = (&main[2 + 2 * n], &main[3 + 2 * n]);
+            assert_eq!(main.len(), 4 + 2 * n);
+            let mut entries = vec![Entry::new(
+                read(pre.col("is_real")),
+                col(pre.col("total_bus")),
+                pre.col("run"),
+                &main[1],
+            )];
+            entries.extend(limb_entries(&main[2..2 + n], plan));
+            entries.extend(limb_entries(&main[2 + n..2 + 2 * n], plan));
+            entries.push(Entry::new(Num::One, col(pre.col("act")), y_sat, y));
+            entries.push(Entry::new(
+                emit(pre.col("read_count")),
+                col(pre.col("tensor")),
+                pre.col("out_idx"),
+                y,
+            ));
+            entries.push(Entry::claim(
+                read(pre.col("is_end")),
+                pre.col("tensor"),
+                running_sum.expect("a division table has a running sum"),
+            ));
+            entries
+        }
+        TableSpec::Exponential { id } => vec![Entry::new(
+            emit(&main[0]),
+            konst(bus::exponential(id)),
+            pre.col("distance"),
+            pre.col("weight"),
+        )],
         TableSpec::Activation { id } => vec![Entry::new(
             emit(&main[0]),
             konst(bus::activation(id)),
@@ -2426,11 +2947,12 @@ impl<'a> ModelProver<'a> {
                             Op::Add(_) => "add",
                             Op::MaxPool(_) => "max_pool2d",
                             Op::Dot(_) => "channel_dot",
+                            Op::Softmax(_) => "softmax_average",
                         }
                         .into(),
                         n_in: op.input_lens()[0],
                         n_in_b: match op {
-                            Op::Dot(_) => Some(op.input_lens()[1]),
+                            Op::Dot(_) | Op::Softmax(_) => Some(op.input_lens()[1]),
                             _ => None,
                         },
                         n_out: op.n_out(),
@@ -2547,11 +3069,11 @@ impl<'a> ModelProver<'a> {
                 let op = &model.ops[k];
                 match op {
                     Op::Linear(linear) if linear.matmul == Matmul::Check => {}
-                    Op::Dot(_) => {}
+                    Op::Dot(_) | Op::Softmax(_) => {}
                     _ => return None,
                 }
                 let place = layout.places[k];
-                let rescale = place.rescale.expect("a layer has a rescale table").0;
+                let rescale = place.rescale.expect("something takes its sums").0;
                 let inputs = CheckInputs::new(
                     op,
                     (&pre.tables[place.main.0], layout.main(k)),
@@ -2614,7 +3136,8 @@ impl<'a> ModelProver<'a> {
                     TableSpec::Rescale {
                         matmul: Matmul::Check,
                         ..
-                    } => Some(running(&|c| &c.rescale_sum)),
+                    }
+                    | TableSpec::Division { .. } => Some(running(&|c| &c.rescale_sum)),
                     _ => None,
                 };
                 if let Some(sum) = &running_sum {
@@ -7729,7 +8252,7 @@ mod tests {
             pre,
             q,
             acc,
-            arg: vec![],
+            ..LayerWitness::default()
         }
     }
 
@@ -9313,6 +9836,838 @@ mod tests {
         for (what, edit) in edits {
             let mut commitment = f.commitment.clone();
             edit(&mut commitment.tables[at]);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            let result = verify(&commitment, &f.io, f.prove_honest());
+            assert!(result.is_err(), "{what} was accepted");
+        }
+    }
+
+    // ---- softmax ----------------------------------------------------------------
+
+    /// Weights that fall with distance, but not exponentially. With true
+    /// exponentials a maximum that is too large scales every weight of a row
+    /// alike, and the average hardly moves. With these it does, so a false
+    /// maximum is a false output.
+    fn falling_weights() -> Vec<u8> {
+        (0..256)
+            .map(|d| (255.0 / (1.0 + (d as f64 / 8.0).powi(2))).round() as u8)
+            .collect()
+    }
+
+    /// Attention as a transformer has it, on a small image: queries, keys
+    /// and values by convolutions of the input, the scores by a channel dot,
+    /// and the softmax average. Six channels in three groups, 12 queries and
+    /// 5 keys.
+    fn attention_with(seed: u64, score_cols: Option<usize>) -> Fixture {
+        let mut rng = Lcg(seed);
+        let queries = conv_shape(2, [3, 4], 6, [1, 1], [1, 1], [0, 0]);
+        let keys = conv_shape(2, [3, 4], 6, [3, 4], [1, 1], [0, 2]);
+        let q = random_conv(&mut rng, "q", ("x", "qs"), queries, 7, identity_table());
+        let k = random_conv(&mut rng, "k", ("x", "ks"), keys, 9, identity_table());
+        let v = random_conv(&mut rng, "v", ("x", "vs"), keys, 9, identity_table());
+        let dot = DotOp::new("dot", "qs", "ks", "s", 6, 3, [12, 5], 9, identity_table()).unwrap();
+        let mut softmax = SoftmaxOp::new(
+            "softmax",
+            ["s", "vs"],
+            "y",
+            6,
+            3,
+            [12, 5],
+            falling_weights(),
+            identity_table(),
+        )
+        .unwrap();
+        if let Some(cols) = score_cols {
+            softmax.score_cols = cols;
+        }
+        let x: Vec<i8> = (0..24).map(|_| rng.int8()).collect();
+        let ops: Vec<Op> = vec![q.into(), k.into(), v.into(), dot.into(), softmax.into()];
+        fixture_of(Model::new(ops).unwrap(), x)
+    }
+
+    /// The softmax is operation 4, its scores tensor 4 and its values
+    /// tensor 3. A row of 5 scores is two table rows of 4 cells, with three
+    /// spare.
+    fn attention() -> Fixture {
+        attention_with(3, None)
+    }
+
+    const SOFTMAX: usize = 4;
+
+    fn softmax_of(f: &Fixture, k: usize) -> &SoftmaxOp {
+        match &f.model.ops[k] {
+            Op::Softmax(softmax) => softmax,
+            other => panic!("{other:?} is not a softmax"),
+        }
+    }
+
+    fn int8s(values: &[i64]) -> Vec<i8> {
+        values.iter().map(|&v| v as i8).collect()
+    }
+
+    /// A softmax by its definition, output by output, in exact fractions'
+    /// terms: the integer nearest to `acc / total`, halves up. It shares
+    /// nothing with [`LayerWitness::honest`] but the formula.
+    fn softmax_by_definition(op: &SoftmaxOp, scores: &[i64], values: &[i64]) -> Vec<i64> {
+        let (keys, per_group) = (op.keys, op.channels / op.groups);
+        let mut out = Vec::new();
+        for channel in 0..op.channels {
+            for query in 0..op.queries {
+                let at = (channel / per_group * op.queries + query) * keys;
+                let row = &scores[at..at + keys];
+                let largest = row.iter().copied().fold(i64::MIN, i64::max);
+                let (mut acc, mut total) = (0i64, 0i64);
+                for (key, score) in row.iter().enumerate() {
+                    let weight = op.weights[(largest - score) as usize] as i64;
+                    acc += weight * values[channel * keys + key];
+                    total += weight;
+                }
+                // The y with 2 y total <= 2 acc + total < 2 (y + 1) total.
+                let y = (-128..=127)
+                    .find(|y| {
+                        2 * y * total <= 2 * acc + total && 2 * acc + total < 2 * (y + 1) * total
+                    })
+                    .expect("an average of int8 values is one");
+                out.push(op.table[(y + 128) as usize] as i64);
+            }
+        }
+        out
+    }
+
+    /// The witness with the softmax's largest scores, selections and weights
+    /// as given, and the totals, sums, quotients and output that follow.
+    fn with_weights(f: &Fixture, max: Vec<i64>, arg: Vec<i64>, weight: Vec<i64>) -> ModelWitness {
+        let mut witness = f.witness.clone();
+        let values = int8s(f.witness.tensor(3));
+        witness.layers[SOFTMAX] =
+            LayerWitness::from_softmax_weights(softmax_of(f, SOFTMAX), &values, max, arg, weight);
+        witness
+    }
+
+    fn attempt_witness(f: &Fixture, witness: &ModelWitness) -> Outcome {
+        let traces = build_traces(&f.model, witness).unwrap();
+        f.attempt(&witness.public_io(), &traces)
+    }
+
+    #[test]
+    fn honest_softmaxes_verify_across_shapes() {
+        for (seed, cols) in [
+            (1, None),
+            (2, Some(1)),
+            (3, Some(5)),
+            (4, Some(2)),
+            (5, Some(3)),
+        ] {
+            let f = attention_with(seed, cols);
+            let op = softmax_of(&f, SOFTMAX);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{cols:?}: {outcome:?}");
+            let by_definition = softmax_by_definition(op, f.witness.tensor(4), f.witness.tensor(3));
+            assert_eq!(f.witness.layers[SOFTMAX].y, by_definition);
+            let distinct: std::collections::BTreeSet<_> = by_definition.iter().collect();
+            assert!(distinct.len() > 10, "the output is not a constant");
+        }
+        // One tensor as both scores and values, with rows of every length
+        // around a table row's, of one score, and long enough that the
+        // remainder needs a third limb. (groups, channels, queries, keys)
+        for (groups, channels, queries, keys) in [
+            (1, 1, 1, 1),
+            (2, 4, 2, 3),
+            (1, 2, 2, 4),
+            (3, 3, 1, 6),
+            (1, 2, 2, 128),
+            (1, 2, 2, 129),
+            (2, 2, 1, 300),
+        ] {
+            let mut rng = Lcg(keys as u64);
+            let x: Vec<i8> = (0..channels * keys).map(|_| rng.int8()).collect();
+            let op = SoftmaxOp::new(
+                "softmax",
+                ["x", "x"],
+                "y",
+                channels,
+                groups,
+                [queries, keys],
+                falling_weights(),
+                relu_table(),
+            )
+            .unwrap();
+            let limbs = softmax_limbs(keys);
+            assert_eq!(limbs, if keys <= 128 { 2 } else { 3 });
+            let f = fixture_of(Model::new(vec![op]).unwrap(), x);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{keys} keys: {outcome:?}");
+            let x = f.witness.tensor(0);
+            let by_definition = softmax_by_definition(softmax_of(&f, 0), x, x);
+            assert_eq!(f.witness.layers[0].y, by_definition);
+        }
+    }
+
+    /// The most scores in a row, all with the largest weight and the values
+    /// at their largest size: the division's two sides at their greatest.
+    #[test]
+    fn a_softmax_at_the_limit_verifies() {
+        let keys = crate::model::MAX_SOFTMAX_KEYS;
+        let op = |keys| {
+            let table = identity_table();
+            SoftmaxOp::new("s", ["x", "x"], "y", 1, 1, [1, keys], vec![255; 256], table)
+        };
+        assert!(op(keys + 1).is_err());
+        for value in [-128i8, 127] {
+            let f = fixture_of(
+                Model::new(vec![op(keys).unwrap()]).unwrap(),
+                vec![value; keys],
+            );
+            assert_eq!(f.witness.layers[0].total, [255 * keys as i64]);
+            assert_eq!(f.io.output, [value]);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{value}: {outcome:?}");
+            // The neighbouring answer, with the remainder it would need.
+            let outcome = f.attempt_model_edit(|witness, io| {
+                let step = if value == 127 { -1 } else { 1 };
+                let layer = &mut witness.layers[0];
+                layer.pre[0] += step;
+                layer.y[0] += step;
+                layer.r[0] -= step * 2 * layer.total[0];
+                io.output[0] = layer.y[0] as i8;
+            });
+            assert!(sum_check_rejects(&outcome), "{value}: {outcome:?}");
+        }
+    }
+
+    /// A row of scores whose largest is below 127, with a second largest
+    /// below it, and where raising or lowering the maximum changes the
+    /// output.
+    fn movable_run(f: &Fixture) -> usize {
+        let op = softmax_of(f, SOFTMAX);
+        let layer = &f.witness.layers[SOFTMAX];
+        (0..op.runs())
+            .find(|&run| {
+                let row = &f.witness.tensor(4)[run * op.keys..(run + 1) * op.keys];
+                let mut sorted = row.to_vec();
+                sorted.sort_unstable();
+                let gap = sorted[op.keys - 1] - sorted[op.keys - 2];
+                layer.max[run] < 100 && (1..40).contains(&gap)
+            })
+            .expect("the fixture has such a row")
+    }
+
+    /// The weights of a row of scores for a claimed largest score, with the
+    /// weight 0 where the distance has none.
+    fn weights_for(op: &SoftmaxOp, row: &[i64], max: i64) -> Vec<i64> {
+        row.iter()
+            .map(|&s| usize::try_from(max - s).map_or(0, |d| op.weights[d] as i64))
+            .collect()
+    }
+
+    fn claim_max(f: &Fixture, run: usize, max: i64, arg: usize) -> ModelWitness {
+        let op = softmax_of(f, SOFTMAX);
+        let honest = &f.witness.layers[SOFTMAX];
+        let own = run * op.keys..(run + 1) * op.keys;
+        let (mut maxes, mut args) = (honest.max.clone(), honest.arg.clone());
+        let mut weight = honest.weight.clone();
+        let claimed = weights_for(op, &f.witness.tensor(4)[own.clone()], max);
+        weight[own].copy_from_slice(&claimed);
+        (maxes[run], args[run]) = (max, arg as i64);
+        with_weights(f, maxes, args, weight)
+    }
+
+    /// A maximum above every score: the weights are the table's entries for
+    /// the larger distances, and everything after is honest. Only the
+    /// selection says the maximum is one of the scores.
+    #[test]
+    fn a_largest_score_that_is_no_score_is_refused() {
+        let f = attention();
+        let op = softmax_of(&f, SOFTMAX);
+        let run = movable_run(&f);
+        let honest = &f.witness.layers[SOFTMAX];
+        let same = claim_max(&f, run, honest.max[run], honest.arg[run] as usize);
+        assert_eq!(same, f.witness, "the helper is the spec");
+        let max = honest.max[run] + 20;
+        for arg in 0..op.keys {
+            let witness = claim_max(&f, run, max, arg);
+            assert_ne!(witness.public_io(), f.io);
+            let outcome = attempt_witness(&f, &witness);
+            assert!(matches!(outcome, Refused), "key {arg}: {outcome:?}");
+        }
+        // The same with nothing selected, and the running count right for
+        // that, or claiming one all the same.
+        let witness = claim_max(&f, run, max, 0);
+        let rows = op.keys.div_ceil(op.score_cols);
+        for claimed in [false, true] {
+            let mut traces = build_traces(&f.model, &witness).unwrap();
+            let softmax = &mut traces.layers[SOFTMAX].softmax;
+            for row in run * rows..(run + 1) * rows {
+                for selector in &mut softmax.selector {
+                    selector[row] = m31(0);
+                }
+                softmax.count[row] = m31(claimed as u32);
+            }
+            let outcome = f.attempt(&witness.public_io(), &traces);
+            assert!(matches!(outcome, Refused), "{claimed}: {outcome:?}");
+        }
+    }
+
+    /// A maximum that is a score, but not the largest. The selection holds;
+    /// the larger score's distance is negative and has no weight.
+    #[test]
+    fn a_largest_score_below_another_is_rejected() {
+        let f = attention();
+        let op = softmax_of(&f, SOFTMAX);
+        let run = movable_run(&f);
+        let row = &f.witness.tensor(4)[run * op.keys..(run + 1) * op.keys];
+        let largest = f.witness.layers[SOFTMAX].max[run];
+        for (key, &score) in row.iter().enumerate().filter(|(_, &s)| s < largest) {
+            let mut witness = claim_max(&f, run, score, key);
+            // Whatever weight the larger score is given.
+            for weight in [0, 255] {
+                let at = run * op.keys + f.witness.layers[SOFTMAX].arg[run] as usize;
+                let layer = &witness.layers[SOFTMAX];
+                let mut weights = layer.weight.clone();
+                weights[at] = weight;
+                witness = with_weights(&f, layer.max.clone(), layer.arg.clone(), weights);
+                let outcome = attempt_witness(&f, &witness);
+                assert!(sum_check_rejects(&outcome), "key {key}: {outcome:?}");
+            }
+        }
+    }
+
+    /// Two selectors that are not bits, solved so that they add up to one
+    /// and their distances from a maximum that is no score cancel. Every
+    /// other constraint and every lookup holds.
+    #[test]
+    fn a_softmaxs_selector_that_is_not_a_bit_is_refused() {
+        let f = attention_with(3, Some(5));
+        let op = softmax_of(&f, SOFTMAX);
+        let run = movable_run(&f);
+        let row = &f.witness.tensor(4)[run * op.keys..(run + 1) * op.keys];
+        let max = f.witness.layers[SOFTMAX].max[run] + 20;
+        let (first, second) = (0, (1..op.keys).find(|&j| row[j] != row[0]).unwrap());
+        let witness = claim_max(&f, run, max, first);
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        // b1 + b2 = 1 and b1 d1 + b2 d2 = 0.
+        let (d1, d2) = (felt(max - row[first]), felt(max - row[second]));
+        let b1 = d2 * (d2 - d1).inverse();
+        let b2 = m31(1) - b1;
+        assert_eq!(b1 * d1 + b2 * d2, m31(0));
+        let selector = &mut traces.layers[SOFTMAX].softmax.selector;
+        (selector[first][run], selector[second][run]) = (b1, b2);
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// A spare cell reads nothing, so what is in it is the prover's. It must
+    /// not count as the selected score, nor cancel one, nor add a weight.
+    #[test]
+    fn spare_cells_of_a_softmax_do_not_count() {
+        let f = attention();
+        let op = softmax_of(&f, SOFTMAX);
+        let run = movable_run(&f);
+        // The run's second row: the last score, then three spare cells.
+        let row = 2 * run + 1;
+        let outcome = f.attempt_traces(|t| {
+            let softmax = &mut t.layers[SOFTMAX].softmax;
+            for cell in 1..4 {
+                softmax.score[cell][row] = m31(1000 + cell as u32);
+                softmax.weight[cell][row] = m31(77);
+                softmax.selector[cell][row] = m31(1);
+            }
+            // And a padding row, whose every cell is spare.
+            let last = softmax.max.len() - 1;
+            assert!(last >= op.runs() * 2, "the table has padding");
+            softmax.max[last] = m31(9);
+            softmax.score[0][last] = m31(5);
+            softmax.selector[0][last] = m31(1);
+            softmax.weight[0][last] = m31(255);
+        });
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+
+        // A maximum that is no score, with the last score selected and a
+        // spare cell's term chosen to cancel its distance.
+        let max = f.witness.layers[SOFTMAX].max[run] + 20;
+        let witness = claim_max(&f, run, max, 4);
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        let softmax = &mut traces.layers[SOFTMAX].softmax;
+        let distance = softmax.max[row] - softmax.score[0][row];
+        softmax.selector[1][row] = m31(1);
+        softmax.score[1][row] = softmax.max[row] + distance;
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // Or the spare cell alone selected, holding the claimed maximum.
+        let softmax = &mut traces.layers[SOFTMAX].softmax;
+        softmax.selector[0][row] = m31(0);
+        softmax.score[1][row] = softmax.max[row];
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// The columns that run along a row of scores: one maximum for all its
+    /// table rows, and a count and a total that add up its cells.
+    #[test]
+    fn an_altered_running_column_of_a_softmax_is_refused() {
+        let f = attention();
+        let run = movable_run(&f);
+        // A larger maximum on the table row that does not hold the
+        // selected score, with the weights right for it there.
+        let op = softmax_of(&f, SOFTMAX);
+        let honest = &f.witness.layers[SOFTMAX];
+        let selected_row = honest.arg[run] as usize / 4;
+        let other = 1 - selected_row;
+        let keys = other * 4..(other * 4 + 4).min(op.keys);
+        let mut weight = honest.weight.clone();
+        let max = honest.max[run] + 20;
+        for key in keys {
+            let at = run * op.keys + key;
+            weight[at] = op.weights[(max - f.witness.tensor(4)[at]) as usize] as i64;
+        }
+        let witness = with_weights(&f, honest.max.clone(), honest.arg.clone(), weight);
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        traces.layers[SOFTMAX].softmax.max[2 * run + other] = felt(max);
+        traces.recount_multiplicities(&f.model);
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(matches!(outcome, Refused), "maximum: {outcome:?}");
+
+        type Column = fn(&mut SoftmaxTrace) -> &mut Vec<M31>;
+        let columns: [(&str, Column); 3] = [
+            ("maximum", |t| &mut t.max),
+            ("count", |t| &mut t.count),
+            ("total", |t| &mut t.total),
+        ];
+        for (what, column) in columns {
+            for row in [0, 1, 2 * run, 2 * run + 1, 71] {
+                let outcome = f.attempt_traces(|t| {
+                    column(&mut t.layers[SOFTMAX].softmax)[row] += m31(1);
+                });
+                assert!(!matches!(outcome, Accepted), "{what}, {row}: {outcome:?}");
+                // The total and the count are constrained on every row,
+                // and the maximum on the selected one.
+                if what != "maximum" {
+                    assert!(matches!(outcome, Refused), "{what}, {row}: {outcome:?}");
+                }
+            }
+        }
+        // Two scores selected where two are the largest, and a count of two.
+        let x = vec![5i8, 5, 1, 5, 5, 1];
+        let table = identity_table();
+        let op = SoftmaxOp::new("s", ["x", "x"], "y", 2, 2, [1, 3], falling_weights(), table);
+        let f = fixture_of(Model::new(vec![op.unwrap()]).unwrap(), x);
+        let outcome = f.attempt_model_edit(|witness, _| witness.layers[0].arg[1] = 1);
+        assert!(matches!(outcome, Accepted), "either of two: {outcome:?}");
+        let outcome = f.attempt_traces(|t| {
+            let softmax = &mut t.layers[0].softmax;
+            softmax.selector[1][0] = m31(1);
+            softmax.count[0] = m31(2);
+        });
+        assert!(matches!(outcome, Refused), "both: {outcome:?}");
+    }
+
+    /// One score's weight is not the table's, and everything after follows.
+    #[test]
+    fn a_false_weight_is_rejected() {
+        let f = attention();
+        let honest = &f.witness.layers[SOFTMAX];
+        let run = movable_run(&f);
+        for key in 0..5 {
+            for change in [-200, 1, 60] {
+                let mut weight = honest.weight.clone();
+                weight[run * 5 + key] += change;
+                let witness = with_weights(&f, honest.max.clone(), honest.arg.clone(), weight);
+                let outcome = attempt_witness(&f, &witness);
+                assert!(sum_check_rejects(&outcome), "{key}, {change}: {outcome:?}");
+            }
+        }
+        // All the weights of a row doubled, or zero: the first leaves the
+        // average as it is, and is false all the same.
+        for factor in [2, 0] {
+            let mut weight = honest.weight.clone();
+            for w in &mut weight[run * 5..run * 5 + 5] {
+                *w *= factor;
+            }
+            if factor == 0 {
+                // With no weight at all there is nothing to divide by.
+                weight[run * 5] = 1;
+            }
+            let witness = with_weights(&f, honest.max.clone(), honest.arg.clone(), weight);
+            let outcome = attempt_witness(&f, &witness);
+            assert!(sum_check_rejects(&outcome), "{factor}: {outcome:?}");
+        }
+    }
+
+    /// The witness of the division for sums and totals that are given, not
+    /// computed.
+    fn divided(f: &Fixture, acc: Vec<i64>, total_of: impl Fn(usize) -> i64) -> LayerWitness {
+        let op = softmax_of(f, SOFTMAX);
+        let mut layer = f.witness.layers[SOFTMAX].clone();
+        for (out, &acc) in acc.iter().enumerate() {
+            let total = total_of(out);
+            layer.pre[out] = (2 * acc + total).div_euclid(2 * total);
+            layer.r[out] = (2 * acc + total).rem_euclid(2 * total);
+            layer.y[out] = op.table[(layer.pre[out] + 128) as usize] as i64;
+        }
+        layer.acc = acc;
+        layer
+    }
+
+    #[test]
+    fn a_false_weighted_sum_is_rejected() {
+        let f = attention();
+        let op = softmax_of(&f, SOFTMAX);
+        let honest = &f.witness.layers[SOFTMAX];
+        let total_of = |out: usize| honest.total[op.run_of(out)];
+        assert_eq!(divided(&f, honest.acc.clone(), total_of), *honest);
+        // Larger by enough to move the output by ten, in each group.
+        for group in 0..3 {
+            let out = (group * 24..(group + 1) * 24)
+                .find(|&out| honest.pre[out] < 100)
+                .unwrap();
+            let mut acc = honest.acc.clone();
+            acc[out] += 10 * total_of(out);
+            let mut witness = f.witness.clone();
+            witness.layers[SOFTMAX] = divided(&f, acc, total_of);
+            assert_ne!(witness.public_io(), f.io);
+            let outcome = attempt_witness(&f, &witness);
+            assert!(sum_check_rejects(&outcome), "group {group}: {outcome:?}");
+        }
+        // Two groups' sums exchanged, or two queries', each with its total.
+        type Moved = fn(usize) -> usize;
+        let exchanged: [(&str, Moved); 2] = [
+            ("groups", |out| match out / 24 {
+                0 => out + 24,
+                1 => out - 24,
+                _ => out,
+            }),
+            ("queries", |out| match out % 12 {
+                0 => out + 1,
+                1 => out - 1,
+                _ => out,
+            }),
+        ];
+        for (what, from) in exchanged {
+            let mut witness = f.witness.clone();
+            let layer = &mut witness.layers[SOFTMAX];
+            for out in 0..72 {
+                layer.acc[out] = honest.acc[from(out)];
+                layer.pre[out] = honest.pre[from(out)];
+                layer.r[out] = honest.r[from(out)];
+                layer.y[out] = honest.y[from(out)];
+            }
+            let mut traces = build_traces(&f.model, &witness).unwrap();
+            let division = &mut traces.layers[SOFTMAX].division;
+            let moved = divided(&f, layer_acc(&witness), |out| total_of(from(out)));
+            assert_eq!(moved.y, witness.layers[SOFTMAX].y);
+            let plan = division_limb_plan(2);
+            for out in 0..72 {
+                let total = total_of(from(out));
+                division.total[out] = felt(total);
+                let gap = decompose(2 * total - 1 - moved.r[out], plan);
+                set_limbs(&mut division.gap_limbs, out, gap);
+            }
+            traces.recount_multiplicities(&f.model);
+            let outcome = f.attempt(&witness.public_io(), &traces);
+            assert!(sum_check_rejects(&outcome), "{what}: {outcome:?}");
+        }
+    }
+
+    fn layer_acc(witness: &ModelWitness) -> Vec<i64> {
+        witness.layers[SOFTMAX].acc.clone()
+    }
+
+    fn set_limbs(columns: &mut [Vec<M31>], row: usize, limbs: Vec<M31>) {
+        for (column, limb) in columns.iter_mut().zip(limbs) {
+            column[row] = limb;
+        }
+    }
+
+    /// A division by something other than its row's total, right in itself:
+    /// the total of another row, and a smaller number.
+    #[test]
+    fn a_division_by_another_total_is_rejected() {
+        let f = attention();
+        let op = softmax_of(&f, SOFTMAX);
+        let honest = &f.witness.layers[SOFTMAX];
+        let plan = division_limb_plan(2);
+        let out = (0..72)
+            .find(|&out| (10..60).contains(&honest.pre[out]))
+            .unwrap();
+        let own = honest.total[op.run_of(out)];
+        let other = *honest.total.iter().find(|&&t| t > own + 100).unwrap();
+        for total in [other, own - 50] {
+            let mut traces = f.traces.clone();
+            let mut io = f.io.clone();
+            let division = &mut traces.layers[SOFTMAX].division;
+            let dividend = 2 * honest.acc[out] + total;
+            let (y, r) = (
+                dividend.div_euclid(2 * total),
+                dividend.rem_euclid(2 * total),
+            );
+            division.total[out] = felt(total);
+            (division.y_sat[out], division.y[out]) = (felt(y), felt(y));
+            set_limbs(&mut division.r_limbs, out, decompose(r, plan));
+            set_limbs(
+                &mut division.gap_limbs,
+                out,
+                decompose(2 * total - 1 - r, plan),
+            );
+            io.output[out] = y as i8;
+            traces.recount_multiplicities(&f.model);
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{total}: {outcome:?}");
+        }
+    }
+
+    /// A quotient one too large or too small, with the remainder that makes
+    /// the equation hold. It is out of its bound on one side or the other.
+    #[test]
+    fn a_false_quotient_is_rejected() {
+        let f = attention();
+        let op = softmax_of(&f, SOFTMAX).clone();
+        for out in [0, 30, 71] {
+            for step in [1, -1, 7] {
+                let outcome = f.attempt_model_edit(|witness, io| {
+                    let layer = &mut witness.layers[SOFTMAX];
+                    let total = layer.total[op.run_of(out)];
+                    layer.pre[out] += step;
+                    layer.y[out] = layer.pre[out];
+                    layer.r[out] -= step * 2 * total;
+                    io.output[out] = layer.y[out] as i8;
+                });
+                assert!(sum_check_rejects(&outcome), "{out}, {step}: {outcome:?}");
+            }
+            // With the honest remainder, the equation itself fails.
+            let outcome = f.attempt_model_edit(|witness, io| {
+                let layer = &mut witness.layers[SOFTMAX];
+                layer.pre[out] += 1;
+                layer.y[out] += 1;
+                io.output[out] += 1;
+            });
+            assert!(matches!(outcome, Refused), "{out}: {outcome:?}");
+            // A remainder past the divisor whose distance is claimed to be
+            // something in range.
+            let mut traces = f.traces.clone();
+            let layer = &f.witness.layers[SOFTMAX];
+            let total = layer.total[op.run_of(out)];
+            let (y, r) = (layer.pre[out] - 1, layer.r[out] + 2 * total);
+            let division = &mut traces.layers[SOFTMAX].division;
+            (division.y_sat[out], division.y[out]) = (felt(y), felt(y));
+            let plan = division_limb_plan(2);
+            set_limbs(&mut division.r_limbs, out, decompose(r, plan));
+            set_limbs(&mut division.gap_limbs, out, decompose(0, plan));
+            traces.recount_multiplicities(&f.model);
+            let mut io = f.io.clone();
+            io.output[out] = y as i8;
+            let outcome = f.attempt(&io, &traces);
+            assert!(
+                matches!(outcome, Refused),
+                "{out}, no distance: {outcome:?}"
+            );
+        }
+    }
+
+    /// The dot check run on values or weights that are not the operation's,
+    /// with the sums and everything after right for them: only the reads
+    /// tie its cells to the values and to the softmax table's weights.
+    #[test]
+    fn weighted_sums_of_other_values_or_weights_are_rejected() {
+        let f = attention();
+        let op = softmax_of(&f, SOFTMAX).clone();
+        let honest = &f.witness.layers[SOFTMAX];
+        let total_of = |out: usize| honest.total[op.run_of(out)];
+        let values = f.witness.tensor(3).to_vec();
+        for side in [Side::A, Side::B] {
+            let (mut values, mut weight) = (values.clone(), honest.weight.clone());
+            match side {
+                Side::A => values[7] = if values[7] < 0 { 100 } else { -100 },
+                // Two weights of one row exchanged, so that its total holds.
+                Side::B => {
+                    let run = movable_run(&f);
+                    let row = &weight[run * 5..run * 5 + 5];
+                    let other = (1..5).find(|&key| row[key] != row[0]).unwrap();
+                    weight.swap(run * 5, run * 5 + other);
+                }
+            }
+            let mut witness = f.witness.clone();
+            let acc = op.accumulate(&weight, &int8s(&values));
+            witness.layers[SOFTMAX] = divided(&f, acc, total_of);
+            assert_ne!(witness.public_io(), f.io, "{side:?}");
+            let mut traces = build_traces(&f.model, &witness).unwrap();
+            let layer = &mut traces.layers[SOFTMAX];
+            let len = layer.dot_a[0].len();
+            layer.dot_a = DotReads::new(&op, Side::A).cells(&values, len);
+            layer.dot_b = DotReads::new(&op, Side::B).cells(&weight, len);
+            let outcome = f.attempt(&witness.public_io(), &traces);
+            assert!(sum_check_rejects(&outcome), "{side:?}: {outcome:?}");
+        }
+    }
+
+    /// The softmax table run on scores that are not the operation's.
+    #[test]
+    fn a_softmax_of_other_scores_is_rejected() {
+        let f = attention();
+        let op = softmax_of(&f, SOFTMAX).clone();
+        let mut scores = int8s(f.witness.tensor(4));
+        let run = movable_run(&f);
+        scores[run * 5..run * 5 + 5].reverse();
+        let mut witness = f.witness.clone();
+        let values = int8s(f.witness.tensor(3));
+        let inputs: [&[i8]; 2] = [&scores, &values];
+        witness.layers[SOFTMAX] = LayerWitness::honest(&f.model.ops[SOFTMAX], &inputs);
+        assert_ne!(witness.public_io(), f.io);
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        let lens = {
+            let layer = &traces.layers[SOFTMAX];
+            [
+                layer.softmax.max.len(),
+                layer.dot_a[0].len(),
+                layer.division.acc.len(),
+            ]
+        };
+        let scores: Vec<i64> = scores.iter().map(|&s| s as i64).collect();
+        let hints = &witness.layers[SOFTMAX];
+        traces.layers[SOFTMAX] = softmax_trace(&op, &scores, f.witness.tensor(3), hints, lens);
+        traces.recount_multiplicities(&f.model);
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn an_altered_running_column_of_a_softmaxs_sums_is_refused() {
+        let f = attention();
+        type Column = fn(&mut CheckTrace) -> &mut Vec<SecureField>;
+        let columns: [(&str, Column); 4] = [
+            ("values", |c| &mut c.group_weights),
+            ("weights", |c| &mut c.group_values),
+            ("products", |c| &mut c.matmul_sum),
+            ("dividends", |c| &mut c.rescale_sum),
+        ];
+        for (what, column) in columns {
+            for row in [0, 1, 40, 63] {
+                let outcome = f.attempt_check(&f.io, &f.traces, |k, _, check| {
+                    if k == SOFTMAX {
+                        column(check)[row] += SecureField::one();
+                    }
+                });
+                assert!(matches!(outcome, Refused), "{what}, {row}: {outcome:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn any_altered_value_of_a_softmax_is_not_accepted() {
+        let f = attention();
+        type Values = fn(&mut LayerWitness) -> &mut Vec<i64>;
+        let parts: [(&str, Values); 7] = [
+            ("acc", |w| &mut w.acc),
+            ("r", |w| &mut w.r),
+            ("pre", |w| &mut w.pre),
+            ("y", |w| &mut w.y),
+            ("max", |w| &mut w.max),
+            ("weight", |w| &mut w.weight),
+            ("total", |w| &mut w.total),
+        ];
+        for (what, part) in parts {
+            let n = part(&mut f.witness.layers[SOFTMAX].clone()).len();
+            for j in [0, n / 2, n - 1] {
+                let outcome = f.attempt_model_edit(|witness, _| {
+                    part(&mut witness.layers[SOFTMAX])[j] += 1;
+                });
+                assert!(!matches!(outcome, Accepted), "{what}[{j}]");
+            }
+        }
+        // A selection that names no score cannot be laid out at all.
+        for arg in [-1, 5] {
+            let mut witness = f.witness.clone();
+            witness.layers[SOFTMAX].arg[0] = arg;
+            assert!(build_traces(&f.model, &witness).is_err());
+        }
+    }
+
+    /// Two softmaxes with different weights, of one shape: they share every
+    /// table but the exponential ones, and neither can use the other's.
+    #[test]
+    fn softmaxes_share_tables_but_not_weights() {
+        let mut rng = Lcg(8);
+        let op = |name, inputs, y, weights| {
+            SoftmaxOp::new(name, inputs, y, 6, 2, [3, 6], weights, identity_table()).unwrap()
+        };
+        let shape = conv_shape(6, [1, 6], 6, [1, 1], [1, 1], [0, 0]);
+        let wide: Vec<u8> = (0..256).map(|d| 255 - d as u8 / 2).collect();
+        let first = op("first", ["x", "x"], "a", falling_weights());
+        let grow = conv_shape(6, [1, 3], 12, [1, 1], [1, 1], [0, 0]);
+        let grow = random_conv(&mut rng, "grow", ("a", "b"), grow, 8, identity_table());
+        let mix = random_conv(&mut rng, "mix", ("x", "c"), shape, 8, identity_table());
+        let second = op("second", ["b", "c"], "y", wide);
+        let x: Vec<i8> = (0..36).map(|_| rng.int8()).collect();
+        let ops: Vec<Op> = vec![first.into(), grow.into(), mix.into(), second.into()];
+        let f = fixture_of(Model::new(ops).unwrap(), x);
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        let tables = &f.commitment.tables;
+        let held = |want: fn(&TableSpec) -> bool| -> Vec<Vec<u32>> {
+            tables
+                .iter()
+                .filter(|t| want(t))
+                .map(|t| t.ops().to_vec())
+                .collect()
+        };
+        assert_eq!(held(|t| matches!(t, TableSpec::Softmax { .. })), [[0, 3]]);
+        assert_eq!(held(|t| matches!(t, TableSpec::DotCheck { .. })), [[0, 3]]);
+        assert_eq!(held(|t| matches!(t, TableSpec::Division { .. })), [[0, 3]]);
+        let exponentials = tables
+            .iter()
+            .filter(|t| matches!(t, TableSpec::Exponential { .. }));
+        assert_eq!(exponentials.count(), 2);
+
+        // The second with the first's weights, and all that follows.
+        let mut other = softmax_of(&f, 3).clone();
+        other.weights = falling_weights();
+        let (scores, values) = (int8s(f.witness.tensor(2)), int8s(f.witness.tensor(3)));
+        let mut witness = f.witness.clone();
+        let inputs: [&[i8]; 2] = [&scores, &values];
+        witness.layers[3] = LayerWitness::honest(&other.into(), &inputs);
+        assert_ne!(witness.public_io(), f.io);
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        // As if the weights were counted in the first's table.
+        let rows = softmax_rows(softmax_of(&f, 0));
+        let uses = traces.layers[3]
+            .softmax
+            .exponential_uses(softmax_of(&f, 0), rows);
+        for (sum, uses) in traces.layers[0].exponential_mult.iter_mut().zip(uses) {
+            *sum += m31(uses);
+        }
+        traces.layers[3].exponential_mult = zeros(256);
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_commitment_with_other_softmax_tables_is_refused() {
+        let f = attention();
+        type Edit = fn(&mut TableSpec);
+        let edits: [(&str, Edit); 4] = [
+            ("scores to a row", |t| {
+                if let TableSpec::Softmax { cols, .. } = t {
+                    *cols += 1
+                }
+            }),
+            ("height of the softmax table", |t| {
+                if let TableSpec::Softmax { log_size, .. } = t {
+                    *log_size += 1
+                }
+            }),
+            ("limbs of the remainder", |t| {
+                if let TableSpec::Division { limbs, .. } = t {
+                    *limbs += 1
+                }
+            }),
+            ("height of the division table", |t| {
+                if let TableSpec::Division { log_size, .. } = t {
+                    *log_size += 1
+                }
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            commitment.tables.iter_mut().for_each(edit);
             assert_ne!(commitment.tables, f.commitment.tables, "{what}");
             let result = verify(&commitment, &f.io, f.prove_honest());
             assert!(result.is_err(), "{what} was accepted");

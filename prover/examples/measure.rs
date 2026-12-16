@@ -55,6 +55,10 @@
 //! keys:WIDTH:HEADS:SIDE   the same with the keys added to the queries in
 //!                         place of the channel dot: what scores costs
 //!                         without it.
+//! attention:WIDTH:HEADS:SIDE  scores with the softmax after them: values by
+//!                         a third 1 x 1 convolution, averaged with the
+//!                         scores' weights. One block's attention, but for
+//!                         its output projection.
 //! ```
 //!
 //! The weights are random. Nothing here is a trained model. The `resnet`
@@ -83,7 +87,7 @@ use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, Table
 use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::{
     identity_table, relu_table, AddOp, ConvShape, DotOp, LinearOp, MacWiring, Matmul, MaxPoolOp,
-    Model, ModelWitness, Op,
+    Model, ModelWitness, Op, SoftmaxOp,
 };
 use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
 use stark_tinygrad_prover::verify::verify;
@@ -336,6 +340,38 @@ impl Builder {
         output
     }
 
+    /// The softmax average of `channels` x `side` x `side` values, by scores
+    /// of as many queries as keys.
+    fn softmax(
+        &mut self,
+        scores: usize,
+        values: usize,
+        channels: usize,
+        groups: usize,
+        side: usize,
+    ) -> usize {
+        let output = self.next_tensor();
+        let tokens = side * side;
+        // The exponentials of scores at scale 4.
+        let weights = (0..256)
+            .map(|d| (255.0 * (-d as f64 / 16.0).exp()).round() as u8)
+            .collect();
+        let op = SoftmaxOp::new(
+            &format!("op{}", self.ops.len()),
+            [&Self::tensor(scores), &Self::tensor(values)],
+            &Self::tensor(output),
+            channels,
+            groups,
+            [tokens, tokens],
+            weights,
+            identity_table(),
+        )
+        .expect("a softmax within the spec");
+        self.multiplies += (channels * tokens * tokens) as u64;
+        self.ops.push(op.into());
+        output
+    }
+
     fn add(&mut self, a: usize, b: usize, n: usize) -> usize {
         self.add_scaled(a, b, n, [0, 0], 0)
     }
@@ -527,7 +563,7 @@ fn build(spec: &str) -> Result<Built, String> {
                 ),
             )
         }
-        family @ ("scores" | "keys") => {
+        family @ ("scores" | "keys" | "attention") => {
             let (width, heads, side) = (number(1)?, number(2)?, number(3)?);
             if width % heads != 0 {
                 return Err(format!("{spec:?}: the heads must divide the width"));
@@ -535,13 +571,22 @@ fn build(spec: &str) -> Result<Built, String> {
             let queries = b.conv(0, (width, width), side, 1, 1, false);
             let keys = b.conv(0, (width, width), side, 1, 1, false);
             let tokens = side * side;
-            if family == "scores" {
-                b.dot(queries, keys, width, heads, side);
-            } else {
-                b.add(queries, keys, width * tokens);
+            match family {
+                "keys" => {
+                    b.add(queries, keys, width * tokens);
+                }
+                "scores" => {
+                    b.dot(queries, keys, width, heads, side);
+                }
+                _ => {
+                    let values = b.conv(0, (width, width), side, 1, 1, false);
+                    let scores = b.dot(queries, keys, width, heads, side);
+                    b.softmax(scores, values, width, heads, side);
+                }
             }
             let what = match family {
                 "scores" => "attention scores",
+                "attention" => "attention",
                 _ => "queries and keys with no scores",
             };
             (
@@ -589,6 +634,9 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::Mac { .. } => "mac",
         TableSpec::MatmulCheck { .. } => "matmul_check",
         TableSpec::DotCheck { .. } => "dot_check",
+        TableSpec::Softmax { .. } => "softmax",
+        TableSpec::Division { .. } => "division",
+        TableSpec::Exponential { .. } => "exponential",
         TableSpec::Rescale { .. } => "rescale",
         TableSpec::Add { .. } => "add",
         TableSpec::ScaledAdd { .. } => "scaled_add",
@@ -751,7 +799,7 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         .ops
         .iter()
         .map(|op| match op {
-            Op::Linear(_) | Op::Dot(_) => op.n_out() as u64 - 1,
+            Op::Linear(_) | Op::Dot(_) | Op::Softmax(_) => op.n_out() as u64 - 1,
             Op::Add(_) | Op::MaxPool(_) => 0,
         })
         .sum();

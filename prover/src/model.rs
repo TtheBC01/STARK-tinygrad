@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m18";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m19";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -1022,6 +1022,184 @@ impl DotOp {
     }
 }
 
+/// Softmax and the product after it, as one operation: an average of values,
+/// weighted by the exponentials of scores.
+///
+/// It reads a tensor of scores, `groups` blocks of `queries` rows of `keys`
+/// scores each, and a tensor of values with `channels` channels of `keys`
+/// positions. The channels are cut into `groups` equal runs, and the values
+/// of a run are weighted by the scores of the block with its number. For
+/// channel `k` of group `g` and row `i`:
+///
+/// ```text
+/// max   = the largest score of row i of block g
+/// w_j   = weights[max - score_j]
+/// total = sum_j w_j
+/// acc   = sum_j w_j * value[k][j]
+/// y     = table[floor((2 * acc + total) / (2 * total))]
+/// ```
+///
+/// The quotient is the average rounded to nearest, halves up. An average of
+/// int8 values is an int8, so nothing is saturated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoftmaxOp {
+    pub name: String,
+    pub scores: String,
+    pub values: String,
+    pub output: String,
+    /// Channels of the values and of the output.
+    pub channels: usize,
+    pub groups: usize,
+    /// Rows of a block of scores: positions of the output.
+    pub queries: usize,
+    /// Scores in a row: positions of the values.
+    pub keys: usize,
+    /// The weight of a score by its distance below the row's largest: 256
+    /// entries, the first at least 1.
+    pub weights: Vec<u8>,
+    /// The activation table: entry `x + 128` is the output for input `x`.
+    pub table: Vec<i8>,
+    /// How the weighted sums are laid out in a dot check table, whose first
+    /// side is the values and whose second the weights.
+    pub layout: DotLayout,
+    /// Scores held by one row of a softmax table.
+    pub score_cols: usize,
+}
+
+/// Entries of a softmax's weight table: one for each distance between two
+/// int8 scores.
+pub const SOFTMAX_WEIGHTS: usize = 256;
+
+/// The most scores in a row of a softmax.
+///
+/// The division is proved by `2 * acc + total = y * 2 * total + r`. With
+/// weights up to 255 and values up to 128 in size the left side is at most
+/// 65,535 for each score and the right 65,280, plus a remainder of at most
+/// three bytes. With this many scores the two together stay below the field's
+/// modulus, so the equation cannot hold in the field without holding over the
+/// integers. The weighted sum itself is below 2^28.
+pub const MAX_SOFTMAX_KEYS: usize = 1 << 13;
+
+/// Byte limbs of a softmax's remainder, for rows of `keys` scores. The
+/// remainder is below twice the total, which is at most 510 for each score.
+pub const fn softmax_limbs(keys: usize) -> u32 {
+    if 2 * 255 * keys <= 1 << 16 {
+        2
+    } else {
+        3
+    }
+}
+
+impl SoftmaxOp {
+    /// Scores held by one row of a softmax table, where a row of scores has
+    /// as many.
+    pub const SCORE_COLS: usize = 4;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: &str,
+        [scores, values]: [&str; 2],
+        output: &str,
+        channels: usize,
+        groups: usize,
+        [queries, keys]: [usize; 2],
+        weights: Vec<u8>,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        for (what, text) in [
+            ("operation", name),
+            ("tensor", scores),
+            ("tensor", values),
+            ("tensor", output),
+        ] {
+            check_name(what, text)?;
+        }
+        if groups == 0 || channels == 0 || !channels.is_multiple_of(groups) {
+            return err(format!(
+                "{name}: a softmax's groups must divide its values' {channels} channels, and \
+                 {groups} does not"
+            ));
+        }
+        if queries == 0 || keys == 0 || keys > MAX_SOFTMAX_KEYS {
+            return err(format!(
+                "{name}: a softmax has at least one row, of 1 to {MAX_SOFTMAX_KEYS} scores"
+            ));
+        }
+        let limit = 1usize << MAX_LOG_TABLE_SIZE;
+        for sizes in [
+            [groups, queries, keys],
+            [channels, keys, 1],
+            [channels, queries, 1],
+        ] {
+            sizes
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d).filter(|&n| n <= limit))
+                .ok_or_else(|| ModelError("layer is too large".into()))?;
+        }
+        if weights.len() != SOFTMAX_WEIGHTS {
+            return err(format!(
+                "{name}: a softmax has {SOFTMAX_WEIGHTS} weights, not {}",
+                weights.len()
+            ));
+        }
+        // The largest score of a row has the first weight, so the total is
+        // never zero.
+        if weights[0] == 0 {
+            return err(format!(
+                "{name}: the weight of a row's largest score must be at least 1"
+            ));
+        }
+        check_table(&table)?;
+        Ok(Self {
+            name: name.into(),
+            scores: scores.into(),
+            values: values.into(),
+            output: output.into(),
+            channels,
+            groups,
+            queries,
+            keys,
+            weights,
+            table,
+            layout: DotLayout::for_positions(channels / groups, queries),
+            score_cols: keys.min(Self::SCORE_COLS),
+        })
+    }
+
+    /// Channels of one group.
+    pub fn group_channels(&self) -> usize {
+        self.channels / self.groups
+    }
+
+    /// Rows of scores, over all the groups.
+    pub fn runs(&self) -> usize {
+        self.groups * self.queries
+    }
+
+    /// Elements of the tensor written.
+    pub fn n_out(&self) -> usize {
+        self.channels * self.queries
+    }
+
+    /// The row of scores that weights output element `out`.
+    pub fn run_of(&self, out: usize) -> usize {
+        let (channel, query) = (out / self.queries, out % self.queries);
+        channel / self.group_channels() * self.queries + query
+    }
+
+    /// The weighted sums for given weights, one for each score.
+    pub fn accumulate(&self, weight: &[i64], values: &[i8]) -> Vec<i64> {
+        (0..self.n_out())
+            .map(|out| {
+                let (channel, run) = (out / self.queries, self.run_of(out));
+                (0..self.keys)
+                    .map(|j| weight[run * self.keys + j] * values[channel * self.keys + j] as i64)
+                    .sum()
+            })
+            .collect()
+    }
+}
+
 /// One operation of a model.
 // A model has at most a few dozen of these, so the layers are held inline.
 #[allow(clippy::large_enum_variant)]
@@ -1032,6 +1210,7 @@ pub enum Op {
     Add(AddOp),
     MaxPool(MaxPoolOp),
     Dot(DotOp),
+    Softmax(SoftmaxOp),
 }
 
 impl From<LinearOp> for Op {
@@ -1058,6 +1237,12 @@ impl From<DotOp> for Op {
     }
 }
 
+impl From<SoftmaxOp> for Op {
+    fn from(op: SoftmaxOp) -> Self {
+        Op::Softmax(op)
+    }
+}
+
 impl Op {
     pub fn name(&self) -> &str {
         match self {
@@ -1065,6 +1250,7 @@ impl Op {
             Op::Add(op) => &op.name,
             Op::MaxPool(op) => &op.name,
             Op::Dot(op) => &op.name,
+            Op::Softmax(op) => &op.name,
         }
     }
 
@@ -1074,6 +1260,7 @@ impl Op {
             Op::Add(op) => &op.output,
             Op::MaxPool(op) => &op.output,
             Op::Dot(op) => &op.output,
+            Op::Softmax(op) => &op.output,
         }
     }
 
@@ -1084,6 +1271,7 @@ impl Op {
             Op::Add(op) => vec![&op.a, &op.b],
             Op::MaxPool(op) => vec![&op.input],
             Op::Dot(op) => vec![&op.a, &op.b],
+            Op::Softmax(op) => vec![&op.scores, &op.values],
         }
     }
 
@@ -1094,6 +1282,7 @@ impl Op {
             Op::Add(op) => vec![op.n, op.n],
             Op::MaxPool(op) => vec![op.n_in],
             Op::Dot(op) => vec![op.channels * op.a_positions, op.channels * op.b_positions],
+            Op::Softmax(op) => vec![op.runs() * op.keys, op.channels * op.keys],
         }
     }
 
@@ -1104,6 +1293,7 @@ impl Op {
             Op::Add(op) => op.n,
             Op::MaxPool(op) => op.n_out,
             Op::Dot(op) => op.n_out,
+            Op::Softmax(op) => op.n_out(),
         }
     }
 
@@ -1113,6 +1303,7 @@ impl Op {
             Op::Add(op) => &op.table,
             Op::MaxPool(op) => &op.table,
             Op::Dot(op) => &op.table,
+            Op::Softmax(op) => &op.table,
         }
     }
 
@@ -1127,7 +1318,7 @@ impl Op {
         match self {
             Op::Linear(op) => Some((op.shift, op.bound.q_bits)),
             Op::Add(op) => op.bound.map(|bound| (op.shift, bound.q_bits)),
-            Op::MaxPool(_) => None,
+            Op::MaxPool(_) | Op::Softmax(_) => None,
             Op::Dot(op) => Some((op.shift, op.bound.q_bits)),
         }
     }
@@ -1135,14 +1326,14 @@ impl Op {
     pub fn as_linear(&self) -> Option<&LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) => None,
+            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) | Op::Softmax(_) => None,
         }
     }
 
     pub fn as_linear_mut(&mut self) -> Option<&mut LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) => None,
+            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) | Op::Softmax(_) => None,
         }
     }
 
@@ -1411,7 +1602,7 @@ impl Model {
     /// that reads it. A table with a row per multiply reads an element once
     /// per multiply; a matmul check table reads it once for every place it
     /// has in the layer's unfold; an add reads it once, and so does each side
-    /// of a channel dot; a max pooling reads it once for every window it is
+    /// of a channel dot or of a softmax; a max pooling reads it once for every window it is
     /// in. The last tensor is the model's
     /// output, read once per element by the verifier.
     pub fn read_counts(&self, tensor: usize) -> Vec<u32> {
@@ -1431,7 +1622,9 @@ impl Model {
                             }
                         }
                     }
-                    Op::Add(_) | Op::Dot(_) => counts.iter_mut().for_each(|c| *c += 1),
+                    Op::Add(_) | Op::Dot(_) | Op::Softmax(_) => {
+                        counts.iter_mut().for_each(|c| *c += 1)
+                    }
                     Op::MaxPool(op) => {
                         for &input in &op.unfold {
                             if let Ok(input) = usize::try_from(input) {
@@ -1516,6 +1709,13 @@ enum OperationJson {
         table: Vec<i64>,
         groups: usize,
     },
+    SoftmaxAverage {
+        name: String,
+        inputs: [String; 2],
+        output: String,
+        weights: Vec<u8>,
+        table: Vec<i64>,
+    },
 }
 
 impl OperationJson {
@@ -1525,7 +1725,8 @@ impl OperationJson {
             | OperationJson::Conv2d { name, .. }
             | OperationJson::Add { name, .. }
             | OperationJson::MaxPool2d { name, .. }
-            | OperationJson::ChannelDot { name, .. } => name,
+            | OperationJson::ChannelDot { name, .. }
+            | OperationJson::SoftmaxAverage { name, .. } => name,
         }
     }
 }
@@ -1602,8 +1803,11 @@ impl Model {
             let parts: &[&str] = match op {
                 OperationJson::Linear { .. } => &["weight_index", "input_index", "reset"],
                 OperationJson::Conv2d { .. } => &["unfold_index"],
-                // Neither has weights, and each reads its inputs in order.
-                OperationJson::Add { .. } | OperationJson::ChannelDot { .. } => continue,
+                // None of these has weights, or wiring that is not its
+                // shapes'.
+                OperationJson::Add { .. }
+                | OperationJson::ChannelDot { .. }
+                | OperationJson::SoftmaxAverage { .. } => continue,
                 // A max pooling has wiring and no weights.
                 OperationJson::MaxPool2d { .. } => {
                     wiring_keys.push(format!("{name}.unfold_index"));
@@ -1865,6 +2069,50 @@ impl Model {
                     );
                     output_shapes.push(vec![*groups, p_a, p_b]);
                 }
+                OperationJson::SoftmaxAverage {
+                    name,
+                    inputs: [scores, values],
+                    output,
+                    weights,
+                    table,
+                } => {
+                    let sides = [shape_of(scores)?, shape_of(values)?, shape_of(output)?];
+                    let [&[groups, queries, keys], &[channels, h, w], &[_, oh, ow]] = sides else {
+                        return err(format!(
+                            "{name}: a softmax reads scores of shape (groups, queries, keys) and \
+                             values of shape (channels, height, width), and writes a tensor of \
+                             shape (channels, height, width)"
+                        ));
+                    };
+                    if h.checked_mul(w) != Some(keys) {
+                        return err(format!(
+                            "{name}: a softmax over {keys} scores needs values at as many \
+                             positions"
+                        ));
+                    }
+                    // How the output's positions are arranged is for its
+                    // readers; here only their number matters.
+                    if oh.checked_mul(ow) != Some(queries) {
+                        return err(format!(
+                            "{name}: a softmax with {queries} rows of scores writes as many \
+                             positions"
+                        ));
+                    }
+                    ops.push(
+                        SoftmaxOp::new(
+                            name,
+                            [scores, values],
+                            output,
+                            channels,
+                            groups,
+                            [queries, keys],
+                            weights.clone(),
+                            int8_table(table)?,
+                        )?
+                        .into(),
+                    );
+                    output_shapes.push(vec![channels, oh, ow]);
+                }
             }
         }
         let model = Self::new(ops)?;
@@ -1943,7 +2191,7 @@ impl PublicIo {
 /// An add has no accumulator and no rescale: its `acc`, `q` and `r` are
 /// empty. What it saturates is the sum of its inputs, which is not a value
 /// the prover supplies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerWitness {
     /// The accumulators.
     pub acc: Vec<i64>,
@@ -1962,8 +2210,21 @@ pub struct LayerWitness {
     pub y: Vec<i64>,
     /// A max pooling's hint: which element of its window each maximum is,
     /// counted along the kernel's rows. Where several elements hold the
-    /// maximum, any of them will do. Empty for any other operation.
+    /// maximum, any of them will do. A softmax's likewise: which score of
+    /// its row each maximum is, one for each row of scores. Empty for any
+    /// other operation.
     pub arg: Vec<i64>,
+    /// A softmax's, and empty for any other operation: the largest score of
+    /// each row, the weight of every score, and the sum of each row's
+    /// weights.
+    ///
+    /// A softmax's `acc` is its weighted sums, `pre` the rounded averages
+    /// and `r` the remainders of the division:
+    /// `2 * acc + total = pre * 2 * total + r`. Its `q` is empty, because
+    /// the average is the quotient.
+    pub max: Vec<i64>,
+    pub weight: Vec<i64>,
+    pub total: Vec<i64>,
 }
 
 /// The saturate hints and the saturated value for a value `q`.
@@ -1989,7 +2250,7 @@ impl LayerWitness {
             d: hints.iter().map(|h| h.2).collect(),
             y: pre.iter().map(|&v| op.activate(v as i8) as i64).collect(),
             pre,
-            arg: vec![],
+            ..Self::default()
         }
     }
 
@@ -2002,6 +2263,45 @@ impl LayerWitness {
         let q: Vec<i64> = acc.iter().map(|&a| (a + half).div_euclid(scale)).collect();
         let r: Vec<i64> = acc.iter().map(|&a| (a + half).rem_euclid(scale)).collect();
         Self::from_values(op, acc, q.clone(), r, &q)
+    }
+
+    /// Everything that follows from a softmax's weights: the totals, the
+    /// weighted sums, the division and the activation.
+    pub fn from_softmax_weights(
+        op: &SoftmaxOp,
+        values: &[i8],
+        max: Vec<i64>,
+        arg: Vec<i64>,
+        weight: Vec<i64>,
+    ) -> Self {
+        let total: Vec<i64> = weight
+            .chunks_exact(op.keys)
+            .map(|w| w.iter().sum())
+            .collect();
+        let acc = op.accumulate(&weight, values);
+        let (pre, r): (Vec<i64>, Vec<i64>) = acc
+            .iter()
+            .enumerate()
+            .map(|(out, &acc)| {
+                let total = total[op.run_of(out)];
+                let (dividend, divisor) = (2 * acc + total, 2 * total);
+                (dividend.div_euclid(divisor), dividend.rem_euclid(divisor))
+            })
+            .unzip();
+        Self {
+            acc,
+            r,
+            y: pre
+                .iter()
+                .map(|&v| op.table[(v + 128) as usize] as i64)
+                .collect(),
+            pre,
+            max,
+            arg,
+            weight,
+            total,
+            ..Self::default()
+        }
     }
 
     /// What the quantization spec defines for this operation on the tensors
@@ -2026,16 +2326,30 @@ impl LayerWitness {
             Op::MaxPool(pool) => {
                 let (pre, arg) = pool.pool(inputs[0]);
                 Self {
-                    acc: vec![],
-                    q: vec![],
-                    r: vec![],
-                    b_lo: vec![],
-                    b_hi: vec![],
-                    d: vec![],
                     y: pre.iter().map(|&v| op.activate(v as i8) as i64).collect(),
                     pre,
                     arg,
+                    ..Self::default()
                 }
+            }
+            Op::Softmax(softmax) => {
+                let (max, arg): (Vec<i64>, Vec<i64>) = inputs[0]
+                    .chunks_exact(softmax.keys)
+                    .map(|row| {
+                        let max = *row.iter().max().expect("a row has a score");
+                        let arg = row.iter().position(|&s| s == max).unwrap();
+                        (max as i64, arg as i64)
+                    })
+                    .unzip();
+                let weight = inputs[0]
+                    .iter()
+                    .enumerate()
+                    .map(|(at, &s)| {
+                        let distance = max[at / softmax.keys] - s as i64;
+                        softmax.weights[distance as usize] as i64
+                    })
+                    .collect();
+                Self::from_softmax_weights(softmax, inputs[1], max, arg, weight)
             }
         }
     }
@@ -2102,6 +2416,7 @@ impl ModelWitness {
         const LINEAR_HINTS: [&str; 6] = ["acc", "q", "r", "b_lo", "b_hi", "d"];
         const ADD_HINTS: [&str; 3] = ["b_lo", "b_hi", "d"];
         const MAX_POOL_HINTS: [&str; 1] = ["arg"];
+        const SOFTMAX_HINTS: [&str; 6] = ["acc", "r", "max", "arg", "weight", "total"];
         let hints = |op: &Op| -> &'static [&'static str] {
             match op {
                 Op::Linear(_) | Op::Dot(_) => &LINEAR_HINTS,
@@ -2109,7 +2424,15 @@ impl ModelWitness {
                 Op::Add(add) if add.is_scaled() => &LINEAR_HINTS,
                 Op::Add(_) => &ADD_HINTS,
                 Op::MaxPool(_) => &MAX_POOL_HINTS,
+                Op::Softmax(_) => &SOFTMAX_HINTS,
             }
+        };
+        // A hint has an entry for each output element, but for some of a
+        // softmax's.
+        let len = |op: &Op, part: &str| match (op, part) {
+            (Op::Softmax(op), "max" | "arg" | "total") => op.runs(),
+            (Op::Softmax(op), "weight") => op.runs() * op.keys,
+            _ => op.n_out(),
         };
         let mut witness = Npz::open(&dir.join("witness.npz"))?;
         let mut expected = vec![model.input_name().to_string()];
@@ -2133,7 +2456,7 @@ impl ModelWitness {
             let key = |part: &str| format!("{}.{part}", op.name());
             let mut hint = |part: &str| -> Result<Vec<i64>, ModelError> {
                 if hints(op).contains(&part) {
-                    read(key(part), DType::I64, n)
+                    read(key(part), DType::I64, len(op, part))
                 } else {
                     Ok(vec![])
                 }
@@ -2141,6 +2464,7 @@ impl ModelWitness {
             let (acc, q, r) = (hint("acc")?, hint("q")?, hint("r")?);
             let (b_lo, b_hi, d) = (hint("b_lo")?, hint("b_hi")?, hint("d")?);
             let arg = hint("arg")?;
+            let (max, weight, total) = (hint("max")?, hint("weight")?, hint("total")?);
             layers.push(LayerWitness {
                 y: read(op.output().to_string(), DType::I8, n)?,
                 pre: read(key("pre"), DType::I8, n)?,
@@ -2151,6 +2475,9 @@ impl ModelWitness {
                 b_hi,
                 d,
                 arg,
+                max,
+                weight,
+                total,
             });
         }
         Ok(Self { x, layers })
@@ -3111,6 +3438,110 @@ mod tests {
         let last = (1 << 15) - 1;
         assert_eq!(dot(last, 1, [1, 1], 8).unwrap().bound.q_bits + 8, 30);
         assert!(dot(last + 1, 1, [1, 1], 8).is_err());
+    }
+
+    fn softmax(
+        channels: usize,
+        groups: usize,
+        rows: [usize; 2],
+        weights: Vec<u8>,
+    ) -> Result<SoftmaxOp, ModelError> {
+        let table = identity_table();
+        SoftmaxOp::new("s", ["a", "b"], "y", channels, groups, rows, weights, table)
+    }
+
+    /// 100 for the largest score, one less for each step below it, and
+    /// nothing from 100 down.
+    fn linear_weights() -> Vec<u8> {
+        (0..256).map(|d| 100u8.saturating_sub(d as u8)).collect()
+    }
+
+    #[test]
+    fn a_softmax_by_hand() {
+        // One group, two rows of three scores; two channels of three values.
+        let op: Op = softmax(2, 1, [2, 3], linear_weights()).unwrap().into();
+        let scores = [5i8, -35, 5, -128, 127, 100];
+        let values = [10i8, 20, -31, 100, -128, 127];
+        let w = LayerWitness::honest(&op, &[&scores, &values]);
+        assert_eq!((w.max.clone(), w.arg.clone()), (vec![5, 127], vec![0, 1]));
+        // Distances 0, 40, 0 and 255, 0, 27.
+        assert_eq!(w.weight, vec![100, 60, 100, 0, 100, 73]);
+        assert_eq!(w.total, vec![260, 173]);
+        // 1000 + 1200 - 3100, 2000 - 31 * 73; then
+        // 10000 - 7680 + 12700, -12800 + 127 * 73.
+        assert_eq!(w.acc, vec![-900, -263, 15020, -3529]);
+        // -3.46, -1.52, 57.77, -20.40.
+        assert_eq!(w.y, vec![-3, -2, 58, -20]);
+        assert_eq!(w.pre, w.y);
+        for out in 0..4 {
+            let total = w.total[out % 2];
+            assert_eq!(2 * w.acc[out] + total, w.pre[out] * 2 * total + w.r[out]);
+            assert!((0..2 * total).contains(&w.r[out]));
+        }
+        assert!(w.q.is_empty() && w.d.is_empty());
+        assert_eq!((op.input_lens(), op.n_out()), (vec![6, 6], 4));
+        assert_eq!(op.rescale(), None);
+
+        // Halves round up, for either sign: two equal weights on 0 and 1,
+        // and on 0 and -1.
+        let op: Op = softmax(2, 1, [1, 2], linear_weights()).unwrap().into();
+        let w = LayerWitness::honest(&op, &[&[7, 7], &[0, 1, 0, -1]]);
+        assert_eq!(w.y, vec![1, 0]);
+
+        // A group for each channel: each has rows of scores of its own.
+        let op: Op = softmax(2, 2, [1, 3], linear_weights()).unwrap().into();
+        let w = LayerWitness::honest(&op, &[&scores, &values]);
+        assert_eq!(w.acc, vec![-900, -3529]);
+        assert_eq!(w.y, vec![-3, -20]);
+    }
+
+    #[test]
+    fn a_softmaxs_shape_and_weights_are_checked() {
+        assert!(softmax(6, 3, [4, 5], linear_weights()).is_ok());
+        for (channels, groups, rows) in [
+            (0, 1, [1, 1]),
+            (6, 0, [1, 1]),
+            (6, 4, [1, 1]),
+            (6, 3, [0, 1]),
+            (6, 3, [1, 0]),
+            (6, 3, [1, MAX_SOFTMAX_KEYS + 1]),
+            (6, 3, [1 << 14, MAX_SOFTMAX_KEYS]),
+            (1 << 14, 1, [1, MAX_SOFTMAX_KEYS]),
+            (1 << 14, 1, [1 << 13, 1]),
+        ] {
+            assert!(
+                softmax(channels, groups, rows, linear_weights()).is_err(),
+                "{channels} channels, {groups} groups, {rows:?}"
+            );
+        }
+        for weights in [vec![], vec![1; 255], vec![1; 257], vec![0; 256]] {
+            assert!(softmax(6, 3, [4, 5], weights).is_err());
+        }
+        // Only the first weight must not be zero.
+        let mut weights = vec![0; 256];
+        weights[0] = 1;
+        assert!(softmax(6, 3, [4, 5], weights).is_ok());
+        assert_eq!(MAX_SOFTMAX_KEYS, 8192);
+    }
+
+    /// The sizes that keep a softmax's division from wrapping in the field:
+    /// both sides of its equation, for the largest rows.
+    #[test]
+    fn a_softmaxs_division_cannot_wrap() {
+        let p = (1i64 << 31) - 1;
+        for keys in [1, 128, 129, MAX_SOFTMAX_KEYS] {
+            let total = 255 * keys as i64;
+            let limbs = softmax_limbs(keys);
+            // Every remainder fits its limbs.
+            assert!(2 * total <= 1 << (8 * limbs));
+            let left = 2 * 128 * total + total;
+            let right = 128 * 2 * total + (1 << (8 * limbs));
+            assert!(left + right < p, "{keys}");
+            // The remainder and its distance from the divisor, likewise.
+            assert!(2 * (1 << (8 * limbs)) + 2 * total < p);
+        }
+        assert_eq!((softmax_limbs(128), softmax_limbs(129)), (2, 3));
+        assert_eq!((softmax_limbs(1), softmax_limbs(MAX_SOFTMAX_KEYS)), (2, 3));
     }
 
     #[test]

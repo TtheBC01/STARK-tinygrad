@@ -31,10 +31,10 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 
 from . import quant
-from .quant import AddParams, ConvParams, DotParams, LinearParams, MaxPoolParams, QuantError
+from .quant import AddParams, ConvParams, DotParams, LinearParams, MaxPoolParams, QuantError, SoftmaxParams
 
 LINEAR, CONV2D, ADD, MAX_POOL2D = "linear", "conv2d", "add", "max_pool2d"
-CHANNEL_DOT = "channel_dot"
+CHANNEL_DOT, SOFTMAX_AVERAGE = "channel_dot", "softmax_average"
 
 
 @dataclass
@@ -43,9 +43,8 @@ class RecordedOp:
     each realized so that its buffer stays readable."""
 
     kind: str
-    #: ``LinearParams``, ``ConvParams``, ``MaxPoolParams``, ``AddParams`` or
-    #: ``DotParams``.
-    params: LinearParams | ConvParams | MaxPoolParams | AddParams | DotParams
+    #: The parameters, of the class for its kind.
+    params: LinearParams | ConvParams | MaxPoolParams | AddParams | DotParams | SoftmaxParams
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
     #: The tensors the layer read, as indices: 0 is the model's input and
@@ -54,11 +53,12 @@ class RecordedOp:
     #: The same tensors, as the layer read them.
     input_tensors: tuple[Tensor, ...]
     #: The accumulators. None for a max pooling and for an add that does
-    #: not shift; for an add that does, the sum of its shifted inputs.
+    #: not shift; for an add that does, the sum of its shifted inputs, and
+    #: for a softmax the weighted sums that it divides.
     acc: Tensor | None
     #: The value that is saturated: the rescaled accumulator, or for an add
-    #: the sum of its inputs. For a max pooling it is the maximum, which is
-    #: int8 already.
+    #: the sum of its inputs. For a max pooling it is the maximum, and for a
+    #: softmax the average, which are int8 already.
     q: Tensor
     #: The saturated value, before any activation.
     pre: Tensor
@@ -160,6 +160,13 @@ class Recorder:
         q = quant.rescale(acc, params.shift).realize()
         return self._append(CHANNEL_DOT, params, (ia, ib), (a, b), acc, q)
 
+    def softmax_average(self, scores: Tensor, values: Tensor, params: SoftmaxParams) -> Tensor:
+        inputs = self._require(scores, "a softmax"), self._require(values, "a softmax")
+        acc, total = quant.softmax_sums(scores, values, params)
+        acc = acc.realize()
+        q = quant.rounded_quotient(acc, total).realize()
+        return self._append(SOFTMAX_AVERAGE, params, inputs, (scores, values), acc, q)
+
     def max_pool2d(self, x: Tensor, params: MaxPoolParams) -> Tensor:
         index = self._require(x, "a max pooling")
         q = quant.max_pool_max(x, params).realize()
@@ -251,6 +258,32 @@ def channel_dot(a: Tensor, b: Tensor, *, shift: int, groups: int = 1) -> Tensor:
     if recorder is None:
         return quant.channel_dot(a, b, params)
     return recorder.channel_dot(a, b, params)
+
+
+def softmax_average(
+    scores: Tensor,
+    values: Tensor,
+    weights: np.ndarray,
+    *,
+    shape: tuple[int, int] | None = None,
+) -> Tensor:
+    """Softmax over each row of ``scores``, and the average of ``values``
+    with the probabilities it gives, as one operation.
+
+    ``scores`` are int8 of shape (groups, queries, keys), which is what
+    `channel_dot` returns, and ``values`` int8 of shape (channels, h, w)
+    with a position for each key. ``weights`` is what `softmax_weights`
+    gives for the scores' scale. The output has the values' channels and
+    scale, and a position for each query. ``shape`` is its height and width;
+    left out, it is the values', which takes as many queries as keys.
+    """
+    if not isinstance(values, Tensor) or len(values.shape) != 3:
+        raise QuantError("a softmax's values are a (channels, height, width) tensor")
+    params = SoftmaxParams(weights, tuple(values.shape[1:]) if shape is None else shape)
+    recorder = _active.get()
+    if recorder is None:
+        return quant.softmax_average(scores, values, params)
+    return recorder.softmax_average(scores, values, params)
 
 
 def activation(x: Tensor, table: np.ndarray) -> Tensor:

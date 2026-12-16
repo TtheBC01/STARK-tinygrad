@@ -124,18 +124,22 @@ Feed-forward int8 models with public weights, built from:
 | Convolution, with stride, padding and groups | `st.conv2d` |
 | Add, of tensors at one scale or two | `st.add` |
 | Max and average pooling | `st.max_pool2d`, `st.avg_pool2d` |
-| Dot products of two computed tensors, such as attention scores (not in the 0.1.0a1 release) | `st.channel_dot` |
+| Attention scores: dot products of two computed tensors | `st.channel_dot` * |
+| Softmax, and the average of values it weights | `st.softmax_average` * |
 | Any activation of one value, as a table of 256 entries | `st.activation` |
 
-Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, softmax and layer normalization, and so complete transformers ([planned](docs/TRANSFORMERS.md)), batches, and tinygrad operations of your own between layers.
+\* Not in the 0.1.0a1 release.
 
-Three trained models are in the repository, with the scripts that trained and quantized them:
+Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, layer normalization, and so most pre-trained transformers ([planned](docs/TRANSFORMERS.md)), batches, and tinygrad operations of your own between layers.
+
+Four trained models are in the repository, with the scripts that trained and quantized them:
 
 | Model | Accuracy in int8 (before quantization) | Prove | Verify | Proof |
 | --- | --- | --- | --- | --- |
 | [LeNet-5 on MNIST](examples/lenet5_mnist.py) | 98.88% (98.89%) | 0.13 s | 17 ms | 650 kB |
 | [ResNet-20 on CIFAR-10](examples/resnet20_cifar10.py) | 90.26% (90.47%) | 0.39 s | 25 ms | 1.06 MB |
 | [A small MobileNet on CIFAR-10](examples/mobilenet_cifar10.py) | 89.47% (89.62%) | 1.27 s | 40 ms | 1.91 MB |
+| [A small transformer on CIFAR-10](examples/transformer_cifar10.py) | 88.63% (88.97%) | 0.60 s | 33 ms | 1.59 MB |
 
 Times are for one image out of sixteen proved in one call, with the `unreviewed-draft-1` parameters, on a 16-thread desktop processor. They are single runs. The scripts read their dataset from tinygrad's download cache, and fetch it only if you pass `--download`.
 

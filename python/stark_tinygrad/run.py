@@ -18,15 +18,17 @@ from .export import (
     ModelDescription,
     PoolValues,
     ScaledAddValues,
+    SoftmaxValues,
     add_values,
     dot_values,
     hint_parts,
     layer_values,
     pool_values,
     scaled_add_values,
+    softmax_values,
 )
 from .quant import QuantError
-from .trace import ADD, CHANNEL_DOT, CONV2D, MAX_POOL2D, record
+from .trace import ADD, CHANNEL_DOT, CONV2D, MAX_POOL2D, SOFTMAX_AVERAGE, record
 
 
 @dataclass
@@ -36,7 +38,9 @@ class Witness:
     tinygrad's own execution; the remaining hints are derived from them."""
 
     x: np.ndarray
-    layers: list[LayerValues | AddValues | ScaledAddValues | PoolValues | DotValues]
+    layers: list[
+        LayerValues | AddValues | ScaledAddValues | PoolValues | DotValues | SoftmaxValues
+    ]
 
     @property
     def output(self) -> np.ndarray:
@@ -73,7 +77,7 @@ class Witness:
 def _same_params(a, b, kind: str) -> bool:
     if a is b:
         return True
-    if kind == CHANNEL_DOT:
+    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE):
         return a == b
     if kind == MAX_POOL2D:
         return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
@@ -132,6 +136,14 @@ def run(
         elif op.kind == CHANNEL_DOT:
             acc = got.acc.numpy().astype(np.int64)
             values = dot_values(op, inputs[0], inputs[1], acc, q)
+        elif op.kind == SOFTMAX_AVERAGE:
+            # The largest scores, the weights and the remainders are found
+            # here, from tinygrad's scores and values. The sums and the
+            # averages they lead to must be tinygrad's.
+            values = softmax_values(op, *inputs)
+            acc = got.acc.numpy().astype(np.int64).reshape(-1)
+            if not np.array_equal(values.acc, acc) or not np.array_equal(values.q, q.reshape(-1)):
+                raise QuantError(f"layer {op.name}: tinygrad's averages are not the spec's")
         elif op.kind == MAX_POOL2D:
             # Which element holds each maximum is found here, through the
             # exported wiring. The maximum itself is tinygrad's.

@@ -129,6 +129,8 @@ stark-tinygrad/
     resnet20_cifar10.py # the trained ResNet-20 proved on CIFAR-10 images
     train_mobilenet_cifar10.py  # trains a small MobileNet on CIFAR-10 and quantizes it
     mobilenet_cifar10.py  # the trained MobileNet proved on CIFAR-10 images
+    train_transformer_cifar10.py  # trains a small transformer on CIFAR-10 and quantizes it
+    transformer_cifar10.py  # the trained transformer proved on CIFAR-10 images
     models/             # the trained, quantized models and what was measured of them
   tests/              # differential and negative tests, driven from Python
   docs/
@@ -397,6 +399,7 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Add with shifts (tensors at different scales, or an output at another) | acc = a · 2^(s\_a) + b · 2^(s\_b), then rescale, clamp and the activation table as for a layer | The left shifts bring the two inputs to one scale; the sum is an accumulator like a layer's. Built at milestone 14. |
 | Max pooling | y = the largest element of a window, then the activation table | No rescale and no saturation: the maximum is one of the int8 elements read. A selector for each element of the window says which. Built at milestone 11. |
 | Product of two computed tensors (channel dot: attention scores) | The randomized matmul check with both sides read from tensors, then rescale, clamp and the activation table as for a layer | The only way for this operation: there is no table with a row per multiply. Built at milestone 18. |
+| Softmax and the product after it (softmax average) | Each score's weight is looked up by its distance from the row's largest; the weighted sums are the check between two computed tensors; then 2 · acc + S = y · 2S + r with 0 ≤ r < 2S, where S is the sum of the row's weights | No saturation: an average of int8 values is one. The probabilities are never rounded. Built at milestone 19. |
 | Movement (reshape, permute, pad, expand, stride) | None | Changes only which index reads which, which is wiring. |
 
 ### Tables
@@ -407,6 +410,9 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Multiply-accumulate, one for each dense layer proved by rows | weight; `init` (the bias on an output's first row, else 0); `keep` (0 on an output's first row and on padding, else 1); last flag; output index; input index; real-row flag | input value, acc |
 | Matmul check, in place of multiply-accumulate, shared by layers of one shape | weights, a few per row; for each value column the index of the input element it reads and a flag saying whether it reads one; with several rows to a group, two selectors marking a group's first and last row; the bus id of the tensor a row reads; flags for a layer's first and last row and for the first row of each group of a convolution with groups but the first; the layer's key for its sum | input values, a few per row; in the interaction trace, a running sum, and with several rows to a group the group's running weights and running values |
 | Dot check, a few rows per channel, shared by channel dots whose two tensors have the same numbers of positions | for each cell of either side the index of the element it reads and a flag saying whether it reads one; two selectors marking a channel's first and last row; the bus ids of the two tensors a row reads; the flags for an operation's first and last row and for the first row of each group but the first; the operation's key for its sum | the elements of both tensors, a few of each per row; in the interaction trace, the channel's running sum of each side, and the running sum of their products |
+| Softmax, a few rows per row of scores, shared by softmaxes | the index of a row's first score; a flag for each cell saying whether it holds one; a selector that is 0 on the first table row of each row of scores; how many outputs the row's total divides, on its last table row; the number of the row of scores; the bus ids of the scores, of the operation's weights and totals, and of its exponential table | for each cell its score, its weight and a selector; the row's largest score; the number of selected scores so far; the sum of the weights so far |
+| Division, a row per output of a softmax, shared by those whose remainders have as many bytes | output index, real-row flag, read count; the two selectors of the running sum; the number of the row of scores whose total divides it; the bus ids of the tensor written, of the activation table and of the operation's totals | acc; the total; byte limbs of r and of 2S − 1 − r; the quotient; the output value; in the interaction trace, a running sum |
+| Exponential, one for each different table of weights | distance from the largest score, weight | multiplicity |
 | Rescale, a row per layer output, shared by layers of one shift and quotient width (also holds saturate and activation columns) | output index, real-row flag, read count; the bus ids of the tensor a row writes, of the activation table it uses and of the multiply table its accumulator comes from. The shift and quotient width are table parameters. With the matmul check: output index, read count, bias, two selectors for the running sum, and the same two bus ids. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value. With the matmul check, a running sum in the interaction trace. |
 | Add, shared by adds (also holds their saturate and activation columns) | element index, real-row flag, read count; the bus ids of the two tensors a row reads, of the tensor it writes and of the activation table it uses | both input values, b\_lo, b\_hi, d, saturated value, output value |
 | Scaled add, a row per output element, shared by the adds with one pair of input shifts | element index, real-row flag; the bus ids of the two tensors a row reads and the id its sum goes under. The two shifts are table parameters. | both input values. The sum is not a column: it is an expression over the two, put on the bus for the add's rescale table |
@@ -414,7 +420,7 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Activation function, one for each different table of 256 entries | input, output | multiplicity |
 | Range | value | multiplicity |
 
-The Activation and Range multiplicities are witness columns because they depend on the data. That is safe: the table's values are preprocessed, so the prover can only choose how often each fixed entry is used.
+The Activation, Exponential and Range multiplicities are witness columns because they depend on the data. That is safe: the table's values are preprocessed, so the prover can only choose how often each fixed entry is used.
 
 Three choices here differ from the first draft:
 
@@ -428,7 +434,7 @@ Every table is padded to a power-of-two height. Padding rows have every preproce
 
 As built, the multiply-accumulate constraint is acc = keep · acc\_prev + init + w · x, which forces acc to zero on padding rows. A padding row of the rescale table is different: it is an honest rescale of a zero accumulator, with real range and activation lookups, and only its links to other tables switched off by the real-row flag and a zero read count. That needs no gating on the arithmetic.
 
-**One relation.** All lookups share a single LogUp relation, the bus, with tuples (id, a, b). The id says what the tuple is: the public input, a tensor, an operation's accumulators, an activation table, or the byte range table. One kind of tuple is longer: a checked layer's sum on its way from one table to the other, which is (id, key, and the four coordinates of an extension-field element). One relation means one pair of lookup challenges, which is one of the rules that keeps the Starknet route open.
+**One relation.** All lookups share a single LogUp relation, the bus, with tuples (id, a, b). The id says what the tuple is: the public input, a tensor, an operation's accumulators, a softmax's weights, its totals, an activation table, an exponential table, or the byte range table. One kind of tuple is longer: a checked layer's sum on its way from one table to the other, which is (id, key, and the four coordinates of an extension-field element). One relation means one pair of lookup challenges, which is one of the rules that keeps the Starknet route open.
 
 **Limbs.** A value of k bits is ⌈k/8⌉ byte limbs, least significant first, each looked up in the 256-row range table. When k is not a multiple of 8, the top limb times 2^(8 − k mod 8) is looked up as well, which holds only if that limb fits its share of the bits. The remainder, the shifted quotient and the saturation distance are not columns of their own; they are what their limbs add up to.
 
@@ -590,6 +596,9 @@ Operations whose tables would have the same parameters now share a table:
 | --- | --- |
 | Matmul check | Layers of one shape: the same output channels, positions and row layout. A convolution with groups counts as the shape of one of its groups |
 | Dot check | Channel dots whose tensors have the same numbers of positions, whatever their channels and groups |
+| Softmax | Softmaxes, whatever their shapes |
+| Division | Softmaxes whose remainders have as many byte limbs. Their weighted sums share dot check tables with channel dots |
+| Exponential | Softmaxes that use the same 256 weights |
 | Rescale | Layers of one shift and quotient width, proved the same way. A channel dot counts as a layer proved with the check |
 | Add | Adds |
 | Scaled add | Adds that shift their inputs by the same pair of shifts. Their rescale tables are shared as any rescale table is, by shift and quotient width |
@@ -601,7 +610,7 @@ Operations whose tables would have the same parameters now share a table:
 - **What differs between two operations of a table is preprocessed**: the weights and wiring as before, and now the bus ids of the tensors a row reads and writes and of the activation table it uses. Which tensors an operation reads is therefore under the root and no longer in the table list.
 - **A layer's two tables are linked by the bus, not by a claim.** Each table's running sum restarts on a layer's first row. On the layer's last row the matmul check table puts its sum on the bus, as the four coordinates of an extension-field element under the layer's key, and the rescale table reads its own sum under the same key. The key is the bus id of the layer's output tensor. The proof no longer carries a claim for each checked layer.
 - **A false product no longer stops the prover.** With every constraint satisfied, the two sums differ where they meet, the lookup sums do not cancel, and the verifier's sum check rejects the proof. That is how a layer proved by rows has always failed.
-- **The table list says which operations each table holds**, and the verifier requires every operation to be in the tables it should be: one multiply, matmul check, dot check, scaled add, add or max pooling table; for a layer one rescale table that proves its products the same way; for a channel dot one that takes a check's sum; and for an add that shifts its inputs one rescale table that takes accumulators over the bus.
+- **The table list says which operations each table holds**, and the verifier requires every operation to be in the tables it should be: one multiply, matmul check, dot check, scaled add, add or max pooling table; for a layer one rescale table that proves its products the same way; for a channel dot one that takes a check's sum; for a softmax one softmax, one dot check and one division table, and no other; and for an add that shifts its inputs one rescale table that takes accumulators over the bus.
 
 **How far tables are shared is the prover's choice, and it is limited.** Several steps of the proof library cost in proportion to the tallest table, whatever the total number of cells. One table for all the layers of a shape makes that table many times taller, and measured on the ResNet-20 shape it made the prover 70% slower and its memory 67% larger. So:
 
@@ -713,6 +722,18 @@ acc_{\gamma, i, j} = \sum_{k \in K_\gamma} a_{k,i} \, b_{k,j}
 - **The two tensors may be the same one.**
 - **The accumulator bound applies**, with 2^14 · c / g for the size of the accumulator.
 
+**Softmax average**, added to the spec at milestone 19 under the owner's agreement to the plan in [`TRANSFORMERS.md`](TRANSFORMERS.md). Softmax and the product after it are one operation. It reads scores s of shape (g, m, n), which is what a channel dot writes, and values v of shape (c, h, w) with h · w = n and g dividing c. It has a table W of 256 weights between 0 and 255, with W[0] at least 1. For each channel k, in group γ, and each row i of the group's scores:
+
+```latex
+M = \max_j s_{\gamma,i,j}, \quad e_j = W[M - s_{\gamma,i,j}], \quad S = \sum_j e_j, \quad acc = \sum_j e_j \, v_{k,j}, \quad y = T\!\left[\left\lfloor \frac{2 \, acc + S}{2 S} \right\rfloor\right]
+```
+
+- **The quotient is acc / S rounded to nearest, halves up**, the rule every other operation has. It lies between the smallest value and the largest, so it is an int8 and nothing saturates.
+- **S is never zero**, because the largest score's weight is W[0].
+- **The output has shape (c, h', w') with h' · w' = m**, which `model.json` gives as the output tensor's shape, and the values' scale.
+- **For scores at scale f and a temperature t** the weights are W[d] = ⌊255 · exp(−d · 2^(−f) / t) + 0.5⌋, computed once at export in float64. For attention with heads of k channels t is √k. As for an activation table, the stored weights are normative and the formula is not. `quant.softmax_weights` computes them.
+- **A row has at most 8,192 scores.** See [the bound below](#accumulator-bound).
+
 ### Rules for the tinygrad implementation
 
 Each of these was confirmed by running the pinned release at milestone 1, on the NVIDIA backend and on tinygrad's Python emulator. `tests/test_tinygrad_semantics.py` pins the behaviour down, and breaking any rule in `quant.py` makes the differential tests fail.
@@ -738,6 +759,8 @@ With worst-case weights (every w\_i = −128, no bias) the largest accepted fan-
 
 A channel dot has no fixed side, so its bound is the worst case: 128 · 128 for each channel of a group. That allows just under 2^15 channels to a group, against 64 in DeiT-Tiny.
 
+A softmax divides by S, which depends on the input, so its bound is on the number n of scores in a row. S is at most 255 · n and |acc| at most 128 · 255 · n. The two sides of 2 · acc + S = y · 2S + r are then together at most 130,815 · n plus the remainder's limbs, which are two bytes for n up to 128 and three beyond. For n up to 8,192 that is below p, so equality in the field implies equality over the integers.
+
 The bound is tight. On the worst-case input the accumulator reaches at least 127 · Σ|w\_i| + |b|, so the bound is loose by at most Σ|w\_i|.
 
 ### Constraints
@@ -752,6 +775,8 @@ Signed values are range-checked by adding an offset: v in \[−2^(B−1), 2^(B�
 | Activation | none beyond x and y | (x, y) is in the activation table |
 | Matmul check | the input values; in the interaction trace, running sums | every input value that is read is its producer's, over the bus at a preprocessed index; the layer's products, weighted by powers of a challenge, add up to the layer's claim; so do the rescale table's accumulators less their biases |
 | Dot check | the elements of both tensors; in the interaction trace, running sums | every element that is read is its tensor's, over the bus at a preprocessed index; u = keep · r^m · u\_prev + Σ r^t · a and the same for v over b, which fold a channel's elements of each tensor; on a channel's last row u · v is added to a sum that restarts on an operation's first row and is multiplied by a power of the challenge where a group begins; the sum is the rescale table's, over the bus under the operation's key |
+| Softmax | for each score its value s, its weight e and a selector b; the largest score M | s read from its tensor over the bus; (M − s, e) in the exponential table; each b is 0 or 1; over a row of scores M does not change and the b add up to 1; Σ b · (M − s) = 0; the running sum of the e; each e and the final sum S put on the bus |
+| Division | acc, S, limbs of r and of 2S − 1 − r, the quotient | S read from the softmax table over the bus; 2 · acc + S = y · 2S + r; r + (2S − 1 − r) = 2S − 1, with both made of limbs in the range table; the activation lookup on the quotient; acc folded into a running sum that must be the dot check table's |
 | Add | both input values; b\_lo, b\_hi, d | each input read from its producer over the bus at the element's own index; the saturate gadget on a + b, with d a single byte; the activation lookup |
 | Add with shifts | both input values; then everything a rescale supplies | each input read from its producer over the bus at the element's own index; a · 2^(s\_a) + b · 2^(s\_b) put on the bus under the operation's accumulator id; the rescale, saturate and activation gadgets on it, in a rescale table that reads it there |
 | Max pooling | the value x\_t of each element of the window; a selector s\_t for each; the maximum m | each x\_t that is not on padding read from its producer over the bus at a preprocessed index; m − x\_t in the range table for every t; each s\_t is 0 or 1; the s\_t of the elements that are read add up to 1; Σ s\_t · (m − x\_t) = 0; the activation lookup on m |
@@ -780,6 +805,14 @@ So m is an element of the window and no element is larger. Points that tests set
 - **The maximum needs no range check of its own.** It is an element read from a tensor, and the activation lookup has entries for int8 inputs only.
 - **A padding row** reads nothing and emits nothing. Its bits are still bits, its distances are still looked up and its output is still the activation of its maximum.
 
+**The softmax gadgets**, built at milestone 19. The largest score is proved as a max pooling's maximum is, with one difference: there is no range lookup for M − s\_j. The weight's own lookup does that work, because the table has entries for distances 0 to 255 only. Points that tests settled:
+
+- **M must be one of the scores, not only at least all of them.** The weights depend on M. With true exponentials the proof would lose less than it seems without this: a larger M scales every weight alike and the average moves only by rounding. But the weights are a table, which may hold anything.
+- **The flag of a spare cell is inside the sum Σ b · (M − s).** A cell past the end of a row reads no score, so its value is the prover's. Left in the sum, it could cancel a selected score's distance.
+- **S and acc come by different roads.** Each output reads S over the bus. The sums acc cross it all at once, as a checked layer's accumulators do. The weights in the dot check are the softmax table's, read over the bus one at a time.
+- **2S − 1 − r is in limbs of its own**, because a range check can only bound a number by a fixed one, and here the bound is S.
+- **The quotient's range check is the activation lookup**, as it is for a saturated value.
+
 **The add with shifts**, built at milestone 14, has no gadget of its own. Its table has two columns, the values read, and its only output is their shifted sum on the bus. From there it is a layer: the rescale table that already took a dense layer's accumulators over the bus, one at a time, takes these. Two points:
 
 - **The sum is an expression, not a column.** Both values are int8, because they are read from tensors, and the shifts are constants of the table, so the sum is the integer sum and needs no range check.
@@ -787,9 +820,9 @@ So m is an element of the window and no element is larger. Points that tests set
 
 ## File formats v0
 
-The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m18`. Each file carries a `schema_version` so the prover can reject a mismatch.
+The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m19`. Each file carries a `schema_version` so the prover can reject a mismatch.
 
-Seven changes have been agreed since the freeze:
+Eight changes have been agreed since the freeze:
 
 - **Milestone 5.** The proof carries one matmul claim per checked layer, which took `proof.bin` from version 1 to 2; the commitment's table list gained the `matmul_check` table and a `matmul` field on the rescale table; and the arithmetizer name moved from `m4` to `m5`.
 - **Milestone 6, additions only.** `model.json` gained two operation types, `conv2d` (with `kernel`, `stride` and `padding`) and `add` (with `inputs`, two tensor names, in place of `input`, and no `shift`), and a tensor's shape may have three dimensions. `wiring.npz` gained one array per convolution, `<operation>.unfold_index`. `witness.npz` holds an add's `pre`, `b_lo`, `b_hi` and `d`, and no accumulator or rescale hints for it. The commitment's table list gained the `add` table; the `mac` and `matmul_check` tables name the tensor they read, and `matmul_check` has `c_out`, `positions`, `w_cols` and `x_cols` in place of `n_out`; each entry of `info` has a `kind`. The arithmetizer name moved to `m6`. `proof.bin` kept its layout and its version. What a dense-only model's files contain did not change, apart from the arithmetizer name.
@@ -804,22 +837,24 @@ Seven changes have been agreed since the freeze:
 
 - **Milestone 18, additions only.** `model.json` gained the operation type `channel_dot`, with `inputs`, two tensor names, `output`, `shift`, `groups` and `table`. It has no weights and no wiring: element (k, i) of a side is element k · P + i of its tensor, where P is that tensor's number of positions. `witness.npz` holds for it what it holds for a layer. The commitment's table list gained the `dot_check` table, with `ops`, `log_size`, `a_positions`, `b_positions`, `a_cols` and `b_cols`, between the `matmul_check` tables and the `scaled_add` tables; a channel dot is also in a `rescale` table whose `matmul` is `check`; and its entry of `info` has the kind `channel_dot` and `n_in_b`, the elements of the second tensor, beside `n_in`. The arithmetizer name moved from `m14` to `m18`. `weights.npz`, `wiring.npz` and `proof.bin` are unchanged. A commitment made before does not verify, because the name is part of what a proof is bound to.
 
+- **Milestone 19, additions only.** `model.json` gained the operation type `softmax_average`, with `inputs`, the scores and the values, `output`, `weights`, 256 integers from 0 to 255, and `table`. It has no shift, no arrays in `weights.npz` and no wiring. `witness.npz` holds for it `acc` and `r`, one for each output; `max`, `arg` and `total`, one for each row of scores; `weight`, one for each score; and `pre`, the quotient. All but `pre` are int64. The commitment's table list gained the `softmax` table, with `ops`, `log_size` and `cols`, between the `scaled_add` and the `rescale` tables; the `division` table, with `ops`, `log_size` and `limbs`, between the `rescale` and the `add` tables; and the `exponential` tables, with `id`, between the `activation` tables and `range`. A softmax is also in a `dot_check` table, whose two sides are its values and its weights. Its entry of `info` has the kind `softmax_average` and an `n_in_b`. The arithmetizer name moved from `m18` to `m19`. `weights.npz`, `wiring.npz` and `proof.bin` are unchanged. A commitment made before does not verify: the numbers that keep the kinds of bus tuple apart changed.
+
 **As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
 
 - **Archives are uncompressed.** They must be written with `numpy.savez`. The prover is built without any decompression code and refuses a `savez_compressed` archive. The verifier will read an archive from an untrusted party from milestone 3, so the less parsing code it carries the better.
 - **Each archive holds exactly the arrays expected.** A missing array is unusable; an extra one usually means a misspelled key, so it is refused too.
 - **Every array's element type is checked on read and never converted.**
 
-Array keys are `<operation>.weight`, `<operation>.bias`, `<operation>.weight_index`, `<operation>.input_index`, `<operation>.reset`, `<operation>.unfold_index`, the tensors' names, and `<operation>.pre`, `.acc`, `.q`, `.r`, `.b_lo`, `.b_hi`, `.d` and `.arg`. A dense layer's weight has shape (n\_out, n\_in) and a convolution's (c\_out, c\_in / groups, kernel height, kernel width). Every other array has one dimension: a tensor is its elements in row-major order, whatever its shape, and the shape is in `model.json`.
+Array keys are `<operation>.weight`, `<operation>.bias`, `<operation>.weight_index`, `<operation>.input_index`, `<operation>.reset`, `<operation>.unfold_index`, the tensors' names, and `<operation>.pre`, `.acc`, `.q`, `.r`, `.b_lo`, `.b_hi`, `.d`, `.arg`, `.max`, `.weight` and `.total`. A dense layer's weight has shape (n\_out, n\_in) and a convolution's (c\_out, c\_in / groups, kernel height, kernel width). Every other array has one dimension: a tensor is its elements in row-major order, whatever its shape, and the shape is in `model.json`.
 
 The proof file's version byte is bumped whenever the bytes after it change meaning, which includes any Stwo upgrade that changes its proof type. The decoder refuses an unknown version, a wrong marker, and any bytes after the proof.
 
 | File | Format | Written by | Contents |
 | --- | --- | --- | --- |
-| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift, activation table; for a convolution and for a max pooling its kernel, stride and padding; for a convolution its groups; for an add its input shifts and shift; for a channel dot its groups) |
+| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift, activation table; for a convolution and for a max pooling its kernel, stride and padding; for a convolution its groups; for an add its input shifts and shift; for a channel dot its groups; for a softmax its weights) |
 | `weights.npz` | numpy archive | Python export | int8 weight arrays and int32 bias arrays, keyed by tensor name |
 | `wiring.npz` | numpy archive | Python export | For each dense layer: the weight index, input index and reset flag of every multiply, as explicit integer arrays. For each convolution and each max pooling: for every element of a window and every output position, the input element read, or −1 for padding |
-| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name; for each dense layer, convolution and channel dot the accumulators and the hints q, r, b\_lo, b\_hi and d; for each add the hints b\_lo, b\_hi and d, and for an add that shifts its accumulators and q and r as well; for each max pooling which element of its window each maximum is; for every operation the value before its activation, which is the saturated value or a pooling's maximum |
+| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name; for each dense layer, convolution and channel dot the accumulators and the hints q, r, b\_lo, b\_hi and d; for each add the hints b\_lo, b\_hi and d, and for an add that shifts its accumulators and q and r as well; for each max pooling which element of its window each maximum is; for each softmax its largest scores and where they are, its weights, totals, weighted sums and remainders; for every operation the value before its activation, which is the saturated value or a pooling's maximum |
 | `io.npz` | numpy archive | Python run | The public input and output tensors |
 | `commitment.json` | JSON | Rust setup | The preprocessed root in hex, the list of tables with their heights, the proof parameters, and the field, hash and versions they depend on |
 | `proof.bin` | Four marker bytes `STGP`, one format-version byte, then the postcard encoding of the proof. Stwo provides serde derives and no byte format of its own, so the encoding is this project's. | Rust prove | The proof |
@@ -990,8 +1025,9 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 16 (done) | A quantizer | `st.quantize`, which turns a trained model in real numbers, written once, into an int8 one; real-valued layer functions and their recorder; batch evaluation of any exported model; a trained MobileNet. Its design is in [`QUANTIZER.md`](QUANTIZER.md) | The quantizer gives exactly the hand-written conversions of LeNet-5 and ResNet-20 from the same trained weights; a trained MobileNet is quantized with no conversion code of its own, loses at most one point of accuracy, and its inferences are proved from Python |
 | 17 (done) | Packaging | A wheel with the package and the prover, built by maturin; an installed prover found; a warning about the default parameters; a workflow that tests the wheel on clean machines and one that releases it. Its design is in [`PACKAGING.md`](PACKAGING.md) | On a CI runner with no Rust and no copy of the repository, the wheel and its dependencies install with `pip`, and the README's example is proved and verified from an empty folder, on the oldest and newest Python supported |
 | 18 (done) | The product of two computed tensors | A channel dot in the spec, the model and the package; a dot check table that reads both sides of the randomized check over the bus, with heads as groups. The plan for milestones 18 to 22 is in [`TRANSFORMERS.md`](TRANSFORMERS.md) | A network with attention scores is proved from Python, and a false product is rejected |
+| 19 (done) | Softmax | Softmax and the product after it as one operation of the spec, with a table that finds each row's largest score and looks up the weights, and one that divides by a computed number; a small transformer trained on CIFAR-10 | The trained transformer is proved from Python, and a false maximum, weight, sum or quotient is rejected |
 
-Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. Milestone 11 added max pooling: the layers of LeNet-5 prove in 0.13 s with a 0.65 MB proof, and a VGG-style network of 153 million multiplies in 0.48 s. Milestone 12 added groups: a depthwise-separable network of 24 million multiplies proves in 0.58 s, and the ResNet-20 layers hold 276 thousand weights where the pooled head alone had taken them to 534 thousand. Milestone 13 trained a real model: a LeNet-5 that is 98.88% right on MNIST's test set in int8, one image in ten thousand fewer than before quantization, with each inference proved in 0.13 s. Milestone 14 let an add take tensors at different scales: with such an add on every residual connection the ResNet-20 layers prove in 0.44 s with a 1.0 MB proof. Milestone 15 trained a residual network: a ResNet-20 that is 90.26% right on CIFAR-10's test set in int8, two tenths of a point below its accuracy before quantization, with six of its nine residual adds at two scales. Milestone 18 multiplied two computed tensors: the attention scores of one block of DeiT-Tiny, queries and keys included, prove in 0.47 s with a 0.6 MB proof. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` to `m18.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
+Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. Milestone 11 added max pooling: the layers of LeNet-5 prove in 0.13 s with a 0.65 MB proof, and a VGG-style network of 153 million multiplies in 0.48 s. Milestone 12 added groups: a depthwise-separable network of 24 million multiplies proves in 0.58 s, and the ResNet-20 layers hold 276 thousand weights where the pooled head alone had taken them to 534 thousand. Milestone 13 trained a real model: a LeNet-5 that is 98.88% right on MNIST's test set in int8, one image in ten thousand fewer than before quantization, with each inference proved in 0.13 s. Milestone 14 let an add take tensors at different scales: with such an add on every residual connection the ResNet-20 layers prove in 0.44 s with a 1.0 MB proof. Milestone 15 trained a residual network: a ResNet-20 that is 90.26% right on CIFAR-10's test set in int8, two tenths of a point below its accuracy before quantization, with six of its nine residual adds at two scales. Milestone 18 multiplied two computed tensors: the attention scores of one block of DeiT-Tiny, queries and keys included, prove in 0.47 s with a 0.6 MB proof. Milestone 19 added softmax, and a trained transformer of 0.9 million weights that is 88.63% right on CIFAR-10's test set in int8, a third of a point below its accuracy before quantization, with each inference proved in 0.60 s. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` to `m19.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
 
 ### Security parameters after milestone 7
 
@@ -1005,7 +1041,7 @@ The original default was at least 100 bits by the proven FRI bound. Milestone 7 
 
 ### What a proof states
 
-An accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. The model is a graph of dense layers, convolutions, adds, max poolings and channel dots, each with a table activation.
+An accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. The model is a graph of dense layers, convolutions, adds, max poolings, channel dots and softmaxes, each with a table activation.
 
 | Edge | How it is bound |
 | --- | --- |
@@ -1020,7 +1056,9 @@ An accepted proof is a statement about an inference: the committed model, on the
 | By rows: each accumulator step, acc = acc\_prev + w · x | Constraint |
 | By rows: each output's final accumulator into its rescale row | The bus, with the operation's id and the output index in the tuple |
 | With the matmul check: every accumulator of a layer or convolution at once | Running sums against powers of a challenge, restarted for each layer: in the check table over the input values and the weights, and in the rescale table over the accumulators and biases. The two meet on the bus under the layer's key. Sound up to (c\_out · P − 1)/\|QM31\| per layer. |
-| Every accumulator of a channel dot at once | The same, with the elements of one tensor, read over the bus, in the place of the weights |
+| A softmax's weights | Lookups in its exponential table by the distance from the row's largest score, which constraints make one of the row's scores |
+| A softmax's weights and totals into the sums and the divisions | The bus, with the operation's id |
+| Every accumulator of a channel dot, or weighted sum of a softmax, at once | The same, with the elements of one tensor, read over the bus, in the place of the weights |
 | Which way each layer is proved | The commitment's table list |
 | The rescale equation, and r and q in range | Constraint, and range lookups on the limbs |
 | Saturation | Constraints, and the range lookup on d |
