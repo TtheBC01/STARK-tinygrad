@@ -42,10 +42,15 @@ Operations
   256-entry table ``W``, and for each channel of the values
   ``y = floor((2 * sum_j w_j * v_j + total) / (2 * total))`` with ``total``
   the sum of the row's weights: their weighted average, rounded half up.
+* Layer normalization: for the channels ``x_k`` of one position, scaled by
+  integers ``a_k``, with ``m`` their sum, ``v = n * sum_k (a_k * x_k)**2 -
+  m**2`` and ``d = (isqrt(v) + 1) * 2**s``: the quotient of
+  ``(n * a_k * x_k - m) * g_k`` by ``d``, rounded half up, then saturate.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
@@ -481,6 +486,113 @@ class SoftmaxParams:
                 f"width {self.shape}"
             )
         return (int(channels), *self.shape)
+
+
+# --------------------------------------------------------------------------
+# Layer normalization
+# --------------------------------------------------------------------------
+
+#: The sum of the squares of a position's scaled channels is below two to
+#: this, and that times the number of channels below two to the next.
+NORM_SQUARES_BITS = 30
+NORM_VARIANCE_BITS = 36
+#: Both sides of a layer normalization's division are at most this.
+NORM_DIVISION_MAX = 2**30 - 2
+
+
+@dataclass(frozen=True)
+class NormBound:
+    """What a layer normalization's values can reach, for any int8 input."""
+
+    #: Bound on the root.
+    root: int
+    #: Bound on the size of the division's numerator.
+    numerator: int
+    #: The width the prover range-checks the division to.
+    bits: int
+
+
+def layer_norm_bound(scale: np.ndarray, gain: np.ndarray, shift: int) -> NormBound:
+    """The static bounds of a layer normalization, or an error if it cannot
+    be proved. They use the actual scales and gains."""
+    if not isinstance(shift, (int, np.integer)) or isinstance(shift, bool) or not 0 <= shift < 30:
+        raise QuantError(f"a layer normalization's shift is from 0 to 29, got {shift!r}")
+    # Python ints: the bound itself must not be able to wrap.
+    a, g, n = [int(v) for v in scale], [int(v) for v in gain], len(scale)
+    total, squares = sum(a), sum(v * v for v in a)
+    largest = INT8_ABS_MAX**2 * squares
+    if largest >= 2**NORM_SQUARES_BITS or n * largest >= 2**NORM_VARIANCE_BITS:
+        raise QuantError(
+            f"a layer normalization of {n} channels whose scales' squares add up to {squares} "
+            "cannot be proved. Reduce the scales"
+        )
+    root = math.isqrt(n * largest)
+    # How far one channel can be from the sum of them all, where it is in
+    # the sum too.
+    numerator = max(abs(gk) * INT8_ABS_MAX * ((n - 2) * ak + total) for ak, gk in zip(a, g))
+    reach = 2 * numerator + 258 * ((root + 1) << int(shift))
+    if reach > NORM_DIVISION_MAX:
+        raise QuantError(
+            f"a layer normalization cannot be proved: its division can reach {reach}, more than "
+            f"{NORM_DIVISION_MAX}. Reduce the gains and the shift together"
+        )
+    return NormBound(root=root, numerator=numerator, bits=reach.bit_length())
+
+
+@dataclass(frozen=True, eq=False)
+class LayerNormParams:
+    """Layer normalization over the channels of each position of a
+    (channels, height, width) tensor.
+
+    Each channel has two integers. ``scale`` is what its values are
+    multiplied by to be at one scale with the others': it lets a tensor keep
+    a few unusually large channels at a coarser scale than the rest. All 1,
+    it changes nothing. ``gain / 2**shift`` is the normalization's learned
+    gain, times ``2**f`` for an output at scale ``f``. The learned offset is
+    not here: it goes into the bias of the layer that reads the output.
+
+    `ptq.quantize_layer_norm` computes these. The scale of the input does not
+    matter, because normalizing removes it.
+    """
+
+    #: int32, shape (channels,), each at least 1.
+    scale: np.ndarray
+    #: int32, shape (channels,).
+    gain: np.ndarray
+    shift: int
+    bound: NormBound = field(init=False)
+
+    def __post_init__(self) -> None:
+        for what, array in (("scale", self.scale), ("gain", self.gain)):
+            if not isinstance(array, np.ndarray) or array.dtype != np.int32 or array.ndim != 1:
+                raise QuantError(f"a layer normalization's {what} must be a 1-D int32 numpy array")
+        if self.scale.shape != self.gain.shape or self.scale.size == 0:
+            raise QuantError("a layer normalization has a scale and a gain for each channel")
+        if self.scale.min() < 1 or self.scale.max() >= 1 << 16:
+            raise QuantError("a layer normalization's scales are between 1 and 65535")
+        object.__setattr__(self, "bound", layer_norm_bound(self.scale, self.gain, self.shift))
+        object.__setattr__(self, "shift", int(self.shift))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, LayerNormParams):
+            return NotImplemented
+        return (
+            self.shift == other.shift
+            and np.array_equal(self.scale, other.scale)
+            and np.array_equal(self.gain, other.gain)
+        )
+
+    @property
+    def channels(self) -> int:
+        return len(self.scale)
+
+    def output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, int, int]:
+        if len(input_shape) != 3 or input_shape[0] != self.channels:
+            raise QuantError(
+                f"a layer normalization of {self.channels} channels cannot read a tensor of "
+                f"shape {tuple(input_shape)}"
+            )
+        return tuple(int(n) for n in input_shape)
 
 
 # --------------------------------------------------------------------------
@@ -920,6 +1032,43 @@ def softmax_average_ref(
     return y.astype(np.int8)
 
 
+@dataclass
+class LayerNormHints:
+    """Every value of a layer normalization, in int64: for each position, in
+    row-major order, the sum of its scaled channels, the sum of their squares
+    and the root; and in the input's shape the quotient before saturation."""
+
+    sum: np.ndarray
+    squares: np.ndarray
+    root: np.ndarray
+    q: np.ndarray
+
+
+def layer_norm_hints_ref(x: np.ndarray, params: LayerNormParams) -> LayerNormHints:
+    """Layer normalization by its definition, a position at a time, with
+    every value on the way. The root is Python's exact integer square root."""
+    _check_int8_array(x, "x")
+    n, _, _ = params.output_shape(x.shape)
+    flat = x.astype(np.int64).reshape(n, -1)
+    scale, gain = params.scale.astype(np.int64), params.gain.astype(np.int64)
+    positions = flat.shape[1]
+    total, squares, root = (np.empty(positions, dtype=np.int64) for _ in range(3))
+    q = np.empty_like(flat)
+    for p in range(positions):
+        scaled = scale * flat[:, p]
+        total[p], squares[p] = m, s = scaled.sum(), (scaled * scaled).sum()
+        root[p] = math.isqrt(int(n * s - m * m))
+        divisor = (root[p] + 1) << params.shift
+        numerator = (n * scaled - m) * gain
+        q[:, p] = np.floor_divide(2 * numerator + divisor, 2 * divisor)
+    return LayerNormHints(total, squares, root, q.reshape(x.shape))
+
+
+def layer_norm_ref(x: np.ndarray, params: LayerNormParams) -> np.ndarray:
+    """Layer normalization, rounded and saturated."""
+    return saturate_ref(layer_norm_hints_ref(x, params).q)
+
+
 # --------------------------------------------------------------------------
 # Prover hints (reference)
 # --------------------------------------------------------------------------
@@ -1159,6 +1308,50 @@ def softmax_average(scores: Tensor, values: Tensor, params: SoftmaxParams) -> Te
     return rounded_quotient(*softmax_sums(scores, values, params)).cast(dtypes.int8)
 
 
+def integer_root(v: Tensor) -> Tensor:
+    """The square root of every element, rounded down, as int64. For int64
+    numbers from 0 to below 2**36.
+
+    A float32 has 24 bits, so its root of such a number is off by at most one,
+    and is then corrected in integers.
+    """
+    _require_dtype(v, dtypes.int64, "v")
+    root = v.cast(dtypes.float32).sqrt().cast(dtypes.int64)
+    root = root - (root * root > v).cast(dtypes.int64)
+    return root + ((root + 1) * (root + 1) <= v).cast(dtypes.int64)
+
+
+def layer_norm_quotient(x: Tensor, params: LayerNormParams, axis: int = 0) -> Tensor:
+    """The rounded quotient of every element, as int32, before saturation.
+    ``axis`` is the channels': 0 for a tensor, 1 for a batch of them.
+
+    The variance can need 36 bits, so it and the root are found in int64.
+    What follows is within int32 by `LayerNormParams`' bound.
+    """
+    _require_dtype(x, dtypes.int8, "x")
+    n = params.channels
+    shape = [1] * len(x.shape)
+    shape[axis] = n
+
+    def column(values: np.ndarray) -> Tensor:
+        return Tensor(values, device=x.device).reshape(*shape)
+
+    scaled = x.cast(dtypes.int32) * column(params.scale)
+    total = scaled.sum(axis=axis, keepdim=True)
+    squares = (scaled * scaled).sum(axis=axis, keepdim=True).cast(dtypes.int64)
+    wide = total.cast(dtypes.int64)
+    variance = squares * n - wide * wide
+    divisor = (integer_root(variance).cast(dtypes.int32) + 1) * (1 << params.shift)
+    numerator = (scaled * n - total) * column(params.gain)
+    return (numerator * 2 + divisor) // (divisor * 2)
+
+
+def layer_norm(x: Tensor, params: LayerNormParams) -> Tensor:
+    """Layer normalization, rounded and saturated. int8 in, int8 out."""
+    params.output_shape(tuple(x.shape))
+    return saturate(layer_norm_quotient(x, params))
+
+
 # --------------------------------------------------------------------------
 # A small MLP, both ways
 # --------------------------------------------------------------------------
@@ -1238,6 +1431,18 @@ class SoftmaxLayer:
     """A softmax average followed by an optional table activation."""
 
     softmax: SoftmaxParams
+    table: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class LayerNormLayer:
+    """A layer normalization followed by an optional table activation."""
+
+    norm: LayerNormParams
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:

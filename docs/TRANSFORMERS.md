@@ -1,6 +1,6 @@
 # Transformers: milestones 18 to 22
 
-**Status: proposed and approved on December 15, 2026, with all four recommendations.** Milestones 18 and 19 are built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
+**Status: proposed and approved on December 15, 2026, with all four recommendations.** Milestones 18 to 20 are built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
 
 ## The goal
 
@@ -149,3 +149,23 @@ Each milestone stops for the owner, as before, and each new constraint gets its 
 - **The weighted sums needed nothing new.** They are milestone 18's check, with the softmax table's weights as one of the two tensors.
 - **Dividing by a computed number is the softmax's own table for now.** Milestone 20 needs it with another dividend.
 - **Rescaling the scores costs more than everything softmax adds.** At DeiT-Tiny's shape it is 62% of one attention block's committed cells, against 34% for the product, the weights and the division together. Doing the rescale and the weight lookup in one table was looked at on paper: it would save about a tenth, for an operation that is neither of the two, and was left.
+
+**Milestone 20.**
+
+- **Decision 3 was taken by the owner, with the size limit lifted as well.** The prototype first showed a simpler form than the proposal's. A channel's scale is the same throughout the residual stream, so the adds do not change, and it is a small whole number and not a power of two. In exact integers on Imagenette's 3,925 validation images:
+
+| DeiT-Tiny | Right | Same answer as the real model |
+| --- | --- | --- |
+| Real | 75.97% | |
+| One scale for the stream | 71.62% | 83.34% |
+| Whole numbers up to 2 | 72.69% | 85.45% |
+| Up to 3 | 73.89% | 89.61% |
+| Up to 4 | 74.32% | 89.91% |
+| Up to 5 | 74.14% | 90.45% |
+| Up to 8 | 73.91% | 88.20% |
+| Up to 63 | 73.96% | 89.58% |
+
+  Up to 4, three of the 192 channels have a number other than 1. The limit was chosen on 1,000 other images, where 4 and 6 did best.
+- **The gains are signed and the root is rounded down, with one added.** That is the proposal's root rounded up, but for perfect squares.
+- **The limit of 362 channels is gone.** The variance may have 36 bits, which allows 2,047 channels with every scale 1. It took one more equation, modulo 256, and not V split into limbs.
+- **The cost at DeiT-Tiny's shape is measured**, with every operation the real one, random weights and the draft parameters: 8.1 s, 12.2 GB, a 1.55 MB proof and 42 ms to verify. The estimate above was 13.5 s and 15.3 GB. What is still missing from the shape is the class token and the position embedding.

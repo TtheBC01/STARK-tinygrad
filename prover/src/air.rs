@@ -12,6 +12,8 @@
 //! | Dot check | a few per channel | reads each element of two tensors and proves a random combination of the products of one's positions with the other's |
 //! | Softmax | a few per row of scores | reads the scores, proves which is the largest, looks up each one's weight, and emits the weights and their sum |
 //! | Division | one per output element | takes a weighted sum and its row's total, proves the rounded quotient, applies the activation, and emits the output element |
+//! | Layer norm | one per element | reads a position's channels, adds them and their squares up, proves each channel's rounded quotient, applies the activation, and emits the output element |
+//! | Root | one per position | takes a position's two sums and proves the divisor they give, which is a square root |
 //! | Rescale | one per output element | takes an accumulator, proves the rescale, saturates, applies the activation, and emits the output element |
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
 //! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
@@ -40,6 +42,8 @@
 //! * A softmax table holds softmaxes whatever their shapes, as long as a row
 //!   holds as many scores.
 //! * A division table holds divisions with remainders of one width.
+//! * A layer norm table holds layer normalizations whose divisions have one
+//!   width, and a root table any.
 //! * An exponential table is shared as an activation table is.
 //! * An activation table is one table of 256 entries; operations that use
 //!   the same entries use the same table.
@@ -134,7 +138,7 @@ use stwo_constraint_framework::{
     INTERACTION_TRACE_IDX, ORIGINAL_TRACE_IDX,
 };
 
-use crate::model::Matmul;
+use crate::model::{Matmul, NORM_ROOT_BITS, NORM_SQUARES_BITS, NORM_SUM_BYTES};
 use crate::util::{felt, m31, pp_id};
 
 // Six elements: an ordinary tuple uses the first three, and a matmul sum on
@@ -242,6 +246,13 @@ pub mod bus {
     pub const fn exponential(id: u32) -> u32 {
         numbered(5, id)
     }
+
+    /// `(root(op), position, sum, squares, divisor)`: what the channels of
+    /// one position of a layer normalization add up to, and the divisor the
+    /// layer norm table uses for it, on their way to the root table.
+    pub const fn root(op: u32) -> u32 {
+        numbered(6, op)
+    }
 }
 
 /// log2 of the height of the Range and Activation tables.
@@ -309,6 +320,19 @@ pub enum TableSpec {
         ops: Vec<u32>,
         log_size: u32,
         limbs: u32,
+    },
+    /// The layer normalizations whose divisions are range-checked to one
+    /// width, each with its saturation and its activation.
+    LayerNorm {
+        ops: Vec<u32>,
+        log_size: u32,
+        bits: u32,
+    },
+    /// The divisors of layer normalizations: a square root for each
+    /// position.
+    Root {
+        ops: Vec<u32>,
+        log_size: u32,
     },
     /// The rescale of every operation with one shift and quotient width,
     /// proved one way.
@@ -405,6 +429,38 @@ pub const DIVISION_PREPROCESSED: [&str; 9] = [
     "act",
     "run",
     "total_bus",
+];
+/// A layer norm table holds a position's channels on consecutive rows: `keep`
+/// is 0 on the first and `last` is 1 on the last, and `run` is the position.
+/// `idx` is the index of the row's element in both tensors. For its channel,
+/// `scale` is what its value is multiplied by, `scale_squared` the square of
+/// that, `gain` its gain, and `slope` the number of channels times its scale
+/// times its gain.
+pub const LAYER_NORM_PREPROCESSED: [&str; 14] = [
+    "idx",
+    "is_real",
+    "read_count",
+    "keep",
+    "last",
+    "run",
+    "scale",
+    "scale_squared",
+    "slope",
+    "gain",
+    "src",
+    "tensor",
+    "act",
+    "root_bus",
+];
+/// `channels` is how many channels the position has, `channels_low` that
+/// modulo 256, and `power` is two to the operation's shift.
+pub const ROOT_PREPROCESSED: [&str; 6] = [
+    "run",
+    "is_real",
+    "channels",
+    "channels_low",
+    "power",
+    "root_bus",
 ];
 /// `tensor` is the bus id of the tensor a row writes, `act` that of the
 /// activation table it uses, and `acc_bus` that of the multiply table its
@@ -507,6 +563,8 @@ impl TableSpec {
             | TableSpec::DotCheck { log_size, .. }
             | TableSpec::Softmax { log_size, .. }
             | TableSpec::Division { log_size, .. }
+            | TableSpec::LayerNorm { log_size, .. }
+            | TableSpec::Root { log_size, .. }
             | TableSpec::Rescale { log_size, .. }
             | TableSpec::Add { log_size, .. }
             | TableSpec::ScaledAdd { log_size, .. }
@@ -526,6 +584,8 @@ impl TableSpec {
             | TableSpec::DotCheck { ops, .. }
             | TableSpec::Softmax { ops, .. }
             | TableSpec::Division { ops, .. }
+            | TableSpec::LayerNorm { ops, .. }
+            | TableSpec::Root { ops, .. }
             | TableSpec::Rescale { ops, .. }
             | TableSpec::Add { ops, .. }
             | TableSpec::ScaledAdd { ops, .. }
@@ -582,6 +642,8 @@ impl TableSpec {
             TableSpec::MatmulCheck { .. } | TableSpec::DotCheck { .. } => &[],
             TableSpec::Softmax { .. } => &SOFTMAX_PREPROCESSED,
             TableSpec::Division { .. } => &DIVISION_PREPROCESSED,
+            TableSpec::LayerNorm { .. } => &LAYER_NORM_PREPROCESSED,
+            TableSpec::Root { .. } => &ROOT_PREPROCESSED,
             TableSpec::Exponential { .. } => &EXPONENTIAL_PREPROCESSED,
             TableSpec::Rescale { matmul, .. } => match matmul {
                 Matmul::Rows => &RESCALE_PREPROCESSED,
@@ -632,6 +694,8 @@ impl TableSpec {
             TableSpec::DotCheck { .. } => format!("op{}/dot", first()),
             TableSpec::Softmax { .. } => format!("op{}/softmax", first()),
             TableSpec::Division { .. } => format!("op{}/division", first()),
+            TableSpec::LayerNorm { .. } => format!("op{}/layer_norm", first()),
+            TableSpec::Root { .. } => format!("op{}/root", first()),
             TableSpec::Exponential { id } => format!("exponential{id}"),
             TableSpec::Rescale { .. } => format!("op{}/rescale", first()),
             TableSpec::Add { .. } => format!("op{}/add", first()),
@@ -797,6 +861,18 @@ impl<E: EvalAtRow> Entries<'_, E> {
             self.relation,
             multiplicity,
             &[bus_id::<E>(bus::CLAIM), key, s0, s1, s2, s3],
+        ));
+    }
+}
+
+impl<E: EvalAtRow> Entries<'_, E> {
+    /// A position's sums and divisor: see [`bus::root`].
+    fn root(&mut self, multiplicity: E::EF, id: E::F, run: E::F, values: [E::F; 3]) {
+        let [sum, squares, divisor] = values;
+        self.eval.add_to_relation(RelationEntry::new(
+            self.relation,
+            multiplicity,
+            &[id, run, sum, squares, divisor],
         ));
     }
 }
@@ -1448,6 +1524,239 @@ impl FrameworkEval for DivisionEval {
 }
 
 // ---------------------------------------------------------------------------
+// Layer normalization
+// ---------------------------------------------------------------------------
+
+/// A run of rows for each position, one for each channel. With `x` the
+/// channel's value, `a` its scale and `g` its gain:
+///
+/// * `a * x` and its square are added up along the run. On the last row the
+///   two sums go on the bus with the divisor `d` the run claims, and the root
+///   table proves that `d` is the one they give.
+/// * The whole sum `m` is on every row too, because each row needs it before
+///   the run has added it up. It is the same along the run and equal to the
+///   running sum at its end. So is `d` the same along the run.
+/// * The quotient of `num = (n * a * x - m) * g` by `d` is rounded to
+///   nearest, halves up, and saturated.
+///
+/// The last needs no selector. With `y` the saturated quotient, an int8
+/// because the activation table has nothing else, let
+/// `rest = 2 * num + d - y * 2 * d`. The unsaturated quotient is `y` where
+/// `0 <= rest < 2 * d`, above it where `rest` is larger, and below it where
+/// `rest` is negative. So:
+///
+/// * unless `y` is -128, `rest` must be at least zero;
+/// * unless `y` is 127, `rest` must be less than `2 * d`.
+///
+/// Each is a range check of a witness, and a product that lets the witness
+/// be anything where `y` is the bound in question. A quotient past a bound
+/// can then only be claimed as that bound, and a quotient within cannot be
+/// claimed as one.
+#[derive(Clone)]
+pub struct LayerNormEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for LayerNormEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::LayerNorm { bits, .. } = self.spec else {
+            unreachable!("a LayerNormEval is built from a LayerNorm spec")
+        };
+        let plan = LimbPlan::new(bits);
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let is_real = pre(&mut eval, "is_real");
+        let read_count = pre(&mut eval, "read_count");
+        let keep = pre(&mut eval, "keep");
+        let last = pre(&mut eval, "last");
+        let run = pre(&mut eval, "run");
+        let scale = pre(&mut eval, "scale");
+        let scale_squared = pre(&mut eval, "scale_squared");
+        let slope = pre(&mut eval, "slope");
+        let gain = pre(&mut eval, "gain");
+        let src = pre(&mut eval, "src");
+        let tensor = pre(&mut eval, "tensor");
+        let act = pre(&mut eval, "act");
+        let root_bus = pre(&mut eval, "root_bus");
+
+        let x = eval.next_trace_mask();
+        let mut running = || eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
+        let [sum_so_far_prev, sum_so_far] = running();
+        let [squares_prev, squares] = running();
+        let [sum_prev, sum] = running();
+        let [divisor_prev, divisor] = running();
+        let above_limbs: Vec<E::F> = (0..plan.n_limbs).map(|_| eval.next_trace_mask()).collect();
+        let below_limbs: Vec<E::F> = (0..plan.n_limbs).map(|_| eval.next_trace_mask()).collect();
+        let y_sat = eval.next_trace_mask();
+        let y = eval.next_trace_mask();
+
+        // The two sums, restarted on a position's first row.
+        eval.add_constraint(
+            sum_so_far.clone() - keep.clone() * sum_so_far_prev - scale * x.clone(),
+        );
+        eval.add_constraint(
+            squares.clone() - keep.clone() * squares_prev - scale_squared * x.clone() * x.clone(),
+        );
+        // The whole sum and the divisor, the same for all of a position's
+        // channels.
+        eval.add_constraint(keep.clone() * (sum.clone() - sum_prev));
+        eval.add_constraint(keep * (divisor.clone() - divisor_prev));
+        eval.add_constraint(last.clone() * (sum_so_far - sum.clone()));
+
+        // `slope` is n * a * g, so this is 2 * num + d - y * 2 * d.
+        let two = m31(2);
+        let rest = (slope * x.clone() - gain * sum.clone()) * two + divisor.clone()
+            - y_sat.clone() * divisor.clone() * two;
+        let above = recompose::<E>(&above_limbs);
+        let below = recompose::<E>(&below_limbs);
+        eval.add_constraint((y_sat.clone() + constant::<E>(128)) * (rest.clone() - above));
+        eval.add_constraint(
+            (y_sat.clone() - constant::<E>(127))
+                * (divisor.clone() * two - constant::<E>(1) - rest - below),
+        );
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(E::EF::from(is_real), src, idx.clone(), x);
+        entries.root(-E::EF::from(last), root_bus, run, [sum, squares, divisor]);
+        entries.range_limbs(&above_limbs, plan);
+        entries.range_limbs(&below_limbs, plan);
+        // The activation, which is also the quotient's range check.
+        entries.read(act, y_sat, y.clone());
+        entries.add(-E::EF::from(read_count), tensor, idx, y);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+/// The limb plans of a root table's columns: of the sum, the squares, the
+/// root, and each of the two distances that bound it.
+pub const ROOT_SUM_PLAN: LimbPlan = LimbPlan::new(8 * NORM_SUM_BYTES);
+pub const ROOT_SQUARES_PLAN: LimbPlan = LimbPlan::new(NORM_SQUARES_BITS);
+pub const ROOT_PLAN: LimbPlan = LimbPlan::new(NORM_ROOT_BITS);
+pub const ROOT_DISTANCE_PLAN: LimbPlan = LimbPlan::new(24);
+/// The carry of the equation modulo 256, as an unsigned number: it is
+/// between -510 and 254.
+pub const ROOT_CARRY_PLAN: LimbPlan = LimbPlan::new(16);
+pub const ROOT_CARRY_OFFSET: i64 = 512;
+/// What a sum is raised by to make it unsigned. A multiple of 256, so that
+/// the sum's lowest byte is not changed.
+pub const ROOT_SUM_OFFSET: i64 = 1 << (8 * NORM_SUM_BYTES - 1);
+
+/// One row per position, which proves the divisor the position's two sums
+/// give. With `n` channels, `m` the sum and `q` the squares':
+///
+/// ```text
+/// n * q - m^2 = root^2 + above,     above >= 0,    2 * root - above >= 0
+/// d = (root + 1) * 2^shift
+/// ```
+///
+/// The two bounds say `root^2 <= n * q - m^2 < (root + 1)^2`, so `root` is
+/// the square root rounded down.
+///
+/// The first equation is between numbers of up to 36 bits, and the field has
+/// 31. Holding in the field, its two sides could differ by a multiple of the
+/// modulus. So it is checked modulo 256 as well, on the lowest bytes of its
+/// terms: their difference is 256 times a carry, and the carry is
+/// range-checked, so that this one holds over the integers. Two sides that
+/// agree modulo both differ by a multiple of `256 * (2^31 - 1)`, which is
+/// almost 2^39. They cannot: `n * q` and `m^2` are below 2^36, because setup
+/// refuses a normalization whose bounds are not, and so is `root^2`, because
+/// `root` is range-checked to 18 bits.
+#[derive(Clone)]
+pub struct RootEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for RootEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        assert!(matches!(self.spec, TableSpec::Root { .. }));
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let run = pre(&mut eval, "run");
+        let is_real = pre(&mut eval, "is_real");
+        let channels = pre(&mut eval, "channels");
+        let channels_low = pre(&mut eval, "channels_low");
+        let power = pre(&mut eval, "power");
+        let root_bus = pre(&mut eval, "root_bus");
+
+        let mut limbs = |plan: LimbPlan| -> Vec<E::F> {
+            (0..plan.n_limbs).map(|_| eval.next_trace_mask()).collect()
+        };
+        let sum_limbs = limbs(ROOT_SUM_PLAN);
+        let squares_limbs = limbs(ROOT_SQUARES_PLAN);
+        let root_limbs = limbs(ROOT_PLAN);
+        let above_limbs = limbs(ROOT_DISTANCE_PLAN);
+        let below_limbs = limbs(ROOT_DISTANCE_PLAN);
+        let carry_limbs = limbs(ROOT_CARRY_PLAN);
+        let divisor = eval.next_trace_mask();
+
+        let sum = recompose::<E>(&sum_limbs) - constant::<E>(ROOT_SUM_OFFSET);
+        let squares = recompose::<E>(&squares_limbs);
+        let root = recompose::<E>(&root_limbs);
+        let above = recompose::<E>(&above_limbs);
+        let below = recompose::<E>(&below_limbs);
+        let carry = recompose::<E>(&carry_limbs) - constant::<E>(ROOT_CARRY_OFFSET);
+
+        // The equation in the field.
+        eval.add_constraint(
+            channels * squares.clone()
+                - sum.clone() * sum.clone()
+                - root.clone() * root.clone()
+                - above.clone(),
+        );
+        // The same modulo 256: each term by its lowest byte.
+        let low = |limbs: &[E::F]| limbs[0].clone();
+        eval.add_constraint(
+            channels_low * low(&squares_limbs)
+                - low(&sum_limbs) * low(&sum_limbs)
+                - low(&root_limbs) * low(&root_limbs)
+                - low(&above_limbs)
+                - carry * m31(256),
+        );
+        eval.add_constraint(above + below - root.clone() * m31(2));
+        eval.add_constraint(divisor.clone() - (root + constant::<E>(1)) * power);
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.root(E::EF::from(is_real), root_bus, run, [sum, squares, divisor]);
+        for (limbs, plan) in [
+            (&sum_limbs, ROOT_SUM_PLAN),
+            (&squares_limbs, ROOT_SQUARES_PLAN),
+            (&root_limbs, ROOT_PLAN),
+            (&above_limbs, ROOT_DISTANCE_PLAN),
+            (&below_limbs, ROOT_DISTANCE_PLAN),
+            (&carry_limbs, ROOT_CARRY_PLAN),
+        ] {
+            entries.range_limbs(limbs, plan);
+        }
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rescale, saturate and activation
 // ---------------------------------------------------------------------------
 
@@ -1982,6 +2291,8 @@ pub enum TableComponent {
     DotCheck(FrameworkComponent<DotCheckEval>),
     Softmax(FrameworkComponent<SoftmaxEval>),
     Division(FrameworkComponent<DivisionEval>),
+    LayerNorm(FrameworkComponent<LayerNormEval>),
+    Root(FrameworkComponent<RootEval>),
     Rescale(FrameworkComponent<RescaleEval>),
     Add(FrameworkComponent<AddEval>),
     ScaledAdd(FrameworkComponent<ScaledAddEval>),
@@ -2000,6 +2311,8 @@ impl TableComponent {
             TableComponent::DotCheck(c) => c,
             TableComponent::Softmax(c) => c,
             TableComponent::Division(c) => c,
+            TableComponent::LayerNorm(c) => c,
+            TableComponent::Root(c) => c,
             TableComponent::Exponential(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
@@ -2021,6 +2334,8 @@ impl TableComponent {
             TableComponent::DotCheck(c) => c,
             TableComponent::Softmax(c) => c,
             TableComponent::Division(c) => c,
+            TableComponent::LayerNorm(c) => c,
+            TableComponent::Root(c) => c,
             TableComponent::Exponential(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
@@ -2078,6 +2393,16 @@ pub fn components(
                         relation,
                         challenge: challenges.matmul,
                     },
+                    sum,
+                )),
+                TableSpec::LayerNorm { .. } => TableComponent::LayerNorm(FrameworkComponent::new(
+                    a,
+                    LayerNormEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Root { .. } => TableComponent::Root(FrameworkComponent::new(
+                    a,
+                    RootEval { spec, relation },
                     sum,
                 )),
                 TableSpec::Exponential { .. } => TableComponent::Exponential(
@@ -2463,6 +2788,63 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_normalizations_tables_have_the_columns_they_need() {
+        let base = [
+            TableSpec::Input { log_size: 4 },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Range {},
+        ];
+        let own = |table: &TableSpec| {
+            let mut list = base.to_vec();
+            list.insert(1, table.clone());
+            let (with, without) = (size(&list), size(&base));
+            let columns: [usize; 3] =
+                std::array::from_fn(|tree| with.columns[tree] - without.columns[tree]);
+            (columns, constraint_count(&list) - constraint_count(&base))
+        };
+        for (bits, limbs, checks) in [(24, 3, 3), (29, 4, 5), (30, 4, 5)] {
+            let table = TableSpec::LayerNorm {
+                ops: vec![3],
+                log_size: 6,
+                bits,
+            };
+            // The value, two running sums, the sum and the divisor; two sets
+            // of limbs; the quotient and the output. Lookups: the read, the
+            // root, the limbs, the activation and the output.
+            let lookups = (4 + 2 * checks as usize).div_ceil(2);
+            let columns = [14, 7 + 2 * limbs, 4 * lookups];
+            // Five for the sums and the divisor, and the two bounds.
+            assert_eq!(own(&table), (columns, 7 + lookups), "{bits} bits");
+            assert_eq!(table.column_id("slope").id, "op3/layer_norm/slope");
+        }
+        let table = TableSpec::Root {
+            ops: vec![3, 4],
+            log_size: 6,
+        };
+        // Limbs of the sum, the squares, the root, the two distances and the
+        // carry, and the divisor. Two widths have a scaled lookup.
+        let (limbs, lookups) = (3 + 4 + 3 + 3 + 3 + 2, (1usize + 18 + 2).div_ceil(2));
+        assert_eq!(own(&table), ([6, limbs + 1, 4 * lookups], 4 + lookups));
+        assert_eq!(table.column_id("power").id, "op3/root/power");
+        for (table, json) in [
+            (
+                TableSpec::LayerNorm {
+                    ops: vec![3],
+                    log_size: 6,
+                    bits: 29,
+                },
+                r#"{"kind":"layer_norm","ops":[3],"log_size":6,"bits":29}"#,
+            ),
+            (table, r#"{"kind":"root","ops":[3,4],"log_size":6}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&table).unwrap(), json);
+            assert_eq!(serde_json::from_str::<TableSpec>(json).unwrap(), table);
+            let extra = json.replace('}', r#","extra":1}"#);
+            assert!(serde_json::from_str::<TableSpec>(&extra).is_err());
+        }
+    }
+
+    #[test]
     fn a_max_pooling_table_has_columns_for_each_element_of_its_window() {
         let tables = |ops: Vec<u32>, window: u32| {
             vec![
@@ -2558,6 +2940,7 @@ mod tests {
         for k in 0..50 {
             ids.extend([bus::tensor(k), bus::accumulator(k), bus::activation(k)]);
             ids.extend([bus::weight(k), bus::total(k), bus::exponential(k)]);
+            ids.push(bus::root(k));
         }
         let unique: std::collections::BTreeSet<u32> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len());

@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m19";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m20";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -1200,6 +1200,210 @@ impl SoftmaxOp {
     }
 }
 
+/// Layer normalization over the channels of each position, with an integer
+/// for each channel on the way in and one on the way out.
+///
+/// For the channels `x[k]` of one position, `n` of them:
+///
+/// ```text
+/// m    = sum_k scale[k] * x[k]
+/// q    = sum_k (scale[k] * x[k])^2
+/// v    = n * q - m^2                      n^2 times the variance
+/// s    = isqrt(v) + 1                     the root of v, rounded up
+/// num  = (n * scale[k] * x[k] - m) * gain[k]
+/// y[k] = table[saturate(floor((2 * num + d) / (2 * d)))],   d = s * 2^shift
+/// ```
+///
+/// `v` is never negative and `s` never zero, so a position whose channels
+/// are all the same is not a special case: its numerators are zero.
+///
+/// `scale` is what each channel's integers are to be multiplied by to be at
+/// one scale. `gain` over `2^shift` is the model's own gain at the output's
+/// scale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormOp {
+    pub name: String,
+    pub input: String,
+    pub output: String,
+    pub channels: usize,
+    pub positions: usize,
+    /// One for each channel, at least 1.
+    pub scale: Vec<i32>,
+    pub gain: Vec<i32>,
+    pub shift: u32,
+    pub bound: NormBound,
+    /// The activation table: entry `x + 128` is the output for input `x`.
+    pub table: Vec<i8>,
+}
+
+/// What a layer normalization's values can reach, for any int8 input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormBound {
+    /// Bound on `isqrt(v)`.
+    pub root: u64,
+    /// Bound on `|num|`.
+    pub numerator: u64,
+    /// The width the division's remainder and its distance from the divisor
+    /// are range-checked to.
+    pub bits: u32,
+}
+
+/// Bits of a layer normalization's root. With fewer than 2^18 for the root,
+/// and `n * q` and `m^2` below 2^36, the equation that defines it cannot be
+/// off by a multiple of both the field's modulus and 256 without being exact.
+pub const NORM_ROOT_BITS: u32 = 18;
+/// Bits of the sum of squares.
+pub const NORM_SQUARES_BITS: u32 = 30;
+/// Bytes of the sum, as a signed number.
+pub const NORM_SUM_BYTES: u32 = 3;
+/// `n * q` is below two to this.
+const NORM_VARIANCE_BITS: u32 = 2 * NORM_ROOT_BITS;
+
+/// The bounds of a layer normalization, or an error if it cannot be proved.
+///
+/// The remainder of the division is `2 * num + d - y * 2 * d` with `y` an
+/// int8, and its distance from the divisor `2 * d - 1` less that. Both are at
+/// most `2 * |num| + 258 * d` in size. That is kept below 2^30, and both are
+/// range-checked to at most 30 bits, so neither equation can hold in the
+/// field without holding over the integers.
+pub fn norm_bound(scale: &[i32], gain: &[i32], shift: u32) -> Result<NormBound, ModelError> {
+    let n = scale.len() as u64;
+    if n == 0 || gain.len() != scale.len() {
+        return err("a layer normalization has a scale and a gain for each of its channels");
+    }
+    if scale.iter().any(|&a| !(1..1 << 16).contains(&a)) {
+        return err("a layer normalization's scales are between 1 and 65535");
+    }
+    if shift >= MAX_RESCALE_BITS {
+        return err(format!(
+            "a layer normalization's shift is below {MAX_RESCALE_BITS}, not {shift}"
+        ));
+    }
+    let sum: u64 = scale.iter().map(|&a| a as u64).sum();
+    let squares: u64 = scale.iter().map(|&a| (a as u64).pow(2)).sum();
+    // An int8 is at most 2^7 in size, so its square at most 2^14.
+    let largest = squares
+        .checked_mul(1 << 14)
+        .filter(|&q| q < 1 << NORM_SQUARES_BITS)
+        .and_then(|q| q.checked_mul(n))
+        .filter(|&v| v < 1 << NORM_VARIANCE_BITS);
+    // The sum follows: it is at most 2^7 times the squares' root.
+    let Some(largest) = largest.filter(|_| 128 * sum < 1 << (8 * NORM_SUM_BYTES - 1)) else {
+        return err(format!(
+            "a layer normalization of {n} channels whose scales' squares add up to {squares} \
+             cannot be proved: the squares may add up to 65535, and to {} over the channels",
+            (1u64 << (NORM_VARIANCE_BITS - 14)) / n
+        ));
+    };
+    let root = largest.isqrt();
+    // |n * a_k * x_k - m|, where channel k is in m too.
+    let numerator = scale
+        .iter()
+        .zip(gain)
+        .map(|(&a, &g)| {
+            let deviation = 128 * (n * a as u64 + sum - 2 * a as u64);
+            (g.unsigned_abs() as u64).saturating_mul(deviation)
+        })
+        .max()
+        .unwrap_or(0);
+    let limit = (1u64 << 30) - 2;
+    let reach = numerator
+        .saturating_mul(2)
+        .saturating_add(258 * ((root + 1) << shift));
+    if reach > limit {
+        return err(format!(
+            "a layer normalization cannot be proved: its division can reach {reach}, more than \
+             {limit}. Reduce the gains and the shift together"
+        ));
+    }
+    Ok(NormBound {
+        root,
+        numerator,
+        bits: u64::BITS - reach.leading_zeros(),
+    })
+}
+
+/// What one position of a layer normalization leads to: its sum, its sum of
+/// squares, and the root of `n * q - m^2`, rounded down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormSums {
+    pub sum: i64,
+    pub squares: i64,
+    pub root: i64,
+}
+
+impl NormOp {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: &str,
+        input: &str,
+        output: &str,
+        positions: usize,
+        scale: Vec<i32>,
+        gain: Vec<i32>,
+        shift: u32,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
+            check_name(what, text)?;
+        }
+        let bound =
+            norm_bound(&scale, &gain, shift).map_err(|e| ModelError(format!("{name}: {e}")))?;
+        let channels = scale.len();
+        if positions == 0
+            || channels
+                .checked_mul(positions)
+                .is_none_or(|n| n > 1 << MAX_LOG_TABLE_SIZE)
+        {
+            return err(format!(
+                "{name}: a layer normalization needs at least one position and not absurdly many"
+            ));
+        }
+        check_table(&table)?;
+        Ok(Self {
+            name: name.into(),
+            input: input.into(),
+            output: output.into(),
+            channels,
+            positions,
+            scale,
+            gain,
+            shift,
+            bound,
+            table,
+        })
+    }
+
+    /// Elements of the tensor read, and of the tensor written.
+    pub fn n(&self) -> usize {
+        self.channels * self.positions
+    }
+
+    /// The sums of one position.
+    pub fn sums(&self, x: &[i8], position: usize) -> NormSums {
+        let scaled = (0..self.channels)
+            .map(|k| self.scale[k] as i64 * x[k * self.positions + position] as i64);
+        let (sum, squares) = scaled.fold((0, 0), |(m, q), v| (m + v, q + v * v));
+        let variance = (self.channels as i64 * squares - sum * sum) as u64;
+        NormSums {
+            sum,
+            squares,
+            root: variance.isqrt() as i64,
+        }
+    }
+
+    /// The numerator for channel `k` holding `x`, where the position's sum
+    /// is `sum`.
+    pub fn numerator(&self, k: usize, x: i64, sum: i64) -> i64 {
+        (self.channels as i64 * self.scale[k] as i64 * x - sum) * self.gain[k] as i64
+    }
+
+    /// The divisor for a position whose root is `root`.
+    pub fn divisor(&self, root: i64) -> i64 {
+        (root + 1) << self.shift
+    }
+}
+
 /// One operation of a model.
 // A model has at most a few dozen of these, so the layers are held inline.
 #[allow(clippy::large_enum_variant)]
@@ -1211,6 +1415,7 @@ pub enum Op {
     MaxPool(MaxPoolOp),
     Dot(DotOp),
     Softmax(SoftmaxOp),
+    Norm(NormOp),
 }
 
 impl From<LinearOp> for Op {
@@ -1243,6 +1448,12 @@ impl From<SoftmaxOp> for Op {
     }
 }
 
+impl From<NormOp> for Op {
+    fn from(op: NormOp) -> Self {
+        Op::Norm(op)
+    }
+}
+
 impl Op {
     pub fn name(&self) -> &str {
         match self {
@@ -1251,6 +1462,7 @@ impl Op {
             Op::MaxPool(op) => &op.name,
             Op::Dot(op) => &op.name,
             Op::Softmax(op) => &op.name,
+            Op::Norm(op) => &op.name,
         }
     }
 
@@ -1261,6 +1473,7 @@ impl Op {
             Op::MaxPool(op) => &op.output,
             Op::Dot(op) => &op.output,
             Op::Softmax(op) => &op.output,
+            Op::Norm(op) => &op.output,
         }
     }
 
@@ -1272,6 +1485,7 @@ impl Op {
             Op::MaxPool(op) => vec![&op.input],
             Op::Dot(op) => vec![&op.a, &op.b],
             Op::Softmax(op) => vec![&op.scores, &op.values],
+            Op::Norm(op) => vec![&op.input],
         }
     }
 
@@ -1283,6 +1497,7 @@ impl Op {
             Op::MaxPool(op) => vec![op.n_in],
             Op::Dot(op) => vec![op.channels * op.a_positions, op.channels * op.b_positions],
             Op::Softmax(op) => vec![op.runs() * op.keys, op.channels * op.keys],
+            Op::Norm(op) => vec![op.n()],
         }
     }
 
@@ -1294,6 +1509,7 @@ impl Op {
             Op::MaxPool(op) => op.n_out,
             Op::Dot(op) => op.n_out,
             Op::Softmax(op) => op.n_out(),
+            Op::Norm(op) => op.n(),
         }
     }
 
@@ -1304,6 +1520,7 @@ impl Op {
             Op::MaxPool(op) => &op.table,
             Op::Dot(op) => &op.table,
             Op::Softmax(op) => &op.table,
+            Op::Norm(op) => &op.table,
         }
     }
 
@@ -1318,7 +1535,7 @@ impl Op {
         match self {
             Op::Linear(op) => Some((op.shift, op.bound.q_bits)),
             Op::Add(op) => op.bound.map(|bound| (op.shift, bound.q_bits)),
-            Op::MaxPool(_) | Op::Softmax(_) => None,
+            Op::MaxPool(_) | Op::Softmax(_) | Op::Norm(_) => None,
             Op::Dot(op) => Some((op.shift, op.bound.q_bits)),
         }
     }
@@ -1326,14 +1543,14 @@ impl Op {
     pub fn as_linear(&self) -> Option<&LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) | Op::Softmax(_) => None,
+            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => None,
         }
     }
 
     pub fn as_linear_mut(&mut self) -> Option<&mut LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) | Op::Softmax(_) => None,
+            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => None,
         }
     }
 
@@ -1602,7 +1819,7 @@ impl Model {
     /// that reads it. A table with a row per multiply reads an element once
     /// per multiply; a matmul check table reads it once for every place it
     /// has in the layer's unfold; an add reads it once, and so does each side
-    /// of a channel dot or of a softmax; a max pooling reads it once for every window it is
+    /// of a channel dot or of a softmax, and a layer normalization; a max pooling reads it once for every window it is
     /// in. The last tensor is the model's
     /// output, read once per element by the verifier.
     pub fn read_counts(&self, tensor: usize) -> Vec<u32> {
@@ -1622,7 +1839,7 @@ impl Model {
                             }
                         }
                     }
-                    Op::Add(_) | Op::Dot(_) | Op::Softmax(_) => {
+                    Op::Add(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => {
                         counts.iter_mut().for_each(|c| *c += 1)
                     }
                     Op::MaxPool(op) => {
@@ -1716,6 +1933,13 @@ enum OperationJson {
         weights: Vec<u8>,
         table: Vec<i64>,
     },
+    LayerNorm {
+        name: String,
+        input: String,
+        output: String,
+        shift: u32,
+        table: Vec<i64>,
+    },
 }
 
 impl OperationJson {
@@ -1726,7 +1950,8 @@ impl OperationJson {
             | OperationJson::Add { name, .. }
             | OperationJson::MaxPool2d { name, .. }
             | OperationJson::ChannelDot { name, .. }
-            | OperationJson::SoftmaxAverage { name, .. } => name,
+            | OperationJson::SoftmaxAverage { name, .. }
+            | OperationJson::LayerNorm { name, .. } => name,
         }
     }
 }
@@ -1808,6 +2033,11 @@ impl Model {
                 OperationJson::Add { .. }
                 | OperationJson::ChannelDot { .. }
                 | OperationJson::SoftmaxAverage { .. } => continue,
+                // No wiring either, but two integers for each channel.
+                OperationJson::LayerNorm { .. } => {
+                    weight_keys.extend(["scale", "gain"].map(|part| format!("{name}.{part}")));
+                    continue;
+                }
                 // A max pooling has wiring and no weights.
                 OperationJson::MaxPool2d { .. } => {
                     wiring_keys.push(format!("{name}.unfold_index"));
@@ -2113,6 +2343,36 @@ impl Model {
                     );
                     output_shapes.push(vec![channels, oh, ow]);
                 }
+                OperationJson::LayerNorm {
+                    name,
+                    input,
+                    output,
+                    shift,
+                    table,
+                } => {
+                    let [channels, h, w] = shape_of(input)?[..] else {
+                        return err(format!(
+                            "{name}: a layer normalization reads a (channels, height, width) tensor"
+                        ));
+                    };
+                    let Some(positions) = h.checked_mul(w) else {
+                        return err("tensor is too large");
+                    };
+                    let mut read = |part: &str| -> Result<Vec<i32>, ModelError> {
+                        let array = weights.array(&key(part), DType::I32)?;
+                        if array.shape != [channels] {
+                            return err(format!("{name}: {part} must have shape ({channels},)"));
+                        }
+                        Ok(array.data.iter().map(|&v| v as i32).collect())
+                    };
+                    let (scale, gain) = (read("scale")?, read("gain")?);
+                    let table = int8_table(table)?;
+                    ops.push(
+                        NormOp::new(name, input, output, positions, scale, gain, *shift, table)?
+                            .into(),
+                    );
+                    output_shapes.push(vec![channels, h, w]);
+                }
             }
         }
         let model = Self::new(ops)?;
@@ -2225,6 +2485,15 @@ pub struct LayerWitness {
     pub max: Vec<i64>,
     pub weight: Vec<i64>,
     pub total: Vec<i64>,
+    /// A layer normalization's, one for each position, and empty for any
+    /// other operation: the sum of its scaled channels, the sum of their
+    /// squares, and the root of the variance they give, rounded down.
+    ///
+    /// Its `pre` is the saturated quotient. The remainder follows from the
+    /// rest, and is not a hint.
+    pub sum: Vec<i64>,
+    pub squares: Vec<i64>,
+    pub root: Vec<i64>,
 }
 
 /// The saturate hints and the saturated value for a value `q`.
@@ -2304,6 +2573,37 @@ impl LayerWitness {
         }
     }
 
+    /// Everything that follows from the sums and roots of a layer
+    /// normalization's positions: the division, the saturation and the
+    /// activation.
+    pub fn from_norm_sums(op: &NormOp, x: &[i8], sums: Vec<NormSums>) -> Self {
+        assert_eq!((x.len(), sums.len()), (op.n(), op.positions));
+        let pre: Vec<i64> = x
+            .iter()
+            .enumerate()
+            .map(|(at, &x)| {
+                let (k, position) = (at / op.positions, at % op.positions);
+                let NormSums { sum, root, .. } = sums[position];
+                let divisor = op.divisor(root);
+                let numerator = op.numerator(k, x as i64, sum);
+                (2 * numerator + divisor)
+                    .div_euclid(2 * divisor)
+                    .clamp(-128, 127)
+            })
+            .collect();
+        Self {
+            y: pre
+                .iter()
+                .map(|&v| op.table[(v + 128) as usize] as i64)
+                .collect(),
+            pre,
+            sum: sums.iter().map(|s| s.sum).collect(),
+            squares: sums.iter().map(|s| s.squares).collect(),
+            root: sums.iter().map(|s| s.root).collect(),
+            ..Self::default()
+        }
+    }
+
     /// What the quantization spec defines for this operation on the tensors
     /// it reads, in the order it reads them.
     pub fn honest(op: &Op, inputs: &[&[i8]]) -> Self {
@@ -2350,6 +2650,12 @@ impl LayerWitness {
                     })
                     .collect();
                 Self::from_softmax_weights(softmax, inputs[1], max, arg, weight)
+            }
+            Op::Norm(norm) => {
+                let sums = (0..norm.positions)
+                    .map(|position| norm.sums(inputs[0], position))
+                    .collect();
+                Self::from_norm_sums(norm, inputs[0], sums)
             }
         }
     }
@@ -2417,6 +2723,7 @@ impl ModelWitness {
         const ADD_HINTS: [&str; 3] = ["b_lo", "b_hi", "d"];
         const MAX_POOL_HINTS: [&str; 1] = ["arg"];
         const SOFTMAX_HINTS: [&str; 6] = ["acc", "r", "max", "arg", "weight", "total"];
+        const NORM_HINTS: [&str; 3] = ["sum", "squares", "root"];
         let hints = |op: &Op| -> &'static [&'static str] {
             match op {
                 Op::Linear(_) | Op::Dot(_) => &LINEAR_HINTS,
@@ -2425,13 +2732,15 @@ impl ModelWitness {
                 Op::Add(_) => &ADD_HINTS,
                 Op::MaxPool(_) => &MAX_POOL_HINTS,
                 Op::Softmax(_) => &SOFTMAX_HINTS,
+                Op::Norm(_) => &NORM_HINTS,
             }
         };
         // A hint has an entry for each output element, but for some of a
-        // softmax's.
+        // softmax's and for a layer normalization's.
         let len = |op: &Op, part: &str| match (op, part) {
             (Op::Softmax(op), "max" | "arg" | "total") => op.runs(),
             (Op::Softmax(op), "weight") => op.runs() * op.keys,
+            (Op::Norm(op), _) => op.positions,
             _ => op.n_out(),
         };
         let mut witness = Npz::open(&dir.join("witness.npz"))?;
@@ -2465,6 +2774,7 @@ impl ModelWitness {
             let (b_lo, b_hi, d) = (hint("b_lo")?, hint("b_hi")?, hint("d")?);
             let arg = hint("arg")?;
             let (max, weight, total) = (hint("max")?, hint("weight")?, hint("total")?);
+            let (sum, squares, root) = (hint("sum")?, hint("squares")?, hint("root")?);
             layers.push(LayerWitness {
                 y: read(op.output().to_string(), DType::I8, n)?,
                 pre: read(key("pre"), DType::I8, n)?,
@@ -2478,6 +2788,9 @@ impl ModelWitness {
                 max,
                 weight,
                 total,
+                sum,
+                squares,
+                root,
             });
         }
         Ok(Self { x, layers })
@@ -3542,6 +3855,117 @@ mod tests {
         }
         assert_eq!((softmax_limbs(128), softmax_limbs(129)), (2, 3));
         assert_eq!((softmax_limbs(1), softmax_limbs(MAX_SOFTMAX_KEYS)), (2, 3));
+    }
+
+    #[test]
+    fn a_layer_normalization_by_hand() {
+        // Two channels, scaled by 1 and 2, at three positions.
+        let op = |shift| {
+            let (scale, gain, table) = (vec![1, 2], vec![10, -3], identity_table());
+            NormOp::new("n", "x", "y", 3, scale, gain, shift, table).unwrap()
+        };
+        let x = [5i8, 100, 0, 2, -50, 0];
+        // Scaled: 5 and 4, 100 and -100, 0 and 0.
+        assert_eq!(
+            [0, 1, 2].map(|p| op(0).sums(&x, p)),
+            [(9, 41, 1), (0, 20000, 200), (0, 0, 0)].map(|(sum, squares, root)| NormSums {
+                sum,
+                squares,
+                root
+            })
+        );
+        // Deviations 1 and -1, times 10 and -3, over 2: 5 and 1.5. Then 200
+        // and -200, over 201: 9.95 and 2.99. Then nothing over 1.
+        let w = LayerWitness::honest(&op(0).into(), &[&x]);
+        assert_eq!(w.pre, vec![5, 10, 0, 2, 3, 0]);
+        // Over twice as much: 2.5, 4.98, 0.75, 1.49. Halves round up.
+        let w = LayerWitness::honest(&op(1).into(), &[&x]);
+        assert_eq!(w.pre, vec![3, 5, 0, 1, 1, 0]);
+        assert_eq!(
+            (w.sum, w.squares, w.root),
+            (vec![9, 0, 0], vec![41, 20000, 0], vec![1, 200, 0])
+        );
+        assert!(w.acc.is_empty() && w.q.is_empty() && w.r.is_empty());
+    }
+
+    #[test]
+    fn a_layer_normalizations_bounds() {
+        // 192 channels, as DeiT-Tiny has: n q is at most 192^2 * 2^14.
+        let bound = norm_bound(&[1; 192], &[1000; 192], 5).unwrap();
+        assert_eq!(bound.root, 192 * 128);
+        // 128 * (190 + 192) is how far one channel can be from the rest.
+        assert_eq!(bound.numerator, 1000 * 128 * (192 + 190));
+        assert_eq!(bound.bits, 29);
+        // One channel of scale 4 raises both.
+        let mut scale = [1; 192];
+        scale[7] = 4;
+        let wider = norm_bound(&scale, &[1000; 192], 5).unwrap();
+        assert_eq!(wider.numerator, 1000 * 128 * (190 * 4 + 195));
+        assert_eq!(wider.root, ((192u64 * 207) << 14).isqrt());
+        // The bounds are reached, or nearly: the worst input for a channel.
+        let op = |scale: Vec<i32>, gain: Vec<i32>, shift| {
+            NormOp::new("n", "x", "y", 1, scale, gain, shift, identity_table()).unwrap()
+        };
+        let one = op(scale.to_vec(), vec![1000; 192], 5);
+        let mut x = vec![127i8; 192];
+        x[7] = -128;
+        let sums = one.sums(&x, 0);
+        let reached = one.numerator(7, -128, sums.sum).unsigned_abs();
+        assert!(reached <= wider.numerator && reached * 100 > wider.numerator * 99);
+        let halves: Vec<i8> = (0..192)
+            .map(|k| if k % 2 == 0 { -128 } else { 127 })
+            .collect();
+        let root = one.sums(&halves, 0).root as u64;
+        assert!(root <= wider.root && root * 100 > wider.root * 98);
+
+        // What is refused. The squares of the scales, over all the channels.
+        assert!(norm_bound(&[1; 2047], &[1; 2047], 0).is_ok());
+        assert!(norm_bound(&[1; 2048], &[1; 2048], 0).is_err());
+        assert!(norm_bound(&[4; 511], &[1; 511], 0).is_ok());
+        assert!(norm_bound(&[4; 512], &[1; 512], 0).is_err());
+        // The squares alone, where there are few channels.
+        assert!(norm_bound(&[255], &[1], 0).is_ok());
+        assert!(norm_bound(&[256], &[1], 0).is_err());
+        // The division: the gains, and the shift.
+        assert!(norm_bound(&[1; 192], &[8000; 192], 5).is_ok());
+        assert!(norm_bound(&[1; 192], &[11000; 192], 5).is_err());
+        assert!(norm_bound(&[1; 192], &[1; 192], 7).is_ok());
+        assert!(norm_bound(&[1; 192], &[1; 192], 8).is_err());
+        for (scale, gain, shift) in [
+            (vec![], vec![], 0),
+            (vec![1, 1], vec![1], 0),
+            (vec![1, 0], vec![1, 1], 0),
+            (vec![1, -1], vec![1, 1], 0),
+            (vec![1, 1 << 16], vec![1, 1], 0),
+            (vec![1, 1], vec![i32::MIN, 1], 0),
+            (vec![1, 1], vec![1, 1], 30),
+        ] {
+            assert!(
+                norm_bound(&scale, &gain, shift).is_err(),
+                "{scale:?} {gain:?} {shift}"
+            );
+        }
+        let table = identity_table();
+        assert!(NormOp::new("n", "x", "y", 0, vec![1], vec![1], 0, table).is_err());
+    }
+
+    /// What the two equations of a root's row rest on: that their sides
+    /// cannot differ by the product of the two moduli.
+    #[test]
+    fn a_layer_normalizations_root_cannot_wrap() {
+        let p = (1i64 << 31) - 1;
+        let variance = 1i64 << (2 * NORM_ROOT_BITS);
+        let root = 1i64 << NORM_ROOT_BITS;
+        // n q and m^2 below 2^36, the root below 2^18, a distance of 24 bits.
+        let (high, low) = (variance, -(variance + root * root + (1 << 24)));
+        assert!(high < 256 * p && -low < 256 * p);
+        // The low bytes' equation, with its carry, holds over the integers.
+        assert!(255 * 255 * 3 + 255 + 256 * (1 << 16) < p);
+        // The carry of an honest row is in range.
+        let least: i64 = -(2 * 255 * 255 + 255);
+        assert!(least.div_euclid(256) + 512 >= 0);
+        // The division's two range checks, at their widest.
+        assert!((1i64 << 30) - 2 + (1 << 30) < p);
     }
 
     #[test]

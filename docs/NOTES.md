@@ -1555,6 +1555,98 @@ Inferences of the trained transformer on images of the test set are proved from 
 - One training run, so nothing is known of how the accuracy varies.
 - The removal checks were run on the prover's library tests and on `tests/test_softmax.py`, not on the whole suite.
 
+## Milestone 20: layer normalization, and the cost of DeiT-Tiny's shape
+
+The third of the five milestones in [`TRANSFORMERS.md`](TRANSFORMERS.md). Nearly every pre-trained transformer has layer normalization, and it cannot be folded into other layers as batch normalization can: it divides by a standard deviation that depends on the token.
+
+### The decision the milestone began with
+
+Whether a residual stream's channels may have scales of their own was left for an integer prototype. It was tried on DeiT-Tiny in exact integers, outside the repository, and turned out simpler than it had been proposed: one small whole number for each channel, the same through the whole stream. 71.6% of Imagenette's validation images without, 74.3% with numbers up to 4, 76.0% in real numbers. The table is in `TRANSFORMERS.md`. The owner chose to have them, and to lift the limit on the number of channels with them.
+
+### What was built
+
+- **Layer normalization**, in the spec, the Rust model (`NormOp`) and the Python package (`LayerNormParams`, `st.layer_norm`), with a scale and a gain for each channel.
+- **A layer norm table** (`LayerNormEval`), a row for each element: the position's two sums, the rounded and saturated quotient, and the activation.
+- **A root table** (`RootEval`), a row for each position: that the divisor is the root the sums give, for a variance of up to 36 bits.
+- **`ptq.quantize_layer_norm` and `ptq.channel_scales`**: the parameters a trained normalization calls for, and each channel's whole number.
+- **A second trained transformer**, the first one's twin with layer normalization. The two example scripts take `--layer-norm`.
+- **`norm` and `vit` families in the measurement program.** `vit:192:3:14:12:16` is the shape of DeiT-Tiny but for its class token and position embedding.
+
+### The trained model
+
+The network and training of milestone 19 with layer normalization in the blocks and before the mean; 878,090 weights, biases and gains.
+
+| | Real | int8 |
+| --- | --- | --- |
+| 5,000 images kept out of training | 87.88% | 87.82% |
+| 10,000 test images | 87.70% | 87.17% |
+
+Every scale in it is 1. A small network trained here has no channels like DeiT-Tiny's. The percentile hardly matters: 87.74% to 87.82% on the images kept out.
+
+### The exit test
+
+Inferences of that transformer on images of the test set are proved from Python, with the insecure test parameters and with the draft ones. In a small network, each of these claims is refused or rejected, with everything after it honest and the output that results: a root too large, too small, zero, or another position's; a false sum, alone and with the root it would give; false squares with the root they would give; and a quotient one too large, or at either end of int8.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. `cargo test`, in both profiles: 303 and 3 pass.
+- `cargo check --no-default-features --lib`: the verifier still builds without the prover.
+- `uv run pytest`: 1,266 passed, 19 skipped, all nineteen "too slow on the emulator". 74 of the passes are new, in `tests/test_layer_norm.py` and `tests/test_trained_transformer.py`.
+- The trained transformer, sixteen test images proved in one call with the draft parameters: 0.64 s to prove each, 37 ms to verify, proofs of 1.69 MB, all accepted. Making the witness takes 1.18 s an image.
+- With random weights and the draft parameters (`docs/measurements/m20.jsonl`), best of three runs:
+
+| Shape | Operations | Weights | Multiplies | Columns | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `norm:192:14`: one normalization of 196 tokens of 192 channels | 1 | | | 147 | 227 ms | 19 ms | 449 kB | 304 MB |
+| `vit:128:4:8:6:4`: near the small transformer | 76 | 1.3 million | 82 million | 2,322 | 637 ms | 22 ms | 1,602 kB | 1,220 MB |
+| `vit:192:3:14:12:16`: DeiT-Tiny's | 148 | 5.7 million | 1,247 million | 1,772 | 8.1 s | 42 ms | 1,546 kB | 12.2 GB |
+
+- **The whole of DeiT-Tiny's shape proves in 8.1 seconds.** The proposal's estimate, with existing layers in the place of the new ones, was 13.5 s and 15.3 GB.
+- **Two thirds of its committed cells are rescales.** The layer normalizations hold 12%, the dot checks 6%, the matmul checks 5%, the softmaxes 5% and the divisions 4%. If this is to be cheaper, the rescale table is the place to look.
+- **By the arithmetic in `MEASUREMENTS.md` such a proof is near 93 bits**, which is what the proposal expected of its size. That arithmetic is as unreviewed as it was.
+
+### Things learned
+
+- **A second modulus is cheaper than limbs.** The variance does not fit the field. Splitting every product into limbs was the plan. Checking the same equation on the lowest bytes took one constraint and two cells, and together with the field it settles numbers of up to 39 bits.
+- **The end of int8 can be its own selector.** A saturated value says which side it is saturated on, so the bound on that side can be waived by a factor that is zero there. The rescale table's saturation has two selector bits, a distance and its limbs for the same job. This form there would save cells in the largest table there is. It was not tried.
+- **What broke DeiT-Tiny was three channels.** With whole numbers up to 4, 189 of 192 channels have a 1.
+- **A root from floating point needs its correction, and small tests do not show it.** Below 2^24 a float32 holds every integer. The first tests had no variance large enough for the correction to matter.
+
+### What changed for the existing tests
+
+- Six test files and two stored models' `model.json` name the arithmetizer.
+- The trained transformer's tests run for both models.
+- No negative test was changed or removed.
+
+### Checking that the tests bite
+
+47 removals or alterations, made in a copy of the repository: 27 in the prover and 20 in the Python package.
+
+| Altered | Caught by |
+| --- | --- |
+| Either sum along a position left free; the whole sum or the divisor free to change along it, or the sum not compared with the running one | The altered columns; a channel normalized with another sum or divisor; a false sum |
+| Either bound on the quotient, or the lookups of either distance | False quotients: one off, at either end of int8, and within where they are past it |
+| Values not read; the root table not tied to the layer norm table; the divisor not the root's | Other values; another position's root; a divisor that is not the root's |
+| The variance's equation in the field | A root that is right only modulo 256 |
+| The same equation modulo 256, or its carry's lookup | Every root that is right only in the field |
+| The bound that makes the root the largest | Roots too small by 1, 7 and 60 |
+| The lookups of the sum's, the squares' or the root's limbs | A lowest limb that is not a byte and solves the equation |
+| The table list: any width, no root table; each of the four bounds in the model | The table-list test and the bounds' tests |
+| The reference or tinygrad's version with another root, rounding or width; the bounds in Python; parameters written, read back or compared wrongly; the rules of `ptq` | The by-hand test, exact fractions, tinygrad against the reference, the limits, the round trip, the run tests, the real normalization |
+
+**Two things this turned up.**
+
+- **Five of the prover's rules were at first caught only by the test that counts a table's columns and constraints.** That shows a rule is gone, not that it was needed. A forgery was written for each, in which all else holds, and each is accepted without its rule.
+- **The correction of tinygrad's root could be removed unnoticed.** It is now a function with a test of its own, on numbers for which the plain root is wrong.
+
+### Not covered
+
+- A trained network that needs the channel scales. They are tested in a small network with random weights, and on DeiT-Tiny in the prototype only.
+- DeiT-Tiny itself. Its class token and position embedding need constants, joining and taking part of a tensor, which are milestone 21.
+- Variances between 2^33 and 2^36 in a proof. The bounds and the argument cover them.
+- One training run.
+- The removal checks were run on the prover's library tests and on `tests/test_layer_norm.py`, not on the whole suite.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

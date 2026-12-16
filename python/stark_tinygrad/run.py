@@ -16,6 +16,7 @@ from .export import (
     DotValues,
     LayerValues,
     ModelDescription,
+    NormValues,
     PoolValues,
     ScaledAddValues,
     SoftmaxValues,
@@ -23,12 +24,21 @@ from .export import (
     dot_values,
     hint_parts,
     layer_values,
+    norm_values,
     pool_values,
     scaled_add_values,
     softmax_values,
 )
 from .quant import QuantError
-from .trace import ADD, CHANNEL_DOT, CONV2D, MAX_POOL2D, SOFTMAX_AVERAGE, record
+from .trace import (
+    ADD,
+    CHANNEL_DOT,
+    CONV2D,
+    LAYER_NORM,
+    MAX_POOL2D,
+    SOFTMAX_AVERAGE,
+    record,
+)
 
 
 @dataclass
@@ -39,7 +49,13 @@ class Witness:
 
     x: np.ndarray
     layers: list[
-        LayerValues | AddValues | ScaledAddValues | PoolValues | DotValues | SoftmaxValues
+        LayerValues
+        | AddValues
+        | ScaledAddValues
+        | PoolValues
+        | DotValues
+        | SoftmaxValues
+        | NormValues
     ]
 
     @property
@@ -77,7 +93,7 @@ class Witness:
 def _same_params(a, b, kind: str) -> bool:
     if a is b:
         return True
-    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE):
+    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM):
         return a == b
     if kind == MAX_POOL2D:
         return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
@@ -144,6 +160,12 @@ def run(
             acc = got.acc.numpy().astype(np.int64).reshape(-1)
             if not np.array_equal(values.acc, acc) or not np.array_equal(values.q, q.reshape(-1)):
                 raise QuantError(f"layer {op.name}: tinygrad's averages are not the spec's")
+        elif op.kind == LAYER_NORM:
+            # The sums and roots are found here. The quotients they lead to
+            # must be tinygrad's.
+            values = norm_values(op, inputs[0])
+            if not np.array_equal(values.q, q.reshape(-1)):
+                raise QuantError(f"layer {op.name}: tinygrad's quotients are not the spec's")
         elif op.kind == MAX_POOL2D:
             # Which element holds each maximum is found here, through the
             # exported wiring. The maximum itself is tinygrad's.

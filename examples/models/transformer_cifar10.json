@@ -12,6 +12,7 @@
     "label_smoothing": 0.1,
     "drop_path": 0.1,
     "augmentation": "random crop from a padding of 4, flip, and a square of 8 blanked",
+    "normalization": "batch normalization",
     "batch_normalization": "folded into the layers beside it before quantization",
     "images": 45000,
     "backend": "NV"

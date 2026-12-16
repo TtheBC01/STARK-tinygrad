@@ -59,6 +59,16 @@
 //!                         a third 1 x 1 convolution, averaged with the
 //!                         scores' weights. One block's attention, but for
 //!                         its output projection.
+//! norm:WIDTH:SIDE         one layer normalization of WIDTH channels at
+//!                         SIDE x SIDE positions.
+//! vit:WIDTH:HEADS:SIDE:DEPTH:PATCH  a vision transformer: non-overlapping
+//!                         patches of a three-channel image, SIDE x SIDE of
+//!                         them, DEPTH blocks of layer normalization,
+//!                         attention, layer normalization and two linear
+//!                         layers with 4 WIDTH channels between, a last
+//!                         normalization, the mean of the tokens and a dense
+//!                         layer to 1,000. vit:192:3:14:12:16 is DeiT-Tiny,
+//!                         but for its class token and position embedding.
 //! ```
 //!
 //! The weights are random. Nothing here is a trained model. The `resnet`
@@ -87,7 +97,7 @@ use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, Table
 use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::{
     identity_table, relu_table, AddOp, ConvShape, DotOp, LinearOp, MacWiring, Matmul, MaxPoolOp,
-    Model, ModelWitness, Op, SoftmaxOp,
+    Model, ModelWitness, NormOp, Op, SoftmaxOp,
 };
 use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
 use stark_tinygrad_prover::verify::verify;
@@ -240,6 +250,37 @@ impl Builder {
         output
     }
 
+    /// The mean over all positions, for any number of them: a weight of one
+    /// and the nearest power of two.
+    fn token_mean(&mut self, input: usize, channels: usize, side: usize) -> usize {
+        let window = side * side;
+        let shape = ConvShape {
+            c_in: channels,
+            h: side,
+            w: side,
+            c_out: channels,
+            kernel: [side, side],
+            stride: [1, 1],
+            padding: [0, 0],
+        };
+        let output = self.next_tensor();
+        let op = LinearOp::grouped_conv(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            shape,
+            channels,
+            window.ilog2().saturating_sub(3).max(1),
+            vec![1i8; channels * window],
+            vec![0; channels],
+            identity_table(),
+        )
+        .expect("a mean within the accumulator bound");
+        self.count(&op);
+        self.ops.push(op.into());
+        output
+    }
+
     /// A depthwise 3 x 3 convolution: a group for each channel.
     fn depthwise(&mut self, input: usize, channels: usize, hw: usize, stride: usize) -> usize {
         let shape = ConvShape {
@@ -338,6 +379,46 @@ impl Builder {
         self.multiplies += (channels * positions * positions) as u64;
         self.ops.push(op.into());
         output
+    }
+
+    /// A layer normalization of `channels` x `side` x `side`, with one channel
+    /// at a scale of 4 and gains that spread the result over int8.
+    fn norm(&mut self, input: usize, channels: usize, side: usize) -> usize {
+        let output = self.next_tensor();
+        let mut scale = vec![1; channels];
+        scale[channels / 2] = 4;
+        let gain = (0..channels)
+            .map(|_| 600 + (self.rng.next() % 800) as i32)
+            .collect();
+        let op = NormOp::new(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            side * side,
+            scale,
+            gain,
+            5,
+            identity_table(),
+        )
+        .expect("a layer normalization within its bounds");
+        self.parameters += channels as u64;
+        self.ops.push(op.into());
+        output
+    }
+
+    /// A block of a transformer with layer normalization before each half.
+    fn block(&mut self, input: usize, width: usize, heads: usize, side: usize) -> usize {
+        let n = width * side * side;
+        let h = self.norm(input, width, side);
+        let [q, k, v] = [0, 1, 2].map(|_| self.conv(h, (width, width), side, 1, 1, false));
+        let scores = self.dot(q, k, width, heads, side);
+        let average = self.softmax(scores, v, width, heads, side);
+        let out = self.conv(average, (width, width), side, 1, 1, false);
+        let x = self.add_scaled(input, out, n, [0, 1], 1);
+        let h = self.norm(x, width, side);
+        let h = self.conv(h, (width, 4 * width), side, 1, 1, true);
+        let down = self.conv(h, (4 * width, width), side, 1, 1, false);
+        self.add_scaled(x, down, n, [0, 1], 1)
     }
 
     /// The softmax average of `channels` x `side` x `side` values, by scores
@@ -563,6 +644,36 @@ fn build(spec: &str) -> Result<Built, String> {
                 ),
             )
         }
+        "norm" => {
+            let (width, side) = (number(1)?, number(2)?);
+            b.norm(0, width, side);
+            let tokens = side * side;
+            (
+                width * tokens,
+                format!("layer normalization, {width} channels, {tokens} positions"),
+            )
+        }
+        "vit" => {
+            let (width, heads, side) = (number(1)?, number(2)?, number(3)?);
+            let (depth, patch) = (number(4)?, number(5)?);
+            if width % heads != 0 {
+                return Err(format!("{spec:?}: the heads must divide the width"));
+            }
+            let mut at = b.conv_padded(0, (3, width), side * patch, patch, patch, 0, false);
+            for _ in 0..depth {
+                at = b.block(at, width, heads, side);
+            }
+            at = b.norm(at, width, side);
+            at = b.token_mean(at, width, side);
+            b.dense(at, width, 1000, false);
+            (
+                3 * (side * patch).pow(2),
+                format!(
+                    "vision transformer, {depth} blocks, {width} channels, {heads} heads, {} tokens",
+                    side * side
+                ),
+            )
+        }
         family @ ("scores" | "keys" | "attention") => {
             let (width, heads, side) = (number(1)?, number(2)?, number(3)?);
             if width % heads != 0 {
@@ -636,6 +747,8 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::DotCheck { .. } => "dot_check",
         TableSpec::Softmax { .. } => "softmax",
         TableSpec::Division { .. } => "division",
+        TableSpec::LayerNorm { .. } => "layer_norm",
+        TableSpec::Root { .. } => "root",
         TableSpec::Exponential { .. } => "exponential",
         TableSpec::Rescale { .. } => "rescale",
         TableSpec::Add { .. } => "add",
@@ -800,7 +913,7 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         .iter()
         .map(|op| match op {
             Op::Linear(_) | Op::Dot(_) | Op::Softmax(_) => op.n_out() as u64 - 1,
-            Op::Add(_) | Op::MaxPool(_) => 0,
+            Op::Add(_) | Op::MaxPool(_) | Op::Norm(_) => 0,
         })
         .sum();
     let total = size(&commitment.tables);

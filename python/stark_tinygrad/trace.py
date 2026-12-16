@@ -31,10 +31,19 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 
 from . import quant
-from .quant import AddParams, ConvParams, DotParams, LinearParams, MaxPoolParams, QuantError, SoftmaxParams
+from .quant import (
+    AddParams,
+    ConvParams,
+    DotParams,
+    LayerNormParams,
+    LinearParams,
+    MaxPoolParams,
+    QuantError,
+    SoftmaxParams,
+)
 
 LINEAR, CONV2D, ADD, MAX_POOL2D = "linear", "conv2d", "add", "max_pool2d"
-CHANNEL_DOT, SOFTMAX_AVERAGE = "channel_dot", "softmax_average"
+CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM = "channel_dot", "softmax_average", "layer_norm"
 
 
 @dataclass
@@ -44,7 +53,15 @@ class RecordedOp:
 
     kind: str
     #: The parameters, of the class for its kind.
-    params: LinearParams | ConvParams | MaxPoolParams | AddParams | DotParams | SoftmaxParams
+    params: (
+        LinearParams
+        | ConvParams
+        | MaxPoolParams
+        | AddParams
+        | DotParams
+        | SoftmaxParams
+        | LayerNormParams
+    )
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
     #: The tensors the layer read, as indices: 0 is the model's input and
@@ -52,13 +69,14 @@ class RecordedOp:
     inputs: tuple[int, ...]
     #: The same tensors, as the layer read them.
     input_tensors: tuple[Tensor, ...]
-    #: The accumulators. None for a max pooling and for an add that does
-    #: not shift; for an add that does, the sum of its shifted inputs, and
+    #: The accumulators. None for a max pooling, a layer normalization and
+    #: an add that does not shift; for an add that does, the sum of its shifted inputs, and
     #: for a softmax the weighted sums that it divides.
     acc: Tensor | None
     #: The value that is saturated: the rescaled accumulator, or for an add
     #: the sum of its inputs. For a max pooling it is the maximum, and for a
-    #: softmax the average, which are int8 already.
+    #: softmax the average, which are int8 already. For a layer
+    #: normalization it is the rounded quotient.
     q: Tensor
     #: The saturated value, before any activation.
     pre: Tensor
@@ -166,6 +184,12 @@ class Recorder:
         acc = acc.realize()
         q = quant.rounded_quotient(acc, total).realize()
         return self._append(SOFTMAX_AVERAGE, params, inputs, (scores, values), acc, q)
+
+    def layer_norm(self, x: Tensor, params: LayerNormParams) -> Tensor:
+        index = self._require(x, "a layer normalization")
+        params.output_shape(tuple(x.shape))
+        q = quant.layer_norm_quotient(x, params).realize()
+        return self._append(LAYER_NORM, params, (index,), (x,), None, q)
 
     def max_pool2d(self, x: Tensor, params: MaxPoolParams) -> Tensor:
         index = self._require(x, "a max pooling")
@@ -284,6 +308,16 @@ def softmax_average(
     if recorder is None:
         return quant.softmax_average(scores, values, params)
     return recorder.softmax_average(scores, values, params)
+
+
+def layer_norm(x: Tensor, params: LayerNormParams) -> Tensor:
+    """Layer normalization over the channels of each position of a (channels,
+    height, width) int8 tensor: see `quant.LayerNormParams`, and
+    `ptq.quantize_layer_norm` for the parameters a trained one calls for."""
+    recorder = _active.get()
+    if recorder is None:
+        return quant.layer_norm(x, params)
+    return recorder.layer_norm(x, params)
 
 
 def activation(x: Tensor, table: np.ndarray) -> Tensor:

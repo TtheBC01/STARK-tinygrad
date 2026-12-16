@@ -1,8 +1,9 @@
 """Proves inferences of a trained transformer on CIFAR-10 images, end to end.
 
-The model is the one `examples/train_transformer_cifar10.py` trained and
-quantized, stored in `examples/models/transformer_cifar10/`. It is a small
-vision transformer:
+There are two models, which `examples/train_transformer_cifar10.py` trained
+and quantized. They are stored in `examples/models/transformer_cifar10/` and
+`examples/models/transformer_ln_cifar10/`, and are one small vision
+transformer with two kinds of normalization:
 
     two 3x3 convolutions with stride 2, ReLU between them: 64 tokens, one
         for each place of an 8 x 8 grid, of 128 channels
@@ -15,17 +16,23 @@ vision transformer:
             the input
     the mean over the tokens, and a dense layer to the ten scores
 
-A linear layer applied to every token is a 1x1 convolution. The network was
-trained with batch normalization where a transformer usually has layer
-normalization, and it is folded into the layers that read it: the model here
-has none.
+A linear layer applied to every token is a 1x1 convolution. Before each
+attention, before each pair of linear layers and before the mean, the tokens
+are normalized:
+
+* The first model was trained with batch normalization, which is folded into
+  the layers that read it. Nothing of it is left to prove.
+* The second has layer normalization, as nearly every transformer does. It
+  divides by a standard deviation that depends on the token, and is proved.
 
 What a proof states is: the committed model, on this image, produces these
 ten scores. The products in it are of two kinds. Most are of a computed
 tensor with the model's weights. Those of attention are of two computed
 tensors, and the softmax divides by a number that depends on the image.
 
-    uv run python examples/transformer_cifar10.py [work directory] [--download]
+    uv run python examples/transformer_cifar10.py [work directory] [--layer-norm] [--download]
+
+Without `--layer-norm` it is the first model.
 
 The images are CIFAR-10's test set, read from tinygrad's download cache. If
 it is not there, nothing is fetched unless `--download` is given.
@@ -56,6 +63,8 @@ from stark_tinygrad.export import read_layers  # noqa: E402
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "transformer_cifar10"
 FACTS_PATH = MODEL_PATH.with_suffix(".json")
+LAYER_NORM_MODEL_PATH = MODEL_PATH.with_name("transformer_ln_cifar10")
+LAYER_NORM_FACTS_PATH = LAYER_NORM_MODEL_PATH.with_suffix(".json")
 
 CHANNELS = 128
 HEADS = 4
@@ -65,11 +74,11 @@ HIDDEN = 256
 GRID = 8
 
 
-def load_model(path: Path = MODEL_PATH, *, device: str | None = None):
-    """The stored model: a function made of the package's layer functions,
+def load_model(path: Path | None = None, *, device: str | None = None):
+    """A stored model, the first unless told: a function made of the package's layer functions,
     and its description. The layers are checked against the spec as they are
     read, and exporting checks the model against what tinygrad computes."""
-    input_shape, entries = read_layers(path)
+    input_shape, entries = read_layers(MODEL_PATH if path is None else path)
     index = {"t0": 0} | {entry["output"]: k + 1 for k, entry in enumerate(entries)}
     steps = [(entry["layer"], tuple(index[name] for name in entry["inputs"])) for entry in entries]
     model = model_from_steps(steps)
@@ -81,6 +90,7 @@ def main(
     *,
     images: np.ndarray,
     labels: np.ndarray | None = None,
+    path: Path | None = None,
     device: str | None = None,
     parameters: str = INSECURE_TEST_PARAMETERS,
 ) -> dict:
@@ -98,7 +108,7 @@ def main(
         return result
 
     # Once per model. Loading it exports it.
-    model, description = timed("load", lambda: load_model(MODEL_PATH, device=device))
+    model, description = timed("load", lambda: load_model(path, device=device))
     commitment = timed("setup", lambda: st.setup(description, model_dir, parameters=parameters))
 
     # Per inference: run each image, then prove them all with one call, which
@@ -142,14 +152,16 @@ def main(
 
 
 if __name__ == "__main__":
-    arguments = [a for a in sys.argv[1:] if a != "--download"]
+    arguments = [a for a in sys.argv[1:] if not a.startswith("--")]
+    layer_norm = "--layer-norm" in sys.argv[1:]
     data = resnet.load_cifar10(download="--download" in sys.argv[1:])
     if data is None:
         print("CIFAR-10 is not in tinygrad's download cache. Run again with --download to fetch it.")
         sys.exit(2)
-    facts = json.loads(FACTS_PATH.read_text())
+    facts = json.loads((LAYER_NORM_FACTS_PATH if layer_norm else FACTS_PATH).read_text())
     print(
-        f"trained transformer: {facts['int8_test_accuracy']:.2%} of CIFAR-10's test set right in "
+        f"trained transformer, {facts['training']['normalization']}: "
+        f"{facts['int8_test_accuracy']:.2%} of CIFAR-10's test set right in "
         f"int8, {facts['float_test_accuracy']:.2%} before quantization"
     )
     with tempfile.TemporaryDirectory() as tmp:
@@ -157,6 +169,7 @@ if __name__ == "__main__":
             Path(arguments[0]) if arguments else Path(tmp),
             images=data["test_images"][:8],
             labels=data["test_labels"][:8],
+            path=LAYER_NORM_MODEL_PATH if layer_norm else MODEL_PATH,
         )
     count = len(result["accepted"])
     for k in range(count):

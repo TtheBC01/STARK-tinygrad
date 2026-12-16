@@ -16,13 +16,22 @@ from tinygrad import Tensor, TinyJit, dtypes
 
 from . import quant
 from .export import Layer, ModelDescription
-from .quant import AddLayer, ConvLayer, DenseLayer, DotLayer, QuantError, SoftmaxLayer
+from .quant import (
+    AddLayer,
+    ConvLayer,
+    DenseLayer,
+    DotLayer,
+    LayerNormLayer,
+    QuantError,
+    SoftmaxLayer,
+)
 from .trace import (
     activation,
     add,
     channel_dot,
     conv2d,
     flatten,
+    layer_norm,
     linear,
     max_pool2d,
     softmax_average,
@@ -67,6 +76,8 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
             elif isinstance(layer, SoftmaxLayer):
                 softmax = layer.softmax
                 y = softmax_average(h, values[inputs[1]], softmax.weights, shape=softmax.shape)
+            elif isinstance(layer, LayerNormLayer):
+                y = layer_norm(h, layer.norm)
             else:
                 pool = layer.pool
                 y = max_pool2d(h, pool.kernel, pool.stride, pool.padding)
@@ -129,6 +140,8 @@ def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
         total = weight.sum(axis=3).unsqueeze(2)
         q = quant.rounded_quotient(products.sum(axis=4), total)
         return q.reshape(n, channels, oh, ow)
+    if isinstance(layer, LayerNormLayer):
+        return quant.layer_norm_quotient(inputs[0], layer.norm, axis=1)
     pool = layer.pool
     return _windows(h, pool.kernel, pool.stride, pool.padding, quant.INT8_MIN).max(axis=(4, 5))
 
@@ -140,7 +153,7 @@ def _shift(layer: Layer) -> int:
         return layer.conv.shift
     if isinstance(layer, DotLayer):
         return layer.dot.shift
-    # A max pooling and a softmax have none.
+    # A max pooling, a softmax and a layer normalization have none.
     return layer.shift if isinstance(layer, AddLayer) else 0
 
 

@@ -1,6 +1,7 @@
-"""Milestone 19's exit test: a trained transformer.
+"""The exit tests of milestones 19 and 20: trained transformers.
 
-A small vision transformer trained on CIFAR-10 with batch normalization,
+One small vision transformer trained on CIFAR-10 twice, with batch
+normalization (milestone 19) and with layer normalization (milestone 20),
 quantized and proved. `st.quantize` does not take attention yet, so the
 conversion is in the training script, and is tested here with it.
 
@@ -24,14 +25,27 @@ from stark_tinygrad.evaluate import model_from_steps
 transformer = load_example("transformer_cifar10")
 
 
-@pytest.fixture(scope="module")
-def stored():
-    return transformer.load_model()
+@pytest.fixture(scope="module", params=["batch normalization", "layer normalization"])
+def normalization(request):
+    return request.param
 
 
 @pytest.fixture(scope="module")
-def facts():
-    return json.loads(transformer.FACTS_PATH.read_text())
+def model_path(normalization):
+    return {
+        "batch normalization": transformer.MODEL_PATH,
+        "layer normalization": transformer.LAYER_NORM_MODEL_PATH,
+    }[normalization]
+
+
+@pytest.fixture(scope="module")
+def stored(model_path):
+    return transformer.load_model(model_path)
+
+
+@pytest.fixture(scope="module")
+def facts(model_path):
+    return json.loads(model_path.with_suffix(".json").read_text())
 
 
 @pytest.fixture(scope="module")
@@ -42,7 +56,7 @@ def cifar():
     return data
 
 
-def test_the_stored_model_is_a_transformer(stored, facts):
+def test_the_stored_model_is_a_transformer(stored, facts, normalization):
     _, description = stored
     ops, shapes = description.ops, description.shapes
     kinds = [op.kind for op in ops]
@@ -50,6 +64,10 @@ def test_the_stored_model_is_a_transformer(stored, facts):
     assert kinds.count("add") == 3 * transformer.DEPTH
     # Two for the stem, seven for each block and one for the mean.
     assert kinds.count("conv2d") == 2 + 7 * transformer.DEPTH + 1 and kinds[-1] == "linear"
+    # Two for each block and one before the mean, or none at all.
+    norms = 2 * transformer.DEPTH + 1 if normalization == "layer normalization" else 0
+    assert kinds.count("layer_norm") == norms
+    assert facts["training"]["normalization"] == normalization
     tokens = transformer.GRID**2
     producer = {op.output: op for op in ops}
     for op in ops:
@@ -86,6 +104,11 @@ def test_the_stored_scales_are_the_ones_the_shifts_call_for(stored, facts):
             temperature = math.sqrt(transformer.CHANNELS / transformer.HEADS)
             assert np.array_equal(op.params.weights, st.softmax_weights(f[0], temperature))
             assert by_tensor[op.output] == f[1]
+        elif op.kind == "layer_norm":
+            # A trained normalization has gains near one, whatever the scale
+            # of what it reads.
+            gain = op.params.gain * 2.0 ** -(by_tensor[op.output] + op.params.shift)
+            assert (op.params.scale == 1).all() and 0.1 < np.median(np.abs(gain)) < 3
 
 
 def test_the_record_says_quantizing_cost_at_most_a_point(facts):
@@ -131,24 +154,26 @@ def check_proved(result, images):
 
 
 def test_inferences_of_the_trained_transformer_on_made_up_images_are_proved(
-    prover_binary, tmp_path, monkeypatch
+    prover_binary, tmp_path, monkeypatch, model_path
 ):
     """Needs no dataset: the trained model, on images that are noise."""
     monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
     images = made_up_images(19, 2)
-    result = transformer.main(tmp_path, images=images)
+    result = transformer.main(tmp_path, images=images, path=model_path)
     check_proved(result, images)
     assert result["labels"] is None
 
 
 @pytest.mark.parametrize("parameters", ["insecure-test", "unreviewed-draft-1"])
 def test_the_trained_transformer_is_proved_on_real_images(
-    prover_binary, tmp_path, monkeypatch, cifar, parameters
+    prover_binary, tmp_path, monkeypatch, cifar, model_path, parameters
 ):
-    """The milestone 19 exit test, on images of the test set."""
+    """The exit tests of milestones 19 and 20, on images of the test set."""
     monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
     images, labels = cifar["test_images"][:4], cifar["test_labels"][:4]
-    result = transformer.main(tmp_path, images=images, labels=labels, parameters=parameters)
+    result = transformer.main(
+        tmp_path, images=images, labels=labels, path=model_path, parameters=parameters
+    )
     check_proved(result, images)
     # The first four test images are a cat, two ships and an airplane.
     assert result["labels"] == [3, 8, 8, 0]
@@ -167,9 +192,9 @@ def trainer():
     return load_example("train_transformer_cifar10")
 
 
-def small_net(trainer, monkeypatch, blocks=1):
+def small_net(trainer, monkeypatch, blocks=1, normalization="batch normalization"):
     monkeypatch.setattr(trainer.transformer, "DEPTH", blocks)
-    return trainer.FloatTransformer()
+    return trainer.FloatTransformer(normalization)
 
 
 def test_folding_a_normalization_changes_nothing(trainer, monkeypatch):
@@ -193,13 +218,36 @@ def test_folding_a_normalization_changes_nothing(trainer, monkeypatch):
     assert np.allclose(folded.numpy(), block.query(block.norm1(x)).numpy(), atol=1e-4)
 
 
-def test_the_converted_model_follows_the_real_one(trainer, monkeypatch):
+def test_folding_a_layer_normalizations_offset_changes_nothing(trainer, monkeypatch):
+    """All that can be folded of one. What is left is what is measured."""
+    from tinygrad import Tensor
+
+    block = small_net(trainer, monkeypatch, normalization="layer normalization").blocks[0]
+    rng = np.random.default_rng(4)
+    norm, n = block.norm1, trainer.CHANNELS
+    norm.weight.assign(Tensor(rng.uniform(0.5, 2, n).astype(np.float32))).realize()
+    norm.bias.assign(Tensor(rng.uniform(-1, 1, n).astype(np.float32))).realize()
+    x = Tensor(rng.normal(size=(2, n, 8, 8)).astype(np.float32))
+    seen = []
+    whole = block.query(norm(x, lambda value: seen.append(value) or value))
+    weight, bias = trainer.normalized_before(block.query, norm)
+    assert np.allclose(weight, block.query.weight.numpy())
+    folded = seen[0].conv2d(Tensor(weight.astype(np.float32)), Tensor(bias.astype(np.float32)))
+    assert np.allclose(folded.numpy(), whole.numpy(), atol=1e-4)
+    # And it is a layer normalization.
+    values = x.numpy()
+    centred = values - values.mean(1, keepdims=True)
+    want = centred / values.std(1, keepdims=True) * norm.weight.numpy()[:, None, None]
+    assert np.allclose(seen[0].numpy(), want, atol=1e-4)
+
+
+def test_the_converted_model_follows_the_real_one(trainer, monkeypatch, normalization):
     """Every tensor of an untrained network with two blocks, converted: the
     int8 tensors are the real ones to within their rounding and what they
     inherit."""
     from tinygrad import Tensor
 
-    net = small_net(trainer, monkeypatch, blocks=2)
+    net = small_net(trainer, monkeypatch, blocks=2, normalization=normalization)
     images = made_up_images(5, 20)
     sizes = trainer.sizes_of(net, images)[100.0]
     c = trainer.convert(net, sizes)
@@ -235,7 +283,7 @@ def test_augmentation_blanks_a_square(trainer):
 
 
 def test_the_training_script_trains_quantizes_and_measures(
-    trainer, monkeypatch, capsys, tmp_path
+    trainer, monkeypatch, capsys, tmp_path, normalization
 ):
     """A short run of the script that made the stored model, on made-up data
     and with nothing written over the stored model."""
@@ -254,9 +302,11 @@ def test_the_training_script_trains_quantizes_and_measures(
     for name, value in dict(BATCH=64, EPOCHS=2, HELD_OUT=200, CALIBRATION=100).items():
         monkeypatch.setattr(trainer, name, value)
     monkeypatch.setattr(trainer, "PERCENTILES", (100.0, 99.9))
-    monkeypatch.setattr(trainer.transformer, "MODEL_PATH", tmp_path / "model")
-    monkeypatch.setattr(trainer.transformer, "FACTS_PATH", tmp_path / "model.json")
-    facts = trainer.main(write=True)
+    for name in ("MODEL_PATH", "LAYER_NORM_MODEL_PATH"):
+        monkeypatch.setattr(trainer.transformer, name, tmp_path / "model")
+    for name in ("FACTS_PATH", "LAYER_NORM_FACTS_PATH"):
+        monkeypatch.setattr(trainer.transformer, name, tmp_path / "model.json")
+    facts = trainer.main(write=True, normalization=normalization)
     assert "wrote" in capsys.readouterr().out
     assert json.loads((tmp_path / "model.json").read_text()) == facts
     assert facts["training"]["images"] == 400 and facts["test_images"] == 100

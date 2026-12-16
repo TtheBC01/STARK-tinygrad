@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .quant import INT8_MAX, INT8_MIN, QuantError
+from .quant import INT8_MAX, INT8_MIN, LayerNormParams, QuantError
 
 #: The largest scale chosen for a tensor. A tensor of very small values
 #: gains nothing from more fractional bits than this.
@@ -108,6 +108,63 @@ def quantize_layer(
         f_w=f_w,
         f_y=f_y,
     )
+
+
+#: The most bits a layer normalization's gains are kept to, beyond their
+#: whole part at the output's scale.
+NORM_GAIN_BITS = 6
+
+
+def quantize_layer_norm(
+    gain: np.ndarray, f_y: int, scale: np.ndarray | None = None
+) -> LayerNormParams:
+    """The parameters of a layer normalization with the given real gains and
+    an output at scale ``f_y``.
+
+    ``scale`` is an integer for each channel, where the input's channels are
+    not all at one scale: a channel with the integer ``a`` holds its values
+    divided by ``a``. Left out, every channel has 1.
+
+    Each gain becomes the integer nearest to ``gain * 2**(f_y + e)``, with the
+    largest ``e`` of up to `NORM_GAIN_BITS` that the spec's bounds allow.
+    """
+    gain = np.asarray(gain, dtype=np.float64)
+    if gain.ndim != 1 or gain.size == 0 or not np.isfinite(gain).all():
+        raise QuantError("a layer normalization has a finite gain for each channel")
+    if not isinstance(f_y, (int, np.integer)) or isinstance(f_y, bool) or f_y < 0:
+        raise QuantError(f"f_y must be a non-negative integer, got {f_y!r}")
+    if scale is None:
+        scale = np.ones(gain.size, dtype=np.int32)
+    refused = None
+    for e in range(NORM_GAIN_BITS, -1, -1):
+        integers = np.rint(gain * 2.0 ** (int(f_y) + e))
+        if np.abs(integers).max() >= 2**31:
+            continue
+        try:
+            return LayerNormParams(scale, integers.astype(np.int32), e)
+        except QuantError as error:
+            refused = error
+    raise QuantError("a layer normalization's gains are too large for the spec") from refused
+
+
+def channel_scales(sizes: np.ndarray, largest: int = 4) -> np.ndarray:
+    """An integer for each channel of a tensor, from how large each channel
+    gets, so that a few large channels do not cost the others their
+    precision: the largest channel has ``largest``, and another its share of
+    that, rounded, and at least 1.
+
+    A tensor held this way has each channel's values divided by its integer.
+    Where a residual stream has the same integers throughout, its adds need
+    nothing, and the layer normalizations that read it are given them.
+    """
+    sizes = np.asarray(sizes, dtype=np.float64)
+    if sizes.ndim != 1 or sizes.size == 0 or not np.isfinite(sizes).all() or sizes.min() < 0:
+        raise QuantError("channel sizes are finite, not negative, and one for each channel")
+    if not isinstance(largest, (int, np.integer)) or isinstance(largest, bool) or largest < 1:
+        raise QuantError(f"the largest channel scale must be a positive integer, got {largest!r}")
+    if sizes.max() == 0:
+        return np.ones(sizes.size, dtype=np.int32)
+    return np.maximum(np.rint(sizes / sizes.max() * int(largest)), 1).astype(np.int32)
 
 
 def add_shifts(f_a: int, f_b: int, f_y: int) -> tuple[tuple[int, int], int]:

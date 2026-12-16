@@ -32,6 +32,8 @@ from .quant import (
     DenseLayer,
     DotLayer,
     DotParams,
+    LayerNormLayer,
+    LayerNormParams,
     LinearParams,
     MaxPoolLayer,
     MaxPoolParams,
@@ -39,10 +41,19 @@ from .quant import (
     SoftmaxLayer,
     SoftmaxParams,
 )
-from .trace import ADD, CHANNEL_DOT, CONV2D, LINEAR, MAX_POOL2D, SOFTMAX_AVERAGE, record
+from .trace import (
+    ADD,
+    CHANNEL_DOT,
+    CONV2D,
+    LAYER_NORM,
+    LINEAR,
+    MAX_POOL2D,
+    SOFTMAX_AVERAGE,
+    record,
+)
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m19"
+ARITHMETIZER = "stark-tinygrad-air/m20"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
@@ -55,9 +66,12 @@ WIRING_PARTS_BY_KIND = {
     MAX_POOL2D: CONV_WIRING_PARTS,
     CHANNEL_DOT: (),
     SOFTMAX_AVERAGE: (),
+    LAYER_NORM: (),
 }
 
-Layer = DenseLayer | ConvLayer | AddLayer | MaxPoolLayer | DotLayer | SoftmaxLayer
+Layer = (
+    DenseLayer | ConvLayer | AddLayer | MaxPoolLayer | DotLayer | SoftmaxLayer | LayerNormLayer
+)
 KIND_OF_LAYER = {
     DenseLayer: LINEAR,
     ConvLayer: CONV2D,
@@ -65,6 +79,7 @@ KIND_OF_LAYER = {
     MaxPoolLayer: MAX_POOL2D,
     DotLayer: CHANNEL_DOT,
     SoftmaxLayer: SOFTMAX_AVERAGE,
+    LayerNormLayer: LAYER_NORM,
 }
 #: The kinds of operation that read two tensors.
 TWO_INPUT_KINDS = (ADD, CHANNEL_DOT, SOFTMAX_AVERAGE)
@@ -76,8 +91,9 @@ class OpDescription:
 
     ``layer`` says what kind it is: a :class:`DenseLayer`, a
     :class:`ConvLayer`, an :class:`AddLayer`, a :class:`MaxPoolLayer`, a
-    :class:`DotLayer` or a :class:`SoftmaxLayer`. An add, a channel dot and a
-    softmax read two tensors; the others read one.
+    :class:`DotLayer`, a :class:`SoftmaxLayer` or a :class:`LayerNormLayer`.
+    An add, a channel dot and a softmax read two tensors; the others read
+    one.
     """
 
     name: str
@@ -89,8 +105,8 @@ class OpDescription:
     #: channel's window and each output position the input element read, or
     #: -1 for padding. It does not depend on the convolution's groups.
     #: An add has no wiring: element ``i`` reads element ``i`` of each input.
-    #: A channel dot and a softmax have none either: their shapes say what
-    #: they read.
+    #: A channel dot, a softmax and a layer normalization have none either:
+    #: their shapes say what they read.
     #: Max pooling: ``unfold_index`` (int64), as a convolution's, for a
     #: kernel that reads each channel on its own.
     wiring: dict[str, np.ndarray] = field(default_factory=dict)
@@ -113,7 +129,15 @@ class OpDescription:
     @property
     def params(
         self,
-    ) -> LinearParams | ConvParams | MaxPoolParams | DotParams | SoftmaxParams | None:
+    ) -> (
+        LinearParams
+        | ConvParams
+        | MaxPoolParams
+        | DotParams
+        | SoftmaxParams
+        | LayerNormParams
+        | None
+    ):
         """The parameters of the layer; None for an add."""
         return {
             LINEAR: lambda: self.layer.linear,
@@ -121,6 +145,7 @@ class OpDescription:
             MAX_POOL2D: lambda: self.layer.pool,
             CHANNEL_DOT: lambda: self.layer.dot,
             SOFTMAX_AVERAGE: lambda: self.layer.softmax,
+            LAYER_NORM: lambda: self.layer.norm,
         }.get(self.kind, lambda: None)()
 
     @property
@@ -148,6 +173,8 @@ class OpDescription:
             return self.layer.dot.output_shape(*input_shapes)
         if self.kind == SOFTMAX_AVERAGE:
             return self.layer.softmax.output_shape(*input_shapes)
+        if self.kind == LAYER_NORM:
+            return self.layer.norm.output_shape(input_shapes[0])
         if input_shapes[0] != input_shapes[1]:
             raise QuantError(f"{self.name}: an add needs two tensors of the same shape")
         return input_shapes[0]
@@ -241,6 +268,12 @@ class ModelDescription:
                 entry["inputs"] = list(op.inputs)
                 entry["output"] = op.output
                 entry["weights"] = [int(w) for w in op.params.weights]
+            elif op.kind == LAYER_NORM:
+                entry["input"] = op.input
+                entry["output"] = op.output
+                entry["shift"] = int(op.params.shift)
+                weights[f"{op.name}.scale"] = op.params.scale
+                weights[f"{op.name}.gain"] = op.params.gain
             elif op.kind == MAX_POOL2D:
                 # No weights and no rescale: there is nothing to shift.
                 entry["input"] = op.input
@@ -317,6 +350,11 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                     np.array(op["weights"], dtype=np.uint8), shapes[op["output"]][1:]
                 )
                 layer = SoftmaxLayer(softmax=params, table=table)
+            elif kind == LAYER_NORM:
+                params = LayerNormParams(
+                    weights[f"{name}.scale"], weights[f"{name}.gain"], op["shift"]
+                )
+                layer = LayerNormLayer(norm=params, table=table)
             elif kind == MAX_POOL2D:
                 layer = MaxPoolLayer(
                     pool=MaxPoolParams(
@@ -492,6 +530,21 @@ class SoftmaxValues:
 
 
 @dataclass
+class NormValues:
+    """Every value of one layer normalization. ``x``, ``pre`` and ``y`` are
+    int8; ``q``, the quotient before saturation, is int64, and so are the
+    hints, one for each position: see `quant.LayerNormHints`."""
+
+    x: np.ndarray
+    pre: np.ndarray
+    y: np.ndarray
+    q: np.ndarray
+    sum: np.ndarray
+    squares: np.ndarray
+    root: np.ndarray
+
+
+@dataclass
 class PoolValues:
     """Every value of one max pooling. ``x``, ``pre`` and ``y`` are int8:
     ``pre`` is the maximum of each window. ``q`` is the same in int64, and
@@ -513,6 +566,8 @@ ADD_HINT_PARTS = ("b_lo", "b_hi", "d")
 MAX_POOL_HINT_PARTS = ("arg",)
 #: The hints a softmax supplies. Its quotient is ``pre``.
 SOFTMAX_HINT_PARTS = ("acc", "r", "max", "arg", "weight", "total")
+#: The hints a layer normalization supplies, one for each position.
+LAYER_NORM_HINT_PARTS = ("sum", "squares", "root")
 HINT_PARTS_BY_KIND = {
     LINEAR: HINT_PARTS,
     CONV2D: HINT_PARTS,
@@ -520,9 +575,12 @@ HINT_PARTS_BY_KIND = {
     MAX_POOL2D: MAX_POOL_HINT_PARTS,
     CHANNEL_DOT: HINT_PARTS,
     SOFTMAX_AVERAGE: SOFTMAX_HINT_PARTS,
+    LAYER_NORM: LAYER_NORM_HINT_PARTS,
 }
 #: Every hint, of any operation. These are int64 in ``witness.npz``.
-ALL_HINT_PARTS = HINT_PARTS + SOFTMAX_HINT_PARTS + MAX_POOL_HINT_PARTS
+ALL_HINT_PARTS = (
+    HINT_PARTS + SOFTMAX_HINT_PARTS + LAYER_NORM_HINT_PARTS + MAX_POOL_HINT_PARTS
+)
 
 
 def hint_parts(op: OpDescription) -> tuple[str, ...]:
@@ -593,6 +651,22 @@ def softmax_values(op: OpDescription, scores: np.ndarray, values: np.ndarray) ->
     )
 
 
+def norm_values(op: OpDescription, x: np.ndarray) -> NormValues:
+    """A layer normalization's values, from the tensor it reads, in its
+    shape."""
+    hints = quant.layer_norm_hints_ref(x, op.params)
+    pre = quant.saturate_ref(hints.q).reshape(-1)
+    return NormValues(
+        x=x.reshape(-1),
+        pre=pre,
+        y=quant.activation_ref(pre, op.table),
+        q=hints.q.reshape(-1),
+        sum=hints.sum,
+        squares=hints.squares,
+        root=hints.root,
+    )
+
+
 def pool_values(op: OpDescription, x: np.ndarray, input_shape: tuple[int, ...]) -> PoolValues:
     """A max pooling's values, from its input and its exported wiring alone:
     each window is gathered through the wiring, and an element the wiring
@@ -614,14 +688,22 @@ def pool_values(op: OpDescription, x: np.ndarray, input_shape: tuple[int, ...]) 
 
 def evaluate_ref(
     description: ModelDescription, x: np.ndarray
-) -> list[LayerValues | AddValues | ScaledAddValues | PoolValues | DotValues | SoftmaxValues]:
+) -> list[
+    LayerValues
+    | AddValues
+    | ScaledAddValues
+    | PoolValues
+    | DotValues
+    | SoftmaxValues
+    | NormValues
+]:
     """Evaluates a description in numpy, from its exported arrays alone.
 
     The accumulators are gathered through the wiring: nothing here knows what
     a dense layer or a convolution is, only which input element each multiply
     reads, and for a max pooling which elements each window holds. A channel
-    dot and a softmax have no wiring, and are the spec's reference on tensors
-    of the declared shapes. This is the independent re-evaluation that an exported model is checked against.
+    dot, a softmax and a layer normalization have no wiring, and are the
+    spec's reference on tensors of the declared shapes. This is the independent re-evaluation that an exported model is checked against.
     """
     if x.dtype != np.int8 or x.size != description.n_in:
         raise QuantError(f"x must be an int8 array of {description.n_in} elements")
@@ -648,6 +730,8 @@ def evaluate_ref(
         elif op.kind == SOFTMAX_AVERAGE:
             a, b = (x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs))
             layer = softmax_values(op, a, b)
+        elif op.kind == LAYER_NORM:
+            layer = norm_values(op, inputs[0].reshape(description.shapes[op.input]))
         else:
             x64 = inputs[0].astype(np.int64)
             if op.kind == LINEAR:
@@ -716,6 +800,8 @@ def export(
             layer, wiring = DotLayer(dot=op.params, table=op.table), {}
         elif op.kind == SOFTMAX_AVERAGE:
             layer, wiring = SoftmaxLayer(softmax=op.params, table=op.table), {}
+        elif op.kind == LAYER_NORM:
+            layer, wiring = LayerNormLayer(norm=op.params, table=op.table), {}
         else:
             layer = AddLayer(
                 table=op.table, input_shifts=op.params.input_shifts, shift=op.params.shift

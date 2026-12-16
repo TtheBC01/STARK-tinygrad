@@ -27,16 +27,17 @@ use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 use crate::air::{
     bus, components, division_limb_plan, index_column_name, real_column_name, rescale_limb_plans,
     weight_column_name, Bus, Challenges, CheckPowers, CheckShape, LimbPlan, Side, TableSpec,
-    ADD_DISTANCE_PLAN, LOG_BYTE_TABLE,
+    ADD_DISTANCE_PLAN, LOG_BYTE_TABLE, ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN, ROOT_DISTANCE_PLAN,
+    ROOT_PLAN, ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET, ROOT_SUM_PLAN,
 };
 use crate::commitment::{
     named_parameters, op_places, Commitment, OpInfo, OpPlace, PublicTensor, HASH,
     MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
-    softmax_limbs, AddOp, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError, ModelWitness, Op,
-    PublicIo, SoftmaxOp, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION,
-    SOFTMAX_WEIGHTS,
+    softmax_limbs, AddOp, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError, ModelWitness,
+    NormOp, NormSums, Op, PublicIo, SoftmaxOp, ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE,
+    QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
@@ -188,6 +189,16 @@ fn softmax_rows(op: &SoftmaxOp) -> usize {
     op.runs() * op.keys.div_ceil(op.score_cols)
 }
 
+/// How many rows an operation has in its softmax table or its root table. Zero
+/// for an operation that has neither.
+fn helper_rows(op: &Op) -> usize {
+    match op {
+        Op::Softmax(op) => softmax_rows(op),
+        Op::Norm(op) => op.positions,
+        _ => 0,
+    }
+}
+
 /// How many rows an operation has in the table of its multiplies, its add
 /// or its pooling, and in its rescale or division table.
 fn real_rows(op: &Op) -> (usize, usize) {
@@ -205,6 +216,7 @@ fn real_rows(op: &Op) -> (usize, usize) {
         Op::MaxPool(op) => (op.n_out, 0),
         Op::Dot(op) => (op.channels * dot_shape(op).rows_per_group(), op.n_out),
         Op::Softmax(op) => (op.terms() * op.shape().rows_per_group(), op.n_out()),
+        Op::Norm(op) => (op.n(), 0),
     }
 }
 
@@ -234,11 +246,7 @@ fn shared_rows_cap(model: &Model, headroom: u32) -> usize {
         .iter()
         .map(|op| {
             let (main, rescale) = real_rows(op);
-            let softmax = match op {
-                Op::Softmax(op) => softmax_rows(op),
-                _ => 0,
-            };
-            log_table_size(main.max(rescale).max(softmax))
+            log_table_size(main.max(rescale).max(helper_rows(op)))
         })
         .max()
         .expect("a model has an operation");
@@ -306,6 +314,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut checks: Vec<Group<CheckShape>> = Vec::new();
     let mut dots: Vec<Group<CheckShape>> = Vec::new();
     let mut softmaxes: Vec<Group<u32>> = Vec::new();
+    let mut norms: Vec<Group<u32>> = Vec::new();
+    let mut roots: Vec<Group<()>> = Vec::new();
     let mut divisions: Vec<Group<u32>> = Vec::new();
     let mut rescales: Vec<Group<(Matmul, u32, u32)>> = Vec::new();
     let mut adds: Vec<Group<()>> = Vec::new();
@@ -349,6 +359,10 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 join(&mut dots, op.shape(), op_id, main_rows, cap);
                 let limbs = softmax_limbs(op.keys);
                 join(&mut divisions, limbs, op_id, rescale_rows, cap);
+            }
+            Op::Norm(norm) => {
+                join(&mut norms, norm.bound.bits, op_id, main_rows, cap);
+                join(&mut roots, (), op_id, helper_rows(op), cap);
             }
         }
     }
@@ -398,6 +412,15 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         ops: group.ops,
         log_size: log_table_size(group.rows),
         limbs: group.key,
+    }));
+    tables.extend(norms.into_iter().map(|group| TableSpec::LayerNorm {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+        bits: group.key,
+    }));
+    tables.extend(roots.into_iter().map(|group| TableSpec::Root {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
     }));
     tables.extend(adds.into_iter().map(|group| TableSpec::Add {
         ops: group.ops,
@@ -467,9 +490,9 @@ impl Layout {
                     .map(|(position, &op)| {
                         let held = &model.ops[op as usize];
                         let (main, rescale) = real_rows(held);
-                        let real = match (table, held) {
-                            (TableSpec::Rescale { .. } | TableSpec::Division { .. }, _) => rescale,
-                            (TableSpec::Softmax { .. }, Op::Softmax(op)) => softmax_rows(op),
+                        let real = match table {
+                            TableSpec::Rescale { .. } | TableSpec::Division { .. } => rescale,
+                            TableSpec::Softmax { .. } | TableSpec::Root { .. } => helper_rows(held),
                             _ => main,
                         };
                         let block = Block {
@@ -508,9 +531,12 @@ impl Layout {
         self.blocks[table][position]
     }
 
-    /// A softmax's block in its softmax table.
-    fn softmax(&self, op: usize) -> Block {
-        let (table, position) = self.places[op].softmax.expect("a softmax");
+    /// A softmax's block in its softmax table, or a layer normalization's in
+    /// its root table.
+    fn helper(&self, op: usize) -> Block {
+        let (table, position) = self.places[op]
+            .helper
+            .expect("an operation with a helper table");
         self.blocks[table][position]
     }
 
@@ -885,6 +911,48 @@ fn softmax_columns(op: &SoftmaxOp, len: usize) -> Vec<(String, Vec<M31>)> {
     columns
 }
 
+/// A layer norm table's columns for one operation, but for the bus ids.
+/// Position `p` is on rows `p * channels ..`, its channels in order.
+fn layer_norm_columns(op: &NormOp, len: usize, counts: &[u32]) -> Vec<(String, Vec<M31>)> {
+    let n = op.channels;
+    // A column of a value for each position and channel.
+    let each = |of: &dyn Fn(usize, usize) -> i64| -> Vec<M31> {
+        let rows = (0..op.n()).map(|row| felt(of(row / n, row % n)));
+        padded(rows, len)
+    };
+    let element = |position: usize, k: usize| k * op.positions + position;
+    let scale = |k: usize| op.scale[k] as i64;
+    let slope: Vec<M31> = (0..n)
+        .map(|k| M31::from(n) * felt(scale(k)) * felt(op.gain[k] as i64))
+        .collect();
+    vec![
+        named("idx", each(&|p, k| element(p, k) as i64)),
+        named("is_real", each(&|_, _| 1)),
+        named("read_count", each(&|p, k| counts[element(p, k)] as i64)),
+        named("keep", each(&|_, k| (k > 0) as i64)),
+        named("last", each(&|_, k| (k + 1 == n) as i64)),
+        named("run", each(&|p, _| p as i64)),
+        named("scale", each(&|_, k| scale(k))),
+        named("scale_squared", each(&|_, k| scale(k) * scale(k))),
+        named("slope", padded((0..op.n()).map(|row| slope[row % n]), len)),
+        named("gain", each(&|_, k| op.gain[k] as i64)),
+    ]
+}
+
+/// A root table's columns for one operation, but for the bus id.
+fn root_columns(op: &NormOp, len: usize) -> Vec<(String, Vec<M31>)> {
+    let each = |of: &dyn Fn(usize) -> usize| -> Vec<M31> {
+        padded((0..op.positions).map(|p| M31::from(of(p))), len)
+    };
+    vec![
+        named("run", each(&|p| p)),
+        named("is_real", each(&|_| 1)),
+        named("channels", each(&|_| op.channels)),
+        named("channels_low", each(&|_| op.channels % 256)),
+        named("power", each(&|_| 1 << op.shift)),
+    ]
+}
+
 /// A division table's columns for one operation, but for the bus ids.
 fn division_columns(op: &SoftmaxOp, len: usize, counts: &[u32]) -> Vec<(String, Vec<M31>)> {
     let n = op.n_out();
@@ -1078,6 +1146,27 @@ impl Preprocessed {
                     ]);
                     columns
                 }
+                (TableSpec::LayerNorm { .. } | TableSpec::Root { .. }, _) => {
+                    let Op::Norm(norm) = &model.ops[k] else {
+                        unreachable!("a layer norm or root table holds layer normalizations")
+                    };
+                    let mut columns = match spec {
+                        TableSpec::Root { .. } => root_columns(norm, len),
+                        _ => {
+                            let mut columns =
+                                layer_norm_columns(norm, len, &model.read_counts(k + 1));
+                            columns.extend([
+                                named("src", constant_column(tensor_id(inputs[0]), len)),
+                                named("tensor", constant_column(output, len)),
+                                named("act", constant_column(act, len)),
+                            ]);
+                            columns
+                        }
+                    };
+                    let root_bus = bus::root(k as u32);
+                    columns.push(named("root_bus", constant_column(root_bus, len)));
+                    columns
+                }
                 (TableSpec::Softmax { .. } | TableSpec::Division { .. }, _) => {
                     let Op::Softmax(softmax) = &model.ops[k] else {
                         unreachable!("a softmax or division table holds softmaxes")
@@ -1109,7 +1198,7 @@ impl Preprocessed {
                         Op::Linear(linear) => rescale_columns(linear, len, &counts),
                         Op::Add(add) => add_rescale_columns(add.n, len, &counts),
                         Op::Dot(dot) => dot_rescale_columns(dot.n_out, len, &counts),
-                        Op::MaxPool(_) | Op::Softmax(_) => {
+                        Op::MaxPool(_) | Op::Softmax(_) | Op::Norm(_) => {
                             unreachable!("an operation with no rescale")
                         }
                     };
@@ -1283,6 +1372,38 @@ pub struct DivisionTrace {
     pub y: Vec<M31>,
 }
 
+/// The witness columns of a layer norm table, in row order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NormTrace {
+    pub x: Vec<M31>,
+    /// The position's scaled channels and their squares, added up so far.
+    pub sum_so_far: Vec<M31>,
+    pub squares: Vec<M31>,
+    /// The whole sum and the divisor, on every row of a position.
+    pub sum: Vec<M31>,
+    pub divisor: Vec<M31>,
+    /// Limbs of how far the quotient's numerator is above its lower bound,
+    /// and of how far below its upper one.
+    pub above_limbs: Vec<Vec<M31>>,
+    pub below_limbs: Vec<Vec<M31>>,
+    pub y_sat: Vec<M31>,
+    pub y: Vec<M31>,
+}
+
+/// The witness columns of a root table, in row order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RootTrace {
+    pub sum_limbs: Vec<Vec<M31>>,
+    pub squares_limbs: Vec<Vec<M31>>,
+    pub root_limbs: Vec<Vec<M31>>,
+    /// Limbs of how far the variance is above the root's square, and of how
+    /// far below the next one's.
+    pub above_limbs: Vec<Vec<M31>>,
+    pub below_limbs: Vec<Vec<M31>>,
+    pub carry_limbs: Vec<Vec<M31>>,
+    pub divisor: Vec<M31>,
+}
+
 /// The witness columns of one operation's tables, in row order.
 ///
 /// Which are filled depends on the operation. A dense layer proved by rows
@@ -1290,8 +1411,8 @@ pub struct DivisionTrace {
 /// `check_x`, one column per value column of its table; a channel dot has
 /// `dot_a` and `dot_b`, likewise for its two tensors. All have `rescale`.
 /// An add has `add`, and a max pooling has `pool`. A softmax has `dot_a` and
-/// `dot_b` too, and `softmax`, `division` and `exponential_mult`. The others
-/// are empty.
+/// `dot_b` too, and `softmax`, `division` and `exponential_mult`. A layer
+/// normalization has `norm` and `root`. The others are empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerTrace {
     pub mac_x: Vec<M31>,
@@ -1304,6 +1425,8 @@ pub struct LayerTrace {
     pub pool: MaxPoolTrace,
     pub softmax: SoftmaxTrace,
     pub division: DivisionTrace,
+    pub norm: NormTrace,
+    pub root: RootTrace,
     pub activation_mult: Vec<M31>,
     pub exponential_mult: Vec<M31>,
 }
@@ -1398,6 +1521,36 @@ impl DivisionTrace {
     }
 }
 
+impl NormTrace {
+    fn range_lookups(&self, bits: u32) -> Vec<Vec<M31>> {
+        let plan = LimbPlan::new(bits);
+        let mut columns = limb_lookups(&self.above_limbs, plan);
+        columns.extend(limb_lookups(&self.below_limbs, plan));
+        columns
+    }
+}
+
+impl RootTrace {
+    /// The limb columns, in the order of the table's, with their plans.
+    fn limbs(&self) -> [(&Vec<Vec<M31>>, LimbPlan); 6] {
+        [
+            (&self.sum_limbs, ROOT_SUM_PLAN),
+            (&self.squares_limbs, ROOT_SQUARES_PLAN),
+            (&self.root_limbs, ROOT_PLAN),
+            (&self.above_limbs, ROOT_DISTANCE_PLAN),
+            (&self.below_limbs, ROOT_DISTANCE_PLAN),
+            (&self.carry_limbs, ROOT_CARRY_PLAN),
+        ]
+    }
+
+    fn range_lookups(&self) -> Vec<Vec<M31>> {
+        self.limbs()
+            .into_iter()
+            .flat_map(|(limbs, plan)| limb_lookups(limbs, plan))
+            .collect()
+    }
+}
+
 impl SoftmaxTrace {
     /// How often each entry of the exponential table is used. `rows` is how
     /// many of the table's rows are the operation's.
@@ -1448,6 +1601,11 @@ impl Traces {
                     layer.exponential_mult = uses.into_iter().map(m31).collect();
                     let division = &layer.division;
                     (division.range_lookups(), &division.y_sat, &division.y)
+                }
+                (Op::Norm(norm), None) => {
+                    let mut lookups = layer.norm.range_lookups(norm.bound.bits);
+                    lookups.extend(layer.root.range_lookups());
+                    (lookups, &layer.norm.y_sat, &layer.norm.y)
                 }
                 (_, None) => (layer.add.range_lookups(), &layer.add.y_sat, &layer.add.y),
             };
@@ -1757,6 +1915,119 @@ fn softmax_trace(
     }
 }
 
+/// A layer normalization: the tensor's values, with a position's sums added
+/// up from them, and the division and the root from the hints as given. A
+/// quotient that is not the hints' leads to a distance that is negative,
+/// which no limbs hold.
+fn norm_trace(
+    op: &NormOp,
+    x: &[i64],
+    hints: &crate::model::LayerWitness,
+    norm_len: usize,
+    root_len: usize,
+) -> LayerTrace {
+    let n = op.channels;
+    let plan = LimbPlan::new(op.bound.bits);
+    let mut norm = NormTrace {
+        x: zeros(norm_len),
+        sum_so_far: zeros(norm_len),
+        squares: zeros(norm_len),
+        sum: zeros(norm_len),
+        // A padding row divides zero by one.
+        divisor: vec![m31(1); norm_len],
+        above_limbs: Vec::new(),
+        below_limbs: Vec::new(),
+        y_sat: zeros(norm_len),
+        y: vec![felt(op.table[128] as i64); norm_len],
+    };
+    let (mut above, mut below) = (vec![1i64; norm_len], vec![0i64; norm_len]);
+    for position in 0..op.positions {
+        let (sum, divisor) = (hints.sum[position], op.divisor(hints.root[position]));
+        let (mut so_far, mut squares) = (0i64, 0i64);
+        for k in 0..n {
+            let (row, at) = (position * n + k, k * op.positions + position);
+            let (value, y) = (x[at], hints.pre[at]);
+            let scaled = op.scale[k] as i64 * value;
+            so_far += scaled;
+            squares += scaled * scaled;
+            norm.x[row] = felt(value);
+            norm.sum_so_far[row] = felt(so_far);
+            norm.squares[row] = felt(squares);
+            norm.sum[row] = felt(sum);
+            norm.divisor[row] = felt(divisor);
+            norm.y_sat[row] = felt(y);
+            norm.y[row] = felt(hints.y[at]);
+            let rest = 2 * op.numerator(k, value, sum) + divisor - 2 * y * divisor;
+            // At a bound of int8 the distance on its far side may be
+            // anything, and is not constrained: zero will do.
+            let free = |distance: i64, at_bound: bool| match at_bound {
+                true => distance.max(0),
+                false => distance,
+            };
+            above[row] = free(rest, y == -128);
+            below[row] = free(2 * divisor - 1 - rest, y == 127);
+        }
+    }
+    norm.above_limbs = limb_columns(plan, norm_len, &|row| above[row]);
+    norm.below_limbs = limb_columns(plan, norm_len, &|row| below[row]);
+
+    // Every row of the root table is an equation between the hints; a
+    // padding row's are all zero.
+    let sums = |position: usize| match position < op.positions {
+        true => NormSums {
+            sum: hints.sum[position],
+            squares: hints.squares[position],
+            root: hints.root[position],
+        },
+        false => NormSums {
+            sum: 0,
+            squares: 0,
+            root: 0,
+        },
+    };
+    let channels = |position: usize| if position < op.positions { n as i64 } else { 0 };
+    let distance = |position: usize| {
+        let s = sums(position);
+        channels(position) * s.squares - s.sum * s.sum - s.root * s.root
+    };
+    let carry = |position: usize| {
+        let s = sums(position);
+        let low = |v: i64| v.rem_euclid(256);
+        // A distance that three bytes do not hold goes whole into its lowest
+        // limb, and the carry is the one that goes with that: a false root
+        // then satisfies both equations and fails the limb's lookup.
+        let above = match distance(position) {
+            d if (0..1 << 24).contains(&d) => low(d),
+            d => d,
+        };
+        let terms = low(channels(position)) * low(s.squares)
+            - low(s.sum).pow(2)
+            - low(s.root).pow(2)
+            - above;
+        terms.div_euclid(256)
+    };
+    let root = RootTrace {
+        sum_limbs: limb_columns(ROOT_SUM_PLAN, root_len, &|p| sums(p).sum + ROOT_SUM_OFFSET),
+        squares_limbs: limb_columns(ROOT_SQUARES_PLAN, root_len, &|p| sums(p).squares),
+        root_limbs: limb_columns(ROOT_PLAN, root_len, &|p| sums(p).root),
+        above_limbs: limb_columns(ROOT_DISTANCE_PLAN, root_len, &distance),
+        below_limbs: limb_columns(ROOT_DISTANCE_PLAN, root_len, &|p| {
+            2 * sums(p).root - distance(p)
+        }),
+        carry_limbs: limb_columns(ROOT_CARRY_PLAN, root_len, &|p| carry(p) + ROOT_CARRY_OFFSET),
+        divisor: padded(
+            hints.root.iter().map(|&root| felt(op.divisor(root))),
+            root_len,
+        ),
+    };
+    LayerTrace {
+        norm,
+        root,
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+        ..LayerTrace::default()
+    }
+}
+
 /// Lays a witness into table rows.
 ///
 /// Each operation's rows read the tensors the witness holds for that
@@ -1804,9 +2075,15 @@ fn build_traces_on(
             Op::Softmax(op) => (op.runs(), op.runs() * op.keys),
             _ => (0, 0),
         };
+        // A layer normalization has three, for each position.
+        let positions = match op {
+            Op::Norm(op) => op.positions,
+            _ => 0,
+        };
         let (rescale, saturate, select) = match op {
             Op::Linear(_) | Op::Dot(_) => (n, n, 0),
             Op::Softmax(_) => (n, 0, runs),
+            Op::Norm(_) => (0, 0, 0),
             // An add that shifts rescales, as a layer does.
             Op::Add(add) if add.is_scaled() => (n, n, 0),
             Op::Add(_) => (0, n, 0),
@@ -1823,6 +2100,9 @@ fn build_traces_on(
             ("max", &layer.max, runs),
             ("weight", &layer.weight, scores),
             ("total", &layer.total, runs),
+            ("sum", &layer.sum, positions),
+            ("squares", &layer.squares, positions),
+            ("root", &layer.root, positions),
             ("pre", &layer.pre, n),
             ("y", &layer.y, n),
         ] {
@@ -1894,13 +2174,20 @@ fn build_traces_on(
                     layout.main(k).len,
                     layout.rescale(k).len,
                 ),
+                Op::Norm(op) => norm_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    hints,
+                    layout.main(k).len,
+                    layout.helper(k).len,
+                ),
                 Op::Softmax(op) => softmax_trace(
                     op,
                     witness.tensor(inputs[0]),
                     witness.tensor(inputs[1]),
                     hints,
                     [
-                        layout.softmax(k).len,
+                        layout.helper(k).len,
                         layout.main(k).len,
                         layout.rescale(k).len,
                     ],
@@ -2113,7 +2400,9 @@ impl CheckInputs {
                 // Always with running columns: see `DotCheckEval`.
                 (powers, row_a, row_b, false)
             }
-            Op::Add(_) | Op::MaxPool(_) => unreachable!("an operation with no check"),
+            Op::Add(_) | Op::MaxPool(_) | Op::Norm(_) => {
+                unreachable!("an operation with no check")
+            }
         };
         let selector = |name: &str| match single_row {
             true => Vec::new(),
@@ -2264,6 +2553,13 @@ impl Entry {
         Self { num, values }
     }
 
+    /// A position's sums and divisor: `(root_bus, run, sum, squares, divisor)`.
+    fn root(num: Num, id: &[M31], run: &[M31], values: [&[M31]; 3]) -> Self {
+        let mut tuple = vec![col(id), col(run)];
+        tuple.extend(values.map(col));
+        Self { num, values: tuple }
+    }
+
     fn packed(&self, vec_row: usize, relation: &Bus) -> (PackedQM31, PackedQM31) {
         let numerator = match &self.num {
             Num::One => PackedQM31::one(),
@@ -2380,6 +2676,36 @@ fn main_columns<'a>(
             columns.push(across(blocks, |op| &layer(op).softmax.max));
             columns.push(across(blocks, |op| &layer(op).softmax.count));
             columns.push(across(blocks, |op| &layer(op).softmax.total));
+            columns
+        }
+        TableSpec::LayerNorm { bits, .. } => {
+            let limbs = LimbPlan::new(bits).n_limbs;
+            let mut columns = vec![
+                across(blocks, |op| &layer(op).norm.x),
+                across(blocks, |op| &layer(op).norm.sum_so_far),
+                across(blocks, |op| &layer(op).norm.squares),
+                across(blocks, |op| &layer(op).norm.sum),
+                across(blocks, |op| &layer(op).norm.divisor),
+            ];
+            columns.extend(
+                (0..limbs).map(|i| across(blocks, move |op| &layer(op).norm.above_limbs[i])),
+            );
+            columns.extend(
+                (0..limbs).map(|i| across(blocks, move |op| &layer(op).norm.below_limbs[i])),
+            );
+            columns.push(across(blocks, |op| &layer(op).norm.y_sat));
+            columns.push(across(blocks, |op| &layer(op).norm.y));
+            columns
+        }
+        TableSpec::Root { .. } => {
+            let mut columns = Vec::new();
+            for (part, (_, plan)) in RootTrace::default().limbs().into_iter().enumerate() {
+                columns.extend(
+                    (0..plan.n_limbs)
+                        .map(|i| across(blocks, move |op| &layer(op).root.limbs()[part].0[i])),
+                );
+            }
+            columns.push(across(blocks, |op| &layer(op).root.divisor));
             columns
         }
         TableSpec::Division { limbs, .. } => {
@@ -2759,6 +3085,75 @@ fn bus_entries(
             ));
             entries
         }
+        TableSpec::LayerNorm { bits, .. } => {
+            let plan = LimbPlan::new(bits);
+            let n = plan.n_limbs;
+            // The order of `main_columns`.
+            let [x, _, squares, sum, divisor, rest @ ..] = main else {
+                unreachable!("a layer norm table has five columns before its limbs")
+            };
+            let (limbs, outputs) = rest.split_at(2 * n);
+            let [y_sat, y] = outputs else {
+                unreachable!("a layer norm table ends with its quotient and output")
+            };
+            let mut entries = vec![
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("src")),
+                    pre.col("idx"),
+                    x,
+                ),
+                Entry::root(
+                    emit(pre.col("last")),
+                    pre.col("root_bus"),
+                    pre.col("run"),
+                    [sum, squares, divisor],
+                ),
+            ];
+            entries.extend(limb_entries(&limbs[..n], plan));
+            entries.extend(limb_entries(&limbs[n..], plan));
+            entries.push(Entry::new(Num::One, col(pre.col("act")), y_sat, y));
+            entries.push(Entry::new(
+                emit(pre.col("read_count")),
+                col(pre.col("tensor")),
+                pre.col("idx"),
+                y,
+            ));
+            entries
+        }
+        TableSpec::Root { .. } => {
+            // The columns of each set of limbs, in the order of
+            // `main_columns`, and the divisor last.
+            let mut at = 0;
+            let sets = RootTrace::default().limbs().map(|(_, plan)| {
+                let set = &main[at..at + plan.n_limbs];
+                at += plan.n_limbs;
+                (set, plan)
+            });
+            assert_eq!(main.len(), at + 1);
+            let value = |set: &[Cow<[M31]>], offset: i64| -> Vec<M31> {
+                (0..set[0].len())
+                    .map(|row| {
+                        let limbs = set.iter().enumerate();
+                        let whole = limbs.fold(M31::zero(), |sum, (i, limb)| {
+                            sum + limb[row] * m31(1 << (8 * i))
+                        });
+                        whole - felt(offset)
+                    })
+                    .collect()
+            };
+            let (sum, squares) = (value(sets[0].0, ROOT_SUM_OFFSET), value(sets[1].0, 0));
+            let mut entries = vec![Entry::root(
+                read(pre.col("is_real")),
+                pre.col("root_bus"),
+                pre.col("run"),
+                [&sum, &squares, &main[at]],
+            )];
+            for (set, plan) in sets {
+                entries.extend(limb_entries(set, plan));
+            }
+            entries
+        }
         TableSpec::Exponential { id } => vec![Entry::new(
             emit(&main[0]),
             konst(bus::exponential(id)),
@@ -2948,6 +3343,7 @@ impl<'a> ModelProver<'a> {
                             Op::MaxPool(_) => "max_pool2d",
                             Op::Dot(_) => "channel_dot",
                             Op::Softmax(_) => "softmax_average",
+                            Op::Norm(_) => "layer_norm",
                         }
                         .into(),
                         n_in: op.input_lens()[0],
@@ -10661,6 +11057,722 @@ mod tests {
             }),
             ("height of the division table", |t| {
                 if let TableSpec::Division { log_size, .. } = t {
+                    *log_size += 1
+                }
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            commitment.tables.iter_mut().for_each(edit);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            let result = verify(&commitment, &f.io, f.prove_honest());
+            assert!(result.is_err(), "{what} was accepted");
+        }
+    }
+
+    // ---- layer normalization ------------------------------------------------------
+
+    fn norm_fixture(op: NormOp, x: Vec<i8>) -> Fixture {
+        fixture_of(Model::new(vec![op]).unwrap(), x)
+    }
+
+    fn norm_op(positions: usize, scale: Vec<i32>, gain: Vec<i32>, shift: u32) -> NormOp {
+        let table = identity_table();
+        NormOp::new("norm", "x", "y", positions, scale, gain, shift, table).unwrap()
+    }
+
+    /// Six channels at five positions, with scales and gains of several sizes
+    /// and either sign. Quotients are past each bound, and within on either
+    /// side of zero.
+    fn norm() -> Fixture {
+        let gain = vec![300, -900, 2000, 1500, -700, 0];
+        (1..200)
+            .map(|seed| {
+                let mut rng = Lcg(seed);
+                let op = norm_op(5, vec![1, 3, 1, 2, 1, 1], gain.clone(), 3);
+                let mut x: Vec<i8> = (0..30).map(|_| rng.int8()).collect();
+                // The second position's channels are all zero: no variance.
+                for k in 0..6 {
+                    x[k * 5 + 1] = 0;
+                }
+                norm_fixture(op, x)
+            })
+            .find(|f| {
+                let y = &f.witness.layers[0].pre;
+                let has = |range: std::ops::Range<i64>| y.iter().any(|y| range.contains(y));
+                // The first position and the third channel there, which
+                // tests below alter, are within.
+                y[10].abs() < 100
+                    && has(127..128)
+                    && has(-128..-127)
+                    && has(20..100)
+                    && has(-100..-20)
+            })
+            .expect("some seed covers every case")
+    }
+
+    /// 600 channels of values at the ends of int8, at two positions: the
+    /// variance is several times the field's modulus.
+    fn wide_norm() -> Fixture {
+        let x = (0..1200)
+            .map(|at| match (at / 2 + at % 2) % 2 {
+                0 => 127 - (at % 7) as i8,
+                _ => -128 + (at % 5) as i8,
+            })
+            .collect();
+        let gain = (0..600).map(|k| 40 + k % 30).collect();
+        norm_fixture(norm_op(2, vec![1; 600], gain, 2), x)
+    }
+
+    fn norm_of(f: &Fixture) -> &NormOp {
+        match &f.model.ops[0] {
+            Op::Norm(norm) => norm,
+            other => panic!("{other:?} is not a layer normalization"),
+        }
+    }
+
+    /// The witness for given sums and roots, with all that follows from them.
+    fn with_sums(f: &Fixture, edit: impl FnOnce(&mut Vec<NormSums>)) -> ModelWitness {
+        let op = norm_of(f);
+        let mut sums: Vec<NormSums> = (0..op.positions).map(|p| op.sums(&f.x, p)).collect();
+        edit(&mut sums);
+        let mut witness = f.witness.clone();
+        witness.layers[0] = LayerWitness::from_norm_sums(op, &f.x, sums);
+        witness
+    }
+
+    /// Layer normalization by its definition, in 128-bit integers: the root
+    /// found by counting, and the quotient by trying every int8.
+    fn norm_by_definition(op: &NormOp, x: &[i8]) -> Vec<i64> {
+        let n = op.channels as i128;
+        let at = |k: usize, p: usize| op.scale[k] as i128 * x[k * op.positions + p] as i128;
+        let mut out = vec![0; op.n()];
+        for p in 0..op.positions {
+            let sum: i128 = (0..op.channels).map(|k| at(k, p)).sum();
+            // n^2 times the variance, as the sum of squared deviations.
+            let variance: i128 = (0..op.channels)
+                .map(|k| (n * at(k, p) - sum).pow(2))
+                .sum::<i128>()
+                / n;
+            let mut root = 0i128;
+            while (root + 1) * (root + 1) <= variance {
+                root += 1;
+            }
+            let divisor = (root + 1) << op.shift;
+            for k in 0..op.channels {
+                let num = (n * at(k, p) - sum) * op.gain[k] as i128;
+                // The largest y that is at most num / divisor + 1 / 2.
+                let y = (-128..=127)
+                    .rev()
+                    .find(|y| 2 * y * divisor <= 2 * num + divisor)
+                    .unwrap_or(-128);
+                out[k * op.positions + p] = op.table[(y + 128) as usize] as i64;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn honest_layer_normalizations_verify_across_shapes() {
+        let f = norm();
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        let w = &f.witness.layers[0];
+        assert!(w.pre.contains(&127) && w.pre.contains(&-128));
+        assert!(w.pre.iter().filter(|&&y| y != 0 && y.abs() < 127).count() > 8);
+        assert_eq!((w.squares[1], w.root[1]), (0, 0));
+        assert_eq!(w.y, norm_by_definition(norm_of(&f), &f.x));
+
+        let f = wide_norm();
+        let op = norm_of(&f);
+        let w = &f.witness.layers[0];
+        let variance = 600 * w.squares[0] - w.sum[0] * w.sum[0];
+        assert!(
+            variance > 2 * P as i64,
+            "the variance does not fit the field"
+        );
+        assert_eq!(w.y, norm_by_definition(op, &f.x));
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+
+        // (channels, positions, largest scale, largest gain, shift)
+        for (n, positions, scale, gain, shift) in [
+            (1, 1, 1, 5, 0),
+            (1, 20, 7, 5, 4),
+            (2, 3, 1, 500, 6),
+            (16, 1, 1, 100, 5), // exactly fills its table
+            (17, 4, 4, 900, 4),
+            (192, 3, 4, 1000, 5),
+            (256, 2, 1, 60, 3), // nothing in the lowest byte of n
+            (384, 1, 3, 100, 2),
+        ] {
+            let mut rng = Lcg(n as u64 + 3);
+            let mut up_to = |top: i32| (rng.next() % top as u64) as i32 + 1;
+            let scales = (0..n).map(|_| up_to(scale)).collect();
+            let gains = (0..n).map(|k| up_to(gain) * (1 - 2 * (k % 2))).collect();
+            let mut op = norm_op(positions, scales, gains, shift);
+            op.table = relu_table();
+            let x = (0..n as usize * positions).map(|_| rng.int8()).collect();
+            let f = norm_fixture(op, x);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{n} channels: {outcome:?}");
+            let by_definition = norm_by_definition(norm_of(&f), &f.x);
+            assert_eq!(f.witness.layers[0].y, by_definition, "{n} channels");
+        }
+    }
+
+    /// A root that is not the variance's, with the divisor, the quotients
+    /// and the output that follow from it.
+    #[test]
+    fn a_false_root_is_rejected() {
+        for f in [norm(), wide_norm()] {
+            let honest = with_sums(&f, |_| {});
+            assert_eq!(honest, f.witness, "the helper is the spec");
+            let root = f.witness.layers[0].root[0];
+            for false_root in [root - 1, root + 1, root / 2, 2 * root, 0] {
+                let witness = with_sums(&f, |sums| sums[0].root = false_root);
+                let outcome = attempt_witness(&f, &witness);
+                assert!(sum_check_rejects(&outcome), "{false_root}: {outcome:?}");
+            }
+        }
+    }
+
+    /// The first position's row of the root table rewritten for a false root,
+    /// with the distances given and the carry that their low bytes call for,
+    /// and everything that follows from the root claimed. Returns the traces
+    /// and the statement.
+    fn forged_root(f: &Fixture, root: i64, above: i64, below: i64) -> (Traces, PublicIo) {
+        let witness = with_sums(f, |sums| sums[0].root = root);
+        assert_ne!(witness.public_io(), f.io, "root {root}");
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        let w = &f.witness.layers[0];
+        let low = |v: i64| v.rem_euclid(256);
+        let terms = low(norm_of(f).channels as i64) * low(w.squares[0])
+            - low(w.sum[0]).pow(2)
+            - low(root).pow(2)
+            - low(above);
+        let table = &mut traces.layers[0].root;
+        set_limbs(
+            &mut table.above_limbs,
+            0,
+            decompose(above, ROOT_DISTANCE_PLAN),
+        );
+        set_limbs(
+            &mut table.below_limbs,
+            0,
+            decompose(below, ROOT_DISTANCE_PLAN),
+        );
+        let carry = decompose(terms.div_euclid(256) + ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN);
+        set_limbs(&mut table.carry_limbs, 0, carry);
+        traces.recount_multiplicities(&f.model);
+        (traces, witness.public_io())
+    }
+
+    /// A root that satisfies the equation modulo 256 and both bounds, and
+    /// not the one in the field: any root will do for that, with a distance
+    /// chosen by its lowest byte.
+    #[test]
+    fn a_root_that_is_right_only_modulo_256_is_refused() {
+        for f in [norm(), wide_norm()] {
+            let w = &f.witness.layers[0];
+            let n = norm_of(&f).channels as i64;
+            for root in [w.root[0] * 2, w.root[0] + 300, w.root[0] / 2] {
+                let above = (n * w.squares[0] - w.sum[0].pow(2) - root * root).rem_euclid(256);
+                assert!(above <= 2 * root);
+                let (traces, io) = forged_root(&f, root, above, 2 * root - above);
+                let outcome = f.attempt(&io, &traces);
+                assert!(matches!(outcome, Refused), "{root}: {outcome:?}");
+            }
+        }
+    }
+
+    /// A root too small. Both equations hold and its distance from the
+    /// variance is in range, but is more than twice the root: the next
+    /// root's square is below the variance too.
+    #[test]
+    fn a_root_that_is_not_the_largest_is_refused() {
+        for f in [norm(), wide_norm()] {
+            let w = &f.witness.layers[0];
+            let n = norm_of(&f).channels as i64;
+            for less in [1, 7, 60] {
+                let root = w.root[0] - less;
+                let above = n * w.squares[0] - w.sum[0].pow(2) - root * root;
+                assert!(2 * root < above && above < 1 << 24);
+                // One less may change no output of a wide position. The claim
+                // is as false.
+                let witness = with_sums(&f, |sums| sums[0].root = root);
+                let mut traces = build_traces(&f.model, &witness).unwrap();
+                let table = &mut traces.layers[0].root;
+                set_limbs(&mut table.below_limbs, 0, decompose(0, ROOT_DISTANCE_PLAN));
+                traces.recount_multiplicities(&f.model);
+                let outcome = f.attempt(&witness.public_io(), &traces);
+                assert!(matches!(outcome, Refused), "{root}: {outcome:?}");
+            }
+        }
+    }
+
+    /// The equation modulo 256 is only as good as the lowest bytes it is
+    /// about. A root that is right in the field, and one lowest limb that is
+    /// not a byte but whatever field element solves the equation, with the
+    /// limb above it changed so that the whole is the same number. Every
+    /// constraint holds, and only the limbs' lookups are in the way.
+    #[test]
+    fn a_root_tables_lowest_limbs_must_be_bytes() {
+        use stwo::core::fields::FieldExpOps;
+        let f = wide_norm();
+        let w = &f.witness.layers[0];
+        let variance = 600 * w.squares[0] - w.sum[0] * w.sum[0] - P as i64;
+        let root = (variance as u64).isqrt() as i64;
+        let above = variance - root * root;
+        let (honest, io) = forged_root(&f, root, above, 2 * root - above);
+        // In a field of this modulus a square's root is its power by a
+        // quarter of one more than the modulus.
+        let root_of = |v: M31| {
+            let root = v.pow((1 << 31) / 4);
+            (root * root == v).then_some(root)
+        };
+        for what in ["sum", "squares", "root"] {
+            let mut traces = honest.clone();
+            let table = &mut traces.layers[0].root;
+            let low = |limbs: &[Vec<M31>]| limbs[0][0];
+            // Try carries until what is left can be solved for the limb.
+            let limb = (0..40u32)
+                .find_map(|carry| {
+                    set_limbs(
+                        &mut table.carry_limbs,
+                        0,
+                        decompose(ROOT_CARRY_OFFSET + carry as i64, ROOT_CARRY_PLAN),
+                    );
+                    let others = low(&table.above_limbs) + m31(256 * carry);
+                    let sum = low(&table.sum_limbs) * low(&table.sum_limbs);
+                    let root = low(&table.root_limbs) * low(&table.root_limbs);
+                    let channels = m31(600 % 256);
+                    let squares = channels * low(&table.squares_limbs);
+                    match what {
+                        "sum" => root_of(squares - root - others),
+                        "squares" => Some((sum + root + others) * channels.inverse()),
+                        _ => root_of(squares - sum - others),
+                    }
+                })
+                .expect("half of all numbers are squares");
+            let limbs = match what {
+                "sum" => &mut table.sum_limbs,
+                "squares" => &mut table.squares_limbs,
+                _ => &mut table.root_limbs,
+            };
+            let moved = (limbs[0][0] - limb) * m31(256).inverse();
+            limbs[0][0] = limb;
+            limbs[1][0] += moved;
+            traces.recount_multiplicities(&f.model);
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{what}: {outcome:?}");
+        }
+    }
+
+    /// The forgery the field alone would allow. Where the variance is above
+    /// the modulus, the root of the variance less the modulus satisfies the
+    /// equation in the field, and both of its bounds. Only the equation
+    /// modulo 256 is in its way: with the carry an integer it does not hold,
+    /// and with the carry that makes it hold the carry is out of range.
+    #[test]
+    fn a_root_that_is_right_only_in_the_field_is_rejected() {
+        let f = wide_norm();
+        let w = &f.witness.layers[0];
+        let variance = 600 * w.squares[0] - w.sum[0] * w.sum[0];
+        let mut tried = 0;
+        for multiple in -3..=6i64 {
+            let other = variance + multiple * P as i64;
+            if multiple == 0 || !(0..1i64 << 36).contains(&other) {
+                continue;
+            }
+            tried += 1;
+            let root = (other as u64).isqrt() as i64;
+            let above = other - root * root;
+            assert!((0..=2 * root).contains(&above));
+            let witness = with_sums(&f, |sums| sums[0].root = root);
+            assert_ne!(witness.public_io(), f.io, "{multiple}");
+            let mut traces = build_traces(&f.model, &witness).unwrap();
+            // The distances of the variance in the field.
+            let table = &mut traces.layers[0].root;
+            set_limbs(
+                &mut table.above_limbs,
+                0,
+                decompose(above, ROOT_DISTANCE_PLAN),
+            );
+            set_limbs(
+                &mut table.below_limbs,
+                0,
+                decompose(2 * root - above, ROOT_DISTANCE_PLAN),
+            );
+            let low = |limbs: &[Vec<M31>]| limbs[0][0];
+            let terms = m31(600 % 256) * low(&table.squares_limbs)
+                - low(&table.sum_limbs) * low(&table.sum_limbs)
+                - low(&table.root_limbs) * low(&table.root_limbs)
+                - low(&table.above_limbs);
+            traces.recount_multiplicities(&f.model);
+            let outcome = f.attempt(&witness.public_io(), &traces);
+            assert!(matches!(outcome, Refused), "{multiple}: {outcome:?}");
+            // A carry that solves the equation, as a field element.
+            let carry = terms * m31(256).inverse() + m31(ROOT_CARRY_OFFSET as u32);
+            let table = &mut traces.layers[0].root;
+            (table.carry_limbs[0][0], table.carry_limbs[1][0]) = (carry, m31(0));
+            traces.recount_multiplicities(&f.model);
+            let outcome = f.attempt(&witness.public_io(), &traces);
+            assert!(sum_check_rejects(&outcome), "{multiple}: {outcome:?}");
+        }
+        assert!(tried >= 4, "several false roots fit");
+    }
+
+    /// A position's sum, or its sum of squares, that is not its channels'.
+    /// The root is right for the claim, and all that follows.
+    #[test]
+    fn a_false_sum_is_refused_and_false_squares_are_rejected() {
+        let f = norm();
+        let op = norm_of(&f);
+        let claim = |edit: fn(&mut NormSums)| {
+            with_sums(&f, |sums| {
+                edit(&mut sums[0]);
+                let variance = op.channels as i64 * sums[0].squares - sums[0].sum.pow(2);
+                sums[0].root = (variance as u64).isqrt() as i64;
+            })
+        };
+        let witness = claim(|s| s.sum += 40);
+        assert_ne!(witness.public_io(), f.io);
+        let outcome = attempt_witness(&f, &witness);
+        assert!(matches!(outcome, Refused), "sum: {outcome:?}");
+        let witness = claim(|s| s.squares *= 2);
+        assert_ne!(witness.public_io(), f.io);
+        let outcome = attempt_witness(&f, &witness);
+        assert!(sum_check_rejects(&outcome), "squares: {outcome:?}");
+    }
+
+    /// The sum and the divisor are one for all of a position's channels.
+    /// Here one channel is normalized with others, and the rest honestly.
+    #[test]
+    fn a_position_has_one_sum_and_one_divisor() {
+        let f = norm();
+        let op = norm_of(&f).clone();
+        // The third channel of the first position: not the last row of its
+        // run, where the sum is compared and the divisor handed over.
+        let (row, at) = (2, 2 * 5);
+        let w = &f.witness.layers[0];
+        let plan = LimbPlan::new(op.bound.bits);
+        for (what, sum, divisor) in [
+            ("sum", w.sum[0] + 300, op.divisor(w.root[0])),
+            ("divisor", w.sum[0], op.divisor(w.root[0]) * 3),
+        ] {
+            let num = op.numerator(2, f.x[at] as i64, sum);
+            let y = (2 * num + divisor).div_euclid(2 * divisor).clamp(-128, 127);
+            assert_ne!(y, w.pre[at], "{what}");
+            let rest = 2 * num + divisor - 2 * y * divisor;
+            let mut traces = f.traces.clone();
+            let norm = &mut traces.layers[0].norm;
+            (norm.sum[row], norm.divisor[row]) = (felt(sum), felt(divisor));
+            (norm.y_sat[row], norm.y[row]) = (felt(y), felt(y));
+            set_limbs(&mut norm.above_limbs, row, decompose(rest.max(0), plan));
+            let below = (2 * divisor - 1 - rest).max(0);
+            set_limbs(&mut norm.below_limbs, row, decompose(below, plan));
+            traces.recount_multiplicities(&f.model);
+            let mut io = f.io.clone();
+            io.output[at] = y as i8;
+            let outcome = f.attempt(&io, &traces);
+            assert!(matches!(outcome, Refused), "{what}: {outcome:?}");
+        }
+    }
+
+    /// A whole position divided by something other than the root table's
+    /// divisor, right in itself; and a root table whose divisor is not its
+    /// root's.
+    #[test]
+    fn a_divisor_that_is_not_the_roots_is_not_accepted() {
+        let f = norm();
+        let op = norm_of(&f);
+        let other = f.witness.layers[0].root[0] * 2;
+        let witness = with_sums(&f, |sums| sums[0].root = other);
+        assert_ne!(witness.public_io(), f.io);
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        // The root table as it should be.
+        traces.layers[0].root = f.traces.layers[0].root.clone();
+        traces.recount_multiplicities(&f.model);
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // And claiming the layer norm table's divisor for it.
+        traces.layers[0].root.divisor[0] = felt(op.divisor(other));
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// Quotients that are not the ones the division gives: one too large or
+    /// small, a bound claimed for a quotient within, and a value within for
+    /// a quotient past a bound.
+    #[test]
+    fn a_false_normalized_value_is_rejected() {
+        let f = norm();
+        let honest = f.witness.layers[0].pre.clone();
+        let within = honest.iter().position(|&y| (20..100).contains(&y)).unwrap();
+        let below = honest
+            .iter()
+            .position(|&y| (-100..-20).contains(&y))
+            .unwrap();
+        let high = honest.iter().position(|&y| y == 127).unwrap();
+        let low = honest.iter().position(|&y| y == -128).unwrap();
+        for (at, claims) in [
+            (
+                within,
+                vec![honest[within] + 1, honest[within] - 1, 127, -128, 0],
+            ),
+            (
+                below,
+                vec![honest[below] + 1, honest[below] - 1, 127, -128, 0],
+            ),
+            (high, vec![126, 0, -128]),
+            (low, vec![-127, 0, 127]),
+        ] {
+            for y in claims {
+                let outcome = f.attempt_model_edit(|witness, io| {
+                    let layer = &mut witness.layers[0];
+                    (layer.pre[at], layer.y[at]) = (y, y);
+                    io.output[at] = y as i8;
+                });
+                assert!(
+                    sum_check_rejects(&outcome),
+                    "{} as {y}: {outcome:?}",
+                    honest[at]
+                );
+                // The same with distances that are in range, and so not the
+                // ones the quotient has.
+                let mut traces = f.traces.clone();
+                let norm = &mut traces.layers[0].norm;
+                let row = at % 5 * 6 + at / 5;
+                (norm.y_sat[row], norm.y[row]) = (felt(y), felt(y));
+                let plan = LimbPlan::new(norm_of(&f).bound.bits);
+                set_limbs(&mut norm.above_limbs, row, decompose(1, plan));
+                set_limbs(&mut norm.below_limbs, row, decompose(1, plan));
+                traces.recount_multiplicities(&f.model);
+                let mut io = f.io.clone();
+                io.output[at] = y as i8;
+                let outcome = f.attempt(&io, &traces);
+                assert!(matches!(outcome, Refused), "{y}: {outcome:?}");
+            }
+        }
+    }
+
+    /// Every bound of int8 exactly: quotients of 127 and -128 that are within,
+    /// and the ones just past them.
+    #[test]
+    fn normalized_values_at_the_bounds_of_int8() {
+        // Two channels, x and -x: the deviations are 2x and -2x, the
+        // variance 4x^2 and the root 2|x|.
+        let mut seen = std::collections::BTreeSet::new();
+        for gain in 1000..1040 {
+            let op = norm_op(1, vec![1, 1], vec![gain, gain], 3);
+            let f = norm_fixture(op, vec![100, -100]);
+            assert_eq!(f.witness.layers[0].root, [200]);
+            let exact = 200.0 * gain as f64 / (201.0 * 8.0);
+            let expected = [
+                (exact + 0.5).floor().min(127.0) as i64,
+                (0.5 - exact).floor().max(-128.0) as i64,
+            ];
+            assert_eq!(f.witness.layers[0].pre, expected);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "gain {gain}: {outcome:?}");
+            seen.insert((exact * 2.0).floor() as i64);
+        }
+        // On either side of 127, of 127.5 and of 128.5.
+        assert!(seen.len() >= 8, "{seen:?}");
+    }
+
+    /// The table run on values that are not the tensor's, and on the sums of
+    /// another position.
+    #[test]
+    fn a_layer_normalization_of_other_values_is_rejected() {
+        let f = norm();
+        let op = norm_of(&f).clone();
+        for exchange in [false, true] {
+            let mut x = f.x.clone();
+            if exchange {
+                // Two positions exchanged: every row is right for another.
+                for k in 0..6 {
+                    x.swap(k * 5, k * 5 + 2);
+                }
+            } else {
+                x[10] = if x[10] < 0 { 90 } else { -90 };
+            }
+            let mut witness = f.witness.clone();
+            witness.layers[0] = LayerWitness::honest(&f.model.ops[0], &[&x]);
+            assert_ne!(witness.public_io(), f.io);
+            let mut traces = build_traces(&f.model, &witness).unwrap();
+            let x: Vec<i64> = x.iter().map(|&v| v as i64).collect();
+            let (norm, root) = {
+                let layer = &traces.layers[0];
+                (layer.norm.x.len(), layer.root.divisor.len())
+            };
+            traces.layers[0] = norm_trace(&op, &x, &witness.layers[0], norm, root);
+            traces.recount_multiplicities(&f.model);
+            let outcome = f.attempt(&witness.public_io(), &traces);
+            assert!(sum_check_rejects(&outcome), "{exchange}: {outcome:?}");
+        }
+        // Two positions' rows of the root table exchanged with each other:
+        // each is a true root, of the other's sums.
+        let outcome = f.attempt_traces(|t| {
+            let root = &mut t.layers[0].root;
+            for column in [
+                &mut root.sum_limbs,
+                &mut root.squares_limbs,
+                &mut root.root_limbs,
+                &mut root.above_limbs,
+                &mut root.below_limbs,
+                &mut root.carry_limbs,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                column.swap(0, 2);
+            }
+            root.divisor.swap(0, 2);
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn an_altered_column_of_a_layer_normalization_is_not_accepted() {
+        let f = norm();
+        type Column = fn(&mut LayerTrace) -> &mut Vec<M31>;
+        // Those that are running sums are constrained on every row.
+        let running: [(&str, Column); 2] = [
+            ("sum so far", |t| &mut t.norm.sum_so_far),
+            ("squares so far", |t| &mut t.norm.squares),
+        ];
+        for (what, column) in running {
+            for row in [0, 1, 5, 6, 29, 30, 31] {
+                let outcome = f.attempt_traces(|t| column(&mut t.layers[0])[row] += m31(1));
+                assert!(matches!(outcome, Refused), "{what}, {row}: {outcome:?}");
+            }
+        }
+        let others: [(&str, Column); 12] = [
+            ("x", |t| &mut t.norm.x),
+            ("sum", |t| &mut t.norm.sum),
+            ("divisor", |t| &mut t.norm.divisor),
+            ("quotient", |t| &mut t.norm.y_sat),
+            ("output", |t| &mut t.norm.y),
+            ("root's sum", |t| &mut t.root.sum_limbs[0]),
+            ("root's squares", |t| &mut t.root.squares_limbs[0]),
+            ("root", |t| &mut t.root.root_limbs[0]),
+            ("above the root", |t| &mut t.root.above_limbs[0]),
+            ("below the next root", |t| &mut t.root.below_limbs[0]),
+            ("carry", |t| &mut t.root.carry_limbs[0]),
+            ("root's divisor", |t| &mut t.root.divisor),
+        ];
+        for (what, column) in others {
+            for row in [0, 2, 4] {
+                let outcome = f.attempt_traces(|t| column(&mut t.layers[0])[row] += m31(1));
+                assert!(!matches!(outcome, Accepted), "{what}, {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn any_altered_value_of_a_layer_normalization_is_not_accepted() {
+        for f in [norm(), wide_norm()] {
+            type Values = fn(&mut LayerWitness) -> &mut Vec<i64>;
+            let parts: [(&str, Values); 5] = [
+                ("pre", |w| &mut w.pre),
+                ("y", |w| &mut w.y),
+                ("sum", |w| &mut w.sum),
+                ("squares", |w| &mut w.squares),
+                ("root", |w| &mut w.root),
+            ];
+            for (what, part) in parts {
+                let n = part(&mut f.witness.layers[0].clone()).len();
+                for j in [0, n / 2, n - 1] {
+                    for step in [1, -1, 256] {
+                        let outcome = f.attempt_model_edit(|witness, _| {
+                            part(&mut witness.layers[0])[j] += step;
+                        });
+                        assert!(!matches!(outcome, Accepted), "{what}[{j}] {step}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two layer normalizations with divisions of one width share both their
+    /// tables, whatever their shapes; one of another width shares the root
+    /// table alone.
+    #[test]
+    fn layer_normalizations_share_tables() {
+        let op = |name, input, output, positions, n: usize, gain, shift| {
+            let (scale, gain) = (vec![1; n], vec![gain; n]);
+            NormOp::new(
+                name,
+                input,
+                output,
+                positions,
+                scale,
+                gain,
+                shift,
+                relu_table(),
+            )
+            .unwrap()
+        };
+        let first = op("first", "t", "a", 6, 4, 120, 2);
+        let second = op("second", "a", "b", 3, 8, 70, 1);
+        let third = op("third", "b", "y", 6, 4, 9, 0);
+        let widths = [&first, &second, &third].map(|op| op.bound.bits);
+        assert!(
+            widths[0] == widths[1] && widths[1] != widths[2],
+            "{widths:?}"
+        );
+        let mut rng = Lcg(44);
+        // A dense layer proved by rows, whose tall table leaves the others
+        // room to share.
+        let weight = (0..24 * 24).map(|_| rng.int8()).collect();
+        let wiring = crate::model::MacWiring::dense(24, 24);
+        let (bias, table) = (vec![0; 24], identity_table());
+        let dense = LinearOp::new("fc", "x", "t", 24, 24, 9, weight, bias, wiring, table).unwrap();
+        let x: Vec<i8> = (0..24).map(|_| rng.int8()).collect();
+        let ops: Vec<Op> = vec![dense.into(), first.into(), second.into(), third.into()];
+        let f = fixture_of(Model::new(ops).unwrap(), x);
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        let held = |want: fn(&TableSpec) -> bool| -> Vec<Vec<u32>> {
+            let tables = f.commitment.tables.iter().filter(|t| want(t));
+            tables.map(|t| t.ops().to_vec()).collect()
+        };
+        let norms = held(|t| matches!(t, TableSpec::LayerNorm { .. }));
+        assert_eq!(norms, [vec![1, 2], vec![3]]);
+        assert_eq!(held(|t| matches!(t, TableSpec::Root { .. })), [[1, 2, 3]]);
+        // A false root in the second, and everything after it honest.
+        let mut forged = f.witness.layers[..3].to_vec();
+        let Op::Norm(second) = &f.model.ops[2] else {
+            unreachable!("a layer normalization")
+        };
+        let x = int8s(&forged[1].y);
+        let mut sums: Vec<NormSums> = (0..3).map(|p| second.sums(&x, p)).collect();
+        sums[1].root += 40;
+        forged[2] = LayerWitness::from_norm_sums(second, &x, sums);
+        let witness = ModelWitness::honest_from(&f.model, &f.x, 3, &forged);
+        let outcome = attempt_witness(&f, &witness);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_commitment_with_other_layer_norm_tables_is_refused() {
+        let f = norm();
+        type Edit = fn(&mut TableSpec);
+        let edits: [(&str, Edit); 3] = [
+            ("width", |t| {
+                if let TableSpec::LayerNorm { bits, .. } = t {
+                    *bits -= 1
+                }
+            }),
+            ("height of the layer norm table", |t| {
+                if let TableSpec::LayerNorm { log_size, .. } = t {
+                    *log_size += 1
+                }
+            }),
+            ("height of the root table", |t| {
+                if let TableSpec::Root { log_size, .. } = t {
                     *log_size += 1
                 }
             }),

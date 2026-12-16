@@ -1,15 +1,18 @@
 """Trains a small transformer on CIFAR-10 with tinygrad, quantizes it to the
 int8 spec, and writes the model `examples/transformer_cifar10.py` proves.
 
-    uv run python examples/train_transformer_cifar10.py [--download] [--write]
+    uv run python examples/train_transformer_cifar10.py [--layer-norm] [--download] [--write]
 
-1. Train the real-valued network, with batch normalization, on CIFAR-10's
+With `--layer-norm` the network has layer normalization, and without it batch
+normalization. All else is the same.
+
+1. Train the real-valued network on CIFAR-10's
    training set less its last 5,000 images, which are kept aside. Random
    crops, flips and blanked squares.
 2. Quantize it. `st.quantize` does not take attention yet, so the conversion
    is here, with the package's own rules for scales and rounding
    (`stark_tinygrad.ptq`): fold each batch normalization into the layers
-   that read it, run the network on 1,000 training images, let how large
+   beside it, run the network on 1,000 training images, let how large
    each tensor gets choose the scales, and round the weights.
 3. Measure the int8 model on the 5,000 images kept aside and on the test
    set, with the integer arithmetic the proofs are about.
@@ -19,8 +22,9 @@ few percentiles is tried and the one that does best on the images kept aside
 is taken. The test set is not looked at to choose.
 
 Without `--write` it only reports. With it, the model goes to
-`examples/models/transformer_cifar10/` and what was measured to the `.json`
-beside it.
+`examples/models/transformer_cifar10/`, or with layer normalization to
+`examples/models/transformer_ln_cifar10/`, and what was measured to the
+`.json` beside it.
 
 The data is read from tinygrad's download cache. If it is not there, nothing
 is fetched unless `--download` is given. Training is not bit-for-bit
@@ -60,6 +64,10 @@ WARM_EPOCHS = 5
 BATCH = 256
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 0.05
+#: What a layer normalization adds to the variance, as real ones do. The int8
+#: model leaves it out: it has a root rounded up in its place.
+NORM_EPSILON = 1e-6
+BATCH_NORM, LAYER_NORM = "batch normalization", "layer normalization"
 LABEL_SMOOTHING = 0.1
 #: A residual branch is left out of a training image with this probability in
 #: the last block, and less often in those before it.
@@ -85,20 +93,46 @@ def drop_path(x: Tensor, probability: float) -> Tensor:
     return x * kept / (1 - probability)
 
 
+class LayerNorm:
+    """Over the channels of each place of a (n, channels, h, w) batch."""
+
+    def __init__(self, channels: int) -> None:
+        self.weight, self.bias = Tensor.ones(channels).contiguous(), Tensor.zeros(channels).contiguous()
+
+    def __call__(self, x: Tensor, see=lambda value: value) -> Tensor:
+        """``see`` is handed the result before the offset is added, which is
+        what the int8 model holds."""
+        centred = x - x.mean(axis=1, keepdim=True)
+        variance = (centred * centred).mean(axis=1, keepdim=True)
+        scaled = centred / (variance + NORM_EPSILON).sqrt() * self.weight.reshape(-1, 1, 1)
+        return see(scaled) + self.bias.reshape(-1, 1, 1)
+
+
+def make_norm(kind: str, channels: int):
+    return {BATCH_NORM: nn.BatchNorm, LAYER_NORM: LayerNorm}[kind](channels)
+
+
+def normalize(norm, x: Tensor, see, name: str) -> Tensor:
+    """A batch normalization has no tensor of its own in the int8 model."""
+    if isinstance(norm, LayerNorm):
+        return norm(x, lambda value: see(name, value))
+    return norm(x)
+
+
 class Block:
-    def __init__(self) -> None:
+    def __init__(self, normalization: str) -> None:
         def linear(c_in, c_out):
             return nn.Conv2d(c_in, c_out, 1)
 
         self.position = nn.Conv2d(CHANNELS, CHANNELS, 3, padding=1, groups=CHANNELS)
-        self.norm1, self.norm2 = nn.BatchNorm(CHANNELS), nn.BatchNorm(CHANNELS)
+        self.norm1, self.norm2 = (make_norm(normalization, CHANNELS) for _ in range(2))
         self.query, self.key, self.value = (linear(CHANNELS, CHANNELS) for _ in range(3))
         self.out = linear(CHANNELS, CHANNELS)
         self.up, self.down = linear(CHANNELS, HIDDEN), linear(HIDDEN, CHANNELS)
 
     def __call__(self, x: Tensor, drop: float, see) -> Tensor:
         x = see("with_position", x + see("position", self.position(x)))
-        h = self.norm1(x)
+        h = normalize(self.norm1, x, see, "norm1")
         q, k, v = (
             see(name, layer(h)).reshape(-1, HEADS, HEAD_CHANNELS, TOKENS)
             for name, layer in (("query", self.query), ("key", self.key), ("value", self.value))
@@ -107,20 +141,22 @@ class Block:
         probabilities = (scores / math.sqrt(HEAD_CHANNELS)).softmax(-1)
         average = (v @ probabilities.transpose(2, 3)).reshape(-1, CHANNELS, GRID, GRID)
         x = see("with_attention", x + drop_path(see("out", self.out(average)), drop))
-        h = see("gelu", see("up", self.up(self.norm2(x))).gelu())
+        h = normalize(self.norm2, x, see, "norm2")
+        h = see("gelu", see("up", self.up(h)).gelu())
         return see("with_mlp", x + drop_path(see("down", self.down(h)), drop))
 
 
 class FloatTransformer:
-    """The real-valued network: the layers of `transformer_cifar10`, with
-    batch normalization."""
+    """The real-valued network: the layers of `transformer_cifar10`. The stem
+    has batch normalization either way, as convolutions usually do."""
 
-    def __init__(self) -> None:
+    def __init__(self, normalization: str = BATCH_NORM) -> None:
         self.conv1 = nn.Conv2d(3, STEM_CHANNELS, 3, stride=2, padding=1, bias=False)
         self.conv2 = nn.Conv2d(STEM_CHANNELS, CHANNELS, 3, stride=2, padding=1, bias=False)
         self.bn1, self.bn2 = nn.BatchNorm(STEM_CHANNELS), nn.BatchNorm(CHANNELS)
-        self.blocks = [Block() for _ in range(transformer.DEPTH)]
-        self.norm, self.fc = nn.BatchNorm(CHANNELS), nn.Linear(CHANNELS, len(resnet.CLASSES))
+        self.blocks = [Block(normalization) for _ in range(transformer.DEPTH)]
+        self.norm = make_norm(normalization, CHANNELS)
+        self.fc = nn.Linear(CHANNELS, len(resnet.CLASSES))
 
     def __call__(self, x: Tensor, see=lambda name, value: value) -> Tensor:
         """``see`` is handed every tensor that has a scale of its own in the
@@ -130,10 +166,15 @@ class FloatTransformer:
         for k, block in enumerate(self.blocks):
             drop = DROP_PATH * k / max(len(self.blocks) - 1, 1)
             x = block(x, drop, lambda name, value, k=k: see(f"block{k}.{name}", value))
-        # The normalization is folded into the dense layer, so the mean is
-        # over what goes into it.
-        see("mean", x.mean(axis=(2, 3)))
-        return see("fc", self.fc(self.norm(x).mean(axis=(2, 3))))
+        if isinstance(self.norm, LayerNorm):
+            # The offset is folded into the dense layer.
+            h = self.norm(x, lambda value: see("norm", value))
+            see("mean", (h - self.norm.bias.reshape(-1, 1, 1)).mean(axis=(2, 3)))
+        else:
+            # All of it is, so the mean is over what goes into it.
+            h = self.norm(x)
+            see("mean", x.mean(axis=(2, 3)))
+        return see("fc", self.fc(h.mean(axis=(2, 3))))
 
 
 def augment(rng: np.random.Generator, images: np.ndarray) -> np.ndarray:
@@ -156,10 +197,10 @@ def learning_rate(step: int, steps_an_epoch: int, total: int) -> float:
     return LEARNING_RATE * 0.5 * (1 + np.cos(np.pi * (step - warm) / (total - warm)))
 
 
-def train(images: np.ndarray, labels: np.ndarray) -> FloatTransformer:
+def train(images: np.ndarray, labels: np.ndarray, normalization: str) -> FloatTransformer:
     Tensor.manual_seed(SEED)
     rng = np.random.default_rng(SEED)
-    net = FloatTransformer()
+    net = FloatTransformer(normalization)
     parameters = nn.state.get_parameters(net)
     optimizer = nn.optim.AdamW(parameters, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     labels = labels.astype(np.int32)
@@ -230,9 +271,14 @@ def normalized_after(layer, bn: nn.BatchNorm) -> tuple[np.ndarray, np.ndarray]:
     return weight * gain[:, None, None, None], bias * gain + offset
 
 
-def normalized_before(layer, bn: nn.BatchNorm) -> tuple[np.ndarray, np.ndarray]:
-    """A normalization and the linear layer that reads it, as one layer."""
-    (weight, bias), (gain, offset) = weights_of(layer), gain_and_offset(bn)
+def normalized_before(layer, norm) -> tuple[np.ndarray, np.ndarray]:
+    """A normalization and the linear layer that reads it, as one layer. Of a
+    layer normalization only the offset can go in."""
+    weight, bias = weights_of(layer)
+    if isinstance(norm, LayerNorm):
+        gain, offset = np.ones(weight.shape[1]), norm.bias.numpy().astype(np.float64)
+    else:
+        gain, offset = gain_and_offset(norm)
     matrix = weight.reshape(len(weight), -1)
     return (matrix * gain).reshape(weight.shape), bias + matrix @ offset
 
@@ -268,6 +314,14 @@ class Conversion:
         scale = self.scale(after)
         table = st.table_from_function(fn, q.f_y, scale)
         return self._append(name, st.ConvLayer(params, table), (x,), scale)
+
+    def norm(self, name: str, norm, x: int) -> int:
+        """Nothing for a batch normalization, which is folded away."""
+        if not isinstance(norm, LayerNorm):
+            return x
+        scale = self.scale(name)
+        params = ptq.quantize_layer_norm(norm.weight.numpy(), scale)
+        return self._append(name, st.LayerNormLayer(params), (x,), scale)
 
     def add(self, name: str, a: int, b: int) -> int:
         scale = self.scale(name)
@@ -324,16 +378,18 @@ def convert(net: FloatTransformer, sizes: dict[str, float]) -> Conversion:
         at = f"block{k}"
         p = c.conv(f"{at}.position", weights_of(block.position), x, padding=1, groups=CHANNELS)
         x = c.add(f"{at}.with_position", x, p)
+        h = c.norm(f"{at}.norm1", block.norm1, x)
         q, k_, v = (
-            c.conv(f"{at}.{name}", normalized_before(layer, block.norm1), x)
+            c.conv(f"{at}.{name}", normalized_before(layer, block.norm1), h)
             for name, layer in (("query", block.query), ("key", block.key), ("value", block.value))
         )
         o = c.conv(f"{at}.out", weights_of(block.out), c.attention(at, q, k_, v))
         x = c.add(f"{at}.with_attention", x, o)
         up = normalized_before(block.up, block.norm2)
-        h = c.conv(f"{at}.up", up, x, activation=(gelu, f"{at}.gelu"))
+        h = c.norm(f"{at}.norm2", block.norm2, x)
+        h = c.conv(f"{at}.up", up, h, activation=(gelu, f"{at}.gelu"))
         x = c.add(f"{at}.with_mlp", x, c.conv(f"{at}.down", weights_of(block.down), h))
-    c.dense("fc", normalized_before(net.fc, net.norm), c.mean("mean", x))
+    c.dense("fc", normalized_before(net.fc, net.norm), c.mean("mean", c.norm("norm", net.norm, x)))
     return c
 
 
@@ -351,7 +407,9 @@ def float_scores(net: FloatTransformer, images: np.ndarray) -> np.ndarray:
     )
 
 
-def main(*, download: bool = False, write: bool = False) -> dict | None:
+def main(
+    *, normalization: str = BATCH_NORM, download: bool = False, write: bool = False
+) -> dict | None:
     data = resnet.load_cifar10(download=download)
     if data is None:
         print("CIFAR-10 is not in tinygrad's download cache. Run again with --download to fetch it.")
@@ -361,8 +419,11 @@ def main(*, download: bool = False, write: bool = False) -> dict | None:
     held_images, held_labels = train_images[-HELD_OUT:], train_labels[-HELD_OUT:]
     test_images, test_labels = data["test_images"], data["test_labels"]
 
-    print(f"training on {Device.DEFAULT}, {EPOCHS} epochs of batches of {BATCH}", flush=True)
-    net = train(train_images[:-HELD_OUT], train_labels[:-HELD_OUT])
+    print(
+        f"training on {Device.DEFAULT} with {normalization}, {EPOCHS} epochs of batches of {BATCH}",
+        flush=True,
+    )
+    net = train(train_images[:-HELD_OUT], train_labels[:-HELD_OUT], normalization)
 
     # Choose how to measure a tensor's size on the images kept aside.
     tried, converted = {}, {}
@@ -379,8 +440,7 @@ def main(*, download: bool = False, write: bool = False) -> dict | None:
     int8_test = st.evaluate_batch(description, resnet.preprocess(test_images))
     weights = sum(t.size for t in weight_arrays(description))
     facts = {
-        "model": "a vision transformer: 6 blocks, 128 channels, 4 heads, 64 tokens, batch "
-        "normalization",
+        "model": f"a vision transformer: 6 blocks, 128 channels, 4 heads, 64 tokens, {normalization}",
         "dataset": "CIFAR-10",
         "dataset_sha256": hashlib.sha256(resnet.cifar10_cache_path().read_bytes()).hexdigest(),
         "training": {
@@ -393,6 +453,7 @@ def main(*, download: bool = False, write: bool = False) -> dict | None:
             "label_smoothing": LABEL_SMOOTHING,
             "drop_path": DROP_PATH,
             "augmentation": f"random crop from a padding of 4, flip, and a square of {BLANK} blanked",
+            "normalization": normalization,
             "batch_normalization": "folded into the layers beside it before quantization",
             "images": len(train_images) - HELD_OUT,
             "backend": Device.DEFAULT,
@@ -423,20 +484,29 @@ def main(*, download: bool = False, write: bool = False) -> dict | None:
     ):
         print(f"  {key}: {facts[key]:.4f}")
     if write:
-        description.write_layers(transformer.MODEL_PATH)
-        transformer.FACTS_PATH.write_text(json.dumps(facts, indent=2) + "\n")
-        print(f"wrote {transformer.MODEL_PATH} and {transformer.FACTS_PATH.name}")
+        model_path, facts_path = {
+            BATCH_NORM: (transformer.MODEL_PATH, transformer.FACTS_PATH),
+            LAYER_NORM: (transformer.LAYER_NORM_MODEL_PATH, transformer.LAYER_NORM_FACTS_PATH),
+        }[normalization]
+        description.write_layers(model_path)
+        facts_path.write_text(json.dumps(facts, indent=2) + "\n")
+        print(f"wrote {model_path} and {facts_path.name}")
     return facts
 
 
 def weight_arrays(description: st.ModelDescription) -> list[np.ndarray]:
-    """The weights and biases of the model's layers, less the ones of its
-    mean over the tokens, which are constants."""
+    """The weights, biases and gains of the model's layers, less the ones of
+    its mean over the tokens, which are constants."""
     layers = [op.params for op in description.ops if op.kind in ("conv2d", "linear")]
     trained = [p for p in layers if not (p.weight == 1).all()]
-    return [array for p in trained for array in (p.weight, p.bias)]
+    gains = [op.params.gain for op in description.ops if op.kind == "layer_norm"]
+    return [array for p in trained for array in (p.weight, p.bias)] + gains
 
 
 if __name__ == "__main__":
-    result = main(download="--download" in sys.argv[1:], write="--write" in sys.argv[1:])
+    result = main(
+        normalization=LAYER_NORM if "--layer-norm" in sys.argv[1:] else BATCH_NORM,
+        download="--download" in sys.argv[1:],
+        write="--write" in sys.argv[1:],
+    )
     sys.exit(0 if result is not None else 2)
