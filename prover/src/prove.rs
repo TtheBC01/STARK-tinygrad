@@ -26,7 +26,7 @@ use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 use crate::air::{
     bus, components, index_column_name, real_column_name, rescale_limb_plans, weight_column_name,
-    Bus, Challenges, CheckPowers, CheckShape, LimbPlan, TableSpec, ADD_DISTANCE_PLAN,
+    Bus, Challenges, CheckPowers, CheckShape, LimbPlan, Side, TableSpec, ADD_DISTANCE_PLAN,
     LOG_BYTE_TABLE,
 };
 use crate::commitment::{
@@ -34,7 +34,7 @@ use crate::commitment::{
     MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
-    AddOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError, ModelWitness, Op, PublicIo,
+    AddOp, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError, ModelWitness, Op, PublicIo,
     ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION,
 };
 use crate::util::threads::{in_order, worker_threads};
@@ -60,6 +60,16 @@ fn check_shape(op: &LinearOp) -> CheckShape {
         positions: op.positions,
         w_cols: op.layout.w_cols,
         x_cols: op.layout.x_cols,
+    }
+}
+
+/// The shape of a channel dot's dot check table.
+fn dot_shape(op: &DotOp) -> CheckShape {
+    CheckShape {
+        c_out: op.a_positions,
+        positions: op.b_positions,
+        w_cols: op.layout.a_cols,
+        x_cols: op.layout.b_cols,
     }
 }
 
@@ -101,6 +111,7 @@ fn real_rows(op: &Op) -> (usize, usize) {
         Op::Add(op) if op.is_scaled() => (op.n, op.n),
         Op::Add(op) => (op.n, 0),
         Op::MaxPool(op) => (op.n_out, 0),
+        Op::Dot(op) => (op.channels * dot_shape(op).rows_per_group(), op.n_out),
     }
 }
 
@@ -141,7 +152,8 @@ fn shared_rows_cap(model: &Model, headroom: u32) -> usize {
 ///
 /// Operations whose tables would have the same parameters share a table,
 /// with their rows one after another in the order of the operations: a
-/// matmul check table for layers of one shape, a rescale table for layers
+/// matmul check table for layers of one shape, a dot check table for channel
+/// dots of one shape, a rescale table for layers
 /// of one shift and quotient width proved one way, an add table for adds,
 /// a max pooling table for poolings with one size of window, and an
 /// activation table for each different table of entries. A dense
@@ -195,6 +207,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     }
     let mut mac = Vec::new();
     let mut checks: Vec<Group<CheckShape>> = Vec::new();
+    let mut dots: Vec<Group<CheckShape>> = Vec::new();
     let mut rescales: Vec<Group<(Matmul, u32, u32)>> = Vec::new();
     let mut adds: Vec<Group<()>> = Vec::new();
     let mut scaled_adds: Vec<Group<[u32; 2]>> = Vec::new();
@@ -226,6 +239,11 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 None => join(&mut adds, (), op_id, main_rows, cap),
             },
             Op::MaxPool(op) => join(&mut pools, op.window as u32, op_id, main_rows, cap),
+            Op::Dot(op) => {
+                join(&mut dots, dot_shape(op), op_id, main_rows, cap);
+                let key = (Matmul::Check, op.shift, op.bound.q_bits);
+                join(&mut rescales, key, op_id, rescale_rows, cap);
+            }
         }
     }
 
@@ -240,6 +258,14 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         positions: group.key.positions as u32,
         w_cols: group.key.w_cols as u32,
         x_cols: group.key.x_cols as u32,
+    }));
+    tables.extend(dots.into_iter().map(|group| TableSpec::DotCheck {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+        a_positions: group.key.c_out as u32,
+        b_positions: group.key.positions as u32,
+        a_cols: group.key.w_cols as u32,
+        b_cols: group.key.x_cols as u32,
     }));
     tables.extend(scaled_adds.into_iter().map(|group| TableSpec::ScaledAdd {
         ops: group.ops,
@@ -515,12 +541,12 @@ fn check_read_columns(
     (index, real)
 }
 
-/// The two columns that mark where a group of several rows continues and
-/// where it ends.
-fn check_flag_columns(op: &LinearOp, shape: &CheckShape, len: usize) -> (Vec<M31>, Vec<M31>) {
+/// The two columns that mark where each of `groups` groups of rows continues
+/// and where it ends.
+fn check_flag_columns(groups: usize, shape: &CheckShape, len: usize) -> (Vec<M31>, Vec<M31>) {
     let rows = shape.rows_per_group();
     let (mut keep, mut last) = (zeros(len), zeros(len));
-    for k in 0..op.groups {
+    for k in 0..groups {
         for c in 0..rows {
             keep[k * rows + c] = m31((c > 0) as u32);
             last[k * rows + c] = m31((c + 1 == rows) as u32);
@@ -529,15 +555,85 @@ fn check_flag_columns(op: &LinearOp, shape: &CheckShape, len: usize) -> (Vec<M31
     (keep, last)
 }
 
-/// The column that marks where each group of a convolution with groups
-/// begins, but the first: the first row of the first column of its block of
-/// the weight matrix. All zero for a layer without groups.
-fn check_next_column(op: &LinearOp, shape: &CheckShape, len: usize) -> Vec<M31> {
+/// The column that marks where each group of a convolution, or of a channel
+/// dot, begins, but the first: the first row of the first of its `window`
+/// columns of the weight matrix. All zero for an operation with one group.
+fn check_next_column(
+    conv_groups: usize,
+    window: usize,
+    shape: &CheckShape,
+    len: usize,
+) -> Vec<M31> {
     let mut next = zeros(len);
-    for group in 1..op.conv_groups {
-        next[group * op.window() * shape.rows_per_group()] = m31(1);
+    for group in 1..conv_groups {
+        next[group * window * shape.rows_per_group()] = m31(1);
     }
     next
+}
+
+/// For one tensor a channel dot reads: the elements its rows hold. Channel
+/// `k` of the table is on rows `k * rows_per_group ..`, and its positions are
+/// in the slots a matmul check table has its weights or its values in.
+struct DotReads {
+    channels: usize,
+    positions: usize,
+    cols: usize,
+    rows: usize,
+}
+
+impl DotReads {
+    fn new(op: &DotOp, side: Side) -> Self {
+        let shape = dot_shape(op);
+        let (positions, cols) = match side {
+            Side::A => (shape.c_out, shape.w_cols),
+            Side::B => (shape.positions, shape.x_cols),
+        };
+        Self {
+            channels: op.channels,
+            positions,
+            cols,
+            rows: shape.rows_per_group(),
+        }
+    }
+
+    /// `(row, element)` for every row on which value column `t` reads one.
+    fn column(&self, t: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let spare = self.rows * self.cols - self.positions;
+        (0..self.channels).flat_map(move |k| {
+            (0..self.rows).filter_map(move |c| {
+                let position = (c * self.cols + t).checked_sub(spare)?;
+                Some((k * self.rows + c, k * self.positions + position))
+            })
+        })
+    }
+}
+
+/// A dot check table's columns for one operation, but for the bus ids.
+fn dot_check_columns(op: &DotOp, real_rows: usize, len: usize) -> Vec<(String, Vec<M31>)> {
+    let mut columns = Vec::new();
+    for side in [Side::A, Side::B] {
+        let reads = DotReads::new(op, side);
+        for t in 0..reads.cols {
+            let (mut index, mut real) = (zeros(len), zeros(len));
+            for (row, element) in reads.column(t) {
+                index[row] = M31::from(element);
+                real[row] = m31(1);
+            }
+            columns.push((side.index_column(t as u32), index));
+            columns.push((side.real_column(t as u32), real));
+        }
+    }
+    let shape = dot_shape(op);
+    let (keep, last) = check_flag_columns(op.channels, &shape, len);
+    let next = check_next_column(op.groups, op.group_channels(), &shape, len);
+    columns.extend([
+        named("keep", keep),
+        named("last", last),
+        named("start", flag_column(0, len)),
+        named("next", next),
+        named("end", flag_column(real_rows - 1, len)),
+    ]);
+    columns
 }
 
 /// A rescale table's columns for an add that shifts its inputs: the ones
@@ -564,20 +660,36 @@ fn rescale_columns(op: &LinearOp, len: usize, read_counts: &[u32]) -> Vec<(Strin
     ];
     match op.matmul {
         Matmul::Rows => columns.push(named("is_real", padded((0..n).map(|_| m31(1)), len))),
-        Matmul::Check => columns.extend([
-            named(
-                "bias",
-                padded((0..n).map(|j| felt(op.bias_of(j) as i64)), len),
-            ),
-            // 1 on every real row but the first.
-            named("step", padded((0..n).map(|j| m31((j > 0) as u32)), len)),
-            // 1 on the last real row.
-            named(
-                "is_end",
-                padded((0..n).map(|j| m31((j + 1 == n) as u32)), len),
-            ),
-        ]),
+        Matmul::Check => columns.extend(check_sum_columns(n, len, |j| op.bias_of(j))),
     }
+    columns
+}
+
+/// The columns a rescale table's running sum needs, for `n` outputs.
+fn check_sum_columns(n: usize, len: usize, bias: impl Fn(usize) -> i32) -> [(String, Vec<M31>); 3] {
+    [
+        named("bias", padded((0..n).map(|j| felt(bias(j) as i64)), len)),
+        // 1 on every real row but the first.
+        named("step", padded((0..n).map(|j| m31((j > 0) as u32)), len)),
+        // 1 on the last real row.
+        named(
+            "is_end",
+            padded((0..n).map(|j| m31((j + 1 == n) as u32)), len),
+        ),
+    ]
+}
+
+/// A rescale table's columns for a channel dot: those of a checked layer
+/// with no bias.
+fn dot_rescale_columns(n: usize, len: usize, read_counts: &[u32]) -> Vec<(String, Vec<M31>)> {
+    let mut columns = vec![
+        named("out_idx", padded((0..n).map(M31::from), len)),
+        named(
+            "read_count",
+            padded(read_counts.iter().map(|&c| m31(c)), len),
+        ),
+    ];
+    columns.extend(check_sum_columns(n, len, |_| 0));
     columns
 }
 
@@ -710,7 +822,7 @@ impl Preprocessed {
                             ]
                         }
                         PrePiece::CheckFlags => {
-                            let (keep, last) = check_flag_columns(linear, &shape, len);
+                            let (keep, last) = check_flag_columns(linear.groups, &shape, len);
                             vec![named("keep", keep), named("last", last)]
                         }
                         // The tensor the layer reads, where its running sum
@@ -718,12 +830,27 @@ impl Preprocessed {
                         PrePiece::CheckLink => vec![
                             named("src", constant_column(tensor_id(inputs[0]), len)),
                             named("start", flag_column(0, len)),
-                            named("next", check_next_column(linear, &shape, len)),
+                            named(
+                                "next",
+                                check_next_column(linear.conv_groups, linear.window(), &shape, len),
+                            ),
                             named("end", flag_column(block.real - 1, len)),
                             named("key", constant_column(output, len)),
                         ],
                         PrePiece::Whole => unreachable!("a check table is built in pieces"),
                     }
+                }
+                (TableSpec::DotCheck { .. }, _) => {
+                    let Op::Dot(dot) = &model.ops[k] else {
+                        unreachable!("a dot check table holds channel dots")
+                    };
+                    let mut columns = dot_check_columns(dot, block.real, len);
+                    columns.extend([
+                        named("a_tensor", constant_column(tensor_id(inputs[0]), len)),
+                        named("b_tensor", constant_column(tensor_id(inputs[1]), len)),
+                        named("key", constant_column(output, len)),
+                    ]);
+                    columns
                 }
                 (TableSpec::Mac { .. }, _) => mac_columns(model.ops[k].linear(), len),
                 (TableSpec::Rescale { matmul, .. }, _) => {
@@ -731,6 +858,7 @@ impl Preprocessed {
                     let mut columns = match &model.ops[k] {
                         Op::Linear(linear) => rescale_columns(linear, len, &counts),
                         Op::Add(add) => add_rescale_columns(add.n, len, &counts),
+                        Op::Dot(dot) => dot_rescale_columns(dot.n_out, len, &counts),
                         Op::MaxPool(_) => unreachable!("a max pooling has no rescale"),
                     };
                     columns.push(named("tensor", constant_column(output, len)));
@@ -881,13 +1009,16 @@ pub struct MaxPoolTrace {
 ///
 /// Which are filled depends on the operation. A dense layer proved by rows
 /// has `mac_x` and `mac_acc`; a layer proved with the matmul check has
-/// `check_x`, one column per value column of its table. Both have `rescale`.
+/// `check_x`, one column per value column of its table; a channel dot has
+/// `dot_a` and `dot_b`, likewise for its two tensors. All have `rescale`.
 /// An add has `add`, and a max pooling has `pool`. The others are empty.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerTrace {
     pub mac_x: Vec<M31>,
     pub mac_acc: Vec<M31>,
     pub check_x: Vec<Vec<M31>>,
+    pub dot_a: Vec<Vec<M31>>,
+    pub dot_b: Vec<Vec<M31>>,
     pub rescale: RescaleTrace,
     pub add: AddTrace,
     pub pool: MaxPoolTrace,
@@ -1093,9 +1224,45 @@ fn linear_trace(
         mac_acc,
         check_x,
         rescale,
-        add: AddTrace::default(),
-        pool: MaxPoolTrace::default(),
         activation_mult: zeros(BYTE_TABLE_ROWS),
+        ..LayerTrace::default()
+    }
+}
+
+/// A channel dot: the elements of its two tensors in its own table, and a
+/// rescale table's columns from the hints as given.
+fn dot_trace(
+    op: &DotOp,
+    a: &[i64],
+    b: &[i64],
+    hints: &crate::model::LayerWitness,
+    main_len: usize,
+    rescale_len: usize,
+) -> LayerTrace {
+    // A cell that reads nothing is left at zero; the constraints ignore it.
+    let cells = |side: Side, values: &[i64]| -> Vec<Vec<M31>> {
+        let reads = DotReads::new(op, side);
+        (0..reads.cols)
+            .map(|t| {
+                let mut column = zeros(main_len);
+                for (row, element) in reads.column(t) {
+                    column[row] = felt(values[element]);
+                }
+                column
+            })
+            .collect()
+    };
+    LayerTrace {
+        dot_a: cells(Side::A, a),
+        dot_b: cells(Side::B, b),
+        rescale: rescale_trace(
+            (op.shift, op.bound.q_bits),
+            hints,
+            op.activate(0),
+            rescale_len,
+        ),
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+        ..LayerTrace::default()
     }
 }
 
@@ -1141,17 +1308,14 @@ fn scaled_add_trace(
 ) -> LayerTrace {
     let bound = op.bound.expect("an add that shifts has a rescale");
     LayerTrace {
-        mac_x: Vec::new(),
-        mac_acc: Vec::new(),
-        check_x: Vec::new(),
         rescale: rescale_trace((op.shift, bound.q_bits), hints, op.activate(0), rescale_len),
         add: AddTrace {
             a: scalar_column(a, 0, main_len),
             b: scalar_column(b, 0, main_len),
             ..AddTrace::default()
         },
-        pool: MaxPoolTrace::default(),
         activation_mult: zeros(BYTE_TABLE_ROWS),
+        ..LayerTrace::default()
     }
 }
 
@@ -1166,10 +1330,6 @@ fn add_trace(
     // distance is one column: a hint that is not a byte goes in as it is,
     // and its range lookup is what fails.
     LayerTrace {
-        mac_x: Vec::new(),
-        mac_acc: Vec::new(),
-        check_x: Vec::new(),
-        rescale: RescaleTrace::default(),
         add: AddTrace {
             a: scalar_column(a, 0, len),
             b: scalar_column(b, 0, len),
@@ -1179,8 +1339,8 @@ fn add_trace(
             y_sat: scalar_column(&hints.pre, 0, len),
             y: scalar_column(&hints.y, op.activate(0) as i64, len),
         },
-        pool: MaxPoolTrace::default(),
         activation_mult: zeros(BYTE_TABLE_ROWS),
+        ..LayerTrace::default()
     }
 }
 
@@ -1207,11 +1367,6 @@ fn max_pool_trace(
         selector[hints.arg[j] as usize][j] = m31(1);
     }
     LayerTrace {
-        mac_x: Vec::new(),
-        mac_acc: Vec::new(),
-        check_x: Vec::new(),
-        rescale: RescaleTrace::default(),
-        add: AddTrace::default(),
         pool: MaxPoolTrace {
             x: cells,
             selector,
@@ -1219,6 +1374,7 @@ fn max_pool_trace(
             y: scalar_column(&hints.y, op.activate(0) as i64, len),
         },
         activation_mult: zeros(BYTE_TABLE_ROWS),
+        ..LayerTrace::default()
     }
 }
 
@@ -1227,7 +1383,7 @@ fn max_pool_trace(
 /// Each operation's rows read the tensors the witness holds for that
 /// operation's inputs. A multiply-accumulate table's running accumulators
 /// are computed here from the weights and those values; a matmul check
-/// table and an add table hold the values and nothing else. Everything in
+/// table, a dot check table and an add table hold the values and nothing else. Everything in
 /// the rescale tables, an add's saturate hints, and a max pooling's maximum
 /// and selection are copied from the witness as given, so that a wrong hint
 /// is caught by the constraints and not corrected on the way in. The one
@@ -1265,7 +1421,7 @@ fn build_traces_on(
         // neither, and nothing to saturate; it has a selection.
         let n = op.n_out();
         let (rescale, saturate, select) = match op {
-            Op::Linear(_) => (n, n, 0),
+            Op::Linear(_) | Op::Dot(_) => (n, n, 0),
             // An add that shifts rescales, as a layer does.
             Op::Add(add) if add.is_scaled() => (n, n, 0),
             Op::Add(_) => (0, n, 0),
@@ -1343,6 +1499,14 @@ fn build_traces_on(
                 Op::MaxPool(op) => {
                     max_pool_trace(op, witness.tensor(inputs[0]), hints, layout.main(k).len)
                 }
+                Op::Dot(op) => dot_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    witness.tensor(inputs[1]),
+                    hints,
+                    layout.main(k).len,
+                    layout.rescale(k).len,
+                ),
             }
         },
     );
@@ -1371,18 +1535,20 @@ pub fn setup(model: &Model, parameters: &str) -> Result<Commitment, String> {
 // The matmul check's challenge-dependent columns
 // ---------------------------------------------------------------------------
 
-/// What a checked layer's challenge-dependent columns are computed from,
+/// What a checked operation's challenge-dependent columns are computed from,
 /// once the challenge is known. In row order, over the layer's own run of
 /// rows in each of its two tables.
 pub struct CheckInputs {
     /// The matmul challenge.
     pub challenge: SecureField,
-    /// Per row of the matmul check table: the row's weights, folded with
-    /// powers of the challenge.
+    /// Per row of the check table: the row's weights, or for a channel dot
+    /// its elements of the first tensor, folded with powers of the
+    /// challenge.
     pub row_weights: Vec<SecureField>,
-    /// Per row of the matmul check table: the row's input values, folded.
+    /// Per row of the check table: the row's input values, or its elements
+    /// of the second tensor, folded.
     pub row_values: Vec<SecureField>,
-    /// Whether a group is a single row. If it is not, `keep`, `last` and the
+    /// Whether a group has no running columns because it is a single row. If it is not, `keep`, `last` and the
     /// two steps say how the folded weights and values run over a group.
     pub single_row: bool,
     pub keep: Vec<M31>,
@@ -1495,42 +1661,60 @@ impl CheckInputs {
     /// `check` and `rescale` are the layer's two tables, and the blocks say
     /// which rows of them are the layer's.
     fn new(
-        op: &LinearOp,
+        op: &Op,
         (check, check_rows): (&TablePre, Block),
         (rescale, rescale_rows): (&TablePre, Block),
         layer: &LayerTrace,
         challenge: SecureField,
     ) -> Self {
-        let shape = check_shape(op);
-        let powers = CheckPowers::new(challenge, shape);
         let len = check_rows.len;
-        assert_eq!(layer.check_x[0].len(), len);
         assert_eq!(layer.rescale.acc.len(), rescale_rows.len);
         let of_check = |name: &str| &check.col(name)[check_rows.rows()];
         let of_rescale = |name: &str| &rescale.col(name)[rescale_rows.rows()];
-        let weights: Vec<&[M31]> = (0..shape.w_cols as u32)
-            .map(|t| of_check(&weight_column_name(t)))
-            .collect();
-        // A value column counts only where it reads an input element.
-        let values: Vec<Vec<M31>> = layer
-            .check_x
-            .iter()
-            .enumerate()
-            .map(|(t, x)| {
-                let real = of_check(&real_column_name(t as u32));
-                x.iter().zip(real).map(|(&x, &real)| x * real).collect()
-            })
-            .collect();
-        let values: Vec<&[M31]> = values.iter().map(Vec::as_slice).collect();
-        let single_row = shape.single_row();
+        // The cells of one side, folded. A cell counts only where it reads an
+        // element.
+        let fold_read =
+            |cells: &[Vec<M31>], real_name: &dyn Fn(u32) -> String, powers: &[SecureField]| {
+                let values: Vec<Vec<M31>> = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(t, x)| {
+                        let real = of_check(&real_name(t as u32));
+                        assert_eq!(x.len(), len);
+                        x.iter().zip(real).map(|(&x, &real)| x * real).collect()
+                    })
+                    .collect();
+                let values: Vec<&[M31]> = values.iter().map(Vec::as_slice).collect();
+                fold_columns(&values, powers, len)
+            };
+        let (powers, row_weights, row_values, single_row) = match op {
+            Op::Linear(op) => {
+                let shape = check_shape(op);
+                let powers = CheckPowers::new(challenge, shape);
+                let weights: Vec<&[M31]> = (0..shape.w_cols as u32)
+                    .map(|t| of_check(&weight_column_name(t)))
+                    .collect();
+                let row_weights = fold_columns(&weights, &powers.w, len);
+                let row_values = fold_read(&layer.check_x, &real_column_name, &powers.x);
+                (powers, row_weights, row_values, shape.single_row())
+            }
+            Op::Dot(op) => {
+                let powers = CheckPowers::new(challenge, dot_shape(op));
+                let row_a = fold_read(&layer.dot_a, &|t| Side::A.real_column(t), &powers.w);
+                let row_b = fold_read(&layer.dot_b, &|t| Side::B.real_column(t), &powers.x);
+                // Always with running columns: see `DotCheckEval`.
+                (powers, row_a, row_b, false)
+            }
+            Op::Add(_) | Op::MaxPool(_) => unreachable!("an operation with no check"),
+        };
         let selector = |name: &str| match single_row {
             true => Vec::new(),
             false => of_check(name).to_vec(),
         };
         let mut inputs = Self {
             challenge,
-            row_weights: fold_columns(&weights, &powers.w, len),
-            row_values: fold_columns(&values, &powers.x, len),
+            row_weights,
+            row_values,
             single_row,
             keep: selector("keep"),
             last: selector("last"),
@@ -1758,6 +1942,11 @@ fn main_columns<'a>(
         TableSpec::MatmulCheck { x_cols, .. } => (0..x_cols as usize)
             .map(|t| across(blocks, move |op| &layer(op).check_x[t]))
             .collect(),
+        TableSpec::DotCheck { a_cols, b_cols, .. } => {
+            let a = (0..a_cols as usize).map(|t| across(blocks, move |op| &layer(op).dot_a[t]));
+            let b = (0..b_cols as usize).map(|t| across(blocks, move |op| &layer(op).dot_b[t]));
+            a.chain(b).collect()
+        }
         TableSpec::Rescale { shift, q_bits, .. } => {
             let (r_plan, q_plan) = rescale_limb_plans(shift, q_bits);
             let mut columns = vec![across(blocks, |op| &layer(op).rescale.acc)];
@@ -1891,6 +2080,27 @@ fn bus_entries(
                 emit(pre.col("end")),
                 pre.col("key"),
                 running_sum.expect("a matmul check table has a running sum"),
+            ));
+            entries
+        }
+        TableSpec::DotCheck { a_cols, .. } => {
+            // The order of `main_columns`.
+            let (a, b) = main.split_at(a_cols as usize);
+            let mut entries = Vec::with_capacity(main.len() + 1);
+            for (side, tensor, cells) in [(Side::A, "a_tensor", a), (Side::B, "b_tensor", b)] {
+                entries.extend(cells.iter().enumerate().map(|(t, x)| {
+                    Entry::new(
+                        read(pre.col(&side.real_column(t as u32))),
+                        col(pre.col(tensor)),
+                        pre.col(&side.index_column(t as u32)),
+                        x,
+                    )
+                }));
+            }
+            entries.push(Entry::claim(
+                emit(pre.col("end")),
+                pre.col("key"),
+                running_sum.expect("a dot check table has a running sum"),
             ));
             entries
         }
@@ -2215,9 +2425,14 @@ impl<'a> ModelProver<'a> {
                             Op::Linear(_) => "linear",
                             Op::Add(_) => "add",
                             Op::MaxPool(_) => "max_pool2d",
+                            Op::Dot(_) => "channel_dot",
                         }
                         .into(),
-                        n_in: op.n_in(),
+                        n_in: op.input_lens()[0],
+                        n_in_b: match op {
+                            Op::Dot(_) => Some(op.input_lens()[1]),
+                            _ => None,
+                        },
                         n_out: op.n_out(),
                         shift: rescale.map(|(shift, _)| shift),
                         q_bits: rescale.map(|(_, q_bits)| q_bits),
@@ -2314,23 +2529,27 @@ impl<'a> ModelProver<'a> {
         let challenges = Challenges::draw(channel);
         let relation = &challenges.relation;
 
-        // The matmul check's running columns, for the layers that use it.
-        // Each layer's are computed on their own, over its own rows; the
+        // The running columns of the matmul check and of the dot check, for
+        // the operations that have one. Each one's are computed on their own, over its own rows; the
         // hook then sees them one layer at a time, in order.
         let honest: Vec<Option<(CheckInputs, CheckTrace)>> = in_order(
             n_ops,
             threads,
             |k| {
-                traces.layers[k]
-                    .check_x
-                    .iter()
+                let layer = &traces.layers[k];
+                [&layer.check_x, &layer.dot_a, &layer.dot_b]
+                    .into_iter()
+                    .flatten()
                     .map(|x| x.len() as u64)
                     .sum()
             },
             |k| {
-                let op = model.ops[k]
-                    .as_linear()
-                    .filter(|op| op.matmul == Matmul::Check)?;
+                let op = &model.ops[k];
+                match op {
+                    Op::Linear(linear) if linear.matmul == Matmul::Check => {}
+                    Op::Dot(_) => {}
+                    _ => return None,
+                }
                 let place = layout.places[k];
                 let rescale = place.rescale.expect("a layer has a rescale table").0;
                 let inputs = CheckInputs::new(
@@ -2387,6 +2606,11 @@ impl<'a> ModelProver<'a> {
                         }
                         Some(running(&|c| &c.matmul_sum))
                     }
+                    TableSpec::DotCheck { .. } => {
+                        columns.extend(extension_evaluations(&running(&|c| &c.group_weights)));
+                        columns.extend(extension_evaluations(&running(&|c| &c.group_values)));
+                        Some(running(&|c| &c.matmul_sum))
+                    }
                     TableSpec::Rescale {
                         matmul: Matmul::Check,
                         ..
@@ -2430,7 +2654,7 @@ impl<'a> ModelProver<'a> {
 mod tests {
     use super::*;
     use crate::commitment::{PARAMETERS_INSECURE_TEST, PARAMETERS_UNREVIEWED_DRAFT_1};
-    use crate::model::{identity_table, relu_table, LayerWitness};
+    use crate::model::{identity_table, relu_table, DotLayout, LayerWitness};
     use crate::verify::{verify, VerifyError};
 
     /// A small deterministic generator, so tests need no random-number crate.
@@ -6067,11 +6291,12 @@ mod tests {
     #[test]
     fn a_running_sum_that_mistreats_a_groups_step_is_refused() {
         for f in [three_groups(), three_groups_laid_out(None)] {
-            running_sums_that_mistreat_a_step_are_refused(&f);
+            let per_group = f.op().group_outputs() * f.op().positions;
+            running_sums_that_mistreat_a_step_are_refused(&f, 0, per_group);
         }
     }
 
-    fn running_sums_that_mistreat_a_step_are_refused(f: &Fixture) {
+    fn running_sums_that_mistreat_a_step_are_refused(f: &Fixture, op: usize, per_group: usize) {
         let honest = f.attempt_check(&f.io, &f.traces, |_, _, _| {});
         assert!(matches!(honest, Accepted), "{honest:?}");
         type Forgery = fn(&CheckInputs, &mut CheckTrace);
@@ -6108,7 +6333,10 @@ mod tests {
             }),
         ];
         for (what, forge) in forgeries {
-            let before = f.attempt_check(&f.io, &f.traces, |_, inputs, check| {
+            let before = f.attempt_check(&f.io, &f.traces, |k, inputs, check| {
+                if k != op {
+                    return;
+                }
                 let honest = check.clone();
                 forge(inputs, check);
                 assert_ne!(*check, honest, "{what} changes nothing");
@@ -6117,10 +6345,12 @@ mod tests {
         }
         // The fixture has two steps to take, and its step is the power of
         // the challenge that a group's outputs take up.
-        let _ = f.attempt_check(&f.io, &f.traces, |_, inputs, _| {
+        let _ = f.attempt_check(&f.io, &f.traces, |k, inputs, _| {
+            if k != op {
+                return;
+            }
             use stwo::core::fields::FieldExpOps;
             assert_eq!(inputs.next.iter().filter(|&&n| n == m31(1)).count(), 2);
-            let per_group = f.op().group_outputs() * f.op().positions;
             assert_eq!(inputs.group_step, inputs.challenge.pow(per_group as u128));
         });
     }
@@ -7478,10 +7708,10 @@ mod tests {
     /// the rescale, the saturation and the activation the spec prescribes
     /// for them.
     fn rescaled(op: &Op, acc: Vec<i64>) -> LayerWitness {
-        let linear = op.linear();
-        let (half, scale) = (1i64 << (linear.shift - 1), 1i64 << linear.shift);
+        let (shift, q_bits) = op.rescale().unwrap();
+        let (half, scale) = (1i64 << (shift - 1), 1i64 << shift);
         let q: Vec<i64> = acc.iter().map(|a| (a + half).div_euclid(scale)).collect();
-        let limit = 1i64 << (linear.bound.q_bits - 1);
+        let limit = 1i64 << (q_bits - 1);
         assert!(q.iter().all(|q| (-limit..limit).contains(q)), "{q:?}");
         let pre: Vec<i64> = q.iter().map(|&q| q.clamp(-128, 127)).collect();
         LayerWitness {
@@ -8489,5 +8719,603 @@ mod tests {
         assert_eq!(as_int8(felt(127)), Some(127));
         assert_eq!(as_int8(felt(128)), None);
         assert_eq!(as_int8(felt(-129)), None);
+    }
+
+    // ---- channel dot ----------------------------------------------------------
+
+    /// Two convolutions of the input, then the channel dot of their outputs:
+    /// the attention scores of a small image. Six channels in three groups;
+    /// the first tensor has 12 positions and the second 5, so nothing is
+    /// square by accident.
+    fn scores_with(seed: u64, layout: Option<DotLayout>) -> Fixture {
+        let mut rng = Lcg(seed);
+        let queries = conv_shape(2, [3, 4], 6, [1, 1], [1, 1], [0, 0]);
+        // A 3 x 4 kernel over a padded image: 1 x 5 positions.
+        let keys = conv_shape(2, [3, 4], 6, [3, 4], [1, 1], [0, 2]);
+        let q = random_conv(&mut rng, "q", ("x", "qs"), queries, 7, identity_table());
+        let k = random_conv(&mut rng, "k", ("x", "ks"), keys, 9, identity_table());
+        let mut dot = DotOp::new("dot", "qs", "ks", "y", 6, 3, [12, 5], 8, relu_table()).unwrap();
+        if let Some(layout) = layout {
+            dot.layout = layout;
+        }
+        let x: Vec<i8> = (0..24).map(|_| rng.int8()).collect();
+        let ops: Vec<Op> = vec![q.into(), k.into(), dot.into()];
+        fixture_of(Model::new(ops).unwrap(), x)
+    }
+
+    /// Three rows to a channel, with spare slots on both sides: 15 for 12
+    /// positions and 6 for 5.
+    const SPARE_SLOTS: DotLayout = DotLayout {
+        a_cols: 5,
+        b_cols: 2,
+    };
+
+    fn scores() -> Fixture {
+        scores_with(5, Some(SPARE_SLOTS))
+    }
+
+    fn dot_of(f: &Fixture, k: usize) -> &DotOp {
+        match &f.model.ops[k] {
+            Op::Dot(dot) => dot,
+            other => panic!("{other:?} is not a channel dot"),
+        }
+    }
+
+    /// The accumulators by their definition, output by output, sharing
+    /// nothing with [`DotOp::accumulate`] but the formula.
+    fn dot_by_definition(op: &DotOp, a: &[i64], b: &[i64]) -> Vec<i64> {
+        let terms = op.channels / op.groups;
+        (0..op.groups * op.a_positions * op.b_positions)
+            .map(|out| {
+                let j = out % op.b_positions;
+                let i = out / op.b_positions % op.a_positions;
+                let group = out / op.b_positions / op.a_positions;
+                let mut sum = 0;
+                for k in 0..op.channels {
+                    if k / terms == group {
+                        sum += a[k * op.a_positions + i] * b[k * op.b_positions + j];
+                    }
+                }
+                sum
+            })
+            .collect()
+    }
+
+    #[test]
+    fn honest_channel_dots_verify_across_shapes() {
+        let cols = |a_cols, b_cols| Some(DotLayout { a_cols, b_cols });
+        for (seed, layout) in [
+            (1, None),
+            (2, Some(SPARE_SLOTS)),
+            (3, cols(1, 1)),
+            (4, cols(12, 5)), // one row to a channel
+            (5, cols(12, 1)),
+            (6, cols(1, 5)),
+            (7, cols(7, 3)),
+        ] {
+            let f = scores_with(seed, layout);
+            let dot = dot_of(&f, 2);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{layout:?}: {outcome:?}");
+            let by_definition = dot_by_definition(dot, f.witness.tensor(1), f.witness.tensor(2));
+            assert_eq!(f.witness.layers[2].acc, by_definition);
+            // Each element of each tensor is read once, whatever the layout.
+            let rows = real_rows(&f.model.ops[2]).0;
+            assert_eq!(rows, 6 * dot_shape(dot).rows_per_group());
+            for side in [Side::A, Side::B] {
+                let reads = DotReads::new(dot, side);
+                let mut read: Vec<usize> = (0..reads.cols)
+                    .flat_map(|t| {
+                        reads
+                            .column(t)
+                            .map(|(_, element)| element)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                read.sort_unstable();
+                let expected = (0..6 * reads.positions).collect::<Vec<_>>();
+                assert_eq!(read, expected, "{side:?}");
+            }
+        }
+        // A tensor with itself, with every number of groups. The model's
+        // input is read twice, by the two sides of one operation.
+        for (groups, positions, shift) in [(1, 7, 8), (2, 3, 8), (3, 1, 9), (6, 2, 7), (6, 1, 6)] {
+            let mut rng = Lcg(groups as u64);
+            let x: Vec<i8> = (0..6 * positions).map(|_| rng.int8()).collect();
+            let sides = [positions, positions];
+            let dot = DotOp::new(
+                "d",
+                "x",
+                "x",
+                "y",
+                6,
+                groups,
+                sides,
+                shift,
+                identity_table(),
+            );
+            let f = fixture_of(Model::new(vec![dot.unwrap()]).unwrap(), x);
+            assert_eq!(f.model.read_counts(0), vec![2; 6 * positions]);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{groups} groups: {outcome:?}");
+        }
+    }
+
+    /// The largest accumulators a channel dot may have: every element -128,
+    /// as many channels as the bound accepts.
+    #[test]
+    fn a_channel_dot_at_the_accumulator_bound_verifies() {
+        let (channels, shift) = (1 << 14, 6);
+        let dot = |channels| {
+            DotOp::new(
+                "d",
+                "x",
+                "x",
+                "y",
+                channels,
+                1,
+                [1, 1],
+                shift,
+                identity_table(),
+            )
+        };
+        assert_eq!(dot(channels).unwrap().bound.q_bits + shift, 30);
+        assert!(dot(2 * channels).is_err());
+        let x = vec![-128i8; channels];
+        let f = fixture_of(Model::new(vec![dot(channels).unwrap()]).unwrap(), x);
+        assert_eq!(f.witness.layers[0].acc, [1 << 28]);
+        assert_eq!(f.io.output, [127]);
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_dot_checks_table_marks_its_channels_and_groups() {
+        let f = scores();
+        let prepared = ModelProver::new(&f.model, f.commitment.config).unwrap();
+        let at = f
+            .commitment
+            .tables
+            .iter()
+            .position(|t| t.dot_shape().is_some())
+            .unwrap();
+        assert_eq!(
+            f.commitment.tables[at],
+            TableSpec::DotCheck {
+                ops: vec![2],
+                log_size: 5,
+                a_positions: 12,
+                b_positions: 5,
+                a_cols: 5,
+                b_cols: 2,
+            }
+        );
+        let pre = &prepared.pre.tables[at];
+        let marked = |name: &str| -> Vec<usize> {
+            let column = pre.col(name);
+            assert!(column.iter().all(|&v| v == m31(0) || v == m31(1)));
+            (0..column.len()).filter(|&r| column[r] == m31(1)).collect()
+        };
+        // Six channels of three rows, two channels to a group.
+        assert_eq!(marked("start"), [0]);
+        assert_eq!(marked("next"), [6, 12]);
+        assert_eq!(marked("end"), [17]);
+        assert_eq!(marked("last"), [2, 5, 8, 11, 14, 17]);
+        let inner: Vec<usize> = (0..18).filter(|r| r % 3 != 0).collect();
+        assert_eq!(marked("keep"), inner);
+        // The spare slots come first: three of the first side, one of the
+        // second.
+        assert_eq!(
+            marked("a_real0"),
+            [1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17]
+        );
+        assert_eq!(marked("a_real3").len(), 18);
+        assert_eq!(marked("b_real0"), marked("a_real0"));
+        assert_eq!(marked("b_real1").len(), 18);
+        assert_eq!(pre.col("a_tensor")[0], m31(bus::tensor(1)));
+        assert_eq!(pre.col("b_tensor")[0], m31(bus::tensor(2)));
+    }
+
+    /// Accumulators that are not the dot products, with everything after
+    /// them right for them and the output that results claimed.
+    fn attempt_with_accumulators(f: &Fixture, k: usize, acc: Vec<i64>) -> Outcome {
+        assert_eq!(k + 1, f.model.ops.len());
+        assert_ne!(acc, f.witness.layers[k].acc, "the claim is the true one");
+        let mut witness = f.witness.clone();
+        witness.layers[k] = rescaled(&f.model.ops[k], acc);
+        let io = witness.public_io();
+        assert_ne!(io.output, f.io.output);
+        let traces = build_traces(&f.model, &witness).unwrap();
+        f.attempt(&io, &traces)
+    }
+
+    #[test]
+    fn a_false_dot_product_in_any_group_is_rejected() {
+        let f = scores();
+        let dot = dot_of(&f, 2);
+        let honest = &f.witness.layers[2];
+        assert_eq!(rescaled(&f.model.ops[2], honest.acc.clone()), *honest);
+        for group in 0..3 {
+            let j = (group * 60..(group + 1) * 60)
+                .find(|&j| (2..100).contains(&honest.q[j]))
+                .expect("the fixture has such an output in every group");
+            let mut acc = honest.acc.clone();
+            acc[j] += 1 << dot.shift;
+            let outcome = attempt_with_accumulators(&f, 2, acc);
+            assert!(sum_check_rejects(&outcome), "group {group}: {outcome:?}");
+        }
+    }
+
+    /// Every accumulator is a true dot product of the two tensors, of the
+    /// wrong group, or of the wrong pair of positions. Only the powers of the
+    /// challenge tell them apart.
+    #[test]
+    fn dot_products_in_the_wrong_place_are_rejected() {
+        let f = scores();
+        let honest = &f.witness.layers[2].acc;
+        for (what, from) in [("two exchanged", [1, 0, 2]), ("all three moved", [2, 0, 1])] {
+            let acc = (0..180)
+                .map(|j| honest[from[j / 60] * 60 + j % 60])
+                .collect();
+            let outcome = attempt_with_accumulators(&f, 2, acc);
+            assert!(sum_check_rejects(&outcome), "groups, {what}: {outcome:?}");
+        }
+        // Two positions of the first tensor exchanged, then two of the second.
+        let swapped = |v: usize, n: usize| match v {
+            0 => n - 1,
+            v if v == n - 1 => 0,
+            v => v,
+        };
+        let rows = (0..180).map(|out| {
+            let (g, i, j) = (out / 60, out / 5 % 12, out % 5);
+            honest[(g * 12 + swapped(i, 12)) * 5 + j]
+        });
+        let columns = (0..180).map(|out| {
+            let (g, i, j) = (out / 60, out / 5 % 12, out % 5);
+            honest[(g * 12 + i) * 5 + swapped(j, 5)]
+        });
+        for (what, acc) in [("first", rows.collect()), ("second", columns.collect())] {
+            let outcome = attempt_with_accumulators(&f, 2, acc);
+            assert!(sum_check_rejects(&outcome), "{what} tensor: {outcome:?}");
+        }
+    }
+
+    /// The table of a channel dot run on other values than its tensors hold:
+    /// its cells and its accumulators agree with each other, so the check is
+    /// satisfied, and only the reads tie the cells to the tensors. Each side
+    /// is replaced in turn.
+    #[test]
+    fn a_channel_dot_of_other_values_is_rejected() {
+        let f = scores();
+        let dot = dot_of(&f, 2).clone();
+        for side in [Side::A, Side::B] {
+            // One element, then all of them.
+            for all in [false, true] {
+                let mut tensors = [f.witness.tensor(1).to_vec(), f.witness.tensor(2).to_vec()];
+                let changed = &mut tensors[side as usize];
+                let n = if all { changed.len() } else { 1 };
+                for value in &mut changed[..n] {
+                    *value += if *value < 0 { 90 } else { -90 };
+                }
+                let [a, b] = &tensors;
+                let mut witness = f.witness.clone();
+                witness.layers[2] = rescaled(&f.model.ops[2], dot_by_definition(&dot, a, b));
+                let io = witness.public_io();
+                assert_ne!(io.output, f.io.output);
+                let mut traces = build_traces(&f.model, &witness).unwrap();
+                let layer = &mut traces.layers[2];
+                let (main, rescale) = (layer.dot_a[0].len(), layer.rescale.acc.len());
+                *layer = LayerTrace {
+                    activation_mult: layer.activation_mult.clone(),
+                    ..dot_trace(&dot, a, b, &witness.layers[2], main, rescale)
+                };
+                let outcome = f.attempt(&io, &traces);
+                assert!(sum_check_rejects(&outcome), "{side:?}, {all}: {outcome:?}");
+            }
+        }
+    }
+
+    /// Which of a layer's two tensors is which is preprocessed. The model
+    /// takes the dot of the first with the second; the claim is the dot of
+    /// the second with the first, or of one with itself.
+    #[test]
+    fn a_channel_dot_of_other_tensors_is_rejected() {
+        let mut rng = Lcg(12);
+        let shape = conv_shape(2, [2, 3], 4, [1, 1], [1, 1], [0, 0]);
+        let q = random_conv(&mut rng, "q", ("x", "qs"), shape, 7, identity_table());
+        let k = random_conv(&mut rng, "k", ("x", "ks"), shape, 7, identity_table());
+        let dot = DotOp::new("dot", "qs", "ks", "y", 4, 2, [6, 6], 8, identity_table()).unwrap();
+        let x: Vec<i8> = (0..12).map(|_| rng.int8()).collect();
+        let ops: Vec<Op> = vec![q.into(), k.into(), dot.clone().into()];
+        let f = fixture_of(Model::new(ops).unwrap(), x);
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        for (a, b) in [(2, 1), (1, 1), (2, 2)] {
+            let (a, b) = (f.witness.tensor(a), f.witness.tensor(b));
+            let mut witness = f.witness.clone();
+            witness.layers[2] = rescaled(&f.model.ops[2], dot_by_definition(&dot, a, b));
+            let io = witness.public_io();
+            assert_ne!(io.output, f.io.output);
+            let mut traces = build_traces(&f.model, &witness).unwrap();
+            let honest = traces.layers[2].clone();
+            let (main, rescale) = (honest.dot_a[0].len(), honest.rescale.acc.len());
+            traces.layers[2] = LayerTrace {
+                activation_mult: honest.activation_mult,
+                ..dot_trace(&dot, a, b, &witness.layers[2], main, rescale)
+            };
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn an_altered_running_column_of_a_dot_check_is_refused() {
+        // With three rows to a channel and with one: both have the columns.
+        for f in [
+            scores(),
+            scores_with(
+                5,
+                Some(DotLayout {
+                    a_cols: 12,
+                    b_cols: 5,
+                }),
+            ),
+        ] {
+            let real = real_rows(&f.model.ops[2]).0;
+            let len = f.traces.layers[2].dot_a[0].len();
+            assert!(len > real, "the table has padding");
+            type Column = fn(&mut CheckTrace) -> &mut Vec<SecureField>;
+            let columns: [(&str, Column); 3] = [
+                ("first side", |c| &mut c.group_weights),
+                ("second side", |c| &mut c.group_values),
+                ("sum", |c| &mut c.matmul_sum),
+            ];
+            for (what, column) in columns {
+                for row in [0, 1, 2, real - 1, real, len - 1] {
+                    let outcome = f.attempt_check(&f.io, &f.traces, |k, _, check| {
+                        if k == 2 {
+                            column(check)[row] += SecureField::one();
+                        }
+                    });
+                    assert!(matches!(outcome, Refused), "{what}, {row}: {outcome:?}");
+                }
+            }
+        }
+    }
+
+    /// A false accumulator, and one running column of the dot check moved by
+    /// just what makes the two tables' sums meet. The bus balances, so the
+    /// column's own constraint is all that stands in the way.
+    #[test]
+    fn a_dot_checks_columns_cannot_be_bent_to_a_false_product() {
+        let f = scores();
+        let mut acc = f.witness.layers[2].acc.clone();
+        let j = (0..180)
+            .find(|&j| (2..100).contains(&f.witness.layers[2].q[j]))
+            .unwrap();
+        acc[j] += 1 << dot_of(&f, 2).shift;
+        let mut witness = f.witness.clone();
+        witness.layers[2] = rescaled(&f.model.ops[2], acc);
+        let io = witness.public_io();
+        assert_ne!(io.output, f.io.output);
+        let traces = build_traces(&f.model, &witness).unwrap();
+        for what in ["first side", "second side", "sum"] {
+            let mut met = false;
+            let outcome = f.attempt_check(&io, &traces, |k, inputs, check| {
+                if k != 2 {
+                    return;
+                }
+                let end = inputs.matmul_end;
+                let missing = check.rescale_sum[inputs.rescale_end] - check.matmul_sum[end];
+                assert!(!missing.is_zero());
+                // The last channel's product is added on the last row.
+                match what {
+                    "first side" => check.group_weights[end] += missing / check.group_values[end],
+                    "second side" => check.group_values[end] += missing / check.group_weights[end],
+                    _ => {}
+                }
+                if what != "sum" {
+                    let products = inputs.products_of(&check.group_weights, &check.group_values);
+                    check.matmul_sum =
+                        grouped_matmul_sum_column(&products, &inputs.next, inputs.group_step);
+                } else {
+                    for value in &mut check.matmul_sum[end..] {
+                        *value += missing;
+                    }
+                }
+                met = check.matmul_sum[end] == check.rescale_sum[inputs.rescale_end];
+            });
+            assert!(met, "{what}: the two sums meet");
+            assert!(matches!(outcome, Refused), "{what}: {outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_dot_checks_sum_that_mistreats_a_groups_step_is_refused() {
+        running_sums_that_mistreat_a_step_are_refused(&scores(), 2, 60);
+    }
+
+    /// Where a cell reads nothing, because it is spare or padding, what the
+    /// prover writes there is ignored. A cell that reads is tied to its
+    /// tensor.
+    #[test]
+    fn dot_check_cells_that_read_nothing_do_not_count() {
+        let f = scores();
+        let dot = dot_of(&f, 2).clone();
+        for side in [Side::A, Side::B] {
+            let reads = DotReads::new(&dot, side);
+            let reading: Vec<Vec<usize>> = (0..reads.cols)
+                .map(|t| reads.column(t).map(|(row, _)| row).collect())
+                .collect();
+            let of = |t: &mut Traces| match side {
+                Side::A => std::mem::take(&mut t.layers[2].dot_a),
+                Side::B => std::mem::take(&mut t.layers[2].dot_b),
+            };
+            let put = |t: &mut Traces, cells| match side {
+                Side::A => t.layers[2].dot_a = cells,
+                Side::B => t.layers[2].dot_b = cells,
+            };
+            let mut ignored = 0;
+            let outcome = f.attempt_traces(|t| {
+                let mut columns = of(t);
+                for (column, reading) in columns.iter_mut().zip(&reading) {
+                    for (row, value) in column.iter_mut().enumerate() {
+                        if !reading.contains(&row) {
+                            *value = m31(77 + row as u32);
+                            ignored += 1;
+                        }
+                    }
+                }
+                put(t, columns);
+            });
+            assert!(ignored > 20, "{side:?} has spare and padding cells");
+            assert!(matches!(outcome, Accepted), "{side:?}: {outcome:?}");
+            for (column, rows) in reading.iter().enumerate() {
+                for row in [rows[0], rows[rows.len() - 1]] {
+                    let outcome = f.attempt_traces(|t| {
+                        let mut columns = of(t);
+                        columns[column][row] += m31(1);
+                        put(t, columns);
+                    });
+                    assert!(
+                        sum_check_rejects(&outcome),
+                        "{side:?}, column {column}, row {row}: {outcome:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Any one value of a channel dot's witness altered, with nothing else
+    /// following.
+    #[test]
+    fn any_altered_value_of_a_channel_dot_is_not_accepted() {
+        let f = scores();
+        type Values = fn(&mut LayerWitness) -> &mut Vec<i64>;
+        let parts: [(&str, Values); 8] = [
+            ("acc", |w| &mut w.acc),
+            ("q", |w| &mut w.q),
+            ("r", |w| &mut w.r),
+            ("b_lo", |w| &mut w.b_lo),
+            ("b_hi", |w| &mut w.b_hi),
+            ("d", |w| &mut w.d),
+            ("pre", |w| &mut w.pre),
+            ("y", |w| &mut w.y),
+        ];
+        for (what, part) in parts {
+            for j in [0, 77, 179] {
+                let outcome = f.attempt_model_edit(|witness, _| {
+                    part(&mut witness.layers[2])[j] += 1;
+                });
+                assert!(!matches!(outcome, Accepted), "{what}[{j}]");
+            }
+        }
+        // And a claimed output the run does not have.
+        let outcome = f.attempt_model_edit(|_, io| io.output[5] ^= 1);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// Two channel dots with the same numbers of positions share a table,
+    /// whatever their channels and groups, and the rescale table of layers
+    /// proved with the check where the shift and width are the same.
+    #[test]
+    fn channel_dots_of_one_shape_share_a_table() {
+        let mut rng = Lcg(31);
+        let dot = |name, a, b, y, channels, groups| {
+            DotOp::new(name, a, b, y, channels, groups, [6, 6], 8, relu_table()).unwrap()
+        };
+        let first = dot("first", "x", "x", "s", 4, 2);
+        // The scores are a (2, 6, 6) tensor: 6 "channels" of 12 to a
+        // convolution would be another reading, so a convolution brings them
+        // back to (3, 2, 3).
+        let shape = conv_shape(2, [6, 6], 3, [5, 4], [1, 1], [0, 0]);
+        let back = random_conv(&mut rng, "back", ("s", "t"), shape, 9, relu_table());
+        let second = dot("second", "t", "t", "y", 3, 3);
+        let x: Vec<i8> = (0..24).map(|_| rng.int8()).collect();
+        let ops: Vec<Op> = vec![first.into(), back.into(), second.clone().into()];
+        let f = fixture_of(Model::new(ops).unwrap(), x);
+        let shared: Vec<&TableSpec> = f
+            .commitment
+            .tables
+            .iter()
+            .filter(|t| t.dot_shape().is_some())
+            .collect();
+        assert_eq!(
+            shared,
+            [&TableSpec::DotCheck {
+                ops: vec![0, 2],
+                log_size: 4,
+                a_positions: 6,
+                b_positions: 6,
+                a_cols: 3,
+                b_cols: 3,
+            }]
+        );
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        let mut acc = f.witness.layers[2].acc.clone();
+        let j = (36..108)
+            .find(|&j| (2..100).contains(&f.witness.layers[2].q[j]))
+            .expect("a later group has such an output");
+        acc[j] += 1 << second.shift;
+        let outcome = attempt_with_accumulators(&f, 2, acc);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // A false product of the first, with everything after it honest.
+        let j = (0..72)
+            .find(|&j| (2..100).contains(&f.witness.layers[0].q[j]))
+            .unwrap();
+        let mut acc = f.witness.layers[0].acc.clone();
+        acc[j] += 40 << 8;
+        let forged = [rescaled(&f.model.ops[0], acc)];
+        let witness = ModelWitness::honest_from(&f.model, &f.x, 1, &forged);
+        let traces = build_traces(&f.model, &witness).unwrap();
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_commitment_with_another_dot_check_table_is_refused() {
+        let f = scores();
+        let at = f
+            .commitment
+            .tables
+            .iter()
+            .position(|t| t.dot_shape().is_some())
+            .unwrap();
+        type Edit = fn(&mut TableSpec);
+        let edits: [(&str, Edit); 5] = [
+            ("positions of the first", |t| {
+                if let TableSpec::DotCheck { a_positions, .. } = t {
+                    *a_positions += 1
+                }
+            }),
+            ("positions of the second", |t| {
+                if let TableSpec::DotCheck { b_positions, .. } = t {
+                    *b_positions += 1
+                }
+            }),
+            ("elements of the first to a row", |t| {
+                if let TableSpec::DotCheck { a_cols, .. } = t {
+                    *a_cols -= 1
+                }
+            }),
+            ("elements of the second to a row", |t| {
+                if let TableSpec::DotCheck { b_cols, .. } = t {
+                    *b_cols += 1
+                }
+            }),
+            ("height", |t| {
+                if let TableSpec::DotCheck { log_size, .. } = t {
+                    *log_size += 1
+                }
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment.tables[at]);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            let result = verify(&commitment, &f.io, f.prove_honest());
+            assert!(result.is_err(), "{what} was accepted");
+        }
     }
 }

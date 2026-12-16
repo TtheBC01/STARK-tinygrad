@@ -137,6 +137,7 @@ stark-tinygrad/
     DECISIONS.md      # dated decisions and deviations
     PACKAGING.md      # milestone 17: how the package is built and released
     QUANTIZER.md      # milestone 16: how a trained model becomes an int8 one
+    TRANSFORMERS.md   # milestones 18 to 22: the plan for transformers
     MEASUREMENTS.md   # milestone 7: the measurements and the four decisions
     measurements/     # the measured numbers, one JSON object per line
   tools/
@@ -395,6 +396,7 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Elementwise add (residual connections) | y = saturate(a + b), then the activation table | Both inputs are at the same scale in v0, so there is no rescale: each input was brought to that scale by the layer that produced it. Built at milestone 6. |
 | Add with shifts (tensors at different scales, or an output at another) | acc = a · 2^(s\_a) + b · 2^(s\_b), then rescale, clamp and the activation table as for a layer | The left shifts bring the two inputs to one scale; the sum is an accumulator like a layer's. Built at milestone 14. |
 | Max pooling | y = the largest element of a window, then the activation table | No rescale and no saturation: the maximum is one of the int8 elements read. A selector for each element of the window says which. Built at milestone 11. |
+| Product of two computed tensors (channel dot: attention scores) | The randomized matmul check with both sides read from tensors, then rescale, clamp and the activation table as for a layer | The only way for this operation: there is no table with a row per multiply. Built at milestone 18. |
 | Movement (reshape, permute, pad, expand, stride) | None | Changes only which index reads which, which is wiring. |
 
 ### Tables
@@ -404,6 +406,7 @@ That condition must be enforced, not assumed, and in a 31-bit field the margin i
 | Input | element index, real-row flag, read count | value |
 | Multiply-accumulate, one for each dense layer proved by rows | weight; `init` (the bias on an output's first row, else 0); `keep` (0 on an output's first row and on padding, else 1); last flag; output index; input index; real-row flag | input value, acc |
 | Matmul check, in place of multiply-accumulate, shared by layers of one shape | weights, a few per row; for each value column the index of the input element it reads and a flag saying whether it reads one; with several rows to a group, two selectors marking a group's first and last row; the bus id of the tensor a row reads; flags for a layer's first and last row and for the first row of each group of a convolution with groups but the first; the layer's key for its sum | input values, a few per row; in the interaction trace, a running sum, and with several rows to a group the group's running weights and running values |
+| Dot check, a few rows per channel, shared by channel dots whose two tensors have the same numbers of positions | for each cell of either side the index of the element it reads and a flag saying whether it reads one; two selectors marking a channel's first and last row; the bus ids of the two tensors a row reads; the flags for an operation's first and last row and for the first row of each group but the first; the operation's key for its sum | the elements of both tensors, a few of each per row; in the interaction trace, the channel's running sum of each side, and the running sum of their products |
 | Rescale, a row per layer output, shared by layers of one shift and quotient width (also holds saturate and activation columns) | output index, real-row flag, read count; the bus ids of the tensor a row writes, of the activation table it uses and of the multiply table its accumulator comes from. The shift and quotient width are table parameters. With the matmul check: output index, read count, bias, two selectors for the running sum, and the same two bus ids. | acc; byte limbs of r, of q + 2^(B\_q−1) and of d; b\_lo; b\_hi; saturated value; output value. With the matmul check, a running sum in the interaction trace. |
 | Add, shared by adds (also holds their saturate and activation columns) | element index, real-row flag, read count; the bus ids of the two tensors a row reads, of the tensor it writes and of the activation table it uses | both input values, b\_lo, b\_hi, d, saturated value, output value |
 | Scaled add, a row per output element, shared by the adds with one pair of input shifts | element index, real-row flag; the bus ids of the two tensors a row reads and the id its sum goes under. The two shifts are table parameters. | both input values. The sum is not a column: it is an expression over the two, put on the bus for the add's rescale table |
@@ -558,6 +561,14 @@ A dense layer has one position. The check is now two-sided, over outputs and pos
 - **A table of one shape holds layers with and without groups.** A layer without groups has no row marked `next`. So the step's power comes from the table's shape alone, and the number of groups is in preprocessed columns, not in the table list.
 - **The wiring is unchanged.** Groups decide which weights multiply a row of the unfolded input, not what the row reads.
 
+**Between two computed tensors, as built at milestone 18.** A channel dot's accumulators are acc\_ij = Σ\_k a\_ki · b\_kj, where both tensors depend on the input. The identity being checked is the same one, with a\_ki in the place of the weight W\_ik and no bias, and so is the challenge:
+
+- **Both sides are read over the bus.** The check needs the accumulators and the two matrices fixed before the challenge is drawn. A layer's weights are fixed because they are preprocessed. Here both tensors are in the main trace, which is committed before the challenge is drawn, and each cell is tied to its tensor by a lookup. No fourth tree and no second draw is needed.
+- **Each element of each tensor is read once**, however many products it is in. For two tensors of C channels and P positions that is 2 · C · P reads for C · P² products.
+- **A group of rows is a channel.** It always has its two running columns, even where it fits one row. Both sides have a flag on every cell, and the product of two flagged sides on one row would be a constraint of degree 4, where the tables are limited to 3.
+- **Groups step as a convolution's do**, and the rescale table is a checked layer's, with a bias of zero. A channel dot shares it with layers of the same shift and quotient width.
+- **The error is a layer's**: at most (g · P\_a · P\_b − 1)/|QM31|, the number of outputs less one.
+
 Measured the same way (the second table's `rows` line is what the multiply tables alone would hold, if they existed):
 
 | Model | Way | Preprocessed cells | Committed cells | Columns | Prove | Verify | Proof |
@@ -578,7 +589,8 @@ Operations whose tables would have the same parameters now share a table:
 | Table | Shared by |
 | --- | --- |
 | Matmul check | Layers of one shape: the same output channels, positions and row layout. A convolution with groups counts as the shape of one of its groups |
-| Rescale | Layers of one shift and quotient width, proved the same way |
+| Dot check | Channel dots whose tensors have the same numbers of positions, whatever their channels and groups |
+| Rescale | Layers of one shift and quotient width, proved the same way. A channel dot counts as a layer proved with the check |
 | Add | Adds |
 | Scaled add | Adds that shift their inputs by the same pair of shifts. Their rescale tables are shared as any rescale table is, by shift and quotient width |
 | Max pooling | Poolings whose windows have the same number of elements |
@@ -589,7 +601,7 @@ Operations whose tables would have the same parameters now share a table:
 - **What differs between two operations of a table is preprocessed**: the weights and wiring as before, and now the bus ids of the tensors a row reads and writes and of the activation table it uses. Which tensors an operation reads is therefore under the root and no longer in the table list.
 - **A layer's two tables are linked by the bus, not by a claim.** Each table's running sum restarts on a layer's first row. On the layer's last row the matmul check table puts its sum on the bus, as the four coordinates of an extension-field element under the layer's key, and the rescale table reads its own sum under the same key. The key is the bus id of the layer's output tensor. The proof no longer carries a claim for each checked layer.
 - **A false product no longer stops the prover.** With every constraint satisfied, the two sums differ where they meet, the lookup sums do not cancel, and the verifier's sum check rejects the proof. That is how a layer proved by rows has always failed.
-- **The table list says which operations each table holds**, and the verifier requires every operation to be in the tables it should be: one multiply, matmul check, scaled add, add or max pooling table; for a layer one rescale table that proves its products the same way; and for an add that shifts its inputs one rescale table that takes accumulators over the bus.
+- **The table list says which operations each table holds**, and the verifier requires every operation to be in the tables it should be: one multiply, matmul check, dot check, scaled add, add or max pooling table; for a layer one rescale table that proves its products the same way; for a channel dot one that takes a check's sum; and for an add that shifts its inputs one rescale table that takes accumulators over the bus.
 
 **How far tables are shared is the prover's choice, and it is limited.** Several steps of the proof library cost in proportion to the tallest table, whatever the total number of cells. One table for all the layers of a shape makes that table many times taller, and measured on the ResNet-20 shape it made the prover 70% slower and its memory 67% larger. So:
 
@@ -689,6 +701,18 @@ over the kernel offsets (k\_h, k\_w) whose element is inside the input.
 - **An activation table may follow**, as after any layer.
 - **A window has at most 256 elements.** The stride defaults to the kernel in the package; the files always state it.
 
+**Channel dot**, added to the spec at milestone 18 with the owner's agreement. It reads two tensors that the model computes, a of shape (c, h\_a, w\_a) and b of shape (c, h\_b, w\_b), with the same channels. With i and j numbering the positions of each, rows first, and g groups:
+
+```latex
+acc_{\gamma, i, j} = \sum_{k \in K_\gamma} a_{k,i} \, b_{k,j}
+```
+
+- **K\_γ is the γ-th of g equal runs of the channels**, so g divides c. In a transformer a holds the queries, b the keys, and the groups are the attention heads.
+- **The output has shape (g, h\_a · w\_a, h\_b · w\_b)**, and is rescaled by a shift s of at least 1, saturated and passed through the activation table exactly as a layer's accumulator is. For scales f\_a, f\_b and f\_y, s = f\_a + f\_b − f\_y.
+- **There is no bias.**
+- **The two tensors may be the same one.**
+- **The accumulator bound applies**, with 2^14 · c / g for the size of the accumulator.
+
 ### Rules for the tinygrad implementation
 
 Each of these was confirmed by running the pinned release at milestone 1, on the NVIDIA backend and on tinygrad's Python emulator. `tests/test_tinygrad_semantics.py` pins the behaviour down, and breaking any rule in `quant.py` makes the differential tests fail.
@@ -712,6 +736,8 @@ It refuses to export unless **B\_q + s ≤ 30**. Under that rule both sides of t
 
 With worst-case weights (every w\_i = −128, no bias) the largest accepted fan-in is just under 2^15; a test finds the exact limit and checks the next size is refused. Real weights are far from worst case, so the practical limit is higher: a layer of 60,000 unit weights is accepted. A layer that fails the check is refused in v0, and the check runs when the layer's parameters are constructed, so no layer that fails it can be run at all. The later fix is to split its accumulator into limbs.
 
+A channel dot has no fixed side, so its bound is the worst case: 128 · 128 for each channel of a group. That allows just under 2^15 channels to a group, against 64 in DeiT-Tiny.
+
 The bound is tight. On the worst-case input the accumulator reaches at least 127 · Σ|w\_i| + |b|, so the bound is loose by at most Σ|w\_i|.
 
 ### Constraints
@@ -725,6 +751,7 @@ Signed values are range-checked by adding an offset: v in \[−2^(B−1), 2^(B�
 | Saturate | bits b\_lo, b\_hi; limbs of d | Each bit is 0 or 1; y = (1 − b\_lo − b\_hi) · q + 127 · b\_hi − 128 · b\_lo; d = b\_hi · (q − 128) + b\_lo · (−129 − q); d in \[0, 2^(B\_q)) by limb lookups |
 | Activation | none beyond x and y | (x, y) is in the activation table |
 | Matmul check | the input values; in the interaction trace, running sums | every input value that is read is its producer's, over the bus at a preprocessed index; the layer's products, weighted by powers of a challenge, add up to the layer's claim; so do the rescale table's accumulators less their biases |
+| Dot check | the elements of both tensors; in the interaction trace, running sums | every element that is read is its tensor's, over the bus at a preprocessed index; u = keep · r^m · u\_prev + Σ r^t · a and the same for v over b, which fold a channel's elements of each tensor; on a channel's last row u · v is added to a sum that restarts on an operation's first row and is multiplied by a power of the challenge where a group begins; the sum is the rescale table's, over the bus under the operation's key |
 | Add | both input values; b\_lo, b\_hi, d | each input read from its producer over the bus at the element's own index; the saturate gadget on a + b, with d a single byte; the activation lookup |
 | Add with shifts | both input values; then everything a rescale supplies | each input read from its producer over the bus at the element's own index; a · 2^(s\_a) + b · 2^(s\_b) put on the bus under the operation's accumulator id; the rescale, saturate and activation gadgets on it, in a rescale table that reads it there |
 | Max pooling | the value x\_t of each element of the window; a selector s\_t for each; the maximum m | each x\_t that is not on padding read from its producer over the bus at a preprocessed index; m − x\_t in the range table for every t; each s\_t is 0 or 1; the s\_t of the elements that are read add up to 1; Σ s\_t · (m − x\_t) = 0; the activation lookup on m |
@@ -760,9 +787,9 @@ So m is an element of the window and no element is larger. Points that tests set
 
 ## File formats v0
 
-The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m14`. Each file carries a `schema_version` so the prover can reject a mismatch.
+The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m18`. Each file carries a `schema_version` so the prover can reject a mismatch.
 
-Six changes have been agreed since the freeze:
+Seven changes have been agreed since the freeze:
 
 - **Milestone 5.** The proof carries one matmul claim per checked layer, which took `proof.bin` from version 1 to 2; the commitment's table list gained the `matmul_check` table and a `matmul` field on the rescale table; and the arithmetizer name moved from `m4` to `m5`.
 - **Milestone 6, additions only.** `model.json` gained two operation types, `conv2d` (with `kernel`, `stride` and `padding`) and `add` (with `inputs`, two tensor names, in place of `input`, and no `shift`), and a tensor's shape may have three dimensions. `wiring.npz` gained one array per convolution, `<operation>.unfold_index`. `witness.npz` holds an add's `pre`, `b_lo`, `b_hi` and `d`, and no accumulator or rescale hints for it. The commitment's table list gained the `add` table; the `mac` and `matmul_check` tables name the tensor they read, and `matmul_check` has `c_out`, `positions`, `w_cols` and `x_cols` in place of `n_out`; each entry of `info` has a `kind`. The arithmetizer name moved to `m6`. `proof.bin` kept its layout and its version. What a dense-only model's files contain did not change, apart from the arithmetizer name.
@@ -774,6 +801,8 @@ Six changes have been agreed since the freeze:
 - **Milestone 12, groups.** In `model.json` a `conv2d` operation has the integer field `groups`, always written. `weights.npz` holds a convolution's weight in the shape (c\_out, c\_in / groups, kernel height, kernel width), which is the shape it had when groups is 1. In the commitment's table list a `matmul_check` table's `c_out` counts the output channels of one group. The arithmetizer name moved from `m11` to `m12`. `wiring.npz`, `witness.npz` and `proof.bin` are unchanged. A commitment made before does not verify: every matmul check table gained a preprocessed column.
 
 - **Milestone 14, an add's shifts.** In `model.json` an `add` operation has `input_shifts`, two integers, and `shift`, always written; all zero is the add as it was. `witness.npz` holds `acc`, `q` and `r` for an add that shifts, as for a layer, beside its `b_lo`, `b_hi` and `d`. The commitment's table list gained the `scaled_add` table, with `ops`, `log_size`, `shift_a` and `shift_b`, between the `matmul_check` tables and the `rescale` tables; an add that shifts is also in a `rescale` table whose `matmul` is `rows`; and its entry of `info` has a `shift` and `q_bits`. The arithmetizer name moved from `m12` to `m14`. `weights.npz`, `wiring.npz` and `proof.bin` are unchanged. A commitment made before does not verify.
+
+- **Milestone 18, additions only.** `model.json` gained the operation type `channel_dot`, with `inputs`, two tensor names, `output`, `shift`, `groups` and `table`. It has no weights and no wiring: element (k, i) of a side is element k · P + i of its tensor, where P is that tensor's number of positions. `witness.npz` holds for it what it holds for a layer. The commitment's table list gained the `dot_check` table, with `ops`, `log_size`, `a_positions`, `b_positions`, `a_cols` and `b_cols`, between the `matmul_check` tables and the `scaled_add` tables; a channel dot is also in a `rescale` table whose `matmul` is `check`; and its entry of `info` has the kind `channel_dot` and `n_in_b`, the elements of the second tensor, beside `n_in`. The arithmetizer name moved from `m14` to `m18`. `weights.npz`, `wiring.npz` and `proof.bin` are unchanged. A commitment made before does not verify, because the name is part of what a proof is bound to.
 
 **As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
 
@@ -787,10 +816,10 @@ The proof file's version byte is bumped whenever the bytes after it change meani
 
 | File | Format | Written by | Contents |
 | --- | --- | --- | --- |
-| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift, activation table; for a convolution and for a max pooling its kernel, stride and padding; for a convolution its groups; for an add its input shifts and shift) |
+| `model.json` | JSON | Python export | Schema and arithmetizer versions, field, quantization identifier, the list of tensors (name, shape, scale), the list of operations (type, input and output tensor names, shift, activation table; for a convolution and for a max pooling its kernel, stride and padding; for a convolution its groups; for an add its input shifts and shift; for a channel dot its groups) |
 | `weights.npz` | numpy archive | Python export | int8 weight arrays and int32 bias arrays, keyed by tensor name |
 | `wiring.npz` | numpy archive | Python export | For each dense layer: the weight index, input index and reset flag of every multiply, as explicit integer arrays. For each convolution and each max pooling: for every element of a window and every output position, the input element read, or −1 for padding |
-| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name; for each dense layer and convolution the accumulators and the hints q, r, b\_lo, b\_hi and d; for each add the hints b\_lo, b\_hi and d, and for an add that shifts its accumulators and q and r as well; for each max pooling which element of its window each maximum is; for every operation the value before its activation, which is the saturated value or a pooling's maximum |
+| `witness.npz` | numpy archive | Python run | Every intermediate tensor keyed by name; for each dense layer, convolution and channel dot the accumulators and the hints q, r, b\_lo, b\_hi and d; for each add the hints b\_lo, b\_hi and d, and for an add that shifts its accumulators and q and r as well; for each max pooling which element of its window each maximum is; for every operation the value before its activation, which is the saturated value or a pooling's maximum |
 | `io.npz` | numpy archive | Python run | The public input and output tensors |
 | `commitment.json` | JSON | Rust setup | The preprocessed root in hex, the list of tables with their heights, the proof parameters, and the field, hash and versions they depend on |
 | `proof.bin` | Four marker bytes `STGP`, one format-version byte, then the postcard encoding of the proof. Stwo provides serde derives and no byte format of its own, so the encoding is this project's. | Rust prove | The proof |
@@ -960,8 +989,9 @@ The plan reaches a real end-to-end proof of a small model at milestone 4, before
 | 15 (done) | A trained residual network | A ResNet-20 trained on CIFAR-10 with tinygrad; batch normalization folded into the convolutions; scales chosen for residual adds at two scales; the quantized model stored with what was measured of it | Inferences of the trained ResNet-20 on images of CIFAR-10's test set are proved, and what each proved output names is what the model names |
 | 16 (done) | A quantizer | `st.quantize`, which turns a trained model in real numbers, written once, into an int8 one; real-valued layer functions and their recorder; batch evaluation of any exported model; a trained MobileNet. Its design is in [`QUANTIZER.md`](QUANTIZER.md) | The quantizer gives exactly the hand-written conversions of LeNet-5 and ResNet-20 from the same trained weights; a trained MobileNet is quantized with no conversion code of its own, loses at most one point of accuracy, and its inferences are proved from Python |
 | 17 (done) | Packaging | A wheel with the package and the prover, built by maturin; an installed prover found; a warning about the default parameters; a workflow that tests the wheel on clean machines and one that releases it. Its design is in [`PACKAGING.md`](PACKAGING.md) | On a CI runner with no Rust and no copy of the repository, the wheel and its dependencies install with `pip`, and the README's example is proved and verified from an empty folder, on the oldest and newest Python supported |
+| 18 (done) | The product of two computed tensors | A channel dot in the spec, the model and the package; a dot check table that reads both sides of the randomized check over the bus, with heads as groups. The plan for milestones 18 to 22 is in [`TRANSFORMERS.md`](TRANSFORMERS.md) | A network with attention scores is proved from Python, and a false product is rejected |
 
-Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. Milestone 11 added max pooling: the layers of LeNet-5 prove in 0.13 s with a 0.65 MB proof, and a VGG-style network of 153 million multiplies in 0.48 s. Milestone 12 added groups: a depthwise-separable network of 24 million multiplies proves in 0.58 s, and the ResNet-20 layers hold 276 thousand weights where the pooled head alone had taken them to 534 thousand. Milestone 13 trained a real model: a LeNet-5 that is 98.88% right on MNIST's test set in int8, one image in ten thousand fewer than before quantization, with each inference proved in 0.13 s. Milestone 14 let an add take tensors at different scales: with such an add on every residual connection the ResNet-20 layers prove in 0.44 s with a 1.0 MB proof. Milestone 15 trained a residual network: a ResNet-20 that is 90.26% right on CIFAR-10's test set in int8, two tenths of a point below its accuracy before quantization, with six of its nine residual adds at two scales. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` to `m15.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
+Milestone 7's measurements and decisions are in [`MEASUREMENTS.md`](MEASUREMENTS.md). In short, on the development machine with the draft parameters: a network with the convolutions of ResNet-20 proved in 1.1 s with a 2.3 MB proof, and the largest network measured, 650 million multiplies, in 6.6 s and 4.6 GB. Milestone 8 then made the prover 2.1 to 3.0 times faster without changing a proof: 0.39 s and 2.5 s for the same two networks. Milestone 9 shared tables between layers, which cut those two proofs to 0.9 MB and 1.1 MB with the prover at 0.39 s and 2.8 s. Milestone 10 added average pooling, so that the layers of ResNet-20 as they are, pooled head included, prove in 0.39 s with a 0.9 MB proof. Milestone 11 added max pooling: the layers of LeNet-5 prove in 0.13 s with a 0.65 MB proof, and a VGG-style network of 153 million multiplies in 0.48 s. Milestone 12 added groups: a depthwise-separable network of 24 million multiplies proves in 0.58 s, and the ResNet-20 layers hold 276 thousand weights where the pooled head alone had taken them to 534 thousand. Milestone 13 trained a real model: a LeNet-5 that is 98.88% right on MNIST's test set in int8, one image in ten thousand fewer than before quantization, with each inference proved in 0.13 s. Milestone 14 let an add take tensors at different scales: with such an add on every residual connection the ResNet-20 layers prove in 0.44 s with a 1.0 MB proof. Milestone 15 trained a residual network: a ResNet-20 that is 90.26% right on CIFAR-10's test set in int8, two tenths of a point below its accuracy before quantization, with six of its nine residual adds at two scales. Milestone 18 multiplied two computed tensors: the attention scores of one block of DeiT-Tiny, queries and keys included, prove in 0.47 s with a 0.6 MB proof. The numbers are in `docs/NOTES.md` and in `docs/measurements/m8.jsonl` to `m18.jsonl`. The decisions are to stay with the AIR, not to pursue a GPU prover or the Starknet route now, and to treat the parameters as a draft. The project owner confirmed them on Dec 14, 2026.
 
 ### Security parameters after milestone 7
 
@@ -975,14 +1005,14 @@ The original default was at least 100 bits by the proven FRI bound. Milestone 7 
 
 ### What a proof states
 
-An accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. Since milestone 6 the model is a graph of dense layers, convolutions and adds, each with a table activation.
+An accepted proof is a statement about an inference: the committed model, on the public input, produces the public output. The model is a graph of dense layers, convolutions, adds, max poolings and channel dots, each with a table activation.
 
 | Edge | How it is bound |
 | --- | --- |
 | Weights, biases, wiring indices, read counts and activation tables into the tables | Preprocessed columns under the committed root |
-| Each rescale table's shift and quotient width, each matmul check table's shape, the list and order of tables, and which operations each table holds | The commitment's table list |
+| Each rescale table's shift and quotient width, each matmul check and dot check table's shape, the list and order of tables, and which operations each table holds | The commitment's table list |
 | The public input into the Input table | The verifier puts each (index, value) on the bus; the Input table reads it |
-| A tensor into every operation that reads it: multiply rows, a matmul check table's cells, an add's two columns | The bus, with the tensor's id and the element index in the tuple, and on the side that emits it a preprocessed read count that is the total over all its readers |
+| A tensor into every operation that reads it: multiply rows, a matmul check or dot check table's cells, an add's two columns | The bus, with the tensor's id and the element index in the tuple, and on the side that emits it a preprocessed read count that is the total over all its readers |
 | Which tensors each operation reads and writes | Preprocessed columns of the operation's rows, which hold the tensors' bus ids. A multiply table, which is one operation's own, names its tensor in the table list. |
 | Which rows of a shared table are which operation's | Preprocessed columns: the bus ids differ from one operation's rows to the next, and flags mark where a layer's running sum starts and where it is handed over |
 | Which input element each multiply of a convolution reads, and which read nothing | Preprocessed columns of the check table. Setup requires them to be the wiring of the declared kernel, stride and padding. |
@@ -990,6 +1020,7 @@ An accepted proof is a statement about an inference: the committed model, on the
 | By rows: each accumulator step, acc = acc\_prev + w · x | Constraint |
 | By rows: each output's final accumulator into its rescale row | The bus, with the operation's id and the output index in the tuple |
 | With the matmul check: every accumulator of a layer or convolution at once | Running sums against powers of a challenge, restarted for each layer: in the check table over the input values and the weights, and in the rescale table over the accumulators and biases. The two meet on the bus under the layer's key. Sound up to (c\_out · P − 1)/\|QM31\| per layer. |
+| Every accumulator of a channel dot at once | The same, with the elements of one tensor, read over the bus, in the place of the weights |
 | Which way each layer is proved | The commitment's table list |
 | The rescale equation, and r and q in range | Constraint, and range lookups on the limbs |
 | Saturation | Constraints, and the range lookup on d |

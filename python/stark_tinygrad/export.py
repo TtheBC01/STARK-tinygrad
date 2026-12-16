@@ -30,15 +30,17 @@ from .quant import (
     ConvLayer,
     ConvParams,
     DenseLayer,
+    DotLayer,
+    DotParams,
     LinearParams,
     MaxPoolLayer,
     MaxPoolParams,
     QuantError,
 )
-from .trace import ADD, CONV2D, LINEAR, MAX_POOL2D, record
+from .trace import ADD, CHANNEL_DOT, CONV2D, LINEAR, MAX_POOL2D, record
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m14"
+ARITHMETIZER = "stark-tinygrad-air/m18"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
@@ -49,10 +51,19 @@ WIRING_PARTS_BY_KIND = {
     CONV2D: CONV_WIRING_PARTS,
     ADD: (),
     MAX_POOL2D: CONV_WIRING_PARTS,
+    CHANNEL_DOT: (),
 }
 
-Layer = DenseLayer | ConvLayer | AddLayer | MaxPoolLayer
-KIND_OF_LAYER = {DenseLayer: LINEAR, ConvLayer: CONV2D, AddLayer: ADD, MaxPoolLayer: MAX_POOL2D}
+Layer = DenseLayer | ConvLayer | AddLayer | MaxPoolLayer | DotLayer
+KIND_OF_LAYER = {
+    DenseLayer: LINEAR,
+    ConvLayer: CONV2D,
+    AddLayer: ADD,
+    MaxPoolLayer: MAX_POOL2D,
+    DotLayer: CHANNEL_DOT,
+}
+#: The kinds of operation that read two tensors.
+TWO_INPUT_KINDS = (ADD, CHANNEL_DOT)
 
 
 @dataclass(frozen=True)
@@ -60,8 +71,9 @@ class OpDescription:
     """One operation, with the tensors it reads and writes.
 
     ``layer`` says what kind it is: a :class:`DenseLayer`, a
-    :class:`ConvLayer`, an :class:`AddLayer` or a :class:`MaxPoolLayer`. An
-    add reads two tensors; the others read one.
+    :class:`ConvLayer`, an :class:`AddLayer`, a :class:`MaxPoolLayer` or a
+    :class:`DotLayer`. An add and a channel dot read two tensors; the others
+    read one.
     """
 
     name: str
@@ -73,6 +85,7 @@ class OpDescription:
     #: channel's window and each output position the input element read, or
     #: -1 for padding. It does not depend on the convolution's groups.
     #: An add has no wiring: element ``i`` reads element ``i`` of each input.
+    #: A channel dot has none either: its shapes say what it reads.
     #: Max pooling: ``unfold_index`` (int64), as a convolution's, for a
     #: kernel that reads each channel on its own.
     wiring: dict[str, np.ndarray] = field(default_factory=dict)
@@ -83,7 +96,7 @@ class OpDescription:
 
     def __post_init__(self) -> None:
         inputs = tuple(self.inputs) or ((self.input,) if self.input else ())
-        if len(inputs) != (2 if self.kind == ADD else 1):
+        if len(inputs) != (2 if self.kind in TWO_INPUT_KINDS else 1):
             raise QuantError(f"operation {self.name!r} reads the wrong number of tensors")
         object.__setattr__(self, "inputs", inputs)
         object.__setattr__(self, "input", inputs[0])
@@ -93,13 +106,14 @@ class OpDescription:
         return KIND_OF_LAYER[type(self.layer)]
 
     @property
-    def params(self) -> LinearParams | ConvParams | MaxPoolParams | None:
-        """The parameters of a dense layer, a convolution or a max pooling;
-        None for an add."""
+    def params(self) -> LinearParams | ConvParams | MaxPoolParams | DotParams | None:
+        """The parameters of a dense layer, a convolution, a max pooling or a
+        channel dot; None for an add."""
         return {
             LINEAR: lambda: self.layer.linear,
             CONV2D: lambda: self.layer.conv,
             MAX_POOL2D: lambda: self.layer.pool,
+            CHANNEL_DOT: lambda: self.layer.dot,
         }.get(self.kind, lambda: None)()
 
     @property
@@ -123,6 +137,8 @@ class OpDescription:
             return self.layer.conv.output_shape(input_shapes[0])
         if self.kind == MAX_POOL2D:
             return self.layer.pool.output_shape(input_shapes[0])
+        if self.kind == CHANNEL_DOT:
+            return self.layer.dot.output_shape(*input_shapes)
         if input_shapes[0] != input_shapes[1]:
             raise QuantError(f"{self.name}: an add needs two tensors of the same shape")
         return input_shapes[0]
@@ -205,6 +221,12 @@ class ModelDescription:
                 entry["output"] = op.output
                 entry["input_shifts"] = list(op.layer.input_shifts)
                 entry["shift"] = int(op.layer.shift)
+            elif op.kind == CHANNEL_DOT:
+                # Both sides are computed, so there are no weights.
+                entry["inputs"] = list(op.inputs)
+                entry["output"] = op.output
+                entry["shift"] = int(op.params.shift)
+                entry["groups"] = int(op.params.groups)
             elif op.kind == MAX_POOL2D:
                 # No weights and no rescale: there is nothing to shift.
                 entry["input"] = op.input
@@ -263,6 +285,7 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
     spec."""
     model_dir = Path(model_dir)
     description = json.loads((model_dir / "model.json").read_text())
+    shapes = {tensor["name"]: tuple(tensor["shape"]) for tensor in description["tensors"]}
     entries = []
     with np.load(model_dir / "weights.npz") as weights:
         for op in description["operations"]:
@@ -272,6 +295,9 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 layer = AddLayer(
                     table=table, input_shifts=tuple(op["input_shifts"]), shift=op["shift"]
                 )
+            elif kind == CHANNEL_DOT:
+                channels = shapes[op["inputs"][0]][0]
+                layer = DotLayer(dot=DotParams(channels, op["shift"], op["groups"]), table=table)
             elif kind == MAX_POOL2D:
                 layer = MaxPoolLayer(
                     pool=MaxPoolParams(
@@ -304,7 +330,7 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 )
             else:
                 raise QuantError(f"unknown operation type {kind!r}")
-            inputs = tuple(op["inputs"]) if kind == ADD else (op["input"],)
+            inputs = tuple(op["inputs"]) if kind in TWO_INPUT_KINDS else (op["input"],)
             entries.append(dict(name=name, inputs=inputs, output=op["output"], layer=layer))
     return tuple(description["tensors"][0]["shape"]), entries
 
@@ -421,6 +447,13 @@ class ScaledAddValues:
 
 
 @dataclass
+class DotValues(ScaledAddValues):
+    """Every value of one channel dot. They are a scaled add's: two tensors,
+    here of shapes of their own, an accumulator for each output element, and
+    the hints of its rescale and saturation."""
+
+
+@dataclass
 class PoolValues:
     """Every value of one max pooling. ``x``, ``pre`` and ``y`` are int8:
     ``pre`` is the maximum of each window. ``q`` is the same in int64, and
@@ -445,6 +478,7 @@ HINT_PARTS_BY_KIND = {
     CONV2D: HINT_PARTS,
     ADD: ADD_HINT_PARTS,
     MAX_POOL2D: MAX_POOL_HINT_PARTS,
+    CHANNEL_DOT: HINT_PARTS,
 }
 #: Every hint, of any operation. These are int64 in ``witness.npz``.
 ALL_HINT_PARTS = HINT_PARTS + MAX_POOL_HINT_PARTS
@@ -492,6 +526,17 @@ def scaled_add_values(
     )
 
 
+def dot_values(
+    op: OpDescription, a: np.ndarray, b: np.ndarray, acc: np.ndarray, q: np.ndarray
+) -> DotValues:
+    """Fills in everything that follows from a channel dot's accumulator and
+    quotient."""
+    # What follows from them is the same for every operation that rescales.
+    rest = layer_values(op, a, acc, q)
+    values = {part: getattr(rest, part) for part in ("pre", "y") + HINT_PARTS}
+    return DotValues(a=a.reshape(-1), b=b.reshape(-1), **values)
+
+
 def pool_values(op: OpDescription, x: np.ndarray, input_shape: tuple[int, ...]) -> PoolValues:
     """A max pooling's values, from its input and its exported wiring alone:
     each window is gathered through the wiring, and an element the wiring
@@ -513,13 +558,14 @@ def pool_values(op: OpDescription, x: np.ndarray, input_shape: tuple[int, ...]) 
 
 def evaluate_ref(
     description: ModelDescription, x: np.ndarray
-) -> list[LayerValues | AddValues | ScaledAddValues | PoolValues]:
+) -> list[LayerValues | AddValues | ScaledAddValues | PoolValues | DotValues]:
     """Evaluates a description in numpy, from its exported arrays alone.
 
     The accumulators are gathered through the wiring: nothing here knows what
     a dense layer or a convolution is, only which input element each multiply
-    reads, and for a max pooling which elements each window holds. This is
-    the independent re-evaluation that an exported model is checked against.
+    reads, and for a max pooling which elements each window holds. A channel
+    dot has no wiring, and is the spec's reference on tensors of the declared
+    shapes. This is the independent re-evaluation that an exported model is checked against.
     """
     if x.dtype != np.int8 or x.size != description.n_in:
         raise QuantError(f"x must be an int8 array of {description.n_in} elements")
@@ -539,6 +585,10 @@ def evaluate_ref(
                 layer = add_values(op, a, b, total)
         elif op.kind == MAX_POOL2D:
             layer = pool_values(op, inputs[0], description.shapes[op.input])
+        elif op.kind == CHANNEL_DOT:
+            a, b = (x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs))
+            acc = quant.channel_dot_accumulate_ref(a, b, op.params)
+            layer = dot_values(op, a, b, acc, quant.rescale_ref(acc, op.params.shift))
         else:
             x64 = inputs[0].astype(np.int64)
             if op.kind == LINEAR:
@@ -603,6 +653,8 @@ def export(
         elif op.kind == MAX_POOL2D:
             layer = MaxPoolLayer(pool=op.params, table=op.table)
             wiring = max_pool_wiring(op.params, tuple(op.input_tensors[0].shape), device)
+        elif op.kind == CHANNEL_DOT:
+            layer, wiring = DotLayer(dot=op.params, table=op.table), {}
         else:
             layer = AddLayer(
                 table=op.table, input_shifts=op.params.input_shifts, shift=op.params.shift

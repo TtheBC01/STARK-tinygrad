@@ -1399,6 +1399,78 @@ The package and the prover install from one wheel of 1.5 MB. The design, the mea
 - Installing from the source, with `pip install git+https://…`, which needs rustup.
 - Any platform but Linux on x86-64.
 
+## Milestone 18: the product of two computed tensors
+
+The first of five milestones towards proving a pre-trained transformer, as [`TRANSFORMERS.md`](TRANSFORMERS.md) plans them. The owner approved the plan, with the additions to the spec and to the file formats, before anything was built. Until now one side of every product was fixed weights. Attention scores multiply two tensors that both depend on the input.
+
+### What was built
+
+- **The channel dot**, in the spec, the Rust model (`DotOp`) and the Python package (`DotParams`, `st.channel_dot(a, b, shift=..., groups=...)`): the dot product, over the channels, of every position of one tensor with every position of another. Groups are attention heads.
+- **A dot check table** (`DotCheckEval`): the randomized matmul check with both sides read over the bus. Its running-column constraints are the matmul check's own, moved into two functions that both tables call.
+- **No new rescale.** The sums go to the rescale table of layers proved with the check, with a bias of zero.
+- **Batch evaluation** of a model with a channel dot. `st.quantize` does not take one yet; that is milestone 21.
+- **`scores` and `keys` families in the measurement program**: the attention scores of one block, and the same without the product.
+
+### The exit test
+
+A network with attention scores in three heads is proved from Python on the NVIDIA backend, and false scores with everything after them consistent are not accepted.
+
+- The false claims are: one product too large, in each head; two heads, two queries or two keys exchanged; one head over all the channels; and all zeros.
+- The proved scores are compared with numpy's own matrix product of the two proved tensors, and the reference with numpy's `einsum`.
+
+### Results
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. `cargo test`, in both profiles: 260 and 3 pass.
+- `cargo check --no-default-features --lib`: the verifier still builds without the prover.
+- `uv run pytest`: 1,125 passed, 15 skipped, all fifteen "too slow on the emulator". 53 of the passes are new, in `tests/test_channel_dot.py`.
+- Measured with the draft parameters (`docs/measurements/m18.jsonl`), best of three runs:
+
+| Shape | Multiplies | Columns | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| `scores:192:3:14`: one block of DeiT-Tiny's scores, 196 tokens | 21.8 million | 295 | 473 ms | 28 ms | 590 kB | 776 MB |
+| `keys:192:3:14`: the same with the keys added to the queries in place of the product | 14.5 million | 264 | 269 ms | 17 ms | 508 kB | 445 MB |
+| `scores:128:4:8`: the scores of the small transformers, 64 tokens | 2.6 million | 312 | 144 ms | 10 ms | 429 kB | 110 MB |
+
+- **The product itself is cheap. Its outputs are not.** One block has 7.4 million products of two computed values and 115,248 scores. The dot check table is about a twentieth of the proof's committed cells, and the rescale table 87%. That rescale is what milestone 19 has to think about, because softmax replaces it.
+- **A model without a channel dot is laid out as before**: the ResNet-20 shape has the columns and cells it had at milestone 14.
+
+### Things learned
+
+- **A spare flag costs a degree.** The matmul check skips its running columns where a column of weights fits one row. With both sides read from tensors, both carry the flag that says whether a cell reads anything, and their product on one row is of degree 4 where 3 is the limit. Keeping the running columns always was simpler than a second form of the table.
+- **Fewer, taller columns gave smaller proofs.** With 4, 8, 16 and 32 elements of each tensor to a row, proving takes the same time (449 to 473 ms) and the proof is 590, 614, 651 and 720 kB. The table uses 4. The matmul check's 16 was not measured again.
+- **The measurement program undercounted the matmul check's degree for a convolution with groups**: it took one group's outputs for all of them. The degree goes into the soundness arithmetic. For the ResNet-20 shape, whose pooled head has groups, the total is 200,755 and not 200,692, which moves nothing. It now counts a layer's outputs from the model.
+
+### What changed for the existing tests
+
+- Four test files and the stored MobileNet's `model.json` name the arithmetizer.
+- A test helper that computes a layer's rescale takes any operation that rescales. Nothing it computes changed. The test that mistreats a group's step takes the operation to alter, so that both tables run it.
+- No negative test was changed or removed.
+
+### Checking that the tests bite
+
+24 removals or alterations, made in a copy of the repository: 12 in the prover and 12 in the Python package. All were caught.
+
+| Altered | Caught by |
+| --- | --- |
+| Each of the two running columns, and the running sum, left unconstrained | The altered columns; a false product with a column bent by just what makes the two tables' sums meet |
+| Either tensor not read over the bus, and not counted as read | The channel dot of other values, and of other tensors: both forgeries are accepted without the read |
+| Cells counted whether or not they read an element | The cells that read nothing |
+| The groups' step ignored | The altered sums; honest proofs with groups no longer verify |
+| The table list: any number of elements to a row, any kind of rescale, or too short a rescale table | The table-list test |
+| The accumulator bound not enforced, or with one side at 127 | The bound's tests |
+| The reference, or tinygrad's version, with the groups or the sides wrong, or multiplying in int8 | The by-hand test, `einsum`, and tinygrad against the reference |
+| The Python bound with one side at 127, or over all the channels | The bound's test; the case that reaches the bound |
+| The recorder exchanging the sides; the groups or the shift written or read back wrong; a run not comparing parameters; batch evaluation ignoring the groups or the shift | The end-to-end model, the round trip, the run test and the batch test |
+
+The first attempt at removing a read was no test of it: the tensor's read count stayed as it was, so even honest proofs failed. It was redone with the count adjusted.
+
+### Not covered
+
+- Attention as a whole. There is no softmax and no weighted average yet, so the scores here go into a convolution.
+- A trained model with a channel dot. The weights are random.
+- The removal checks were run on the prover's library tests and on `tests/test_channel_dot.py`, not on the whole suite.
+- GPU backends other than the NVIDIA one, as before.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

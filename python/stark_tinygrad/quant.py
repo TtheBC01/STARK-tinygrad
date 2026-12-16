@@ -35,6 +35,9 @@ Operations
 * Elementwise add with shifts, for tensors at different scales or an output
   at another: ``acc = a * 2**s_a + b * 2**s_b``, then rescale by ``s >= 1``
   and saturate, as for a linear layer.
+* Channel dot of two tensors: ``acc = sum_k a[k][i] * b[k][j]`` over the
+  channels ``k`` of one group, for every position ``i`` of one tensor and
+  ``j`` of the other, then rescale and saturate, as for a linear layer.
 """
 
 from __future__ import annotations
@@ -315,6 +318,62 @@ class AddParams:
     def scaled(self) -> bool:
         """Whether the add shifts and rescales."""
         return self.bound is not None
+
+
+# --------------------------------------------------------------------------
+# Channel dot
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DotParams:
+    """The dot product, over the channels, of every position of one tensor
+    with every position of another. In a transformer these are the attention
+    scores, of queries with keys.
+
+    Both tensors have shape (channels, height, width), with the same
+    channels; a position is one (height, width). With ``groups`` g the
+    channels are cut into g equal runs, each with scores of its own: the
+    attention heads. The output has shape (groups, positions of the first,
+    positions of the second).
+
+    Neither side is fixed by the model, so the accumulator bound takes both
+    at their largest: ``128 * 128`` for each channel of a group.
+    """
+
+    channels: int
+    #: The rescale shift s = f_a + f_b - f_y, at least 1.
+    shift: int
+    #: How many groups the channels are in. It divides the channels.
+    groups: int = 1
+    bound: AccumulatorBound = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        for what, value in (("channels", self.channels), ("groups", self.groups)):
+            if not isinstance(value, (int, np.integer)) or isinstance(value, bool) or value < 1:
+                raise QuantError(f"{what} must be a positive integer, got {value!r}")
+            object.__setattr__(self, what, int(value))
+        if self.channels % self.groups:
+            raise QuantError(
+                f"a channel dot's {self.groups} groups must divide its {self.channels} channels"
+            )
+        _check_shift(self.shift)
+        object.__setattr__(self, "shift", int(self.shift))
+        abs_acc = INT8_ABS_MAX * INT8_ABS_MAX * (self.channels // self.groups)
+        object.__setattr__(self, "bound", rescale_bound(abs_acc, self.shift, "channel dot"))
+
+    def output_shape(
+        self, a_shape: tuple[int, ...], b_shape: tuple[int, ...]
+    ) -> tuple[int, int, int]:
+        """The shape of the output for inputs of shape (channels, h, w)."""
+        for shape in (a_shape, b_shape):
+            if len(shape) != 3 or shape[0] != self.channels:
+                raise QuantError(
+                    f"a channel dot over {self.channels} channels cannot read a tensor of "
+                    f"shape {tuple(shape)}"
+                )
+        (_, ha, wa), (_, hb, wb) = a_shape, b_shape
+        return (self.groups, int(ha * wa), int(hb * wb))
 
 
 # --------------------------------------------------------------------------
@@ -664,6 +723,32 @@ def add_ref(
     return saturate_ref(rescale_ref(total, params.shift) if params.scaled else total)
 
 
+def channel_dot_accumulate_ref(a: np.ndarray, b: np.ndarray, params: DotParams) -> np.ndarray:
+    """acc = sum_k a[k][i] * b[k][j] over the channels of each group, in
+    int64. Inputs int8 of shape (channels, h, w), each with its own h and w.
+
+    Written as the definition: a loop over the output's elements.
+    """
+    _check_int8_array(a, "a")
+    _check_int8_array(b, "b")
+    groups, pa, pb = params.output_shape(a.shape, b.shape)
+    terms = params.channels // groups
+    a64 = a.astype(np.int64).reshape(params.channels, pa)
+    b64 = b.astype(np.int64).reshape(params.channels, pb)
+    acc = np.empty((groups, pa, pb), dtype=np.int64)
+    for g in range(groups):
+        own = slice(g * terms, (g + 1) * terms)
+        for i in range(pa):
+            for j in range(pb):
+                acc[g, i, j] = (a64[own, i] * b64[own, j]).sum()
+    return acc
+
+
+def channel_dot_ref(a: np.ndarray, b: np.ndarray, params: DotParams) -> np.ndarray:
+    """Channel dot, rescale and saturate."""
+    return saturate_ref(rescale_ref(channel_dot_accumulate_ref(a, b, params), params.shift))
+
+
 # --------------------------------------------------------------------------
 # Prover hints (reference)
 # --------------------------------------------------------------------------
@@ -852,6 +937,24 @@ def add(
     return saturate(rescale(total, params.shift) if params.scaled else total)
 
 
+def channel_dot_accumulate(a: Tensor, b: Tensor, params: DotParams) -> Tensor:
+    """acc = sum_k a[k][i] * b[k][j], as int32 of shape (groups, positions
+    of a, positions of b). `DotParams` guarantees the result fits."""
+    _require_dtype(a, dtypes.int8, "a")
+    _require_dtype(b, dtypes.int8, "b")
+    groups, pa, pb = params.output_shape(tuple(a.shape), tuple(b.shape))
+    terms = params.channels // groups
+    # (groups, k, i, 1) * (groups, k, 1, j), summed over k.
+    left = a.cast(dtypes.int32).reshape(groups, terms, pa, 1)
+    right = b.cast(dtypes.int32).reshape(groups, terms, 1, pb)
+    return (left * right).sum(axis=1)
+
+
+def channel_dot(a: Tensor, b: Tensor, params: DotParams) -> Tensor:
+    """Channel dot, rescale and saturate."""
+    return saturate(rescale(channel_dot_accumulate(a, b, params), params.shift))
+
+
 # --------------------------------------------------------------------------
 # A small MLP, both ways
 # --------------------------------------------------------------------------
@@ -907,6 +1010,18 @@ class MaxPoolLayer:
     """A max pooling followed by an optional table activation."""
 
     pool: MaxPoolParams
+    table: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class DotLayer:
+    """A channel dot followed by an optional table activation."""
+
+    dot: DotParams
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:

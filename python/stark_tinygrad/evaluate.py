@@ -16,8 +16,8 @@ from tinygrad import Tensor, TinyJit, dtypes
 
 from . import quant
 from .export import Layer, ModelDescription
-from .quant import AddLayer, ConvLayer, DenseLayer, QuantError
-from .trace import activation, add, conv2d, flatten, linear, max_pool2d
+from .quant import AddLayer, ConvLayer, DenseLayer, DotLayer, QuantError
+from .trace import activation, add, channel_dot, conv2d, flatten, linear, max_pool2d
 
 #: An operation as the functions here read it: its layer, and the tensors it
 #: reads as indices. 0 is the model's input and ``k + 1`` the output of
@@ -51,6 +51,10 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
             elif isinstance(layer, AddLayer):
                 other = values[inputs[1]]
                 y = add(h, other, input_shifts=layer.input_shifts, shift=layer.shift)
+            elif isinstance(layer, DotLayer):
+                y = channel_dot(
+                    h, values[inputs[1]], shift=layer.dot.shift, groups=layer.dot.groups
+                )
             else:
                 pool = layer.pool
                 y = max_pool2d(h, pool.kernel, pool.stride, pool.padding)
@@ -95,6 +99,12 @@ def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
         return acc + int32(conv.bias).reshape(1, conv.c_out, 1, 1)
     if isinstance(layer, AddLayer):
         return quant.add_sum(inputs[0], inputs[1], layer.input_shifts)
+    if isinstance(layer, DotLayer):
+        # (n, groups, k, i, 1) * (n, groups, k, 1, j), summed over k.
+        groups, pa, pb = layer.dot.output_shape(*(tuple(t.shape[1:]) for t in inputs))
+        left = h.reshape(n, groups, -1, pa, 1)
+        right = inputs[1].cast(dtypes.int32).reshape(n, groups, -1, 1, pb)
+        return (left * right).sum(axis=2)
     pool = layer.pool
     return _windows(h, pool.kernel, pool.stride, pool.padding, quant.INT8_MIN).max(axis=(4, 5))
 
@@ -104,6 +114,8 @@ def _shift(layer: Layer) -> int:
         return layer.linear.shift
     if isinstance(layer, ConvLayer):
         return layer.conv.shift
+    if isinstance(layer, DotLayer):
+        return layer.dot.shift
     return layer.shift if isinstance(layer, AddLayer) else 0
 
 

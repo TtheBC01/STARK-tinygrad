@@ -124,9 +124,10 @@ Feed-forward int8 models with public weights, built from:
 | Convolution, with stride, padding and groups | `st.conv2d` |
 | Add, of tensors at one scale or two | `st.add` |
 | Max and average pooling | `st.max_pool2d`, `st.avg_pool2d` |
+| Dot products of two computed tensors, such as attention scores (not in the 0.1.0a1 release) | `st.channel_dot` |
 | Any activation of one value, as a table of 256 entries | `st.activation` |
 
-Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, attention, softmax and layer normalization, batches, and tinygrad operations of your own between layers.
+Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, softmax and layer normalization, and so complete transformers ([planned](docs/TRANSFORMERS.md)), batches, and tinygrad operations of your own between layers.
 
 Three trained models are in the repository, with the scripts that trained and quantized them:
 

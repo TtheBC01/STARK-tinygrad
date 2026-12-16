@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m14";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m18";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -864,6 +864,164 @@ impl MaxPoolOp {
     }
 }
 
+/// The dot product, over the channels, of every position of one computed
+/// tensor with every position of another, then a rescale by `shift` and a
+/// table activation. In a transformer these are the attention scores.
+///
+/// Both tensors have the same number of channels, and each channel's
+/// positions are consecutive elements. With `groups` groups, which in a
+/// transformer are the attention heads, the channels are cut into that many
+/// equal runs, and each has a block of scores of its own:
+///
+/// `acc[(g * a_positions + i) * b_positions + j] =
+///     sum over the channels k of group g of a[k][i] * b[k][j]`
+///
+/// This is the matrix product a [`LinearOp`] computes, with `a` in the place
+/// of the weights and no bias. The two may be the same tensor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DotOp {
+    pub name: String,
+    pub a: String,
+    pub b: String,
+    pub output: String,
+    /// Channels of each tensor read.
+    pub channels: usize,
+    /// How many runs the channels are cut into.
+    pub groups: usize,
+    /// Positions of each channel of `a` and of `b`.
+    pub a_positions: usize,
+    pub b_positions: usize,
+    /// Elements written: `groups * a_positions * b_positions`.
+    pub n_out: usize,
+    pub shift: u32,
+    pub bound: AccumulatorBound,
+    /// The activation table: entry `x + 128` is the output for input `x`.
+    pub table: Vec<i8>,
+    /// How many elements of `a` and of `b` one row of a dot check table
+    /// holds.
+    pub layout: DotLayout,
+}
+
+/// How a dot check table lays an operation out: how many elements of each
+/// tensor one row holds. Like [`CheckLayout`], a choice of the proof system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DotLayout {
+    pub a_cols: usize,
+    pub b_cols: usize,
+}
+
+impl DotLayout {
+    /// The most elements of either tensor a row holds.
+    ///
+    /// Each element is a cell and a lookup wherever it sits, so this moves
+    /// cells between width and height. Measured at milestone 18 at the shape
+    /// of DeiT-Tiny's attention scores, proving takes the same time with 4,
+    /// 8, 16 and 32, and the proof is smallest with 4. The table is far
+    /// shorter than the scores' rescale table even so.
+    pub const MAX_COLS: usize = 4;
+
+    /// The layout used unless another is asked for: as few rows to a channel
+    /// as the longer side needs, and no more columns than that takes.
+    pub fn for_positions(a_positions: usize, b_positions: usize) -> Self {
+        let rows = a_positions.max(b_positions).div_ceil(Self::MAX_COLS);
+        Self {
+            a_cols: a_positions.div_ceil(rows),
+            b_cols: b_positions.div_ceil(rows),
+        }
+    }
+}
+
+impl DotOp {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: &str,
+        a: &str,
+        b: &str,
+        output: &str,
+        channels: usize,
+        groups: usize,
+        [a_positions, b_positions]: [usize; 2],
+        shift: u32,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        for (what, text) in [
+            ("operation", name),
+            ("tensor", a),
+            ("tensor", b),
+            ("tensor", output),
+        ] {
+            check_name(what, text)?;
+        }
+        if groups == 0 || channels == 0 || !channels.is_multiple_of(groups) {
+            return err(format!(
+                "{name}: a channel dot's groups must divide its {channels} channels, and {groups} \
+                 does not"
+            ));
+        }
+        if a_positions == 0 || b_positions == 0 {
+            return err(format!(
+                "{name}: a channel dot's tensors must have at least one position"
+            ));
+        }
+        let limit = 1usize << MAX_LOG_TABLE_SIZE;
+        let elements = |sizes: &[usize]| {
+            sizes
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d).filter(|&n| n <= limit))
+                .ok_or_else(|| ModelError("layer is too large".into()))
+        };
+        elements(&[channels, a_positions])?;
+        elements(&[channels, b_positions])?;
+        let n_out = elements(&[groups, a_positions, b_positions])?;
+        check_table(&table)?;
+        Ok(Self {
+            name: name.into(),
+            a: a.into(),
+            b: b.into(),
+            output: output.into(),
+            channels,
+            groups,
+            a_positions,
+            b_positions,
+            n_out,
+            shift,
+            bound: dot_bound(channels / groups, shift)?,
+            table,
+            layout: DotLayout::for_positions(a_positions, b_positions),
+        })
+    }
+
+    /// Channels of one group: the terms of one output element's sum.
+    pub fn group_channels(&self) -> usize {
+        self.channels / self.groups
+    }
+
+    /// Every accumulator, as the quantization spec defines it.
+    pub fn accumulate(&self, a: &[i8], b: &[i8]) -> Vec<i64> {
+        let (pa, pb, terms) = (self.a_positions, self.b_positions, self.group_channels());
+        assert_eq!(a.len(), self.channels * pa);
+        assert_eq!(b.len(), self.channels * pb);
+        let mut acc = Vec::with_capacity(self.n_out);
+        for group in 0..self.groups {
+            for i in 0..pa {
+                for j in 0..pb {
+                    let channels = group * terms..(group + 1) * terms;
+                    acc.push(
+                        channels
+                            .map(|k| a[k * pa + i] as i64 * b[k * pb + j] as i64)
+                            .sum(),
+                    );
+                }
+            }
+        }
+        acc
+    }
+
+    pub fn activate(&self, x: i8) -> i8 {
+        self.table[(x as i16 + 128) as usize]
+    }
+}
+
 /// One operation of a model.
 // A model has at most a few dozen of these, so the layers are held inline.
 #[allow(clippy::large_enum_variant)]
@@ -873,6 +1031,7 @@ pub enum Op {
     Linear(LinearOp),
     Add(AddOp),
     MaxPool(MaxPoolOp),
+    Dot(DotOp),
 }
 
 impl From<LinearOp> for Op {
@@ -893,12 +1052,19 @@ impl From<MaxPoolOp> for Op {
     }
 }
 
+impl From<DotOp> for Op {
+    fn from(op: DotOp) -> Self {
+        Op::Dot(op)
+    }
+}
+
 impl Op {
     pub fn name(&self) -> &str {
         match self {
             Op::Linear(op) => &op.name,
             Op::Add(op) => &op.name,
             Op::MaxPool(op) => &op.name,
+            Op::Dot(op) => &op.name,
         }
     }
 
@@ -907,6 +1073,7 @@ impl Op {
             Op::Linear(op) => &op.output,
             Op::Add(op) => &op.output,
             Op::MaxPool(op) => &op.output,
+            Op::Dot(op) => &op.output,
         }
     }
 
@@ -916,15 +1083,17 @@ impl Op {
             Op::Linear(op) => vec![&op.input],
             Op::Add(op) => vec![&op.a, &op.b],
             Op::MaxPool(op) => vec![&op.input],
+            Op::Dot(op) => vec![&op.a, &op.b],
         }
     }
 
-    /// Elements of each tensor read.
-    pub fn n_in(&self) -> usize {
+    /// Elements of each tensor read, in the order of [`Self::input_names`].
+    pub fn input_lens(&self) -> Vec<usize> {
         match self {
-            Op::Linear(op) => op.n_in,
-            Op::Add(op) => op.n,
-            Op::MaxPool(op) => op.n_in,
+            Op::Linear(op) => vec![op.n_in],
+            Op::Add(op) => vec![op.n, op.n],
+            Op::MaxPool(op) => vec![op.n_in],
+            Op::Dot(op) => vec![op.channels * op.a_positions, op.channels * op.b_positions],
         }
     }
 
@@ -934,6 +1103,7 @@ impl Op {
             Op::Linear(op) => op.n_out,
             Op::Add(op) => op.n,
             Op::MaxPool(op) => op.n_out,
+            Op::Dot(op) => op.n_out,
         }
     }
 
@@ -942,6 +1112,7 @@ impl Op {
             Op::Linear(op) => &op.table,
             Op::Add(op) => &op.table,
             Op::MaxPool(op) => &op.table,
+            Op::Dot(op) => &op.table,
         }
     }
 
@@ -951,26 +1122,27 @@ impl Op {
     }
 
     /// The rescale shift and quotient width of an operation that rescales:
-    /// a dense layer, a convolution, or an add with shifts.
+    /// a dense layer, a convolution, an add with shifts, or a channel dot.
     pub fn rescale(&self) -> Option<(u32, u32)> {
         match self {
             Op::Linear(op) => Some((op.shift, op.bound.q_bits)),
             Op::Add(op) => op.bound.map(|bound| (op.shift, bound.q_bits)),
             Op::MaxPool(_) => None,
+            Op::Dot(op) => Some((op.shift, op.bound.q_bits)),
         }
     }
 
     pub fn as_linear(&self) -> Option<&LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) | Op::MaxPool(_) => None,
+            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) => None,
         }
     }
 
     pub fn as_linear_mut(&mut self) -> Option<&mut LinearOp> {
         match self {
             Op::Linear(op) => Some(op),
-            Op::Add(_) | Op::MaxPool(_) => None,
+            Op::Add(_) | Op::MaxPool(_) | Op::Dot(_) => None,
         }
     }
 
@@ -1059,6 +1231,13 @@ pub fn rescale_bound(abs_acc: u64, shift: u32) -> Result<AccumulatorBound, Model
     })
 }
 
+/// The bounds of a channel dot with `terms` channels to a group. Neither
+/// side is fixed by the model, so each product is taken at its largest:
+/// 128 * 128.
+pub fn dot_bound(terms: usize, shift: u32) -> Result<AccumulatorBound, ModelError> {
+    rescale_bound(128 * 128 * terms as u64, shift)
+}
+
 /// Checks that the wiring is a dense layer's: output element `j` reads each
 /// input `i` exactly once, paired with weight `(j, i)`.
 ///
@@ -1127,12 +1306,12 @@ impl Model {
         }
         // The model's input is what the first operation reads.
         let mut names: Vec<&str> = vec![ops[0].input_names()[0]];
-        let mut tensor_lens = vec![ops[0].n_in()];
+        let mut tensor_lens = vec![ops[0].input_lens()[0]];
         let mut inputs = Vec::with_capacity(ops.len());
         let mut read = vec![false; ops.len() + 1];
         for op in &ops {
             let mut numbers = Vec::new();
-            for name in op.input_names() {
+            for (name, len) in op.input_names().into_iter().zip(op.input_lens()) {
                 let Some(number) = names.iter().position(|known| *known == name) else {
                     return err(format!(
                         "operation {:?} must read the model's input or the output of an \
@@ -1140,11 +1319,10 @@ impl Model {
                         op.name()
                     ));
                 };
-                if tensor_lens[number] != op.n_in() {
+                if tensor_lens[number] != len {
                     return err(format!(
-                        "operation {:?} reads {} elements but {name:?} has {}",
+                        "operation {:?} reads {len} elements but {name:?} has {}",
                         op.name(),
-                        op.n_in(),
                         tensor_lens[number]
                     ));
                 }
@@ -1232,8 +1410,9 @@ impl Model {
     /// How often each element of tensor `t` is read, by every operation
     /// that reads it. A table with a row per multiply reads an element once
     /// per multiply; a matmul check table reads it once for every place it
-    /// has in the layer's unfold; an add reads it once; a max pooling reads
-    /// it once for every window it is in. The last tensor is the model's
+    /// has in the layer's unfold; an add reads it once, and so does each side
+    /// of a channel dot; a max pooling reads it once for every window it is
+    /// in. The last tensor is the model's
     /// output, read once per element by the verifier.
     pub fn read_counts(&self, tensor: usize) -> Vec<u32> {
         let mut counts = vec![0u32; self.tensor_lens[tensor]];
@@ -1252,7 +1431,7 @@ impl Model {
                             }
                         }
                     }
-                    Op::Add(_) => counts.iter_mut().for_each(|c| *c += 1),
+                    Op::Add(_) | Op::Dot(_) => counts.iter_mut().for_each(|c| *c += 1),
                     Op::MaxPool(op) => {
                         for &input in &op.unfold {
                             if let Ok(input) = usize::try_from(input) {
@@ -1329,6 +1508,14 @@ enum OperationJson {
         stride: [usize; 2],
         padding: [usize; 2],
     },
+    ChannelDot {
+        name: String,
+        inputs: [String; 2],
+        output: String,
+        shift: u32,
+        table: Vec<i64>,
+        groups: usize,
+    },
 }
 
 impl OperationJson {
@@ -1337,7 +1524,8 @@ impl OperationJson {
             OperationJson::Linear { name, .. }
             | OperationJson::Conv2d { name, .. }
             | OperationJson::Add { name, .. }
-            | OperationJson::MaxPool2d { name, .. } => name,
+            | OperationJson::MaxPool2d { name, .. }
+            | OperationJson::ChannelDot { name, .. } => name,
         }
     }
 }
@@ -1414,7 +1602,8 @@ impl Model {
             let parts: &[&str] = match op {
                 OperationJson::Linear { .. } => &["weight_index", "input_index", "reset"],
                 OperationJson::Conv2d { .. } => &["unfold_index"],
-                OperationJson::Add { .. } => continue,
+                // Neither has weights, and each reads its inputs in order.
+                OperationJson::Add { .. } | OperationJson::ChannelDot { .. } => continue,
                 // A max pooling has wiring and no weights.
                 OperationJson::MaxPool2d { .. } => {
                     wiring_keys.push(format!("{name}.unfold_index"));
@@ -1644,6 +1833,38 @@ impl Model {
                     ops.push(pool.into());
                     output_shapes.push(vec![c, oh, ow]);
                 }
+                OperationJson::ChannelDot {
+                    name,
+                    inputs: [a, b],
+                    output,
+                    shift,
+                    table,
+                    groups,
+                } => {
+                    let sides = [shape_of(a)?, shape_of(b)?];
+                    let [&[c_a, h_a, w_a], &[c_b, h_b, w_b]] = sides else {
+                        return err(format!(
+                            "{name}: a channel dot reads two (channels, height, width) tensors"
+                        ));
+                    };
+                    if c_a != c_b {
+                        return err(format!(
+                            "{name}: a channel dot needs two tensors with the same channels, not \
+                             {c_a} and {c_b}"
+                        ));
+                    }
+                    let (Some(p_a), Some(p_b)) = (h_a.checked_mul(w_a), h_b.checked_mul(w_b))
+                    else {
+                        return err("tensor is too large");
+                    };
+                    let table = int8_table(table)?;
+                    let positions = [p_a, p_b];
+                    ops.push(
+                        DotOp::new(name, a, b, output, c_a, *groups, positions, *shift, table)?
+                            .into(),
+                    );
+                    output_shapes.push(vec![*groups, p_a, p_b]);
+                }
             }
         }
         let model = Self::new(ops)?;
@@ -1772,20 +1993,22 @@ impl LayerWitness {
         }
     }
 
+    /// Everything that follows from an operation's accumulators: the
+    /// rescale, the saturation and the activation.
+    pub fn from_accumulators(op: &Op, acc: Vec<i64>) -> Self {
+        let (shift, _) = op.rescale().expect("an operation that rescales");
+        let (half, scale) = (1i64 << (shift - 1), 1i64 << shift);
+        // Euclidean division by a positive number floors, as the spec does.
+        let q: Vec<i64> = acc.iter().map(|&a| (a + half).div_euclid(scale)).collect();
+        let r: Vec<i64> = acc.iter().map(|&a| (a + half).rem_euclid(scale)).collect();
+        Self::from_values(op, acc, q.clone(), r, &q)
+    }
+
     /// What the quantization spec defines for this operation on the tensors
     /// it reads, in the order it reads them.
     pub fn honest(op: &Op, inputs: &[&[i8]]) -> Self {
         match op {
-            Op::Linear(linear) => {
-                let half = 1i64 << (linear.shift - 1);
-                let scale = 1i64 << linear.shift;
-                let acc = linear.accumulate(inputs[0]);
-                // Euclidean division by a positive number floors, as the
-                // spec does.
-                let q: Vec<i64> = acc.iter().map(|&a| (a + half).div_euclid(scale)).collect();
-                let r: Vec<i64> = acc.iter().map(|&a| (a + half).rem_euclid(scale)).collect();
-                Self::from_values(op, acc, q.clone(), r, &q)
-            }
+            Op::Linear(linear) => Self::from_accumulators(op, linear.accumulate(inputs[0])),
             Op::Add(add) => {
                 assert!(inputs[0].len() == add.n && inputs[1].len() == add.n);
                 let sums: Vec<i64> = inputs[0]
@@ -1797,12 +2020,9 @@ impl LayerWitness {
                     return Self::from_values(op, vec![], vec![], vec![], &sums);
                 }
                 // The sum is an accumulator, rescaled as a layer's is.
-                let half = 1i64 << (add.shift - 1);
-                let scale = 1i64 << add.shift;
-                let q: Vec<i64> = sums.iter().map(|&a| (a + half).div_euclid(scale)).collect();
-                let r: Vec<i64> = sums.iter().map(|&a| (a + half).rem_euclid(scale)).collect();
-                Self::from_values(op, sums, q.clone(), r, &q)
+                Self::from_accumulators(op, sums)
             }
+            Op::Dot(dot) => Self::from_accumulators(op, dot.accumulate(inputs[0], inputs[1])),
             Op::MaxPool(pool) => {
                 let (pre, arg) = pool.pool(inputs[0]);
                 Self {
@@ -1884,7 +2104,7 @@ impl ModelWitness {
         const MAX_POOL_HINTS: [&str; 1] = ["arg"];
         let hints = |op: &Op| -> &'static [&'static str] {
             match op {
-                Op::Linear(_) => &LINEAR_HINTS,
+                Op::Linear(_) | Op::Dot(_) => &LINEAR_HINTS,
                 // An add with shifts has an accumulator and a rescale.
                 Op::Add(add) if add.is_scaled() => &LINEAR_HINTS,
                 Op::Add(_) => &ADD_HINTS,
@@ -2830,6 +3050,108 @@ mod tests {
     }
 
     // ---- add with shifts ---------------------------------------------------
+
+    fn dot(
+        channels: usize,
+        groups: usize,
+        positions: [usize; 2],
+        shift: u32,
+    ) -> Result<DotOp, ModelError> {
+        let table = identity_table();
+        DotOp::new(
+            "d", "a", "b", "y", channels, groups, positions, shift, table,
+        )
+    }
+
+    #[test]
+    fn a_channel_dot_by_hand() {
+        // Two channels; two positions of a, three of b.
+        let (a, b) = ([1i8, 2, 10, -20], [3i8, 4, 5, -6, 7, 100]);
+        let one: Op = dot(2, 1, [2, 3], 2).unwrap().into();
+        let w = LayerWitness::honest(&one, &[&a, &b]);
+        // 1*3 + 10*-6, 1*4 + 10*7, 1*5 + 10*100; 2*3 + -20*-6, ...
+        assert_eq!(w.acc, vec![-57, 74, 1005, 126, -132, -1990]);
+        // Over 4: -14.25, 18.5, 251.25, 31.5, -33, -497.5.
+        assert_eq!(w.q, vec![-14, 19, 251, 32, -33, -497]);
+        assert_eq!(w.y, vec![-14, 19, 127, 32, -33, -128]);
+        assert_eq!(one.input_lens(), vec![4, 6]);
+        assert_eq!((one.n_out(), one.rescale()), (6, Some((2, 15))));
+        // A group for each channel: the two products apart.
+        let two: Op = dot(2, 2, [2, 3], 2).unwrap().into();
+        let w = LayerWitness::honest(&two, &[&a, &b]);
+        assert_eq!(w.acc[..6], [3, 4, 5, 6, 8, 10]);
+        assert_eq!(w.acc[6..], [-60, 70, 1000, 120, -140, -2000]);
+    }
+
+    #[test]
+    fn a_channel_dots_shape_and_bound_are_checked() {
+        assert!(dot(6, 3, [4, 5], 8).is_ok());
+        for (channels, groups, positions, shift) in [
+            (0, 1, [1, 1], 8),
+            (6, 0, [1, 1], 8),
+            (6, 4, [1, 1], 8),
+            (6, 12, [1, 1], 8),
+            (6, 3, [0, 1], 8),
+            (6, 3, [1, 0], 8),
+            (6, 3, [1, 1], 0),
+            (6, 3, [1, 1], 30),
+            (1 << 13, 1 << 13, [1 << 7, 1 << 7], 8),
+            (usize::MAX, 1, [2, 1], 8),
+        ] {
+            assert!(
+                dot(channels, groups, positions, shift).is_err(),
+                "{channels} channels, {groups} groups, {positions:?}, shift {shift}"
+            );
+        }
+        // Both sides at their largest: 2^14 for each of a group's channels.
+        assert_eq!(dot(6, 3, [1, 1], 8).unwrap().bound.abs_acc, 2 << 14);
+        assert_eq!(dot(6, 1, [1, 1], 8).unwrap().bound.abs_acc, 6 << 14);
+        // The last that fits, and one more channel. With a shift of 8 the
+        // bound on q must fit 22 bits, so it is below 2^21.
+        let last = (1 << 15) - 1;
+        assert_eq!(dot(last, 1, [1, 1], 8).unwrap().bound.q_bits + 8, 30);
+        assert!(dot(last + 1, 1, [1, 1], 8).is_err());
+    }
+
+    #[test]
+    fn dot_layouts() {
+        for (positions, want) in [
+            ([1, 1], (1, 1)),
+            ([4, 4], (4, 4)),
+            ([5, 5], (3, 3)),
+            ([64, 64], (4, 4)),
+            ([64, 3], (4, 1)),
+            ([3, 64], (1, 4)),
+            ([197, 197], (4, 4)),
+        ] {
+            let layout = DotLayout::for_positions(positions[0], positions[1]);
+            assert_eq!((layout.a_cols, layout.b_cols), want, "{positions:?}");
+        }
+    }
+
+    #[test]
+    fn a_channel_dot_reads_two_tensors_of_different_lengths() {
+        let q = op_between("q", "x", "a", 12, 4);
+        let k = op_between("k", "x", "b", 12, 6);
+        let model = Model::new::<Op>(vec![
+            q.clone().into(),
+            k.clone().into(),
+            dot(2, 1, [2, 3], 4).unwrap().into(),
+        ])
+        .unwrap();
+        assert_eq!(model.inputs(2), [1, 2]);
+        assert_eq!(model.read_counts(1), vec![1; 4]);
+        assert_eq!(model.read_counts(2), vec![1; 6]);
+        // The sides the other way round do not fit the tensors.
+        let wrong: Vec<Op> = vec![q.into(), k.into(), dot(2, 1, [3, 2], 4).unwrap().into()];
+        assert!(Model::new(wrong).is_err());
+    }
+
+    fn op_between(name: &str, input: &str, output: &str, n_in: usize, n_out: usize) -> LinearOp {
+        let mut op = layer(name, input, output, n_in, n_out);
+        op.matmul = Matmul::Check;
+        op
+    }
 
     fn scaled(input_shifts: [u32; 2], shift: u32) -> Result<AddOp, ModelError> {
         AddOp::scaled("s", "a", "b", "y", 4, input_shifts, shift, identity_table())

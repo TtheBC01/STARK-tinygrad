@@ -1,0 +1,143 @@
+# Transformers: milestones 18 to 22
+
+**Status: proposed and approved on December 15, 2026, with all four recommendations.** Milestone 18 is built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
+
+## The goal
+
+Take a pre-trained vision transformer that other people use, quantize it to int8, and prove its inferences from Python, as is done today for a convolutional network.
+
+The model proposed is DeiT-Tiny: 5.7 million weights, 12 blocks, 224 × 224 images, 1,000 ImageNet classes, Apache-2.0 licence. Language models are not a goal of these milestones.
+
+## What was tried first
+
+A throwaway prototype, outside the repository, on December 15, 2026. "Integers" means every step was done in integer arithmetic, as a proof would need. "Simulated" means the real-valued model with its tensors rounded to the int8 scales, which is quicker to try and less reliable.
+
+**Two small transformers trained for this**, on CIFAR-10: 6 blocks, 128 channels, 64 tokens, 0.88 million weights, each trained once. Accuracy is on the 10,000 test images.
+
+| Normalization | Real | Integers |
+| --- | --- | --- |
+| Layer normalization | 87.70% | 87.58% |
+| Batch normalization | 88.97% | 88.55% |
+
+**DeiT-Tiny, pre-trained**, on Imagenette's 3,925 validation images, which are from ten of ImageNet's classes. The model chooses among all 1,000 classes.
+
+| Version | Right | Same answer as the real model |
+| --- | --- | --- |
+| Real | 75.97% | |
+| Integers, the method that worked on the small models | 35.34% | 39.06% |
+| Integers, with the normalization's gains kept in it | 71.44% | 82.90% |
+| Simulated, the same | 72.43% | 84.61% |
+| Simulated, and a scale for each channel of the residual stream | 74.65% | 91.57% |
+
+What it settled:
+
+- **A small model trained here is not evidence about pre-trained ones.** The same conversion cost the first 0.1 points and the second 41.
+- **8 bits are enough for DeiT-Tiny, if the normalization is designed for it.** A few channels of its normalized values are far larger than the rest. With one scale for all of them, most channels keep too few bits. Layer normalization has a learned gain for each channel that evens them out. The usual trick of folding that gain into the next layer's weights throws this away.
+- **Softmax must subtract the largest score in each row.** A version without that step would be simpler to prove. It brought the small model from 87.6% to 58.5%, and DeiT-Tiny to 16.6%.
+- **Exponentials need few bits.** With 12 bits or 8, DeiT-Tiny is right equally often. On the small models even 6 bits cost nothing.
+- **Batch normalization works in a small transformer**, and needs nothing new from the prover. It does not help with pre-trained models, which nearly all use layer normalization.
+
+## What is missing
+
+Most of a vision transformer is already covered. A layer applied to every token is a 1 × 1 convolution, GELU is an activation table, and the residual adds and the patch layer exist.
+
+### 1. A product of two computed tensors
+
+Attention scores are products of queries and keys, and both depend on the input. Today one side of every product is fixed weights.
+
+```latex
+acc_{ij} = \sum_k q_{ki} \, k_{kj}
+```
+
+- **The check is the one there is now**, with weights r^i on one side and z^j on the other. Both sides are read over the bus, where today one is preprocessed. Both are committed before the challenge is drawn, so it needs no fourth tree and no second round.
+- **Attention heads are groups**, handled as a convolution's are.
+- **The accumulator bound has no weights to use**, so it is the worst case, 2^14 for each term. DeiT-Tiny sums 64 terms, which is 2^20 and fits easily.
+
+### 2. Dividing by a computed number
+
+Softmax and layer normalization both divide by something that depends on the input. A rescale only divides by a fixed power of two. With a numerator n and a divisor d above zero, rounded to nearest, halves up:
+
+```latex
+2n + d = q \cdot 2d + r, \qquad 0 \le r < 2d
+```
+
+The prover supplies q and r. Range checks on r and on 2d − 1 − r prove the bound, and q is saturated as now. As for a rescale, both sides must stay below the field size. The exporter checks that from fixed bounds.
+
+### 3. Softmax, as a weighted average
+
+Softmax and the product after it are one operation. For each row of scores s:
+
+1. The prover supplies the largest score M.
+2. Each weight is looked up: e\_j = E\[M − s\_j\], in a table of 256 exponentials scaled to 255.
+3. The output is the average of the values v, weighted by e: Σ e\_j v\_j divided by Σ e\_j.
+
+- **M is at least every score**, because the table has entries only for differences from 0 to 255.
+- **M is one of the scores.** One selector bit is set in each row, and the score it selects must equal M, as in max pooling. Without this a prover could choose a larger M and get different weights.
+- **The divisor is never zero**, because the largest score's weight is 255.
+- **The probabilities are never rounded to int8**, so nothing is lost there.
+
+### 4. Layer normalization
+
+For each token, over its D channels, with m = Σ x and V = D · Σ x² − m²:
+
+```latex
+y_k = \mathrm{saturate}\left(\mathrm{round}\left(\frac{(D \, x_k - m) \cdot g_k}{s \cdot 2^{e}}\right)\right), \qquad (s-1)^2 \le V < s^2
+```
+
+- **s is the square root of V, rounded up.** The prover supplies it, and two range checks prove the inequalities. It is at least 1, so a constant token is not a special case.
+- **g\_k is an integer for each channel**, from the model's own gains. It is a preprocessed column, so it costs nothing in the witness. This is the step that rescued DeiT-Tiny.
+- **The learned offset** goes into the bias of the next layer.
+- **There is a size limit.** V can reach D² · 2^14 and must stay below the field size, which holds up to 362 channels. DeiT-Tiny has 192. DeiT-Small has 384 and would need V split into limbs.
+
+### 5. Small pieces DeiT-Tiny needs
+
+A constant tensor (its position embedding and class token), joining two tensors, and taking part of one. Constants are preprocessed columns. The other two are wiring.
+
+## What it would cost
+
+Today's prover was run on models of the same shapes with random weights, with existing layers standing in for the new ones: about as many reads, lookups and rescales, but not the same constraints. These are **estimates and could be well off**. They use the draft parameters on the development machine, and the time includes preparing the model.
+
+| Shape | Prove | Peak memory | Proof | Verify |
+| --- | --- | --- | --- | --- |
+| The small transformer | 1.1 s | 1.5 GB | 1.7 MB | 37 ms |
+| DeiT-Tiny | 13.5 s | 15.3 GB | 1.6 MB | 59 ms |
+| DeiT-Tiny without attention or normalization | 8.1 s | 8.3 GB | 1.1 MB | 52 ms |
+
+- **Memory is the limit to watch.** DeiT-Tiny would be about three times the largest model measured so far.
+- **The security level falls as models grow.** By the arithmetic in [`MEASUREMENTS.md`](MEASUREMENTS.md), about 122 bits less the log of the committed cells, DeiT-Tiny would be near 93. That figure is as unreviewed as the rest of that arithmetic.
+- **Milestone 7 said to look again at sum-check when transformers are taken on.** At 13.5 seconds the estimate gives no reason to change. Milestone 20 measures the real thing.
+
+## Building it
+
+| # | Work | Exit test |
+| --- | --- | --- |
+| 18 | The product of two computed tensors, in the spec, prover and package | A network with attention scores is proved from Python, and a false product is rejected |
+| 19 | The division and softmax | The small batch-normalized transformer, trained, is proved; a false maximum, weight or quotient is rejected |
+| 20 | Layer normalization | The small layer-normalized transformer, trained, is proved; a false root, sum or quotient is rejected. Cost is measured at DeiT-Tiny's shape |
+| 21 | The quantizer takes attention and normalization; constants, joining and taking part of a tensor | `st.quantize` reproduces both small transformers with no conversion code of their own |
+| 22 | DeiT-Tiny | Pre-trained weights are quantized and proved on real images, losing at most 5 points against the real model on Imagenette |
+
+Each milestone stops for the owner, as before, and each new constraint gets its negative test in the same change. Milestones 18 to 20 each change the spec, the model files and the arithmetizer's name. Until 21, conversion code for the small transformers lives in their example scripts.
+
+## Decisions for the owner
+
+1. **DeiT-Tiny as the goal, with the small transformers as steps.** *Recommended.* The small ones prove in about a second, which suits tests. Stopping at them would leave the interesting claim untested.
+2. **The spec gains three operations as described above:** the product, softmax as a weighted average, and layer normalization with a gain for each channel. *Recommended.*
+3. **A scale for each channel of the residual stream: decide at milestone 20.** *Recommended.* It looks worth 2 points on DeiT-Tiny, but only simulated. It also makes V too large for the field, so it needs limbs, which would lift the 362-channel limit as well. An integer prototype should come before normalization's format is fixed.
+4. **The soundness audit after milestone 20, not before.** *Recommended.* These milestones add the most new constraints since the project began, and a review before them would have to be repeated.
+
+## Not covered
+
+- **Language models.** They need a token embedding and causal masking, and another project found that fixed int8 scales ruin accuracy on an 8-billion-parameter model.
+- **All of ImageNet.** Imagenette is ten classes of it. The result on the other 990 is not known.
+- **The simulated rows in integers**, and any pre-trained model but DeiT-Tiny.
+- **The new constraints.** They are sketches: none has been written or tested.
+
+## What differs as built
+
+**Milestone 18.**
+
+- **The product is an operation named for what it does**: `st.channel_dot`, the dot product over the channels of every position of one tensor with every position of another. Attention scores are what it is for, but nothing in it is special to attention.
+- **The two tensors may have different numbers of positions**, and may be the same tensor. The proposal did not say.
+- **Both running columns are always there.** A layer's check leaves them out where a column of weights fits one row. With both sides read from tensors that would need a constraint of too high a degree.
+- The estimate for DeiT-Tiny above is not updated by what was measured of the product alone. Milestone 20 measures the whole.

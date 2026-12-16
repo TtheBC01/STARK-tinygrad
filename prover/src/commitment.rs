@@ -51,11 +51,17 @@ pub struct PublicTensor {
 #[serde(deny_unknown_fields)]
 pub struct OpInfo {
     pub name: String,
-    /// `linear`, `conv2d`, `add` or `max_pool2d`. An add that shifts its
-    /// inputs is an `add` with a rescale.
+    /// `linear`, `conv2d`, `add`, `max_pool2d` or `channel_dot`. An add that
+    /// shifts its inputs is an `add` with a rescale.
     pub kind: String,
-    /// Elements of each tensor read, and of the tensor written.
+    /// Elements of the tensor read, of either tensor an add reads, or of the
+    /// first a channel dot reads.
     pub n_in: usize,
+    /// Elements of the second tensor a channel dot reads, which may have
+    /// another number of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_in_b: Option<usize>,
+    /// Elements of the tensor written.
     pub n_out: usize,
     /// The rescale shift and quotient width. A max pooling has neither, nor
     /// has an add that does not shift.
@@ -134,6 +140,8 @@ pub const MIN_LOG_TABLE_SIZE: u32 = 4;
 pub enum OpKind {
     /// A dense layer or a convolution, with how its products are proved.
     Linear(Matmul),
+    /// A channel dot, which is proved with the randomized check only.
+    Dot,
     Add,
     /// An add that shifts its inputs: a scaled add table and a rescale
     /// table that takes its accumulators over the bus.
@@ -148,8 +156,8 @@ pub struct OpPlace {
     pub kind: OpKind,
     /// The table with the operation's multiplies, its add or its pooling.
     pub main: (usize, usize),
-    /// A dense layer's or a convolution's rescale table. Any other
-    /// operation has none.
+    /// The rescale table of an operation that has one: a dense layer, a
+    /// convolution, a channel dot or a scaled add.
     pub rescale: Option<(usize, usize)>,
 }
 
@@ -159,11 +167,12 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
     match table {
         TableSpec::Mac { .. } => Some(0),
         TableSpec::MatmulCheck { .. } => Some(1),
-        TableSpec::ScaledAdd { .. } => Some(2),
-        TableSpec::Rescale { .. } => Some(3),
-        TableSpec::Add { .. } => Some(4),
-        TableSpec::MaxPool { .. } => Some(5),
-        TableSpec::Activation { .. } => Some(6),
+        TableSpec::DotCheck { .. } => Some(2),
+        TableSpec::ScaledAdd { .. } => Some(3),
+        TableSpec::Rescale { .. } => Some(4),
+        TableSpec::Add { .. } => Some(5),
+        TableSpec::MaxPool { .. } => Some(6),
+        TableSpec::Activation { .. } => Some(7),
         TableSpec::Input { .. } | TableSpec::Range {} => None,
     }
 }
@@ -171,14 +180,15 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 /// Where each operation is in a table list, if the list is well formed.
 ///
 /// A well-formed list is: the Input table; the multiply tables, one for each
-/// dense layer proved by rows; the matmul check tables; the scaled add
-/// tables; the rescale tables; the add tables; the max pooling tables; the
+/// dense layer proved by rows; the matmul check tables; the dot check tables;
+/// the scaled add tables; the rescale tables; the add tables; the max pooling tables; the
 /// activation tables; the Range table. Within a kind, tables come in the
 /// order of their first operation, and a table lists its operations in
 /// increasing order. Every operation from 0 to the last is in exactly one
-/// multiply, matmul check, scaled add, add or max pooling table. A dense
-/// layer or convolution is also in exactly one rescale table, which proves
-/// its products the same way, and an add that shifts its inputs is in one
+/// multiply, matmul check, dot check, scaled add, add or max pooling table. A
+/// dense layer or convolution is also in exactly one rescale table, which
+/// proves its products the same way; a channel dot is in one that takes the
+/// sum of a check; and an add that shifts its inputs is in one
 /// rescale table that takes its accumulators over the bus.
 ///
 /// Which operations share a table is not constrained further. Two tables may
@@ -188,8 +198,9 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     let malformed = |why: &str| {
         Err(format!(
             "malformed table list ({why}). Tables must be: input; a mac table for each layer \
-             proved by rows; the matmul_check tables; the scaled_add tables; the rescale tables; \
-             the add tables; the max_pool tables; the activation tables; range"
+             proved by rows; the matmul_check tables; the dot_check tables; the scaled_add tables; \
+             the rescale tables; the add tables; the max_pool tables; the activation tables; \
+             range"
         ))
     };
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
@@ -258,6 +269,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                     Some(OpKind::Linear(Matmul::Rows))
                 }
                 TableSpec::MatmulCheck { .. } => Some(OpKind::Linear(Matmul::Check)),
+                TableSpec::DotCheck { .. } => Some(OpKind::Dot),
                 TableSpec::Add { .. } => Some(OpKind::Add),
                 TableSpec::ScaledAdd { .. } => Some(OpKind::ScaledAdd),
                 TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
@@ -290,6 +302,8 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
             (OpKind::Linear(matmul), Some((table, position, way))) if way == matmul => {
                 Some((table, position))
             }
+            // A channel dot's products are a check's sum.
+            (OpKind::Dot, Some((table, position, Matmul::Check))) => Some((table, position)),
             // A scaled add's sums cross the bus one at a time, as a multiply
             // table's accumulators do.
             (OpKind::ScaledAdd, Some((table, position, Matmul::Rows))) => Some((table, position)),
@@ -311,13 +325,14 @@ pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
 }
 
 /// How each operation's products are proved, read back from a table list.
-/// None for an add or a max pooling, which has no products.
+/// None for an add or a max pooling, which has no products, and for a channel
+/// dot, where there is no choice.
 pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, String> {
     Ok(op_places(tables)?
         .into_iter()
         .map(|op| match op.kind {
             OpKind::Linear(matmul) => Some(matmul),
-            OpKind::Add | OpKind::ScaledAdd | OpKind::MaxPool => None,
+            OpKind::Dot | OpKind::Add | OpKind::ScaledAdd | OpKind::MaxPool => None,
         })
         .collect())
 }
@@ -359,6 +374,21 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                     ));
                 }
             }
+            // The same for a dot check table, of either tensor's elements.
+            TableSpec::DotCheck {
+                a_positions,
+                b_positions,
+                a_cols,
+                b_cols,
+                ..
+            } => {
+                if !(1..=a_positions).contains(&a_cols) || !(1..=b_positions).contains(&b_cols) {
+                    return Err(format!(
+                        "a dot check table of {a_cols} and {b_cols} elements to a row does not \
+                         fit {a_positions} and {b_positions} positions"
+                    ));
+                }
+            }
             // With larger shifts the sum of two shifted int8 values could
             // pass for another in the field.
             TableSpec::ScaledAdd {
@@ -382,9 +412,9 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
         }
     }
     // A rescale table has a row for every output element of every layer it
-    // holds. For a layer proved with the matmul check the table list gives
-    // that number, or for a convolution with groups the number for one of
-    // its groups, which is the least it can be.
+    // holds. For a layer proved with the matmul check, or a channel dot, the
+    // table list gives that number, or with groups the number for one of them,
+    // which is the least it can be.
     for (index, table) in tables.iter().enumerate() {
         let TableSpec::Rescale { ops, log_size, .. } = table else {
             continue;
@@ -393,7 +423,8 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
         for &op in ops {
             let place = places[op as usize];
             debug_assert_eq!(place.rescale.map(|(table, _)| table), Some(index));
-            if let Some(shape) = tables[place.main.0].check_shape() {
+            let main = &tables[place.main.0];
+            if let Some(shape) = main.check_shape().or(main.dot_shape()) {
                 rows += shape.c_out as u64 * shape.positions as u64;
             }
         }
@@ -480,6 +511,7 @@ mod tests {
                 name: "fc".into(),
                 kind: "linear".into(),
                 n_in: 8,
+                n_in_b: None,
                 n_out: 8,
                 shift: Some(3),
                 q_bits: Some(12),
@@ -1162,6 +1194,7 @@ mod tests {
             name: "pool".into(),
             kind: "max_pool2d".into(),
             n_in: 32,
+            n_in_b: None,
             n_out: 8,
             shift: None,
             q_bits: None,
@@ -1252,11 +1285,87 @@ mod tests {
     }
 
     #[test]
+    fn table_lists_with_channel_dots() {
+        let dot_of = |ops: &[u32], cols: [u32; 2]| TableSpec::DotCheck {
+            ops: ops.to_vec(),
+            log_size: 4,
+            a_positions: 4,
+            b_positions: 6,
+            a_cols: cols[0],
+            b_cols: cols[1],
+        };
+        // The graph's three operations, then two channel dots, which share
+        // the rescale table of the layer proved with the check.
+        let mut tables = graph_tables();
+        tables.insert(3, dot_of(&[3, 4], [2, 3]));
+        tables[5] = rescale_of(&[1, 3, 4], Matmul::Check);
+        assert_eq!(validate_tables(&tables), Ok(()));
+        let places = op_places(&tables).unwrap();
+        assert_eq!(
+            places[3..],
+            [
+                OpPlace {
+                    kind: OpKind::Dot,
+                    main: (3, 0),
+                    rescale: Some((5, 1)),
+                },
+                OpPlace {
+                    kind: OpKind::Dot,
+                    main: (3, 1),
+                    rescale: Some((5, 2)),
+                },
+            ]
+        );
+        assert_eq!(matmul_choices(&tables).unwrap()[3..], [None, None]);
+
+        type Edit = fn(&mut Vec<TableSpec>);
+        let edit_dot = |cols: [u32; 2]| {
+            let mut list = tables.clone();
+            list[3] = dot_of(&[3, 4], cols);
+            list
+        };
+        for cols in [[0, 3], [5, 3], [2, 0], [2, 7]] {
+            assert!(validate_tables(&edit_dot(cols)).is_err(), "{cols:?}");
+        }
+        assert_eq!(validate_tables(&edit_dot([4, 6])), Ok(()));
+        let bad: [(&str, Edit); 6] = [
+            ("dots after the rescales", |t| t.swap(3, 4)),
+            ("dots before the matmul checks", |t| t.swap(2, 3)),
+            ("a dot with no rescale", |t| {
+                t[5] = rescale_of(&[1, 3], Matmul::Check)
+            }),
+            // Nothing would take the check's sum.
+            ("a dot whose rescale takes accumulators", |t| {
+                t[4] = rescale_of(&[0, 4], Matmul::Rows);
+                t[5] = rescale_of(&[1, 3], Matmul::Check);
+            }),
+            ("a dot that is also an add", |t| {
+                t[6] = TableSpec::Add {
+                    ops: vec![2, 4],
+                    log_size: 4,
+                }
+            }),
+            // 16 outputs of the layer and 24 of each dot's one group.
+            ("a rescale table too short for the dots", |t| {
+                if let TableSpec::Rescale { log_size, .. } = &mut t[5] {
+                    *log_size = 5
+                }
+            }),
+        ];
+        for (what, edit) in bad {
+            let mut list = tables.clone();
+            edit(&mut list);
+            assert!(validate_tables(&list).is_err(), "{what} was accepted");
+        }
+    }
+
+    #[test]
     fn operation_facts_round_trip_with_and_without_a_rescale() {
         let linear = OpInfo {
             name: "fc".into(),
             kind: "linear".into(),
             n_in: 8,
+            n_in_b: None,
             n_out: 4,
             shift: Some(3),
             q_bits: Some(12),
@@ -1265,6 +1374,7 @@ mod tests {
             name: "sum".into(),
             kind: "add".into(),
             n_in: 4,
+            n_in_b: None,
             n_out: 4,
             shift: None,
             q_bits: None,

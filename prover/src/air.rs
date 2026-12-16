@@ -9,6 +9,7 @@
 //! | Input | one per input element | takes each public input value from the verifier and re-emits it for the model's tables, as often as the wiring reads it |
 //! | Multiply-accumulate | one per scalar multiply | reads an input element, accumulates `w * x`, and emits each output's final accumulator |
 //! | Matmul check | a few per column of a weight matrix | takes the place of multiply-accumulate: reads each input element and proves a random combination of a layer's products |
+//! | Dot check | a few per channel | reads each element of two tensors and proves a random combination of the products of one's positions with the other's |
 //! | Rescale | one per output element | takes an accumulator, proves the rescale, saturates, applies the activation, and emits the output element |
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
 //! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
@@ -25,6 +26,9 @@
 //! * A matmul check table holds layers of one shape: the same output
 //!   channels, positions and row layout. A convolution with groups counts
 //!   as the shape of one of its groups.
+//! * A dot check table holds channel dots whose two tensors have the same
+//!   numbers of positions. How many channels and groups each has is in the
+//!   preprocessed columns.
 //! * A rescale table holds layers with the same shift and quotient width,
 //!   proved the same way.
 //! * An add table holds adds.
@@ -82,6 +86,20 @@
 //! the same one; the matmul check table reaches each group's powers of `r`
 //! by multiplying its running sum, where a group begins, by the power that
 //! a whole group of outputs takes up.
+//!
+//! # The check between two computed tensors
+//!
+//! A channel dot computes `acc_ij = sum_k a_ki * b_kj`, with neither side
+//! fixed by the model. The identity is the one above with `a_ki` in the
+//! place of the weight `W[i][k]`, no bias, and the same challenge. The only
+//! difference is where that side comes from: the dot check table reads it
+//! over the bus, as it reads the other, where the matmul check table has it
+//! in preprocessed columns. The argument needs the accumulators and both
+//! tensors to be fixed before `r` is drawn. They are: all three are in the
+//! main trace, which is committed first.
+//!
+//! Groups are a convolution's: the channels are cut into runs, and each run
+//! has a block of outputs of its own.
 //!
 //! Sign convention (Stwo's): reading a tuple is multiplicity `+1`, producing
 //! it `n` times is `-n`. A proof is a statement only if every table's claimed
@@ -222,6 +240,18 @@ pub enum TableSpec {
         /// Input values held by one row.
         x_cols: u32,
     },
+    /// The randomized check of the products of two computed tensors, for
+    /// every channel dot whose tensors have these numbers of positions.
+    DotCheck {
+        ops: Vec<u32>,
+        log_size: u32,
+        /// Positions of each channel of the first tensor and of the second.
+        a_positions: u32,
+        b_positions: u32,
+        /// Elements of each tensor held by one row.
+        a_cols: u32,
+        b_cols: u32,
+    },
     /// The rescale of every operation with one shift and quotient width,
     /// proved one way.
     Rescale {
@@ -277,6 +307,13 @@ pub const MATMUL_CHECK_GROUP_PREPROCESSED: [&str; 2] = ["keep", "last"];
 /// its last, `next` is 1 on the first row of each group of a convolution
 /// with groups but the first, and `key` is the layer's key for its sum.
 pub const MATMUL_CHECK_LINK_PREPROCESSED: [&str; 5] = ["src", "start", "next", "end", "key"];
+/// A dot check table's columns after those of its reads: `keep` and `last`
+/// mark where a channel's rows go on and end, `a_tensor` and `b_tensor` are
+/// the bus ids of the two tensors a row reads, and the others are a matmul
+/// check table's.
+pub const DOT_CHECK_LINK_PREPROCESSED: [&str; 8] = [
+    "keep", "last", "a_tensor", "b_tensor", "start", "next", "end", "key",
+];
 /// `tensor` is the bus id of the tensor a row writes, `act` that of the
 /// activation table it uses, and `acc_bus` that of the multiply table its
 /// accumulator comes from.
@@ -324,7 +361,9 @@ pub const MAX_POOL_PREPROCESSED: [&str; 6] =
 pub const ACTIVATION_PREPROCESSED: [&str; 2] = ["x", "y"];
 pub const RANGE_PREPROCESSED: [&str; 1] = ["value"];
 
-/// The shape of a matmul check table.
+/// The shape of a matmul check table, or of a dot check table, where the
+/// first tensor's positions are in the place of the outputs and its elements
+/// in the place of the weights.
 ///
 /// Each column of the layer's weight matrix is a group of
 /// [`Self::rows_per_group`] rows. Over a group's rows, in order, the weight
@@ -372,6 +411,7 @@ impl TableSpec {
             TableSpec::Input { log_size }
             | TableSpec::Mac { log_size, .. }
             | TableSpec::MatmulCheck { log_size, .. }
+            | TableSpec::DotCheck { log_size, .. }
             | TableSpec::Rescale { log_size, .. }
             | TableSpec::Add { log_size, .. }
             | TableSpec::ScaledAdd { log_size, .. }
@@ -386,6 +426,7 @@ impl TableSpec {
         match self {
             TableSpec::Mac { op, .. } => std::slice::from_ref(op),
             TableSpec::MatmulCheck { ops, .. }
+            | TableSpec::DotCheck { ops, .. }
             | TableSpec::Rescale { ops, .. }
             | TableSpec::Add { ops, .. }
             | TableSpec::ScaledAdd { ops, .. }
@@ -413,11 +454,30 @@ impl TableSpec {
         }
     }
 
+    /// The shape of a dot check table. None for any other table.
+    pub const fn dot_shape(&self) -> Option<CheckShape> {
+        match *self {
+            TableSpec::DotCheck {
+                a_positions,
+                b_positions,
+                a_cols,
+                b_cols,
+                ..
+            } => Some(CheckShape {
+                c_out: a_positions as usize,
+                positions: b_positions as usize,
+                w_cols: a_cols as usize,
+                x_cols: b_cols as usize,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn preprocessed_names(&self) -> Vec<String> {
         let fixed: &[&str] = match self {
             TableSpec::Input { .. } => &INPUT_PREPROCESSED,
             TableSpec::Mac { .. } => &MAC_PREPROCESSED,
-            TableSpec::MatmulCheck { .. } => &[],
+            TableSpec::MatmulCheck { .. } | TableSpec::DotCheck { .. } => &[],
             TableSpec::Rescale { matmul, .. } => match matmul {
                 Matmul::Rows => &RESCALE_PREPROCESSED,
                 Matmul::Check => &RESCALE_CHECK_PREPROCESSED,
@@ -438,6 +498,13 @@ impl TableSpec {
             }
             names.extend(MATMUL_CHECK_LINK_PREPROCESSED.map(String::from));
         }
+        if let Some(shape) = self.dot_shape() {
+            for (side, cols) in [(Side::A, shape.w_cols), (Side::B, shape.x_cols)] {
+                names.extend((0..cols as u32).map(|t| side.index_column(t)));
+                names.extend((0..cols as u32).map(|t| side.real_column(t)));
+            }
+            names.extend(DOT_CHECK_LINK_PREPROCESSED.map(String::from));
+        }
         if let TableSpec::MaxPool { window, .. } = *self {
             names.extend((0..window).map(index_column_name));
             names.extend((0..window).map(real_column_name));
@@ -454,6 +521,7 @@ impl TableSpec {
             TableSpec::Input { .. } => "input".into(),
             TableSpec::Mac { .. } => format!("op{}/mac", first()),
             TableSpec::MatmulCheck { .. } => format!("op{}/matmul", first()),
+            TableSpec::DotCheck { .. } => format!("op{}/dot", first()),
             TableSpec::Rescale { .. } => format!("op{}/rescale", first()),
             TableSpec::Add { .. } => format!("op{}/add", first()),
             TableSpec::ScaledAdd { .. } => format!("op{}/scaled_add", first()),
@@ -492,6 +560,33 @@ pub fn index_column_name(t: u32) -> String {
 /// 0 for padding and for a spare slot.
 pub fn real_column_name(t: u32) -> String {
     format!("real{t}")
+}
+
+/// One of the two tensors a dot check table reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    A,
+    B,
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Side::A => "a",
+            Side::B => "b",
+        }
+    }
+
+    /// The column of element indices for value column `t` of this side.
+    pub fn index_column(self, t: u32) -> String {
+        format!("{}_idx{t}", self.name())
+    }
+
+    /// The column saying whether value column `t` of this side reads an
+    /// element. It is 0 for padding and for a spare slot.
+    pub fn real_column(self, t: u32) -> String {
+        format!("{}_real{t}", self.name())
+    }
 }
 
 /// Every preprocessed column of the proof, in tree order: table by table.
@@ -814,6 +909,56 @@ fn combine_with_powers<E: EvalAtRow>(terms: &[E::F], powers: &[SecureField]) -> 
     E::combine_ef(sum)
 }
 
+/// The product of the two sides of a group of several rows, as the group's
+/// last row adds it to the running sum.
+///
+/// Each side is folded over the group's rows by Horner's rule into a running
+/// column, restarted where `keep` is 0, and `last` selects the row on which
+/// both are complete. Both columns depend on the challenge, so they live in
+/// the interaction trace.
+fn group_product<E: EvalAtRow>(
+    eval: &mut E,
+    powers: &CheckPowers,
+    keep: E::F,
+    last: E::F,
+    row_weights: E::EF,
+    row_values: E::EF,
+) -> E::EF {
+    let [u_prev, u] = eval.next_extension_interaction_mask(INTERACTION_TRACE_IDX, [-1, 0]);
+    let [v_prev, v] = eval.next_extension_interaction_mask(INTERACTION_TRACE_IDX, [-1, 0]);
+    eval.add_constraint(u.clone() - u_prev * powers.w_step * keep.clone() - row_weights);
+    eval.add_constraint(v.clone() - v_prev * powers.x_step * keep - row_values);
+    u * v * last
+}
+
+/// The running sum of a check table's products. Returns this row's value, as
+/// its four coordinates.
+///
+/// Every row adds its product. The sum restarts on an operation's first row.
+/// Row 0 is always such a row, which cuts the wrap-around from the table's
+/// last row. A padding row's product is zero, so it adds nothing.
+///
+/// An operation with groups is several matrices one after another, each with
+/// the table's shape. Where the next one begins, the sum so far is
+/// multiplied by `group_step`: Horner's rule over the groups, which gives
+/// every group's outputs their own powers of the challenge. `start` and
+/// `next` are never both 1.
+fn running_product_sum<E: EvalAtRow>(
+    eval: &mut E,
+    powers: &CheckPowers,
+    start: E::F,
+    next: E::F,
+    product: E::EF,
+) -> [E::F; 4] {
+    let (sum_prev, sum, sum_coordinates) = running_column(eval);
+    eval.add_constraint(
+        sum - sum_prev.clone() + sum_prev.clone() * start
+            - sum_prev * next * (powers.group_step - SecureField::one())
+            - product,
+    );
+    sum_coordinates
+}
+
 impl FrameworkEval for MatmulCheckEval {
     fn log_size(&self) -> u32 {
         self.spec.log_size()
@@ -856,40 +1001,15 @@ impl FrameworkEval for MatmulCheckEval {
             // A group is one row: both sides are this row's expressions.
             row_weights * row_values
         } else {
-            // A group is several rows. Each side is folded over the group's
-            // rows by Horner's rule into a running column, restarted where
-            // `keep` is 0, and the group's last row adds the product of the
-            // two. Both columns depend on the challenge, so they live in the
-            // interaction trace.
             let keep = pre(&mut eval, "keep");
             let last = pre(&mut eval, "last");
-            let [u_prev, u] = eval.next_extension_interaction_mask(INTERACTION_TRACE_IDX, [-1, 0]);
-            let [v_prev, v] = eval.next_extension_interaction_mask(INTERACTION_TRACE_IDX, [-1, 0]);
-            eval.add_constraint(
-                u.clone() - u_prev * self.powers.w_step * keep.clone() - row_weights,
-            );
-            eval.add_constraint(v.clone() - v_prev * self.powers.x_step * keep - row_values);
-            u * v * last
+            group_product(&mut eval, &self.powers, keep, last, row_weights, row_values)
         };
 
-        // Every row adds its product to a running sum, which restarts on a
-        // layer's first row. Row 0 is always such a row, which cuts the
-        // wrap-around from the table's last row. A padding row, whose
-        // weights are all zero, adds nothing.
-        //
-        // A convolution with groups is several weight matrices one after
-        // another, each with the table's shape. Where the next one begins,
-        // the sum so far is multiplied by `group_step`: Horner's rule over
-        // the groups, which gives every group's outputs their own powers of
-        // the challenge. `start` and `next` are never both 1.
+        // Added up over the layer. A padding row's weights are all zero.
         let start = pre(&mut eval, "start");
         let next = pre(&mut eval, "next");
-        let (sum_prev, sum, sum_coordinates) = running_column(&mut eval);
-        eval.add_constraint(
-            sum - sum_prev.clone() + sum_prev.clone() * start
-                - sum_prev * next * (self.powers.group_step - SecureField::one())
-                - product,
-        );
+        let sum_coordinates = running_product_sum(&mut eval, &self.powers, start, next, product);
 
         let src = pre(&mut eval, "src");
         let end = pre(&mut eval, "end");
@@ -904,6 +1024,106 @@ impl FrameworkEval for MatmulCheckEval {
             entries.add(E::EF::from(real), src.clone(), index, x);
         }
         // On a layer's last row, hand its sum to the rescale table.
+        entries.claim(-E::EF::from(end), key, sum_coordinates);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dot check
+// ---------------------------------------------------------------------------
+
+/// The matmul check for two computed tensors. A channel is a group of rows:
+/// over them the `a` cells hold the channel's elements of the first tensor,
+/// one for each of its positions, and the `b` cells those of the second.
+///
+/// It differs from [`MatmulCheckEval`] in one way. The side that is a
+/// matmul check table's weights is read over the bus here, so each of its
+/// cells is a witness, tied to the tensor it comes from by a lookup. Both
+/// sides then have a flag on every cell, and the product of two flagged
+/// sides on one row would be of too high a degree, so a group has its two
+/// running columns even when it is a single row.
+#[derive(Clone)]
+pub struct DotCheckEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+    pub shape: CheckShape,
+    pub powers: CheckPowers,
+}
+
+impl DotCheckEval {
+    pub fn new(spec: TableSpec, challenges: &Challenges) -> Self {
+        let shape = spec
+            .dot_shape()
+            .expect("a DotCheckEval is built from a DotCheck spec");
+        Self {
+            spec,
+            relation: challenges.relation.clone(),
+            shape,
+            powers: CheckPowers::new(challenges.matmul, shape),
+        }
+    }
+}
+
+impl FrameworkEval for DotCheckEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let pre =
+            |eval: &mut E, name: &str| eval.get_preprocessed_column(self.spec.column_id(name));
+
+        // The cells of each side, folded over the row. A cell that reads
+        // nothing has `real` = 0: it is left out of the sum and makes no
+        // lookup, so what the prover puts there does not matter.
+        let mut reads = Vec::with_capacity(self.shape.w_cols + self.shape.x_cols);
+        let mut side = |eval: &mut E, side: Side, powers: &[SecureField]| -> E::EF {
+            let tensor = pre(
+                eval,
+                match side {
+                    Side::A => "a_tensor",
+                    Side::B => "b_tensor",
+                },
+            );
+            let mut values = Vec::with_capacity(powers.len());
+            for t in 0..powers.len() as u32 {
+                let index = pre(eval, &side.index_column(t));
+                let real = pre(eval, &side.real_column(t));
+                let value = eval.next_trace_mask();
+                values.push(real.clone() * value.clone());
+                reads.push((real, tensor.clone(), index, value));
+            }
+            combine_with_powers::<E>(&values, powers)
+        };
+        let row_a = side(&mut eval, Side::A, &self.powers.w);
+        let row_b = side(&mut eval, Side::B, &self.powers.x);
+
+        let keep = pre(&mut eval, "keep");
+        let last = pre(&mut eval, "last");
+        let product = group_product(&mut eval, &self.powers, keep, last, row_a, row_b);
+
+        let start = pre(&mut eval, "start");
+        let next = pre(&mut eval, "next");
+        let sum_coordinates = running_product_sum(&mut eval, &self.powers, start, next, product);
+
+        let end = pre(&mut eval, "end");
+        let key = pre(&mut eval, "key");
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        // Read each element this row holds. Which element, and of which
+        // tensor, is preprocessed.
+        for (real, tensor, index, value) in reads {
+            entries.add(E::EF::from(real), tensor, index, value);
+        }
+        // On an operation's last row, hand its sum to the rescale table.
         entries.claim(-E::EF::from(end), key, sum_coordinates);
         eval.finalize_logup_in_pairs();
         eval
@@ -1401,6 +1621,7 @@ pub enum TableComponent {
     Input(FrameworkComponent<InputEval>),
     Mac(FrameworkComponent<MacEval>),
     MatmulCheck(FrameworkComponent<MatmulCheckEval>),
+    DotCheck(FrameworkComponent<DotCheckEval>),
     Rescale(FrameworkComponent<RescaleEval>),
     Add(FrameworkComponent<AddEval>),
     ScaledAdd(FrameworkComponent<ScaledAddEval>),
@@ -1415,6 +1636,7 @@ impl TableComponent {
             TableComponent::Input(c) => c,
             TableComponent::Mac(c) => c,
             TableComponent::MatmulCheck(c) => c,
+            TableComponent::DotCheck(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
@@ -1432,6 +1654,7 @@ impl TableComponent {
             TableComponent::Input(c) => c,
             TableComponent::Mac(c) => c,
             TableComponent::MatmulCheck(c) => c,
+            TableComponent::DotCheck(c) => c,
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
@@ -1471,6 +1694,11 @@ pub fn components(
                 TableSpec::MatmulCheck { .. } => TableComponent::MatmulCheck(
                     FrameworkComponent::new(a, MatmulCheckEval::new(spec, challenges), sum),
                 ),
+                TableSpec::DotCheck { .. } => TableComponent::DotCheck(FrameworkComponent::new(
+                    a,
+                    DotCheckEval::new(spec, challenges),
+                    sum,
+                )),
                 TableSpec::Rescale { .. } => TableComponent::Rescale(FrameworkComponent::new(
                     a,
                     RescaleEval::new(spec, challenges),
@@ -1716,6 +1944,64 @@ mod tests {
             r#"{"kind":"scaled_add","ops":[3],"log_size":6,"shift_a":1,"shift_b":3,"shift":2}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_dot_check_table_has_two_kinds_of_reads_and_three_running_columns() {
+        let tables = |ops: Vec<u32>, a_cols, b_cols| {
+            vec![
+                TableSpec::Input { log_size: 4 },
+                TableSpec::DotCheck {
+                    ops,
+                    log_size: 6,
+                    a_positions: 7,
+                    b_positions: 5,
+                    a_cols,
+                    b_cols,
+                },
+                TableSpec::Activation { id: 0 },
+                TableSpec::Range {},
+            ]
+        };
+        let without = size(&[
+            TableSpec::Input { log_size: 4 },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Range {},
+        ]);
+        for (a, b) in [(1usize, 1usize), (3, 2), (7, 5)] {
+            let list = tables(vec![3], a as u32, b as u32);
+            let with = size(&list);
+            let own: [usize; 3] =
+                std::array::from_fn(|tree| with.columns[tree] - without.columns[tree]);
+            // An index and a flag for each cell and eight more; the cells;
+            // three running columns, and a lookup for each cell and one for
+            // the sum, two to a column. A group of one row, as the last case
+            // has, has the same columns.
+            let lookups = (a + b + 1).div_ceil(2);
+            assert_eq!(own, [2 * (a + b) + 8, a + b, 4 * (3 + lookups)]);
+            assert_eq!(
+                constraint_count(&list) - constraint_count(&list[..1]) - 2,
+                3 + lookups
+            );
+            assert_eq!(size(&tables(vec![3, 5, 8], a as u32, b as u32)), with);
+        }
+        let table = &tables(vec![3, 5], 2, 1)[1];
+        assert_eq!(
+            table.preprocessed_names(),
+            [
+                "a_idx0", "a_idx1", "a_real0", "a_real1", "b_idx0", "b_real0", "keep", "last",
+                "a_tensor", "b_tensor", "start", "next", "end", "key"
+            ]
+        );
+        assert_eq!(table.column_id("b_idx0").id, "op3/dot/b_idx0");
+        assert_eq!((table.check_shape(), table.ops()), (None, &[3, 5][..]));
+        let json = serde_json::to_string(table).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"dot_check","ops":[3,5],"log_size":6,"a_positions":7,"b_positions":5,"a_cols":2,"b_cols":1}"#
+        );
+        assert_eq!(serde_json::from_str::<TableSpec>(&json).unwrap(), *table);
+        assert!(serde_json::from_str::<TableSpec>(&json.replace("b_cols", "c_cols")).is_err());
     }
 
     #[test]

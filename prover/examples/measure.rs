@@ -47,6 +47,14 @@
 //!                         three stages of two 3 x 3 convolutions at WIDTH,
 //!                         2 WIDTH and 4 WIDTH channels, each stage followed
 //!                         by a 2 x 2 max pooling, and a dense layer.
+//! scores:WIDTH:HEADS:SIDE  attention scores: queries and keys, each a
+//!                         1 x 1 convolution of a WIDTH x SIDE x SIDE
+//!                         input, and their channel dot in HEADS groups.
+//!                         scores:192:3:14 is one block of DeiT-Tiny's, but
+//!                         for its class token.
+//! keys:WIDTH:HEADS:SIDE   the same with the keys added to the queries in
+//!                         place of the channel dot: what scores costs
+//!                         without it.
 //! ```
 //!
 //! The weights are random. Nothing here is a trained model. The `resnet`
@@ -74,8 +82,8 @@ use serde_json::{json, Value};
 use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, TableSpec};
 use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::{
-    identity_table, relu_table, AddOp, ConvShape, LinearOp, MacWiring, Matmul, MaxPoolOp, Model,
-    ModelWitness, Op,
+    identity_table, relu_table, AddOp, ConvShape, DotOp, LinearOp, MacWiring, Matmul, MaxPoolOp,
+    Model, ModelWitness, Op,
 };
 use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
 use stark_tinygrad_prover::verify::verify;
@@ -307,6 +315,27 @@ impl Builder {
         output
     }
 
+    /// The channel dot of two `channels` x `side` x `side` tensors.
+    fn dot(&mut self, a: usize, b: usize, channels: usize, groups: usize, side: usize) -> usize {
+        let output = self.next_tensor();
+        let positions = side * side;
+        let op = DotOp::new(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(a),
+            &Self::tensor(b),
+            &Self::tensor(output),
+            channels,
+            groups,
+            [positions, positions],
+            shift_for(channels / groups),
+            identity_table(),
+        )
+        .expect("a channel dot within the accumulator bound");
+        self.multiplies += (channels * positions * positions) as u64;
+        self.ops.push(op.into());
+        output
+    }
+
     fn add(&mut self, a: usize, b: usize, n: usize) -> usize {
         self.add_scaled(a, b, n, [0, 0], 0)
     }
@@ -498,6 +527,28 @@ fn build(spec: &str) -> Result<Built, String> {
                 ),
             )
         }
+        family @ ("scores" | "keys") => {
+            let (width, heads, side) = (number(1)?, number(2)?, number(3)?);
+            if width % heads != 0 {
+                return Err(format!("{spec:?}: the heads must divide the width"));
+            }
+            let queries = b.conv(0, (width, width), side, 1, 1, false);
+            let keys = b.conv(0, (width, width), side, 1, 1, false);
+            let tokens = side * side;
+            if family == "scores" {
+                b.dot(queries, keys, width, heads, side);
+            } else {
+                b.add(queries, keys, width * tokens);
+            }
+            let what = match family {
+                "scores" => "attention scores",
+                _ => "queries and keys with no scores",
+            };
+            (
+                width * tokens,
+                format!("{what}, {width} channels, {heads} heads, {tokens} tokens"),
+            )
+        }
         other => return Err(format!("unknown model family {other:?}")),
     };
     let input = (0..n_in).map(|_| b.rng.int8()).collect();
@@ -537,6 +588,7 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::Input { .. } => "input",
         TableSpec::Mac { .. } => "mac",
         TableSpec::MatmulCheck { .. } => "matmul_check",
+        TableSpec::DotCheck { .. } => "dot_check",
         TableSpec::Rescale { .. } => "rescale",
         TableSpec::Add { .. } => "add",
         TableSpec::ScaledAdd { .. } => "scaled_add",
@@ -692,19 +744,15 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         }
         before = cells;
     }
-    // The degree of each checked layer's polynomial in the matmul
-    // challenge, added up.
-    let matmul_degree: u64 = commitment
-        .tables
+    // The degree of each checked operation's polynomial in the matmul
+    // challenge, added up: one less than its output elements, over all its
+    // groups. Every layer here is proved with the check.
+    let matmul_degree: u64 = model
+        .ops
         .iter()
-        .map(|table| match *table {
-            TableSpec::MatmulCheck {
-                ref ops,
-                c_out,
-                positions,
-                ..
-            } => ops.len() as u64 * ((c_out * positions) as u64 - 1),
-            _ => 0,
+        .map(|op| match op {
+            Op::Linear(_) | Op::Dot(_) => op.n_out() as u64 - 1,
+            Op::Add(_) | Op::MaxPool(_) => 0,
         })
         .sum();
     let total = size(&commitment.tables);

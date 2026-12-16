@@ -41,6 +41,8 @@ from .quant import (
     ConvLayer,
     ConvParams,
     DenseLayer,
+    DotLayer,
+    DotParams,
     LinearParams,
     MaxPoolLayer,
     MaxPoolParams,
@@ -52,7 +54,16 @@ from .quant import (
 )
 from .quantizer import Quantized, load_quantized, quantize
 from .run import Witness, run
-from .trace import activation, add, avg_pool2d, conv2d, flatten, linear, max_pool2d
+from .trace import (
+    activation,
+    add,
+    avg_pool2d,
+    channel_dot,
+    conv2d,
+    flatten,
+    linear,
+    max_pool2d,
+)
 
 #: As in pyproject.toml.
 __version__ = "0.1.0a1"
@@ -63,9 +74,12 @@ __all__ = [
     "ConvLayer",
     "ConvParams",
     "DenseLayer",
+    "DotLayer",
+    "DotParams",
     "add",
     "avg_pool2d",
     "avg_pool_params",
+    "channel_dot",
     "conv2d",
     "flatten",
     "InsecureParametersWarning",

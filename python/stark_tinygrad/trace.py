@@ -31,9 +31,10 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 
 from . import quant
-from .quant import AddParams, ConvParams, LinearParams, MaxPoolParams, QuantError
+from .quant import AddParams, ConvParams, DotParams, LinearParams, MaxPoolParams, QuantError
 
 LINEAR, CONV2D, ADD, MAX_POOL2D = "linear", "conv2d", "add", "max_pool2d"
+CHANNEL_DOT = "channel_dot"
 
 
 @dataclass
@@ -42,8 +43,9 @@ class RecordedOp:
     each realized so that its buffer stays readable."""
 
     kind: str
-    #: ``LinearParams``, ``ConvParams``, ``MaxPoolParams`` or ``AddParams``.
-    params: LinearParams | ConvParams | MaxPoolParams | AddParams
+    #: ``LinearParams``, ``ConvParams``, ``MaxPoolParams``, ``AddParams`` or
+    #: ``DotParams``.
+    params: LinearParams | ConvParams | MaxPoolParams | AddParams | DotParams
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
     #: The tensors the layer read, as indices: 0 is the model's input and
@@ -152,6 +154,12 @@ class Recorder:
         q = quant.rescale(total, params.shift).realize()
         return self._append(ADD, params, (ia, ib), (a, b), total, q)
 
+    def channel_dot(self, a: Tensor, b: Tensor, params: DotParams) -> Tensor:
+        ia, ib = self._require(a, "a channel dot"), self._require(b, "a channel dot")
+        acc = quant.channel_dot_accumulate(a, b, params).realize()
+        q = quant.rescale(acc, params.shift).realize()
+        return self._append(CHANNEL_DOT, params, (ia, ib), (a, b), acc, q)
+
     def max_pool2d(self, x: Tensor, params: MaxPoolParams) -> Tensor:
         index = self._require(x, "a max pooling")
         q = quant.max_pool_max(x, params).realize()
@@ -225,6 +233,24 @@ def add(
     if recorder is None:
         return quant.add(a, b, params.input_shifts, params.shift)
     return recorder.add(a, b, params)
+
+
+def channel_dot(a: Tensor, b: Tensor, *, shift: int, groups: int = 1) -> Tensor:
+    """The dot product, over the channels, of every position of ``a`` with
+    every position of ``b``, rescaled by ``shift`` and saturated. Both are
+    (channels, height, width) int8 tensors that the model computes, with the
+    same channels; the result is (groups, positions of a, positions of b).
+
+    With queries and keys these are a transformer's attention scores, and
+    ``groups`` is the number of heads: see `quant.DotParams`.
+    """
+    if not isinstance(a, Tensor) or len(a.shape) != 3:
+        raise QuantError("a channel dot reads (channels, height, width) tensors")
+    params = DotParams(int(a.shape[0]), shift, groups)
+    recorder = _active.get()
+    if recorder is None:
+        return quant.channel_dot(a, b, params)
+    return recorder.channel_dot(a, b, params)
 
 
 def activation(x: Tensor, table: np.ndarray) -> Tensor:

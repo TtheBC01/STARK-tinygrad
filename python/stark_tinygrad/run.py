@@ -13,18 +13,20 @@ from tinygrad import Tensor
 from .export import (
     ALL_HINT_PARTS,
     AddValues,
+    DotValues,
     LayerValues,
     ModelDescription,
     PoolValues,
     ScaledAddValues,
     add_values,
+    dot_values,
     hint_parts,
     layer_values,
     pool_values,
     scaled_add_values,
 )
 from .quant import QuantError
-from .trace import ADD, CONV2D, MAX_POOL2D, record
+from .trace import ADD, CHANNEL_DOT, CONV2D, MAX_POOL2D, record
 
 
 @dataclass
@@ -34,7 +36,7 @@ class Witness:
     tinygrad's own execution; the remaining hints are derived from them."""
 
     x: np.ndarray
-    layers: list[LayerValues | AddValues | ScaledAddValues | PoolValues]
+    layers: list[LayerValues | AddValues | ScaledAddValues | PoolValues | DotValues]
 
     @property
     def output(self) -> np.ndarray:
@@ -71,6 +73,8 @@ class Witness:
 def _same_params(a, b, kind: str) -> bool:
     if a is b:
         return True
+    if kind == CHANNEL_DOT:
+        return a == b
     if kind == MAX_POOL2D:
         return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
     same = a.shift == b.shift and np.array_equal(a.weight, b.weight) and np.array_equal(a.bias, b.bias)
@@ -125,6 +129,9 @@ def run(
             values = scaled_add_values(op, inputs[0], inputs[1], acc, q)
         elif op.kind == ADD:
             values = add_values(op, inputs[0], inputs[1], q)
+        elif op.kind == CHANNEL_DOT:
+            acc = got.acc.numpy().astype(np.int64)
+            values = dot_values(op, inputs[0], inputs[1], acc, q)
         elif op.kind == MAX_POOL2D:
             # Which element holds each maximum is found here, through the
             # exported wiring. The maximum itself is tinygrad's.
