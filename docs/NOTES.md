@@ -1732,6 +1732,73 @@ Six were not caught at first: the four above, a join's height and width read bac
 - **A join of tensors whose sizes differ by much.** It is held at the coarsest scale, and the small ones lose precision. The report shows it.
 - **The soundness of the new tables** has had no review but this one, as with all the others.
 
+## Milestone 22: DeiT-Tiny
+
+The last of the five milestones in [`TRANSFORMERS.md`](TRANSFORMERS.md), and the first model here that was not trained for this project.
+
+### What was built
+
+- **DeiT-Tiny** (`examples/quantize_deit_tiny.py`), written with `stark_tinygrad.real`, and a reader for the published weights that runs nothing in the file and refuses an array that is missing, left over or of another shape.
+- **Scales of least error** in `st.quantize`, as another way of measuring beside the percentiles.
+- **Whole numbers for the channels of a residual stream** (`channel_numbers`). `real.streams` finds the streams and `real.hold_channels` divides the numbers out. The prover has taken them since milestone 20.
+- **`examples/deit_tiny.py`**, which proves what the stored model says of any photograph.
+- **A faster softmax for runs.** The reference is a loop written to be read, and a run went through it twice. A run now has a version without loops, held to the reference by a test. Making DeiT-Tiny's witness went from 4.1 s to 1.7 s.
+
+Nothing in the prover, the formats or the spec changed.
+
+### The exit test
+
+| Imagenette, the model choosing among 1,000 classes | Real | int8 |
+| --- | --- | --- |
+| 3,925 validation photographs | 75.97% | 73.48% |
+| 1,000 training photographs kept out of calibration | 76.40% | 73.30% |
+
+2.5 points lost, where the limit was 5. The two models give the same answer on 3,448 of the 3,925. 100 other training photographs, ten of each class, chose the scales and the numbers.
+
+Four validation photographs of four classes are proved by the test with the draft parameters. A score one lower, or one pixel different, and the proof is not accepted.
+
+### Results
+
+- `uv run pytest`, with the photographs and Pillow there: 1,363 passed, 20 skipped, all twenty "too slow on the emulator", in fifteen minutes.
+- `cargo test` was not changed by this milestone and runs as part of that.
+- Sixteen validation photographs proved in one call with the draft parameters, all accepted, twelve of them answered rightly: 9.4 s to prove each, 64 ms to verify, proofs of 1.94 MB, 13.1 GB at the most. Once for the model, 8.9 s to load it and 1.6 s for setup. Making a witness takes 1.7 s.
+- Quantizing it takes about a minute, and the whole script, which decodes and measures 5,000 photographs, under four.
+
+### How it was measured
+
+- **The choices were made away from the validation set, but not blind to it.** Which way to size channels, and the largest number, were judged on the 1,000 photographs kept out. Validation accuracy was printed beside them and seen. The number 4 was chosen at milestone 20.
+- **The network is checked against a second one.** The test suite has DeiT-Tiny written again in numpy from its authors' description, and with random weights the two agree. With the published weights it has the accuracy the prototype measured.
+
+### Things learned
+
+- **What suits small models misled.** On the networks trained here the percentile hardly mattered. Here the 99.5th gave 40% where the largest value gave 72%, on the photographs kept out.
+- **The witness was slow for a reason that was not arithmetic.** Most of the time was a reference meant for reading, run twice. The rest is tinygrad planning each layer, about the same for a small model as for this one.
+
+### What changed for the existing tests
+
+None was changed. Tests were added to `tests/test_quantize_transformers.py` and `tests/test_softmax.py`.
+
+### Checking that the tests bite
+
+25 alterations of the Python code, made in a copy of the repository. The prover was not changed, so nothing in it was altered.
+
+| Altered | Caught by |
+| --- | --- |
+| Least error: without the cutting, the worst scale, one batch of the samples, one scale off | Every scale tried one by one |
+| A stream's numbers: not given to the normalization, always on, not from the sizes; a writer or a reader left as it was | The model held by channel against the model; a network with two large channels |
+| What counts as a stream: with the input or the output in it, through an activation or a join of channels, read by anything, read by no normalization | The cases that are not one |
+| The fast softmax: another rounding, another of equal scores | The reference |
+| The published weights: pixels without the mean, queries and values exchanged, positions laid out the other way, the approximate GELU, a checksum or an array too many let through | The second network, and made-up files |
+
+Two were not caught at first. No test ran a stream that a layer with weights reads beside the normalization. And the comparison with the second network allowed two parts in a thousand, which hid the approximate GELU, a difference of one part in ten thousand. They agree to one part in a million, and the test now asks for one in a hundred thousand.
+
+### Not covered
+
+- **The other 990 classes of ImageNet.** Imagenette's ten are thought easy ones. DeiT-Tiny's authors report 72.2% on all thousand; what the int8 model would have there is not known.
+- **How a photograph becomes 224 x 224 pixels.** The proof is about the pixels.
+- **Proving it in CI.** It takes more memory than a standard runner has, and the tests that do are skipped there. So are those that need the photographs.
+- **A larger pre-trained model.** DeiT-Small is twice as wide, with four times the weights. Most committed cells go with the width, so it may need about twice the time and memory. That is a guess: it was not tried.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

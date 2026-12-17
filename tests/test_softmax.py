@@ -138,6 +138,23 @@ def test_the_reference_is_the_exact_rounded_average(case):
     assert np.array_equal(np.take_along_axis(scores, h.arg[..., None], 2)[..., 0], h.max)
 
 
+@pytest.mark.parametrize("case", [*CASES, (3, 197, 192, (197, 1), (1, 197)), (1, 2, 1, (64, 128), (2, 1))])
+def test_the_fast_hints_are_the_references(case):
+    """What a run uses, at DeiT-Tiny's shape and at the most scores a row may
+    have as well, and with ties for the largest score and values at the ends
+    of int8."""
+    for seed in (6, 7):
+        scores, values, params = random_inputs(case, seed=seed)
+        if seed == 7:
+            scores, values = scores // 64, np.where(values < 0, -128, 127).astype(np.int8)
+        fast, slow = (f(scores, values, params) for f in (Q.softmax_hints, Q.softmax_hints_ref))
+        for name in ("max", "arg", "total", "weight", "acc", "y", "r"):
+            got, want = getattr(fast, name), getattr(slow, name)
+            assert got.dtype == np.int64 and np.array_equal(got, want), name
+    with pytest.raises(Q.QuantError):
+        Q.softmax_hints(scores.astype(np.int16), values, params)
+
+
 def test_it_is_a_softmax():
     """What the weights are for: with the scores and values at their scales,
     the output is the real softmax average to within its own rounding and

@@ -128,7 +128,7 @@ Choosing without labels, by how close the outputs come to the real model's, was 
 ## Not in this milestone
 
 - Reading a model written in plain tinygrad, or an ONNX file. The first would depend on tinygrad's internals, which change.
-- A scale for each channel, and training that knows about the quantization.
+- A scale for each channel, and training that knows about the quantization. [Milestone 22](#pre-trained-transformers-since-milestone-22) added whole numbers for the channels of a residual stream.
 - Anything for transformers. [Milestone 21](#transformers-since-milestone-21) added it.
 
 ## Transformers, since milestone 21
@@ -157,4 +157,24 @@ The check of the record covers all of it: the folded layers must give the model'
 
 **A join needs one scale.** It is the coarsest among the tensors joined. A constant that only the join reads is rounded again at that scale. Anything else at a finer one gets a layer before the join that rescales it, again a 1 x 1 convolution with a group for each channel. Such a layer is in the int8 model and not in the report, because the real model has nothing to compare it with.
 
-**What it does not do.** It gives every channel of a tensor one scale. `st.layer_norm` takes a whole number for each channel, which is worth 2.7 points on DeiT-Tiny, and `ptq.channel_scales` chooses them, but the quantizer does not use them yet.
+## Pre-trained transformers, since milestone 22
+
+Two options, both off unless asked for. DeiT-Tiny needs them, and the models trained for this project do not.
+
+**`percentile="least error"`** gives each tensor the scale at which rounding and cutting its values on the samples costs the least squared error. It is tried against the scale that holds every value and the five finer ones. A percentile asks the same of every tensor, and in DeiT-Tiny that is wrong for most: its few largest values matter in some tensors and not in others. It can be one of several ways tried, as percentiles can.
+
+**`channel_numbers=4`** finds the model's residual streams and holds each of their channels divided by a whole number of up to 4, the larger the channel the larger the number. A stream is every tensor tied to another by an add, or by a join or a part of positions. It qualifies if:
+
+- everything that writes to it is a convolution or a constant with no activation, so that its weights or values can be divided;
+- everything that reads it is a layer normalization, which takes the numbers, or a layer with weights, which can be multiplied;
+- a layer normalization does read it, and neither the model's input nor its output is in it.
+
+The model is the same one afterwards, which is checked on the samples before anything is rounded. How large a channel is, is the root mean square of its values in whichever tensor of the stream that is largest.
+
+| DeiT-Tiny, on Imagenette's 3,925 validation photographs | Right | Same answer as the real model |
+| --- | --- | --- |
+| In real numbers | 75.97% | |
+| The largest value of each tensor | 70.09% | 81.2% |
+| Least error | 71.13% | 81.7% |
+| Least error, and numbers of up to 4 | 73.02% | 87.6% |
+| The same from the script, with other calibration photographs | 73.48% | 87.8% |

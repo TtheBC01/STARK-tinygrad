@@ -422,6 +422,189 @@ def test_a_channel_dot_of_the_input_is_quantized():
 
 
 # --------------------------------------------------------------------------
+# Scales of least error, and whole numbers for channels
+# --------------------------------------------------------------------------
+
+
+def squared_error(values, f):
+    return np.square(ptq.dequantize(ptq.quantize_values(values, f), f) - values).sum()
+
+
+def test_least_error_is_the_scale_that_costs_least():
+    """Against every scale tried one by one, on tensors with and without
+    values far larger than the rest."""
+    net = Tokens()
+    net.position = net.position * 1.0
+    samples = normal(9, 50, 3, 8, 8)
+    samples[3, 1, 2, 2] = 60.0
+    quantized = st.quantize(net, samples, percentile="least error", batch=20)
+    assert quantized.report.percentile == "least error"
+    assert "sizes at least error" in str(quantized.report)
+    ops, _ = real.record_real(net, Tensor(samples))
+    below = 0
+    for op, (pre, _), t in zip(ops, real.run_ops(ops, Tensor(samples)), quantized.report.tensors):
+        values = pre.numpy()
+        f = ptq.scale_for(t.size)
+        largest = ptq.scale_for(np.abs(values).max())
+        errors = [squared_error(values, g) for g in range(largest, largest + 8)]
+        assert errors[f - largest] <= min(errors) * (1 + 1e-4), t
+        below += f > largest
+    # Some tensors are better off with a few values cut.
+    assert 3 < below < len(ops)
+
+
+def test_least_error_is_one_of_the_ways_that_are_tried():
+    net, samples = Tokens(), normal(10, 30, 3, 8, 8)
+    seen = []
+
+    def score(candidate):
+        seen.append(candidate.report.percentile)
+        return float(candidate.report.percentile == "least error")
+
+    quantized = st.quantize(net, samples, percentile=(99.9, "least error", 100), score=score)
+    assert seen == [99.9, "least error", 100.0]
+    assert quantized.report.scores == {99.9: 0.0, "least error": 1.0, 100.0: 0.0}
+    assert quantized.report.percentile == "least error"
+    alone = st.quantize(net, samples, percentile="least error")
+    assert alone.scales == quantized.scales
+    for bad in ["most error", ("least error", "least error"), None, (99.9, None)]:
+        with pytest.raises(QuantError, match="percentile"):
+            st.quantize(net, samples, percentile=bad, score=score)
+
+
+def test_a_residual_stream_is_found():
+    ops, _ = real.record_real(Tokens(), Tensor(normal(5, 2, 3, 8, 8)))
+    (stream,) = real.streams(ops)
+    names = [kinds(ops)[t - 1] for t in stream]
+    # The token, the patches, the two joined, the embedding, their sum, and
+    # of the block its two branches' outputs and the two sums.
+    assert names == ["constant", "conv2d", "concat", "constant", "add", "conv2d", "add", "conv2d", "add"]
+
+
+def test_what_is_not_a_stream_to_hold_by_channel():
+    conv, other, norm = nn.Conv2d(4, 4, 1), nn.Conv2d(4, 4, 1), layer_norm(4)
+    wide = layer_norm(8)
+    end = lambda h: real.conv2d(real.layer_norm(h, norm), other)  # noqa: E731
+
+    def found(model):
+        ops, _ = real.record_real(model, Tensor(normal(1, 2, 4, 3, 3)))
+        return real.streams(ops)
+
+    assert found(lambda x: end(real.conv2d(x, conv))) == [[1]]
+    # Read by a layer with weights as well: those can take the numbers.
+    assert found(lambda x: real.add(real.conv2d(h := real.conv2d(x, conv), other), end(h))) == [[1]]
+    for model in [
+        # The input itself, or added in: an int8 the caller gives.
+        end,
+        lambda x: end(real.add(real.conv2d(x, conv), x)),
+        # After an activation, whose table is one for all channels.
+        lambda x: end(real.relu(real.conv2d(x, conv))),
+        lambda x: end(real.relu(real.add(real.conv2d(x, conv), real.conv2d(x, other)))),
+        # Read by something that takes every channel alike.
+        lambda x: real.add(real.max_pool2d(h := real.conv2d(x, conv), 1), end(h)),
+        lambda x: real.add(real.conv2d(real.avg_pool2d(h := real.conv2d(x, conv), 1), other), end(h)),
+        # Joined by channels, which puts other numbers beside these.
+        lambda x: real.layer_norm(real.concat([real.conv2d(x, conv)] * 2, axis="channels"), wide),
+        # The model's output.
+        lambda x: [h := real.conv2d(x, conv), real.add(h, end(h))][1],
+        # With no normalization there is nothing to gain by it.
+        lambda x: real.conv2d(real.conv2d(x, conv), other),
+    ]:
+        assert found(model) == []
+
+
+def test_holding_channels_by_a_number_changes_nothing_but_what_is_held():
+    net, x = Tokens(), Tensor(normal(5, 3, 3, 8, 8))
+    ops, output = real.record_real(net, x)
+    (stream,) = real.streams(ops)
+    numbers = np.array([1, 2, 1, 4, 1, 1, 3, 1, 1, 1, 2, 1])
+    held = real.hold_channels(ops, stream, numbers)
+    before, after = real.run_ops(ops, x), real.run_ops(held, x)
+    for t, ((_, was), (_, now)) in enumerate(zip(before, after), start=1):
+        by = numbers[None, :, None, None] if t in stream else 1
+        assert np.allclose(now.numpy() * by, was.numpy(), atol=2e-4 * np.abs(was.numpy()).max()), t
+    # The record it was made from is as it was.
+    assert np.allclose(real.run_ops(ops, x)[-1][1].numpy(), output.numpy(), atol=1e-4)
+    assert all(op.scale is None for op in ops)
+
+
+def test_layers_with_weights_that_read_a_stream_take_its_numbers():
+    """Beside the normalization, a convolution in groups and a dense layer."""
+    conv, grouped, fc = nn.Conv2d(4, 4, 1), nn.Conv2d(4, 4, (1, 3), groups=2, padding=(0, 1)), nn.Linear(36, 5)
+    out, norm = nn.Linear(36, 5), layer_norm(4)
+
+    def model(x):
+        h = real.conv2d(x, conv)
+        n = real.conv2d(real.layer_norm(h, norm), conv)
+        n = real.add(n, real.conv2d(h, grouped))
+        return real.add(real.linear(real.flatten(n), out), real.linear(real.flatten(h), fc))
+
+    x = Tensor(normal(3, 4, 4, 3, 3))
+    ops, output = real.record_real(model, x)
+    (stream,) = real.streams(ops)
+    held = real.hold_channels(ops, stream, np.array([1, 3, 2, 4]))
+    got = real.run_ops(held, x)[-1][1].numpy()
+    assert np.allclose(got, output.numpy(), atol=1e-4 * np.abs(output.numpy()).max())
+
+
+def large_channels(net, channels, factor):
+    """The network with some channels of its residual stream larger, as many
+    pre-trained ones have them: the layers that write them write more."""
+    by = np.ones(12, dtype=np.float32)
+    by[channels] = factor
+    for layer in (net.patch, net.out, net.down):
+        layer.weight = (layer.weight * Tensor(by.reshape(12, 1, 1, 1))).realize()
+        layer.bias = (layer.bias * Tensor(by)).realize()
+    net.token = (net.token * Tensor(by.reshape(12, 1, 1))).realize()
+    net.position = (net.position * Tensor(by.reshape(12, 1, 1))).realize()
+    return net
+
+
+def test_whole_numbers_keep_the_precision_a_few_large_channels_cost(prover_binary, tmp_path, monkeypatch):
+    """What they are for. Two channels sixteen times the rest, and the int8
+    model with numbers follows the real one more closely. It is proved."""
+    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    net = large_channels(Tokens(), [2, 9], 16)
+    samples, fresh = normal(5, 64, 3, 8, 8), normal(6, 200, 3, 8, 8)
+    want, error, models = net(Tensor(fresh)).numpy(), {}, {}
+    for top in (1, 8):
+        q = models[top] = st.quantize(net, samples, percentile=100, channel_numbers=top)
+        got = q.to_real(q.evaluate(q.to_input(fresh)))
+        error[top] = np.sqrt(np.mean((got - want) ** 2))
+        for op in q.description.ops:
+            if op.kind == "layer_norm" and op.output != q.description.ops[-4].output:
+                numbers = op.params.scale
+                assert (numbers[[2, 9]] >= 5).all() if top > 1 else (numbers == 1).all()
+                assert numbers.max() == top and (np.delete(numbers, [2, 9]) <= 2).all()
+        # The report compares what is held with what the real model, held the
+        # same way, has.
+        assert all(t.error < 0.5 * t.magnitude for t in q.report.tensors)
+    assert error[8] < 0.75 * error[1]
+    q = models[8]
+    q.save(tmp_path / "saved")
+    again = st.load_quantized(tmp_path / "saved")
+    commitment = st.setup(again.description, tmp_path / "model")
+    x = again.to_input(samples[0])
+    y, witness = st.run(again.model, Tensor(x), again.description)
+    proof = st.prove(again.description, witness, tmp_path / "model", tmp_path / "run")
+    assert st.verify(commitment, public_input=x, public_output=y.numpy(), proof=proof)
+
+
+def test_whole_numbers_are_asked_for(tokens):
+    """Left out, every channel has 1, and a model without a stream is the same
+    with them or not."""
+    net, samples, quantized = tokens
+    norms = [op.params for op in quantized.description.ops if op.kind == "layer_norm"]
+    assert all((p.scale == 1).all() for p in norms)
+    conv = nn.Conv2d(3, 4, 1)
+    plain = [st.quantize(lambda x: real.relu(real.conv2d(x, conv)), samples, channel_numbers=n) for n in (1, 4)]
+    assert plain[0].scales == plain[1].scales
+    for bad in (0, -1, 2.0, True, None):
+        with pytest.raises(QuantError, match="channel_numbers"):
+            st.quantize(net, samples, channel_numbers=bad)
+
+
+# --------------------------------------------------------------------------
 # The exit test: both small transformers
 # --------------------------------------------------------------------------
 

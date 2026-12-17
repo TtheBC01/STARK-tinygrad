@@ -75,6 +75,11 @@ QUANTIZED_FILE = "quantized.json"
 #: How large a tensor "gets", unless the caller says otherwise: this
 #: percentile of its magnitudes on the samples.
 DEFAULT_PERCENTILE = 99.9
+#: In the place of a percentile: the scale at which a tensor's values on the
+#: samples, rounded and cut to int8, have the least squared error.
+LEAST_ERROR = "least error"
+#: How many scales are tried for it, from the one that holds every value.
+ERROR_SCALES = 6
 #: How far the recorded model may be from the original, as a share of the
 #: largest output. Folding and float32 rounding give about a millionth.
 CHECK_TOLERANCE = 1e-3
@@ -88,7 +93,8 @@ CHECK_TOLERANCE = 1e-3
 @dataclass(frozen=True)
 class TensorReport:
     """One layer of the int8 model: the scales it was given, and how its
-    output on the samples compares with the real model's. A rescale that was
+    output on the samples compares with the real model's, divided by its
+    channels' numbers where it has them. A rescale that was
     put in between two layers is not one of the real model's, and is not
     reported."""
 
@@ -115,22 +121,26 @@ class TensorReport:
     magnitude: float
 
 
+def _method(percentile: float | str) -> str:
+    return percentile if percentile == LEAST_ERROR else f"percentile {percentile:g}"
+
+
 @dataclass(frozen=True)
 class Report:
     """How a model was quantized, and how closely it follows the real one on
     the samples."""
 
     samples: int
-    percentile: float
+    percentile: float | str
     #: The score of each percentile tried, if a score was given.
-    scores: dict[float, float]
+    scores: dict[float | str, float]
     tensors: tuple[TensorReport, ...]
 
     def __str__(self) -> str:
-        lines = [f"{self.samples} samples, sizes at percentile {self.percentile:g}"]
+        lines = [f"{self.samples} samples, sizes at {_method(self.percentile)}"]
         for percentile, score in self.scores.items():
             chosen = "  (chosen)" if percentile == self.percentile else ""
-            lines.append(f"  percentile {percentile:g}: score {score:.4f}{chosen}")
+            lines.append(f"  {_method(percentile)}: score {score:.4f}{chosen}")
         lines.append(f"{'tensor':<8}{'layer':<12}{'scale':>6}{'shift':>6}{'saturated':>11}{'error':>8}")
         for t in self.tensors:
             error = f"{t.error / t.magnitude:.1%}" if t.magnitude else "-"
@@ -147,7 +157,10 @@ class Quantized:
     #: What `st.setup` and `st.run` take.
     description: ModelDescription
     #: For each tensor of the description its number of fractional bits: an
-    #: integer ``v`` stands for ``v * 2**-scale``.
+    #: integer ``v`` stands for ``v * 2**-scale``. Where the channels of a
+    #: tensor have whole numbers, which the layer normalizations that read it
+    #: hold, it stands for that times its channel's. The input and the output
+    #: never have them.
     scales: dict[str, int]
     report: Report
     #: The int8 model, as a function made of the package's layer functions.
@@ -230,7 +243,8 @@ def load_quantized(directory: Path, *, device: str | None = None) -> Quantized:
         index[entry["output"]] = k + 1
     description = export(model_from_steps(steps), input_shape, device=device)
     report = dict(contents["report"])
-    report["scores"] = {float(p): float(s) for p, s in report["scores"]}
+    # A percentile is a number, and the other way of measuring a word.
+    report["scores"] = {p: float(s) for p, s in report["scores"]}
     report["tensors"] = tuple(TensorReport(**t) for t in report["tensors"])
     return Quantized(description=description, scales=contents["scales"], report=Report(**report))
 
@@ -290,6 +304,68 @@ def _measure(
                     pair[1].values = pair[0].values
                     break
     return {p: [(a.percentile(p), b.percentile(p)) for a, b in trackers] for p in percentiles}
+
+
+def _errors(value: Tensor, scales: Tensor) -> Tensor:
+    """The squared error of ``value`` in int8 at each scale, added up.
+    ``scales`` are the powers of two themselves."""
+    value, scales = value.reshape(1, -1), scales.reshape(-1, 1)
+    held = (value * scales).round().clip(INT8_MIN, INT8_MAX) / scales
+    return (held - value).square().sum(axis=1)
+
+
+def _least_error_sizes(
+    ops: list[RealOp], samples: np.ndarray, largest: list[tuple[float, float]], batch: int, device
+) -> list[tuple[float, float]]:
+    """For each layer's value before its activation and after, the size that
+    stands for the scale of least error: the largest value it holds."""
+    first = [tuple(ptq.scale_for(size) for size in pair) for pair in largest]
+    tried = [
+        tuple(
+            Tensor([2.0 ** min(f + k, ptq.MAX_SCALE) for k in range(ERROR_SCALES)], device=device).realize()
+            for f in pair
+        )
+        for pair in first
+    ]
+
+    def errors(x: Tensor) -> Tensor:
+        rows = [
+            _errors(value, scales)
+            for pair, powers in zip(real.run_ops(ops, x), tried)
+            for value, scales in zip(pair, powers)
+        ]
+        return Tensor.stack(*rows).realize()
+
+    run = Batched(errors, batch)
+    total = np.zeros((2 * len(ops), ERROR_SCALES))
+    for start in range(0, len(samples), batch):
+        total += run(samples[start : start + batch], device).numpy()
+    # The first of the least, which is the coarsest: it holds more.
+    chosen = total.argmin(axis=1).reshape(-1, 2)
+    return [
+        tuple(INT8_MAX * 2.0 ** -min(f + int(k), ptq.MAX_SCALE) for f, k in zip(pair, steps))
+        for pair, steps in zip(first, chosen)
+    ]
+
+
+def _channel_sizes(
+    ops: list[RealOp], streams: list[list[int]], samples: np.ndarray, batch: int, device
+) -> list[np.ndarray]:
+    """For each stream, how large each of its channels gets: the root mean
+    square over the samples, in whichever of its tensors that is largest."""
+
+    def squares(x: Tensor) -> list[Tensor]:
+        values = real.run_ops(ops, x)
+        return [
+            Tensor.stack(*[values[t - 1][1].square().mean(axis=(2, 3)).sum(axis=0) for t in tensors]).realize()
+            for tensors in streams
+        ]
+
+    run, total = Batched(squares, batch), [0.0] * len(streams)
+    for start in range(0, len(samples), batch):
+        for k, part in enumerate(run(samples[start : start + batch], device)):
+            total[k] = total[k] + part.numpy().astype(np.float64)
+    return [np.sqrt(each / len(samples)).max(axis=0) for each in total]
 
 
 def _name(k: int, op: RealOp) -> str:
@@ -465,7 +541,8 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
     elif op.kind == LAYER_NORM:
         f_pre = ptq.scale_for(size)
         table, f_y = _table(op, f_pre, size_out)
-        layer = LayerNormLayer(ptq.quantize_layer_norm(op.gain, f_pre), table)
+        scale = None if op.scale is None else op.scale.astype(np.int32)
+        layer = LayerNormLayer(ptq.quantize_layer_norm(op.gain, f_pre, scale), table)
     elif op.kind == CONSTANT:
         f_pre = f_y = ptq.scale_for(size)
         layer = ConstantLayer(ptq.quantize_values(op.value, f_pre))
@@ -556,14 +633,21 @@ def _checked_samples(samples) -> np.ndarray:
     return samples
 
 
-def _checked_percentiles(percentile) -> tuple[float, ...]:
+def _checked_percentiles(percentile) -> tuple[float | str, ...]:
     given = percentile if isinstance(percentile, (tuple, list)) else (percentile,)
     try:
-        chosen = tuple(float(p) for p in given)
+        chosen = tuple(p if p == LEAST_ERROR else float(p) for p in given)
     except (TypeError, ValueError):
         chosen = ()
-    if not chosen or len(set(chosen)) != len(chosen) or any(not 0 < p <= 100 for p in chosen):
-        raise QuantError(f"percentile must be above 0 and at most 100, or several, got {percentile!r}")
+    if (
+        not chosen
+        or len(set(chosen)) != len(chosen)
+        or any(p != LEAST_ERROR and not 0 < p <= 100 for p in chosen)
+    ):
+        raise QuantError(
+            f"percentile must be above 0 and at most 100, or {LEAST_ERROR!r}, or several, got "
+            f"{percentile!r}"
+        )
     return chosen
 
 
@@ -586,9 +670,10 @@ def quantize(
     model: Callable[[Tensor], Tensor],
     samples: np.ndarray | Tensor,
     *,
-    percentile: float | Sequence[float] = DEFAULT_PERCENTILE,
+    percentile: float | str | Sequence[float | str] = DEFAULT_PERCENTILE,
     score: Callable[[Quantized], float] | None = None,
     input_scale: int | None = None,
+    channel_numbers: int = 1,
     batch: int = 100,
     device: str | None = None,
 ) -> Quantized:
@@ -603,7 +688,19 @@ def quantize(
     finely. Give several, with a ``score`` that takes a `Quantized` and
     returns a number, to keep the one that scores highest; the first, if
     several do. Score on data that is neither in the samples nor what the
-    final accuracy is measured on.
+    final accuracy is measured on. In the place of a percentile it may be
+    ``"least error"``: each tensor is given the scale at which rounding and
+    cutting its values on the samples costs the least squared error. That
+    suits a network whose few largest values matter, as in a pre-trained
+    transformer, where a percentile that is right for one tensor is wrong for
+    another.
+
+    ``channel_numbers`` is for a transformer with layer normalization in
+    which a few channels of the residual stream are far larger than the rest,
+    as in many that are pre-trained. Above 1, each channel of such a stream
+    is held divided by a whole number of up to that, the larger the channel
+    the larger the number, so that the few do not cost the others their
+    precision. Nothing is approximated by it, and the proof costs the same.
 
     ``input_scale`` is the input's number of fractional bits: an int8 ``v``
     stands for ``v * 2**-input_scale``. By default it is the largest that
@@ -627,12 +724,29 @@ def quantize(
     elif not isinstance(input_scale, int) or not 0 <= input_scale <= ptq.MAX_SCALE:
         raise QuantError(f"input_scale must be an integer from 0 to {ptq.MAX_SCALE}")
 
+    if not isinstance(channel_numbers, int) or isinstance(channel_numbers, bool) or channel_numbers < 1:
+        raise QuantError(f"channel_numbers must be a positive integer, got {channel_numbers!r}")
+
     batch = min(batch, len(samples))
     ops, output = real.record_real(model, Tensor(samples[:batch], device=device))
     run = Batched(lambda x: real.run_ops(ops, x), batch)
     _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
 
-    sizes = _measure(ops, run, samples, percentiles, device)
+    streams = real.streams(ops) if channel_numbers > 1 else []
+    if streams:
+        channels = _channel_sizes(ops, streams, samples, batch, device)
+        for tensors, each in zip(streams, channels):
+            ops = real.hold_channels(ops, tensors, ptq.channel_scales(each, channel_numbers))
+        run = Batched(lambda x: real.run_ops(ops, x), batch)
+        # It must still be the same model.
+        _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
+
+    numbers = [p for p in percentiles if p != LEAST_ERROR]
+    if LEAST_ERROR in percentiles and 100.0 not in numbers:
+        numbers.append(100.0)
+    sizes = _measure(ops, run, samples, numbers, device)
+    if LEAST_ERROR in percentiles:
+        sizes[LEAST_ERROR] = _least_error_sizes(ops, samples, sizes[100.0], batch, device)
     shape = tuple(samples.shape[1:])
     best, best_score, scores = None, None, {}
     for p in percentiles:
@@ -643,7 +757,7 @@ def quantize(
         if score is not None:
             value = float(score(candidate))
             if math.isnan(value):
-                raise QuantError(f"the score of percentile {p:g} is not a number")
+                raise QuantError(f"the score of {_method(p)} is not a number")
             scores[p] = value
             if best is not None and value <= best_score:
                 continue

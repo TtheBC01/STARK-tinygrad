@@ -1149,10 +1149,33 @@ def softmax_average_ref(
 ) -> np.ndarray:
     """The average, as int8. It is one without saturating: it lies between
     the smallest value and the largest."""
-    y = softmax_hints_ref(scores, values, params).y
+    return _int8_average(softmax_hints_ref(scores, values, params).y)
+
+
+def _int8_average(y: np.ndarray) -> np.ndarray:
     if y.min() < INT8_MIN or y.max() > INT8_MAX:
         raise AssertionError("an average of int8 values is an int8")
     return y.astype(np.int8)
+
+
+def softmax_hints(scores: np.ndarray, values: np.ndarray, params: SoftmaxParams) -> SoftmaxHints:
+    """What `softmax_hints_ref` gives, without its loops, for a run. It is not
+    the reference: a test holds it to that."""
+    _check_int8_array(scores, "scores")
+    _check_int8_array(values, "values")
+    channels, oh, ow = params.output_shape(scores.shape, values.shape)
+    groups, queries, keys = scores.shape
+    s64 = scores.astype(np.int64)
+    largest, arg = s64.max(axis=2), s64.argmax(axis=2)
+    weight = params.weights.astype(np.int64)[largest[:, :, None] - s64]
+    total = weight.sum(axis=2)
+    # In float64, where numpy has a fast product. Every sum is an integer of
+    # at most 255 * 128 * 8192, so it is exact.
+    v = values.reshape(groups, channels // groups, keys).astype(np.float64)
+    acc = (v @ weight.transpose(0, 2, 1).astype(np.float64)).astype(np.int64)
+    y, r = np.divmod(2 * acc + total[:, None], 2 * total[:, None])
+    shaped = (a.reshape(channels, oh, ow) for a in (acc, y, r))
+    return SoftmaxHints(largest, arg, total, weight, *shaped)
 
 
 @dataclass

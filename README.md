@@ -96,7 +96,9 @@ It is not on PyPI. Other platforms have not been tried.
 
 ## Working in the repository
 
-You need [uv](https://docs.astral.sh/uv/), which installs Python 3.14 and the pinned packages, and [rustup](https://rustup.rs), which installs the pinned nightly toolchain on first use. Build the prover, then run an example:
+You need [Git LFS](https://git-lfs.com) before you clone: the stored models' weights are kept in it, and without it the `.npz` files under `examples/models/` are small text placeholders that fail to load. In a clone made without it, install it and run `git lfs pull`.
+
+You also need [uv](https://docs.astral.sh/uv/), which installs Python 3.14 and the pinned packages, and [rustup](https://rustup.rs), which installs the pinned nightly toolchain on first use. Build the prover, then run an example:
 
 ```bash
 cargo build --release --manifest-path prover/Cargo.toml
@@ -135,9 +137,9 @@ Feed-forward int8 models with public weights, built from:
 
 `st.quantize` takes all of these, written with the functions of `stark_tinygrad.real`. A transformer needs nothing more: [the script that trains one](examples/train_transformer_cifar10.py) is a model and a call to `st.quantize`.
 
-Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers. No pre-trained transformer has been tried yet ([the next milestone](docs/TRANSFORMERS.md)).
+Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers. Language models have not been tried.
 
-Five trained models are in the repository, with the scripts that trained and quantized them:
+Six models are in the repository, with the scripts that made them. Five were trained for this project. DeiT-Tiny was not: it is a [vision transformer](https://github.com/facebookresearch/deit) of 5.7 million weights that Facebook AI published, and reads photographs of 224 × 224 pixels.
 
 | Model | Accuracy in int8 (before quantization) | Prove | Verify | Proof |
 | --- | --- | --- | --- | --- |
@@ -146,8 +148,15 @@ Five trained models are in the repository, with the scripts that trained and qua
 | [A small MobileNet on CIFAR-10](examples/mobilenet_cifar10.py) | 89.47% (89.62%) | 1.27 s | 40 ms | 1.91 MB |
 | [A small transformer on CIFAR-10](examples/transformer_cifar10.py), batch normalization | 87.81% (88.72%) | 0.60 s | 33 ms | 1.57 MB |
 | The same with layer normalization | 87.54% (87.63%) | 0.65 s | 35 ms | 1.67 MB |
+| [DeiT-Tiny](examples/deit_tiny.py), pre-trained, on Imagenette | 73.48% (75.97%) | 9.4 s | 64 ms | 1.94 MB |
 
-Times are for one image out of sixteen proved in one call, with the `unreviewed-draft-1` parameters, on a 16-thread desktop processor. They are single runs. The scripts read their dataset from tinygrad's download cache, and fetch it only if you pass `--download`.
+Times are for one image out of sixteen proved in one call, with the `unreviewed-draft-1` parameters, on a 16-thread desktop processor. They are single runs. DeiT-Tiny chooses among ImageNet's 1,000 classes, is measured on photographs of ten of them, and takes 13 GB of memory to prove. To prove what it says of a photograph of your own:
+
+```bash
+uv run --with pillow examples/deit_tiny.py photo.jpg
+```
+
+The scripts read their dataset from tinygrad's download cache, and fetch it only if you pass `--download`.
 
 ## Tests
 
@@ -155,7 +164,7 @@ Times are for one image out of sixteen proved in one call, with the `unreviewed-
 uv run pytest
 ```
 
-This builds the prover, runs its Rust tests, and runs every Python test on each tinygrad backend that works on the machine. Tests that need MNIST or CIFAR-10 are skipped where the dataset is not cached.
+This builds the prover, runs its Rust tests, and runs every Python test on each tinygrad backend that works on the machine. Tests that need MNIST, CIFAR-10 or Imagenette are skipped where the dataset is not cached.
 
 Much of the suite is negative tests: each plays a dishonest prover and checks that a false claim is not accepted.
 
@@ -175,4 +184,4 @@ Much of the suite is negative tests: each plays a dishonest prover and checks th
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. The Rust libraries compiled into the prover have [licenses of their own](LICENSES-THIRD-PARTY).
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. DeiT-Tiny's weights are [Facebook's, under Apache 2.0](examples/models/deit_tiny/NOTICE.md). The Rust libraries compiled into the prover have [licenses of their own](LICENSES-THIRD-PARTY).

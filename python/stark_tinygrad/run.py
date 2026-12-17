@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from tinygrad import Tensor
 
+from . import quant
 from .export import (
     ALL_HINT_PARTS,
     AddValues,
@@ -163,7 +164,7 @@ def run(
             # The largest scores, the weights and the remainders are found
             # here, from tinygrad's scores and values. The sums and the
             # averages they lead to must be tinygrad's.
-            values = softmax_values(op, *inputs)
+            values = softmax_values(op, *inputs, hints_of=quant.softmax_hints)
             acc = got.acc.numpy().astype(np.int64).reshape(-1)
             if not np.array_equal(values.acc, acc) or not np.array_equal(values.q, q.reshape(-1)):
                 raise QuantError(f"layer {op.name}: tinygrad's averages are not the spec's")

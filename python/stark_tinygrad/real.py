@@ -89,6 +89,9 @@ class RealOp:
     gain: np.ndarray | None = None
     offset: np.ndarray | None = None
     eps: float = 0.0
+    #: What a layer normalization multiplies each channel it reads by, where its
+    #: input holds them divided by that: see `hold_channels`.
+    scale: np.ndarray | None = None
     #: What a softmax divides its scores by.
     temperature: float = 1.0
     #: How a join joins, or which part is taken.
@@ -334,6 +337,86 @@ def _without(
         for op in rest:
             out.append(replace(op, inputs=(len(out),)))
         place[j + 1] = len(out)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Streams: tensors that can hold their channels at scales of their own
+# --------------------------------------------------------------------------
+
+
+def _passes_channels(op: RealOp) -> bool:
+    """Whether a layer's output holds each channel as its inputs do."""
+    if op.activation is not None:
+        return False
+    return op.kind == ADD or (op.kind in (CONCAT, TAKE) and op.move.axis != CHANNELS)
+
+
+def streams(ops: list[RealOp]) -> list[list[int]]:
+    """The sets of tensors that a whole number for each channel can be divided
+    out of, and that a layer normalization reads: a transformer's residual
+    stream.
+
+    The tensors of a set are tied together by adds, and by joins and parts of
+    positions, which have nothing to do with the numbers as long as all they
+    read and write have the same ones. What writes to the set from outside is
+    a convolution or a constant, whose own weights or values can be divided.
+    What reads it is a layer normalization, which is given the numbers, or a
+    convolution or dense layer, whose weights can be multiplied. The model's
+    input and output are in no set.
+    """
+    root = list(range(len(ops) + 1))
+
+    def find(t: int) -> int:
+        while root[t] != t:
+            t = root[t]
+        return t
+
+    for k, op in enumerate(ops):
+        if _passes_channels(op):
+            for t in op.inputs:
+                root[find(t)] = find(k + 1)
+    sets: dict[int, list[int]] = {}
+    for t in range(len(ops) + 1):
+        sets.setdefault(find(t), []).append(t)
+
+    def writes(t: int) -> bool:
+        op = ops[t - 1]
+        return _passes_channels(op) or (op.kind in (CONV2D, CONSTANT) and op.activation is None)
+
+    found = []
+    for tensors in sets.values():
+        inside = set(tensors)
+        readers = [op for op in ops if inside & set(op.inputs)]
+        if (
+            not {0, len(ops)} & inside
+            and all(writes(t) for t in tensors)
+            and all(_passes_channels(op) or op.kind in (LAYER_NORM, CONV2D, LINEAR) for op in readers)
+            and any(op.kind == LAYER_NORM for op in readers)
+        ):
+            found.append(tensors)
+    return found
+
+
+def hold_channels(ops: list[RealOp], tensors: list[int], numbers: np.ndarray) -> list[RealOp]:
+    """The same model, with each channel of the tensors of a stream divided by
+    its number. What every other tensor holds does not change."""
+    numbers = np.asarray(numbers, dtype=np.float64)
+    nothing, inside, out = np.zeros(len(numbers)), set(tensors), []
+    for k, op in enumerate(ops):
+        if not _passes_channels(op):
+            if inside & set(op.inputs):
+                if op.kind == LAYER_NORM:
+                    op = replace(op, scale=numbers)
+                else:
+                    op = _absorbed(op, numbers, nothing)
+            if k + 1 in inside:
+                each = numbers.reshape(-1, *[1] * 3)
+                if op.kind == CONSTANT:
+                    op = replace(op, value=op.value / each[:, 0])
+                else:
+                    op = replace(op, weight=op.weight / each, bias=op.bias / numbers)
+        out.append(op)
     return out
 
 
@@ -752,6 +835,8 @@ def run_ops(ops: list[RealOp], x: Tensor) -> list[tuple[Tensor, Tensor]]:
         elif op.kind == ADD:
             pre = h + values[op.inputs[1]]
         elif op.kind == LAYER_NORM:
+            if op.scale is not None:
+                h = h * float32(op.scale).reshape(1, -1, 1, 1)
             centred = h - h.mean(axis=1, keepdim=True)
             variance = (centred * centred).mean(axis=1, keepdim=True)
             pre = centred / (variance + op.eps).sqrt() * float32(op.gain).reshape(1, -1, 1, 1)

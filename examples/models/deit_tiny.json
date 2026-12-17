@@ -1,0 +1,24 @@
+{
+  "model": "DeiT-Tiny, patches of 16 x 16 pixels, images of 224 x 224",
+  "weights": "https://huggingface.co/timm/deit_tiny_patch16_224.fb_in1k/resolve/80e968688553f219e4a86f940ed945a23709c16f/model.safetensors",
+  "weights_sha256": "21d4764d94f6c3ffdb6da3581115a0a1ee2d505537d96883b540e54766407c9e",
+  "weights_license": "Apache-2.0, Facebook AI; quantized to int8 here",
+  "dataset": "Imagenette, 320 pixels: ten of ImageNet's classes",
+  "dataset_sha256": "569b4497c98db6dd29f335d1f109cf315fe127053cedf69010d047f0188e158c",
+  "quantization": {
+    "method": "one power-of-two scale a tensor, of least error; round to nearest",
+    "calibration_images": 100,
+    "channel_numbers_up_to": 4,
+    "channels_with_a_number_above_1": 7,
+    "backend": "NV"
+  },
+  "float_held_out_accuracy": 0.764,
+  "int8_held_out_accuracy": 0.733,
+  "held_out_images": 1000,
+  "float_accuracy": 0.7597452229299363,
+  "int8_accuracy": 0.7347770700636943,
+  "int8_correct": 2884,
+  "images": 3925,
+  "images_the_two_models_agree_on": 3448,
+  "weights_biases_and_constants": 5713000
+}

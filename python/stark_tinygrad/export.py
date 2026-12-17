@@ -725,10 +725,16 @@ def dot_values(
     return DotValues(a=a.reshape(-1), b=b.reshape(-1), **values)
 
 
-def softmax_values(op: OpDescription, scores: np.ndarray, values: np.ndarray) -> SoftmaxValues:
-    """A softmax's values, from the two tensors it reads, in their shapes."""
-    hints = quant.softmax_hints_ref(scores, values, op.params)
-    pre = quant.softmax_average_ref(scores, values, op.params).reshape(-1)
+def softmax_values(
+    op: OpDescription,
+    scores: np.ndarray,
+    values: np.ndarray,
+    hints_of: Callable[..., quant.SoftmaxHints] = quant.softmax_hints_ref,
+) -> SoftmaxValues:
+    """A softmax's values, from the two tensors it reads, in their shapes, by
+    the reference unless told otherwise."""
+    hints = hints_of(scores, values, op.params)
+    pre = quant._int8_average(hints.y).reshape(-1)
     parts = {part: getattr(hints, part).reshape(-1) for part in SOFTMAX_HINT_PARTS}
     return SoftmaxValues(
         a=scores.reshape(-1),

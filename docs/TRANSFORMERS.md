@@ -1,6 +1,6 @@
 # Transformers: milestones 18 to 22
 
-**Status: proposed and approved on December 15, 2026, with all four recommendations.** Milestones 18 to 21 are built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
+**Status: proposed and approved on December 15, 2026, with all four recommendations.** All five milestones are built. The text below is the proposal as it was approved; [what differs as built](#what-differs-as-built) is at the end.
 
 ## The goal
 
@@ -178,3 +178,11 @@ Each milestone stops for the owner, as before, and each new constraint gets its 
 - **The small transformers were trained again**, because their weights in real numbers had not been kept. The quantizer gives them the same accuracy as the conversion written by hand, at every percentile tried to within 0.03 points.
 - **The whole numbers for each channel are not chosen by the quantizer yet.** The small transformers do not need them. DeiT-Tiny lost 4.4 points without them in the prototype, which is within milestone 22's limit of 5, and 1.7 with them.
 - **DeiT-Tiny's shape is complete**, with random weights: with its class token and position embedding it proves in 8.2 s and 12.4 GB, with a 1.61 MB proof that verifies in 40 ms.
+
+**Milestone 22, and the goal.**
+
+- **DeiT-Tiny, with the weights its authors published, is quantized by `st.quantize` and proved on photographs.** It is right on 73.48% of Imagenette's validation photographs, against 75.97% in real numbers: 2.5 points lost, where the limit was 5.
+- **Nothing in the prover changed.** The constraints, the formats and the spec are milestone 21's.
+- **A photograph takes 9.4 s to prove and 13.1 GB**, with a 1.94 MB proof that verifies in 64 ms. With random weights the same shape took 8.2 s and 1.61 MB. The real one has more different shifts, and so more tables.
+- **The percentile was the wrong question.** Every percentile below the largest value did worse, down to 40% at the 99.5th. Choosing each tensor's scale by its own rounding error took 1 point off the loss, and whole numbers for the channels 2 more.
+- **The prototype did 0.8 points better**, 74.32%, with the same two ideas and a few choices of its own. Which of them makes the difference was not looked for.
