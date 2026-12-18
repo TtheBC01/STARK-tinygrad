@@ -258,3 +258,16 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-17. Soundness audit: The random `io.npz` files are a test in the repository, 4,000 from a fixed seed. The larger runs and the altered proofs and commitments were run once and are recorded in the audit.
 - 2026-12-17. Soundness audit: `st.quantize` compares its record with the model on every sample, which costs one more pass over them. Before it was the first batch.
 - 2026-12-17. Soundness audit: `quantize` leaves out a layer normalization's `eps` and says so. It is not refused: the trained models here have small ones, and the report shows the error where it matters.
+- 2026-12-17. Milestone 23 is segmented proving, as planned in `SEGMENTED_PROVING.md`. The owner chose it over adding the operations of a text encoder first, and accepted the plan's four choices as proposed.
+- 2026-12-17. Milestone 23: Segments are linked by public boundaries, each the public output of one segment's proof and the public input of the next, which the verifier reads once for both. A committed boundary is left for later.
+- 2026-12-17. Milestone 23: Two format changes are agreed: schema 2 of `commitment.json`, a chain of segment commitments, and a chain proof holding the boundaries and the segments' proofs. Schema 1 files and today's proofs stay as they are.
+- 2026-12-17. Milestone 23: `verify` keeps its three arguments and tells a chain from a single model by the commitment's schema. The prover keeps three entry points.
+- 2026-12-17. Milestone 23: The exit test is a stack of 28 blocks 1,024 wide at 128 tokens, and at 512 tokens if step 2's measurements say it fits.
+- 2026-12-17. Milestone 23, step 1: A segment's witness is computed from its description by the package's own int8 layer functions, since a hand-written model function cannot be entered half way. The description is what is committed, so the proof is about the same thing.
+- 2026-12-17. Milestone 23, step 1: A chain's segment files go under `segments/NNN/` in the model and run directories, and tensors keep their names from the whole model.
+- 2026-12-17. Milestone 23, step 1: A cut where a constant crosses is refused, as the plan says. No stored model has one: DeiT-Tiny's two constants are read as soon as they are made.
+- 2026-12-17. Milestone 23, step 2: `measure.rs` lowers a layer normalization's shift, and its gains with it, until the bound holds, so that it can build blocks of any width. Models that were built before are built the same.
+- 2026-12-17. Milestone 23, step 2: Both exit tests fit as measured: 28 blocks 1,024 wide at 122 tokens in 4 to 28 segments, and at 485 tokens in 28 segments under 28 GB. The 512-token exit test is kept.
+- 2026-12-17. Milestone 23, step 2: One process proves all of a chain's segments. Memory freed by one segment is reused by the next, and later segments peak no higher than the first.
+- 2026-12-17. Milestone 23, step 2: The proposed default budget for `st.segment` is 10 million tensor elements, about 10 to 15 GB a segment. Step 5 sets it.
+- 2026-12-17. Milestone 23: The owner asked for steps 3 to 6 in the same pull request as steps 1 and 2, with a commit for each step.

@@ -5,6 +5,17 @@
 //! cargo run --release --example measure -- --specs resnet:3:16:32 --params insecure-test
 //! ```
 //!
+//! `--segments N[,N...]` measures each model as a chain of N segments, as
+//! milestone 23 proves a model too large for one proof: it is cut where one
+//! tensor alone crosses, near N equal shares of its tensor elements, and each
+//! segment is set up, proved and verified in turn, with the previous one's
+//! output as its input. One segment is the whole model, by the same steps.
+//! See docs/SEGMENTED_PROVING.md.
+//!
+//! ```text
+//! cargo run --release --example measure -- --specs deit:192:3:14:12:16 --segments 1,2,4,12 --params unreviewed-draft-1
+//! ```
+//!
 //! `--raw POW:BLOWUP:QUERIES[:FOLD[:LAST]]` measures the prover with proof
 //! parameters given as numbers: grinding bits, log2 of the blowup, FRI
 //! queries, the FRI fold step and the log2 size of the last FRI layer. Only a
@@ -405,24 +416,32 @@ impl Builder {
 
     /// A layer normalization of `channels` by `positions`, with one channel at
     /// a scale of 4 and gains that spread the result over int8.
+    ///
+    /// The gains are over 2^5. A wide layer's division would pass its bound
+    /// with them, so there the shift is made smaller and the gains with it,
+    /// which keeps the gains' size: halved gains over 2^4, and so on.
     fn norm(&mut self, input: usize, channels: usize, positions: usize) -> usize {
         let output = self.next_tensor();
         let mut scale = vec![1; channels];
         scale[channels / 2] = 4;
-        let gain = (0..channels)
+        let gain: Vec<i32> = (0..channels)
             .map(|_| 600 + (self.rng.next() % 800) as i32)
             .collect();
-        let op = NormOp::new(
-            &format!("op{}", self.ops.len()),
-            &Self::tensor(input),
-            &Self::tensor(output),
-            positions,
-            scale,
-            gain,
-            5,
-            identity_table(),
-        )
-        .expect("a layer normalization within its bounds");
+        let op = (0..=5)
+            .find_map(|less| {
+                NormOp::new(
+                    &format!("op{}", self.ops.len()),
+                    &Self::tensor(input),
+                    &Self::tensor(output),
+                    positions,
+                    scale.clone(),
+                    gain.iter().map(|g| g >> less).collect(),
+                    5 - less,
+                    identity_table(),
+                )
+                .ok()
+            })
+            .expect("a layer normalization within its bounds");
         self.parameters += channels as u64;
         self.ops.push(op.into());
         output
@@ -1062,6 +1081,229 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
     }))
 }
 
+/// The operations after which `model` may be cut: those from which one tensor
+/// alone crosses to the operations after them. That tensor is then the
+/// operation's own output. As `st.cuts` in the Python package.
+fn places(model: &Model) -> Vec<usize> {
+    let ops = &model.ops;
+    let mut last_read = std::collections::HashMap::new();
+    for (k, op) in ops.iter().enumerate() {
+        for name in op.input_names() {
+            last_read.insert(name.to_string(), k);
+        }
+    }
+    let mut live = vec![model.input_name().to_string()];
+    let mut places = Vec::new();
+    for (k, op) in ops.iter().enumerate().take(ops.len().saturating_sub(1)) {
+        live.retain(|name| last_read[name] > k);
+        if last_read.get(op.output()).is_some_and(|&last| last > k) {
+            live.push(op.output().to_string());
+        }
+        if live.len() == 1 {
+            places.push(k);
+        }
+    }
+    places
+}
+
+/// Whether operations compute something: a segment of joins, parts and
+/// constants alone is not a model the prover takes.
+fn computes(ops: &[Op]) -> bool {
+    ops.iter()
+        .any(|op| !matches!(op, Op::Copy(_) | Op::Constant(_)))
+}
+
+/// Where to cut `model` into `segments`: at the places nearest to equal
+/// shares of its tensor elements, the input counted with the first.
+fn choose_cuts(model: &Model, segments: usize) -> Result<Vec<usize>, String> {
+    let ops = &model.ops;
+    let mut cumulative = Vec::with_capacity(ops.len());
+    let mut total = model.n_in() as u64;
+    for op in ops {
+        total += op.n_out() as u64;
+        cumulative.push(total);
+    }
+    let places = places(model);
+    let mut cuts: Vec<usize> = Vec::new();
+    for j in 1..segments as u64 {
+        let target = total * j / segments as u64;
+        let start = cuts.last().map_or(0, |&c| c + 1);
+        let best = places
+            .iter()
+            .copied()
+            .filter(|&p| p >= start && computes(&ops[start..=p]))
+            // Leave a place for each segment still to come.
+            .filter(|&p| places.iter().filter(|&&q| q > p).count() >= segments - 1 - j as usize)
+            .min_by_key(|&p| cumulative[p].abs_diff(target))
+            .ok_or_else(|| {
+                format!("the model has too few places to cut for {segments} segments")
+            })?;
+        cuts.push(best);
+    }
+    if !computes(&ops[cuts.last().map_or(0, |&c| c + 1)..]) {
+        return Err("the last segment would compute nothing".into());
+    }
+    Ok(cuts)
+}
+
+/// The most tensor elements a model may have for a chain's output to be
+/// checked against the whole model's, whose witness that holds at once.
+const CHECK_LIMIT: usize = 100_000_000;
+
+/// The model of `spec` proved as a chain of `segments`: each segment set up,
+/// proved and verified in turn, on the previous one's output. Memory is
+/// measured for each segment from its start. The whole model's weights are
+/// held throughout, as they are built in memory here; a chain proved from
+/// files would hold one segment's.
+fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String> {
+    if segments == 0 {
+        return Err("a chain has at least one segment".into());
+    }
+    let config =
+        named_parameters(parameters).ok_or_else(|| format!("unknown parameters {parameters:?}"))?;
+    let built = build(spec)?;
+    let (n_ops, n_places) = (built.model.ops.len(), places(&built.model).len());
+    let activations: usize = (0..=n_ops).map(|t| built.model.tensor_len(t)).sum();
+    let cuts = choose_cuts(&built.model, segments)?;
+    let mut parts: Vec<Vec<Op>> = Vec::new();
+    let mut ops = built.model.ops;
+    for &end in cuts.iter().rev() {
+        parts.push(ops.split_off(end + 1));
+    }
+    parts.push(ops);
+    parts.reverse();
+
+    let mut input = built.input;
+    let mut rows = Vec::new();
+    let mut first_op = 0;
+    for ops in parts {
+        let count = ops.len();
+        reset_peak();
+        let resident = status_kb("VmRSS:").map(|kb| kb as f64 / 1024.0);
+        let model = Model::new(ops).map_err(|e| format!("a segment: {e:?}"))?;
+        let start = Instant::now();
+        let witness = ModelWitness::honest(&model, &input);
+        let io = witness.public_io();
+        let witness_time = start.elapsed();
+        let start = Instant::now();
+        let prepared = ModelProver::new(&model, config)?;
+        let commitment = prepared.commitment(parameters)?;
+        let prepare_time = start.elapsed();
+        let start = Instant::now();
+        let traces = build_traces(&model, &witness).map_err(|e| format!("{e:?}"))?;
+        let traces_time = start.elapsed();
+        drop(witness);
+        let start = Instant::now();
+        let (proof, _) = prepared
+            .prove_timed(&io, &traces)
+            .map_err(|e| format!("{e:?}"))?;
+        let prove_time = start.elapsed();
+        drop((prepared, traces));
+        let peak = peak_mb();
+        let mut verify_time = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let verdict = verify(&commitment, &io, proof.clone());
+            verify_time = verify_time.min(start.elapsed());
+            verdict.map_err(|e| format!("a segment's proof was not accepted: {e:?}"))?;
+        }
+        let total = size(&commitment.tables);
+        let max_log = column_log_sizes(&commitment.tables)
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        rows.push(json!({
+            "first_op": first_op,
+            "ops": count,
+            "input_len": io.input.len(),
+            "output_len": io.output.len(),
+            "tables": commitment.tables.len(),
+            "columns": total.columns,
+            "cells": total.cells,
+            "max_log_size": max_log,
+            "witness_ms": ms(witness_time),
+            "prepare_ms": ms(prepare_time),
+            "traces_ms": ms(traces_time),
+            "prove_ms": ms(prove_time),
+            "verify_ms": ms(verify_time),
+            "proof_bytes": proof.to_bytes().len(),
+            "resident_before_mb": resident,
+            "peak_mb": peak,
+        }));
+        first_op += count;
+        input = io.output;
+    }
+
+    // The chain's output is the whole model's. The whole model's witness
+    // is held for that, so a model larger than this is not checked.
+    let whole = build(spec)?;
+    let same = (activations <= CHECK_LIMIT).then(|| {
+        ModelWitness::honest(&whole.model, &whole.input)
+            .public_io()
+            .output
+            == input
+    });
+    let sum = |name: &str| rows.iter().map(|row| field(row, name)).sum::<f64>();
+    let cells: [f64; 3] = std::array::from_fn(|tree| {
+        rows.iter()
+            .map(|row| row["cells"][tree].as_f64().unwrap_or(0.0))
+            .sum()
+    });
+    Ok(json!({
+        "spec": spec,
+        "model": whole.describe,
+        "parameters_name": parameters,
+        "segments": rows.len(),
+        "cuts": cuts,
+        "places": n_places,
+        "same_output_as_whole": same,
+        "threads": std::env::var("RAYON_NUM_THREADS").ok().and_then(|t| t.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
+        "ops": n_ops,
+        "weights_and_biases": whole.parameters,
+        "multiplies": whole.multiplies,
+        "tensor_elements": activations,
+        "cells": cells,
+        "witness_ms": sum("witness_ms"),
+        "prepare_ms": sum("prepare_ms"),
+        "traces_ms": sum("traces_ms"),
+        "prove_ms": sum("prove_ms"),
+        "verify_ms": sum("verify_ms"),
+        "proof_bytes": sum("proof_bytes"),
+        "peak_mb": rows.iter().map(|row| field(row, "peak_mb")).fold(f64::NAN, f64::max),
+        "parts": rows,
+    }))
+}
+
+fn print_chain_header() {
+    println!(
+        "{:<24} {:<20} {:>4} {:>12} {:>9} {:>9} {:>9} {:>9} {:>9}  same",
+        "model", "parameters", "segs", "cells", "prepare", "prove", "verify", "proof", "peak"
+    );
+}
+
+fn print_chain_row(value: &Value) {
+    let cells: f64 = value["cells"]
+        .as_array()
+        .map(|c| c.iter().filter_map(Value::as_f64).sum())
+        .unwrap_or(f64::NAN);
+    println!(
+        "{:<24} {:<20} {:>4} {:>12} {:>7.0}ms {:>7.0}ms {:>7.1}ms {:>7.0}kB {:>7.0}MB  {}",
+        value["spec"].as_str().unwrap_or("?"),
+        value["parameters_name"].as_str().unwrap_or("?"),
+        field(value, "segments"),
+        cells,
+        field(value, "prepare_ms"),
+        field(value, "prove_ms"),
+        field(value, "verify_ms"),
+        field(value, "proof_bytes") / 1e3,
+        field(value, "peak_mb"),
+        value["same_output_as_whole"],
+    );
+}
+
 fn field(value: &Value, name: &str) -> f64 {
     value[name].as_f64().unwrap_or(f64::NAN)
 }
@@ -1119,9 +1361,17 @@ fn main() {
     };
     let runs: usize = option("--runs").and_then(|r| r.parse().ok()).unwrap_or(1);
 
+    let segments = option("--segments");
     if let Some(spec) = option("--one") {
         let parameters = option("--params").unwrap_or_else(|| PARAMETERS_INSECURE_TEST.into());
-        match one(&spec, &parameters, option("--raw").as_deref(), runs) {
+        let result = match &segments {
+            Some(n) => match n.parse() {
+                Ok(n) => chain(&spec, &parameters, n),
+                Err(_) => Err(format!("--segments {n:?} is not a number")),
+            },
+            None => one(&spec, &parameters, option("--raw").as_deref(), runs),
+        };
+        match result {
             Ok(value) => println!("{value}"),
             Err(message) => {
                 eprintln!("{message}");
@@ -1150,6 +1400,41 @@ fn main() {
     let out = option("--out");
     let program = std::env::current_exe().expect("this program's path");
     let mut lines = Vec::new();
+    if let Some(counts) = &segments {
+        if !settings.iter().all(|(_, raw)| raw.is_none()) {
+            eprintln!("--segments takes named parameter sets, not --raw");
+            std::process::exit(2);
+        }
+        print_chain_header();
+        for spec in specs.split(',') {
+            for (parameters, _) in &settings {
+                for count in counts.split(',') {
+                    let mut child = std::process::Command::new(&program);
+                    child.args(["--one", spec, "--segments", count, "--params", parameters]);
+                    if !threads.is_empty() {
+                        child.env("RAYON_NUM_THREADS", &threads);
+                    }
+                    let output = child.output().expect("starting a measurement");
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    match serde_json::from_str::<Value>(text.trim()) {
+                        Ok(value) if output.status.success() => {
+                            print_chain_row(&value);
+                            lines.push(value.to_string());
+                        }
+                        _ => println!(
+                            "{spec:<24} {parameters:<20} {count:>4} failed: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ),
+                    }
+                }
+            }
+        }
+        if let Some(path) = out {
+            std::fs::write(&path, lines.join("\n") + "\n").expect("writing the results");
+            println!("wrote {path}");
+        }
+        return;
+    }
     print_header();
     for spec in specs.split(',') {
         for (parameters, raw) in &settings {

@@ -34,6 +34,7 @@ from .bridge import (
     verify,
 )
 from . import real
+from .chain import Chain, cuts, run_chain, segment
 from .evaluate import evaluate_batch
 from .export import ModelDescription, evaluate_ref, export
 from .quant import (
@@ -85,6 +86,7 @@ __version__ = "0.1.0a1"
 __all__ = [
     "AddLayer",
     "AddParams",
+    "Chain",
     "ConcatLayer",
     "ConstantLayer",
     "ConvLayer",
@@ -100,6 +102,7 @@ __all__ = [
     "concat",
     "constant",
     "conv2d",
+    "cuts",
     "flatten",
     "InsecureParametersWarning",
     "LayerNormLayer",
@@ -130,6 +133,8 @@ __all__ = [
     "real",
     "relu_table",
     "run",
+    "run_chain",
+    "segment",
     "setup",
     "softmax_average",
     "softmax_weights",

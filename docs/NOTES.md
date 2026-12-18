@@ -1814,6 +1814,98 @@ What was found, and what was done, is in [`SOUNDNESS_AUDIT.md`](SOUNDNESS_AUDIT.
 - **Stwo's verifier panics on some altered proofs**, about one in 2,400 of those tried, at `vcs_lifted/verifier.rs` lines 132 and 143 and at `point.rs` line 50 of the constraint framework. The catch around it has been earning its place.
 - **The two Fiat–Shamir papers attack protocols where the statement can know its own challenge**: a circuit whose values are not committed (GKR), or a statement the verifier generates by running a program. Neither is the case here, and the reason is in `SOUNDNESS_AUDIT.md`. The rule to keep is that the verifier's transcript holds the constraint system itself and never a program that makes it.
 
+## Milestone 23: segmented proving, steps 1 and 2
+
+The plan, and the owner's four decisions on it, are in [`SEGMENTED_PROVING.md`](SEGMENTED_PROVING.md).
+Steps 1 and 2 change no format: each segment is a model as the prover already knows one.
+
+**Step 1: cutting and running in Python** (`python/stark_tinygrad/chain.py`)
+
+- `st.cuts(description)` lists the tensors a model may be cut at: the output of each operation after
+  which no other tensor crosses.
+- `st.segment(description, cuts=[...])` or `st.segment(description, max_elements=...)` gives a
+  `st.Chain`. The budget makes each segment as long as it can be while its tensors, its input counted,
+  stay under it, and never leaves a segment of joins, parts and constants alone.
+- `st.run_chain(chain, x, run_dir)` runs the segments in turn and writes each one's witness and
+  `io.npz` to `<run dir>/segments/NNN/`, holding one segment's values at a time. `Chain.write` writes
+  each segment's model files to `<model dir>/segments/NNN/`.
+- Tensors keep their names from the whole model, so a boundary has one name on both sides.
+- `tests/test_chain.py` has 19 tests: the places to cut against a slow count, on the four stored
+  models and 30 random ones; chains of random models against the whole model, with the boundaries in
+  their files; each segment of a random transformer proved, and refused with its input or output
+  changed; and each refusal. Each of the module's 16 conditions was removed in turn, and a test failed
+  each time. Two did not at first, the budget itself and the rule for the last segment, and each got
+  a test of its own.
+- The stored DeiT-Tiny has 30 places to cut: after its convolution, its join and its add, after each
+  block's two residual adds, and after its last normalization, its class token and its flattening.
+- A stored transformer, cut in three, was set up, proved and verified segment by segment with the
+  prover as it is, in about a quarter of a second each.
+
+**Step 2: measuring** (`prover/examples/measure.rs`, `--segments N`)
+
+The example cuts the model it builds where one tensor crosses, near N equal shares of its tensor
+elements, and sets up, proves and verifies each segment in turn on the previous one's output. It
+checks the chain's output against the whole model's where the whole model's witness fits in memory.
+Its layer normalization now lowers the shift, and the gains with it, until the bound holds, so a
+block can be built at any width; the models measured before are built as they were. Parameters
+`unreviewed-draft-1`, 16 threads, random weights; the lines are in `docs/measurements/m23.jsonl`.
+
+DeiT-Tiny's shape (`deit:192:3:14:12:16`):
+
+| Segments | Cells | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 530 M | 7.9 s | 41 ms | 1.6 MB | 11.1 GB |
+| 2 | 558 M | 7.8 s | 66 ms | 2.7 MB | 6.8 GB |
+| 3 | 595 M | 7.8 s | 89 ms | 3.8 MB | 5.0 GB |
+| 4 | 572 M | 8.2 s | 113 ms | 4.6 MB | 3.8 GB |
+| 6 | 645 M | 10.0 s | 166 ms | 6.4 MB | 3.1 GB |
+| 12 | 688 M | 13.5 s | 299 ms | 12.0 MB | 2.1 GB |
+
+A block 1,024 wide with 16 heads, from one and two blocks in one proof:
+
+| Tokens | Cells per block | Prove per block | Memory per block | One block with the stem and head |
+| --- | --- | --- | --- | --- |
+| 122 | 118 M | 1.3 s | 2.1 GB | 170 M cells, 3.0 s, 4.5 GB |
+| 485 | 811 M | 16.1 s | 14.7 GB | 863 M cells, 25.1 s, 24.4 GB |
+
+28 such blocks, 355 million weights (`deit:1024:16:11:28:16` and `deit:1024:16:22:28:16`):
+
+| Tokens | Segments | Cells | Witness | Prepare | Prove | Verify | Proof | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 122 | 4 | 4.02 B | 43 s | 12 s | 67 s | 0.20 s | 6.3 MB | 22.6 GB |
+| 122 | 7 | 3.78 B | 43 s | 9 s | 51 s | 0.34 s | 10.5 MB | 13.8 GB |
+| 122 | 14 | 3.74 B | 43 s | 8 s | 57 s | 0.68 s | 18.0 MB | 8.2 GB |
+| 122 | 28 | 3.74 B | 43 s | 8 s | 68 s | 1.35 s | 33.6 MB | 5.6 GB |
+| 485 | 28 | 20.2 B | 174 s | 59 s | 539 s | 3.84 s | 36.0 MB | 27.8 GB |
+
+The witness column is this crate's own integer forward pass on one thread. At 122 tokens each chain's
+output was the whole model's. At 485 tokens the whole model's witness, 303 million tensor elements
+with their hints, was not computed, and the check was not made; each segment's proof was accepted on
+the previous segment's output.
+
+Learned:
+
+- **Memory falls with segments, but not to a share of the whole.** Each segment has fixed costs:
+  twiddles, the byte tables, and here the whole model's weights, built in memory by the example.
+- **Memory does not creep.** The process keeps what the first segment used, 2 to 12 GB as resident
+  memory between segments, and every later segment peaks about as high as the first. One spike, 27.8
+  GB against 22.7, was in the segment of the 485-token chain that holds the stem.
+- **Segments cost cells, proof and verifying.** Each pays its own byte tables and an input table, and
+  tables are no longer shared across segments: 5% to 30% more cells for DeiT-Tiny's shape cut in 2 to
+  12. Each adds 1.2 to 1.3 MB of proof, and 50 ms of verifying at 122 tokens or 140 ms at 485. Larger segments can cost more cells than smaller ones, as 4 against 14 at
+  122 tokens, because a table is padded to a power of two.
+- **Proving time is minutes.** 28 blocks at 485 tokens prove in nine minutes, with three more for the
+  witness on one thread.
+- **The plan's estimates for width 1,024** were 1.6 times too high at 128 tokens and about right at 512.
+  A wider block has fewer cells for each channel of each token: 940 at 1,024 by 122, where 192 by 196
+  has 1,290.
+- **Lookups were not counted**, only estimated at one for four cells. The 20 billion cells at 485
+  tokens would be about 5 billion lookups, past the limit, so one proof of that model is not sound
+  whatever the memory.
+- **A test failed once and not again.** `test_the_segment_size_limit_is_the_provers` failed once with
+  an error that began "Unic", reading `model.rs`, which is plain ASCII. Three further runs passed. It
+  now reads the file as UTF-8, which removes any dependence on the locale. The cause is not known.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
