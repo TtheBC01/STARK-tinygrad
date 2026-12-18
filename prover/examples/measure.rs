@@ -848,6 +848,7 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::Add { .. } => "add",
         TableSpec::ScaledAdd { .. } => "scaled_add",
         TableSpec::Product { .. } => "product",
+        TableSpec::Rotary { .. } => "rotary",
         TableSpec::MaxPool { .. } => "max_pool",
         TableSpec::Copy { .. } => "copy",
         TableSpec::Constant { .. } => "constant",
@@ -1022,6 +1023,7 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
             Op::Linear(_) | Op::Dot(_) | Op::Softmax(_) => op.n_out() as u64 - 1,
             Op::Add(_)
             | Op::Product(_)
+            | Op::Rotary(_)
             | Op::MaxPool(_)
             | Op::Norm(_)
             | Op::Copy(_)

@@ -158,6 +158,9 @@ pub enum OpKind {
     /// A product of two tensors: a product table and a rescale table that
     /// takes its accumulators over the bus.
     Product,
+    /// A rotary: a rotary table and a rescale table that takes its
+    /// accumulators over the bus.
+    Rotary,
     MaxPool,
     /// Tensors joined, or a part of one: a copy table.
     Copy,
@@ -173,7 +176,7 @@ pub struct OpPlace {
     /// a softmax, the dot check table of its weighted sums.
     pub main: (usize, usize),
     /// The rescale table of an operation that has one: a dense layer, a
-    /// convolution, a channel dot, a scaled add or a product; or the division table of a
+    /// convolution, a channel dot, a scaled add, a product or a rotary; or the division table of a
     /// softmax, which takes its accumulators the same way.
     pub rescale: Option<(usize, usize)>,
     /// The softmax table of a softmax, or the root table of a layer
@@ -190,17 +193,18 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
         TableSpec::DotCheck { .. } => Some(2),
         TableSpec::ScaledAdd { .. } => Some(3),
         TableSpec::Product { .. } => Some(4),
-        TableSpec::Softmax { .. } => Some(5),
-        TableSpec::Rescale { .. } => Some(6),
-        TableSpec::Division { .. } => Some(7),
-        TableSpec::LayerNorm { .. } => Some(8),
-        TableSpec::Root { .. } => Some(9),
-        TableSpec::Add { .. } => Some(10),
-        TableSpec::MaxPool { .. } => Some(11),
-        TableSpec::Copy { .. } => Some(12),
-        TableSpec::Constant { .. } => Some(13),
-        TableSpec::Activation { .. } => Some(14),
-        TableSpec::Exponential { .. } => Some(15),
+        TableSpec::Rotary { .. } => Some(5),
+        TableSpec::Softmax { .. } => Some(6),
+        TableSpec::Rescale { .. } => Some(7),
+        TableSpec::Division { .. } => Some(8),
+        TableSpec::LayerNorm { .. } => Some(9),
+        TableSpec::Root { .. } => Some(10),
+        TableSpec::Add { .. } => Some(11),
+        TableSpec::MaxPool { .. } => Some(12),
+        TableSpec::Copy { .. } => Some(13),
+        TableSpec::Constant { .. } => Some(14),
+        TableSpec::Activation { .. } => Some(15),
+        TableSpec::Exponential { .. } => Some(16),
         TableSpec::Input { .. } | TableSpec::Range {} => None,
     }
 }
@@ -209,18 +213,18 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 ///
 /// A well-formed list is: the Input table; the multiply tables, one for each
 /// dense layer proved by rows; the matmul check tables; the dot check tables;
-/// the scaled add tables; the product tables; the softmax tables; the rescale tables; the division
+/// the scaled add tables; the product tables; the rotary tables; the softmax tables; the rescale tables; the division
 /// tables; the layer norm tables; the root tables; the add tables; the max
 /// pooling tables; the copy tables; the constant tables; the activation
 /// tables; the exponential tables, if there is a softmax; the Range table.
 /// Within a kind, tables come in the order of their first operation, and a
 /// table lists its operations in increasing order. Every operation from 0 to
 /// the last is in exactly one multiply, matmul check, dot check, scaled add,
-/// product, add, max pooling, copy or constant table. A
+/// product, rotary, add, max pooling, copy or constant table. A
 /// dense layer or convolution is also in exactly one rescale table, which
 /// proves its products the same way; a channel dot is in one that takes the
 /// sum of a check; and an add that shifts its inputs is in one rescale table
-/// that takes its accumulators over the bus, as is a product. A softmax is in one softmax
+/// that takes its accumulators over the bus, as are a product and a rotary. A softmax is in one softmax
 /// table, one dot check table and one division table, and in no other. A
 /// layer normalization is in one layer norm table and one root table.
 ///
@@ -232,7 +236,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         Err(format!(
             "malformed table list ({why}). Tables must be: input; a mac table for each layer \
              proved by rows; the matmul_check tables; the dot_check tables; the scaled_add tables; \
-             the product tables; the softmax tables; the rescale tables; the division tables; the layer_norm \
+             the product tables; the rotary tables; the softmax tables; the rescale tables; the division tables; the layer_norm \
              tables; the root tables; the add tables; the max_pool tables; the copy tables; the constant \
              tables; the activation tables; the exponential tables; range"
         ))
@@ -323,6 +327,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 TableSpec::Add { .. } => Some(OpKind::Add),
                 TableSpec::ScaledAdd { .. } => Some(OpKind::ScaledAdd),
                 TableSpec::Product { .. } => Some(OpKind::Product),
+                TableSpec::Rotary { .. } => Some(OpKind::Rotary),
                 TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
                 TableSpec::Copy { .. } => Some(OpKind::Copy),
                 TableSpec::Constant { .. } => Some(OpKind::Constant),
@@ -384,10 +389,11 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
             (OpKind::Dot, Some((table, position, Taker::Division)), Some(_), None) => {
                 (OpKind::Softmax, Some((table, position)))
             }
-            // A scaled add's sums and a product's products cross the bus one
-            // at a time, as a multiply table's accumulators do.
+            // A scaled add's sums, a product's products and a rotary's sums
+            // cross the bus one at a time, as a multiply table's accumulators
+            // do.
             (
-                OpKind::ScaledAdd | OpKind::Product,
+                OpKind::ScaledAdd | OpKind::Product | OpKind::Rotary,
                 Some((table, position, Taker::Rescale(Matmul::Rows))),
                 None,
                 None,
@@ -419,7 +425,7 @@ pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
 
 /// How each operation's products are proved, read back from a table list.
 /// None for an add, a max pooling, a copy or a constant, which has no products, and for a channel
-/// dot, a softmax or a product of two tensors, where there is no choice.
+/// dot, a softmax, a product of two tensors or a rotary, where there is no choice.
 pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, String> {
     Ok(op_places(tables)?
         .into_iter()
@@ -431,6 +437,7 @@ pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, Strin
             | OpKind::Add
             | OpKind::ScaledAdd
             | OpKind::Product
+            | OpKind::Rotary
             | OpKind::MaxPool
             | OpKind::Copy
             | OpKind::Constant => None,
@@ -1565,6 +1572,79 @@ mod tests {
         list[3] = product_of(&[3]);
         list.insert(4, product_of(&[4]));
         assert_eq!(validate_tables(&list), Ok(()));
+    }
+
+    #[test]
+    fn table_lists_with_rotaries() {
+        // The graph's three operations, then a product and a rotary: the
+        // product tables, then the rotary tables, and both hand their
+        // accumulators to the rescale table that takes them over the bus.
+        let mut tables = graph_tables();
+        tables.insert(
+            3,
+            TableSpec::Product {
+                ops: vec![3],
+                log_size: 4,
+            },
+        );
+        tables.insert(
+            4,
+            TableSpec::Rotary {
+                ops: vec![4],
+                log_size: 4,
+            },
+        );
+        tables[5] = rescale_of(&[0, 3, 4], Matmul::Rows);
+        assert_eq!(validate_tables(&tables), Ok(()));
+        let places = op_places(&tables).unwrap();
+        assert_eq!(
+            places[4],
+            OpPlace {
+                kind: OpKind::Rotary,
+                main: (4, 0),
+                rescale: Some((5, 2)),
+                helper: None,
+            }
+        );
+        assert_eq!(matmul_choices(&tables).unwrap()[3..], [None, None]);
+
+        type Edit = fn(&mut Vec<TableSpec>);
+        let bad: [(&str, Edit); 5] = [
+            ("rotaries before the products", |t| t.swap(3, 4)),
+            ("rotaries after the rescales", |t| t.swap(4, 5)),
+            ("a rotary with no rescale", |t| {
+                t[5] = rescale_of(&[0, 3], Matmul::Rows)
+            }),
+            ("a rotary whose rescale waits for a matmul sum", |t| {
+                t[5] = rescale_of(&[0, 3], Matmul::Rows);
+                t[6] = rescale_of(&[1, 4], Matmul::Check);
+            }),
+            ("a rotary that is also a product", |t| {
+                t[3] = TableSpec::Product {
+                    ops: vec![3, 4],
+                    log_size: 4,
+                }
+            }),
+        ];
+        for (what, edit) in bad {
+            let mut list = tables.clone();
+            edit(&mut list);
+            assert!(validate_tables(&list).is_err(), "{what} was accepted");
+        }
+        // The kinds' order, not the operations', decides: a rotary of an
+        // earlier operation than a product's still comes after it.
+        let mut list = tables.clone();
+        list[3] = TableSpec::Product {
+            ops: vec![4],
+            log_size: 4,
+        };
+        list[4] = TableSpec::Rotary {
+            ops: vec![3],
+            log_size: 4,
+        };
+        assert_eq!(validate_tables(&list), Ok(()));
+        list.swap(3, 4);
+        assert!(validate_tables(&list).is_err());
     }
 
     #[test]

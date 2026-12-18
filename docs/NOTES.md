@@ -2199,6 +2199,51 @@ then caught.
 
 **Not done in this step.** Scores are still computed for every key, masked or not, as the plan says.
 
+## Milestone 24: text encoders, step 5, the rotary
+
+On 2026-12-18. Rotary position encoding in the prover, as the plan chose it: a table of its own.
+
+**What was built.**
+
+- `RotaryOp` in `model.rs`, read from a `rotary` entry of `model.json` and its `cos` and `sin` in
+  `weights.npz`, int32 of the input's shape. Channels are paired in runs of `2 * half`, channel `i`
+  of a run with `i + half`. It refuses integers above 2^15 − 1 in size, integers of another shape or
+  type, pairs that do not fill the channels, and a shift of 0. The bound takes the largest
+  `|cos| + |sin|` of any element against an int8 of 128.
+- A `rotary` table in `air.rs`, a row for each element: it reads the element and its partner from
+  the one tensor, at its own index and at a preprocessed partner index, holds the row's cos and sin
+  as preprocessed columns, and commits to `acc = cos · a + sin · b` with that one constraint. A
+  rescale table takes `acc` over the bus. The table comes after the product tables and before the
+  softmax tables.
+- Each element of the tensor a rotary reads is read twice, once at its own row and once at its
+  partner's, and its read count says so.
+- The trace keeps the element, its partner and the sum in the columns a product uses.
+
+**Tests.** In the prover: a rotary by hand, including the pairing for two values of `half`,
+rounding and every refusal; an honest quarter turn, where -(-128) saturates, and a dense layer
+followed by a rotary with random integers, against the definition; every hint and every column
+altered; a sum that is not the sum, refused by the constraint, and made to come out with an altered
+partner, caught by the partner's read; every element paired with the wrong channel, with everything
+after it consistent; other integers, and another pairing, as other models; and a commitment with
+other tables. The table list's order, including a rotary of an earlier operation than a product's.
+On the command line, `tests/test_rotary_proof.py`: a convolution and a rotary with real angles at
+the quantizer's scale of 2^14, set up, proved and verified on each device but the emulator; the
+proved sums against the definition; what setup writes; another set of integers as another model;
+and descriptions written by hand that setup refuses.
+
+**Removal checks.** 13 conditions removed or altered in turn: the constraint, without its sine, with
+the integers exchanged; the partner's read; the pairing; the rescale's link; the table's place and
+kind; the bound on the integers, on the pairs and on the integers' shape; the accumulator bound; and
+the read counts. 12 were caught on the first run. The one that was not ranked rotary tables with the
+product tables: the test's list out of order was also out of order by its operations. A case where
+only the kinds' order decides was added, and the change was then caught. The order is the table
+list's one form, not a condition the proof's soundness rests on.
+
+**Two mistakes in tests, found while writing them.** A hand-worked output read element 1 as channel
+1 where it is channel 0's second position, and an altered column of the quarter turn was expected to
+break the constraint, where cos is 0 and only the read can catch it. Both tests were corrected, and
+the second checks the read.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

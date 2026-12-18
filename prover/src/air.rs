@@ -18,6 +18,7 @@
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
 //! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
 //! | Product | one per output element | reads an element of each of two tensors, proves their product, and emits it as an accumulator for a rescale table |
+//! | Rotary | one per output element | reads an element and its partner channel's at the same position, proves `cos * a + sin * b` with the row's own two integers, and emits it as an accumulator for a rescale table |
 //! | Max pooling | one per output element | reads the elements of a window, proves which is the largest, applies the activation, and emits the output element |
 //! | Copy | one per output element | reads an element of some tensor and emits it as an element of another: tensors joined, or a part of one |
 //! | Constant | one per element | emits the elements of a tensor that is part of the model |
@@ -41,7 +42,7 @@
 //!   proved the same way.
 //! * An add table holds adds.
 //! * A scaled add table holds the adds with one pair of input shifts.
-//! * A product table holds products.
+//! * A product table holds products, and a rotary table rotaries.
 //! * A max pooling table holds poolings with windows of one size.
 //! * A copy table holds any joins and parts, and a constant table any constants.
 //! * A softmax table holds softmaxes whatever their shapes, as long as a row
@@ -373,6 +374,13 @@ pub enum TableSpec {
         ops: Vec<u32>,
         log_size: u32,
     },
+    /// Every rotary. A row commits to `cos * a + sin * b`, with `a` its
+    /// element, `b` its partner's and the two integers preprocessed, and
+    /// emits it as an accumulator for the rotary's rescale table.
+    Rotary {
+        ops: Vec<u32>,
+        log_size: u32,
+    },
     /// The max poolings with one size of window, each with its activation.
     MaxPool {
         ops: Vec<u32>,
@@ -524,6 +532,11 @@ pub const SCALED_ADD_PREPROCESSED: [&str; 5] =
     ["idx", "is_real", "a_tensor", "b_tensor", "acc_bus"];
 /// A scaled add's: `acc_bus` is where the product's rescale table reads it.
 pub const PRODUCT_PREPROCESSED: [&str; 5] = ["idx", "is_real", "a_tensor", "b_tensor", "acc_bus"];
+/// `partner` is the index of the element a row's is paired with, `src` the
+/// bus id of the tensor both are read from, and `cos` and `sin` the row's
+/// two integers.
+pub const ROTARY_PREPROCESSED: [&str; 7] =
+    ["idx", "is_real", "partner", "src", "cos", "sin", "acc_bus"];
 /// A max pooling table's columns before those of its window: `src` is the
 /// bus id of the tensor a row reads. After them come, for each element of
 /// the window, the index of the input element it reads and whether it reads
@@ -598,6 +611,7 @@ impl TableSpec {
             | TableSpec::Add { log_size, .. }
             | TableSpec::ScaledAdd { log_size, .. }
             | TableSpec::Product { log_size, .. }
+            | TableSpec::Rotary { log_size, .. }
             | TableSpec::MaxPool { log_size, .. }
             | TableSpec::Copy { log_size, .. }
             | TableSpec::Constant { log_size, .. } => log_size,
@@ -622,6 +636,7 @@ impl TableSpec {
             | TableSpec::Add { ops, .. }
             | TableSpec::ScaledAdd { ops, .. }
             | TableSpec::Product { ops, .. }
+            | TableSpec::Rotary { ops, .. }
             | TableSpec::MaxPool { ops, .. }
             | TableSpec::Copy { ops, .. }
             | TableSpec::Constant { ops, .. } => ops,
@@ -687,6 +702,7 @@ impl TableSpec {
             TableSpec::Add { .. } => &ADD_PREPROCESSED,
             TableSpec::ScaledAdd { .. } => &SCALED_ADD_PREPROCESSED,
             TableSpec::Product { .. } => &PRODUCT_PREPROCESSED,
+            TableSpec::Rotary { .. } => &ROTARY_PREPROCESSED,
             TableSpec::MaxPool { .. } => &MAX_POOL_PREPROCESSED,
             TableSpec::Copy { .. } => &COPY_PREPROCESSED,
             TableSpec::Constant { .. } => &CONSTANT_PREPROCESSED,
@@ -739,6 +755,7 @@ impl TableSpec {
             TableSpec::Add { .. } => format!("op{}/add", first()),
             TableSpec::ScaledAdd { .. } => format!("op{}/scaled_add", first()),
             TableSpec::Product { .. } => format!("op{}/product", first()),
+            TableSpec::Rotary { .. } => format!("op{}/rotary", first()),
             TableSpec::MaxPool { .. } => format!("op{}/max_pool", first()),
             TableSpec::Copy { .. } => format!("op{}/copy", first()),
             TableSpec::Constant { .. } => format!("op{}/constant", first()),
@@ -2163,6 +2180,66 @@ impl FrameworkEval for ProductEval {
 }
 
 // ---------------------------------------------------------------------------
+// Rotary
+// ---------------------------------------------------------------------------
+
+/// One row per output element. The row reads `a`, its own element, and `b`,
+/// the element of the partner channel at the same position, both from the
+/// one tensor and at preprocessed indices. It commits to
+/// `acc = cos * a + sin * b`, with the row's two integers preprocessed, and
+/// puts `acc` on the bus for the rotary's rescale table, as a product does.
+///
+/// The one constraint is that sum. A preprocessed integer times a value read
+/// is of degree 2, so the sum is a column, for the reason a product's is.
+/// Both values are int8 and the integers at most 2^15 in size, so the sum is
+/// at most 2^23 and is the integer sum.
+///
+/// A padding row has every preprocessed column zero and holds zeros: it
+/// reads and emits nothing, and the constraint holds.
+#[derive(Clone)]
+pub struct RotaryEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for RotaryEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let is_real = pre(&mut eval, "is_real");
+        let partner = pre(&mut eval, "partner");
+        let src = pre(&mut eval, "src");
+        let cos = pre(&mut eval, "cos");
+        let sin = pre(&mut eval, "sin");
+        let acc_bus = pre(&mut eval, "acc_bus");
+
+        let a = eval.next_trace_mask();
+        let b = eval.next_trace_mask();
+        let acc = eval.next_trace_mask();
+        eval.add_constraint(acc.clone() - cos * a.clone() - sin * b.clone());
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(E::EF::from(is_real.clone()), src.clone(), idx.clone(), a);
+        entries.add(E::EF::from(is_real.clone()), src, partner, b);
+        // The accumulator, for the rescale table to read once.
+        entries.add(-E::EF::from(is_real), acc_bus, idx, acc);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Max pooling
 // ---------------------------------------------------------------------------
 
@@ -2480,6 +2557,7 @@ pub enum TableComponent {
     Add(FrameworkComponent<AddEval>),
     ScaledAdd(FrameworkComponent<ScaledAddEval>),
     Product(FrameworkComponent<ProductEval>),
+    Rotary(FrameworkComponent<RotaryEval>),
     MaxPool(FrameworkComponent<MaxPoolEval>),
     Copy(FrameworkComponent<CopyEval>),
     Constant(FrameworkComponent<ConstantEval>),
@@ -2505,6 +2583,7 @@ impl TableComponent {
             TableComponent::Add(c) => c.logup_counts(),
             TableComponent::ScaledAdd(c) => c.logup_counts(),
             TableComponent::Product(c) => c.logup_counts(),
+            TableComponent::Rotary(c) => c.logup_counts(),
             TableComponent::MaxPool(c) => c.logup_counts(),
             TableComponent::Copy(c) => c.logup_counts(),
             TableComponent::Constant(c) => c.logup_counts(),
@@ -2529,6 +2608,7 @@ impl TableComponent {
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
             TableComponent::Product(c) => c,
+            TableComponent::Rotary(c) => c,
             TableComponent::MaxPool(c) => c,
             TableComponent::Copy(c) => c,
             TableComponent::Constant(c) => c,
@@ -2555,6 +2635,7 @@ impl TableComponent {
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
             TableComponent::Product(c) => c,
+            TableComponent::Rotary(c) => c,
             TableComponent::MaxPool(c) => c,
             TableComponent::Copy(c) => c,
             TableComponent::Constant(c) => c,
@@ -2641,6 +2722,11 @@ pub fn components(
                 TableSpec::Product { .. } => TableComponent::Product(FrameworkComponent::new(
                     a,
                     ProductEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Rotary { .. } => TableComponent::Rotary(FrameworkComponent::new(
+                    a,
+                    RotaryEval { spec, relation },
                     sum,
                 )),
                 TableSpec::MaxPool { .. } => TableComponent::MaxPool(FrameworkComponent::new(

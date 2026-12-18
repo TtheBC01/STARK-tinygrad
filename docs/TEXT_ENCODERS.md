@@ -321,6 +321,14 @@ dot check tables already have, and the reads of the scores it drops. A masked at
 up, proved and verified on the command line. The details are in
 [`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-4-the-mask).
 
+## Step 5, built
+
+On 2026-12-18: the rotary in the prover, a `rotary` table with the constraint
+`acc = cos · a + sin · b`, its partner read at a preprocessed index and its integers preprocessed,
+its sums taken by a rescale table. A convolution and a rotary with real angles are set up, proved
+and verified on the command line. The details are in
+[`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-5-the-rotary).
+
 ## Steps
 
 Each ends with its tests passing and a report. Steps 1 and 2 are Python only.

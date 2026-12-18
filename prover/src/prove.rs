@@ -36,8 +36,8 @@ use crate::commitment::{
 };
 use crate::model::{
     softmax_limbs, AddOp, CopyKind, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError,
-    ModelWitness, NormOp, NormSums, Op, ProductOp, PublicIo, SoftmaxOp, ARITHMETIZER, FIELD,
-    MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
+    ModelWitness, NormOp, NormSums, Op, ProductOp, PublicIo, RotaryOp, SoftmaxOp, ARITHMETIZER,
+    FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
@@ -225,8 +225,9 @@ fn real_rows(op: &Op) -> (usize, usize) {
         // An add that shifts has a row in a rescale table for each element.
         Op::Add(op) if op.is_scaled() => (op.n, op.n),
         Op::Add(op) => (op.n, 0),
-        // So has a product.
+        // So have a product and a rotary.
         Op::Product(op) => (op.n, op.n),
+        Op::Rotary(op) => (op.n(), op.n()),
         Op::MaxPool(op) => (op.n_out, 0),
         Op::Dot(op) => (op.channels * dot_shape(op).rows_per_group(), op.n_out),
         Op::Softmax(op) => (op.terms() * op.shape().rows_per_group(), op.n_out()),
@@ -337,6 +338,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut adds: Vec<Group<()>> = Vec::new();
     let mut scaled_adds: Vec<Group<[u32; 2]>> = Vec::new();
     let mut products: Vec<Group<()>> = Vec::new();
+    let mut rotaries: Vec<Group<()>> = Vec::new();
     let mut pools: Vec<Group<u32>> = Vec::new();
     let mut copies: Vec<Group<()>> = Vec::new();
     let mut constants: Vec<Group<()>> = Vec::new();
@@ -369,6 +371,11 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
             // Its products go to a rescale table as a scaled add's sums do.
             Op::Product(op) => {
                 join(&mut products, (), op_id, main_rows, cap);
+                let key = (Matmul::Rows, op.shift, op.bound.q_bits);
+                join(&mut rescales, key, op_id, rescale_rows, cap);
+            }
+            Op::Rotary(op) => {
+                join(&mut rotaries, (), op_id, main_rows, cap);
                 let key = (Matmul::Rows, op.shift, op.bound.q_bits);
                 join(&mut rescales, key, op_id, rescale_rows, cap);
             }
@@ -421,6 +428,10 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         shift_b: group.key[1],
     }));
     tables.extend(products.into_iter().map(|group| TableSpec::Product {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+    }));
+    tables.extend(rotaries.into_iter().map(|group| TableSpec::Rotary {
         ops: group.ops,
         log_size: log_table_size(group.rows),
     }));
@@ -1245,6 +1256,7 @@ impl Preprocessed {
                         Op::Linear(linear) => rescale_columns(linear, len, &counts),
                         Op::Add(add) => add_rescale_columns(add.n, len, &counts),
                         Op::Product(product) => add_rescale_columns(product.n, len, &counts),
+                        Op::Rotary(rotary) => add_rescale_columns(rotary.n(), len, &counts),
                         Op::Dot(dot) => dot_rescale_columns(dot.n_out, len, &counts),
                         _ => unreachable!("an operation with no rescale"),
                     };
@@ -1274,6 +1286,25 @@ impl Preprocessed {
                         named("is_real", padded((0..n).map(|_| m31(1)), len)),
                         named("a_tensor", constant_column(tensor_id(inputs[0]), len)),
                         named("b_tensor", constant_column(tensor_id(inputs[1]), len)),
+                        named("acc_bus", constant_column(bus::accumulator(k as u32), len)),
+                    ]
+                }
+                (TableSpec::Rotary { .. }, _) => {
+                    let Op::Rotary(rotary) = &model.ops[k] else {
+                        unreachable!("a rotary table holds rotaries")
+                    };
+                    let n = rotary.n();
+                    let integers = |of: &[i32]| padded(of.iter().map(|&v| felt(v as i64)), len);
+                    vec![
+                        named("idx", padded((0..n).map(M31::from), len)),
+                        named("is_real", padded((0..n).map(|_| m31(1)), len)),
+                        named(
+                            "partner",
+                            padded((0..n).map(|at| M31::from(rotary.partner(at))), len),
+                        ),
+                        named("src", constant_column(tensor_id(inputs[0]), len)),
+                        named("cos", integers(&rotary.cos)),
+                        named("sin", integers(&rotary.sin)),
                         named("acc_bus", constant_column(bus::accumulator(k as u32), len)),
                     ]
                 }
@@ -1405,7 +1436,8 @@ pub struct RescaleTrace {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddTrace {
     pub a: Vec<M31>,
-    /// A product table's committed product. An add has none.
+    /// A product table's committed product, or a rotary table's sum. An add
+    /// has none.
     pub acc: Vec<M31>,
     pub b: Vec<M31>,
     pub b_lo: Vec<M31>,
@@ -1910,6 +1942,35 @@ fn product_trace(
     }
 }
 
+/// A rotary: each element and its partner's, and the accumulator, in its
+/// own table, and a rescale table's columns from the hints as given. As for
+/// a product, both tables' accumulator is the hint.
+fn rotary_trace(
+    op: &RotaryOp,
+    x: &[i64],
+    hints: &crate::model::LayerWitness,
+    main_len: usize,
+    rescale_len: usize,
+) -> LayerTrace {
+    let partners: Vec<i64> = (0..op.n()).map(|at| x[op.partner(at)]).collect();
+    LayerTrace {
+        rescale: rescale_trace(
+            (op.shift, op.bound.q_bits),
+            hints,
+            op.activate(0),
+            rescale_len,
+        ),
+        add: AddTrace {
+            a: scalar_column(x, 0, main_len),
+            b: scalar_column(&partners, 0, main_len),
+            acc: scalar_column(&hints.acc, 0, main_len),
+            ..AddTrace::default()
+        },
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+        ..LayerTrace::default()
+    }
+}
+
 fn add_trace(
     op: &AddOp,
     a: &[i64],
@@ -2212,7 +2273,7 @@ fn build_traces_on(
             // An add that shifts rescales, as a layer does.
             Op::Add(add) if add.is_scaled() => (n, n, 0),
             Op::Add(_) => (0, n, 0),
-            Op::Product(_) => (n, n, 0),
+            Op::Product(_) | Op::Rotary(_) => (n, n, 0),
             Op::MaxPool(_) => (0, 0, n),
             Op::Copy(_) | Op::Constant(_) => (0, 0, 0),
         };
@@ -2295,6 +2356,13 @@ fn build_traces_on(
                     op,
                     witness.tensor(inputs[0]),
                     witness.tensor(inputs[1]),
+                    hints,
+                    layout.main(k).len,
+                    layout.rescale(k).len,
+                ),
+                Op::Rotary(op) => rotary_trace(
+                    op,
+                    witness.tensor(inputs[0]),
                     hints,
                     layout.main(k).len,
                     layout.rescale(k).len,
@@ -2899,7 +2967,7 @@ fn main_columns<'a>(
             across(blocks, |op| &layer(op).add.a),
             across(blocks, |op| &layer(op).add.b),
         ],
-        TableSpec::Product { .. } => vec![
+        TableSpec::Product { .. } | TableSpec::Rotary { .. } => vec![
             across(blocks, |op| &layer(op).add.a),
             across(blocks, |op| &layer(op).add.b),
             across(blocks, |op| &layer(op).add.acc),
@@ -3137,6 +3205,31 @@ fn bus_entries(
                     col(pre.col("acc_bus")),
                     pre.col("idx"),
                     &sum,
+                ),
+            ]
+        }
+        TableSpec::Rotary { .. } => {
+            let [a, b, acc] = main else {
+                unreachable!("a rotary table has three columns")
+            };
+            vec![
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("src")),
+                    pre.col("idx"),
+                    a,
+                ),
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("src")),
+                    pre.col("partner"),
+                    b,
+                ),
+                Entry::new(
+                    emit(pre.col("is_real")),
+                    col(pre.col("acc_bus")),
+                    pre.col("idx"),
+                    acc,
                 ),
             ]
         }
@@ -3537,6 +3630,7 @@ impl<'a> ModelProver<'a> {
                             Op::Linear(_) => "linear",
                             Op::Add(_) => "add",
                             Op::Product(_) => "product",
+                            Op::Rotary(_) => "rotary",
                             Op::MaxPool(_) => "max_pool2d",
                             Op::Dot(_) => "channel_dot",
                             Op::Softmax(_) => "softmax_average",
@@ -3867,10 +3961,11 @@ mod tests {
         let scaled_rescales: BTreeSet<(u32, u32)> = model
             .ops
             .iter()
-            .filter(|op| matches!(op, Op::Add(_) | Op::Product(_)))
+            .filter(|op| matches!(op, Op::Add(_) | Op::Product(_) | Op::Rotary(_)))
             .filter_map(|op| op.rescale())
             .collect();
-        let products = model.ops.iter().any(|op| matches!(op, Op::Product(_))) as usize;
+        let products = model.ops.iter().any(|op| matches!(op, Op::Product(_))) as usize
+            + model.ops.iter().any(|op| matches!(op, Op::Rotary(_))) as usize;
         let pools: BTreeSet<usize> = model
             .ops
             .iter()
@@ -5901,7 +5996,7 @@ mod tests {
 
     // ---- convolution -------------------------------------------------------
 
-    use crate::model::{AddOp, CheckLayout, ConvShape, Op, ProductOp};
+    use crate::model::{AddOp, CheckLayout, ConvShape, Op, ProductOp, ROTARY_MAX};
 
     /// One convolution, with random weights and input.
     fn conv_fixture(
@@ -7442,6 +7537,324 @@ mod tests {
                         log_size: 4,
                         shift_a: 0,
                         shift_b: 0,
+                    }
+                }),
+            ),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment.tables);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            assert!(
+                verify(&commitment, &f.io, f.prove_honest()).is_err(),
+                "{what} was accepted"
+            );
+        }
+    }
+
+    // ---- rotary --------------------------------------------------------------
+
+    const ONE: i32 = 1 << 14;
+
+    /// A quarter turn of each pair of channels, by hand: four channels in
+    /// pairs (0, 1) and (2, 3), at three positions. The first of a pair takes
+    /// minus its partner and the second its partner, so -(-128) saturates.
+    fn quarter_turn_with(table: Vec<i8>) -> Fixture {
+        let x: Vec<i8> = vec![10, -20, 30, 40, 50, 60, 127, 5, 0, -128, -6, 1];
+        let sin: Vec<i32> = (0..12)
+            .map(|at| if at / 3 % 2 == 0 { -ONE } else { ONE })
+            .collect();
+        let rotary =
+            RotaryOp::new("turn", "x", "y", [4, 3], 1, 14, [vec![0; 12], sin], table).unwrap();
+        fixture_of(Model::new(vec![rotary]).unwrap(), x)
+    }
+
+    /// Random integers for a rotary of `n` elements.
+    fn rotary_integers(rng: &mut Lcg, n: usize) -> [Vec<i32>; 2] {
+        let mut integer = || (rng.next() % (2 * ROTARY_MAX as u64 + 1)) as i32 - ROTARY_MAX;
+        [
+            (0..n).map(|_| integer()).collect(),
+            (0..n).map(|_| integer()).collect(),
+        ]
+    }
+
+    /// A dense layer, then a rotary of its 12 outputs as 6 channels at two
+    /// positions, in runs of 6 channels with half 3, and random integers.
+    /// The rotary reads a computed tensor, and every partner is another
+    /// element.
+    fn rotated_with(matmul: Matmul, seed: u64) -> Fixture {
+        let mut rng = Lcg(seed);
+        let n = 12;
+        let weight: Vec<i8> = (0..n * n).map(|_| rng.int8()).collect();
+        let bias: Vec<i32> = (0..n).map(|_| (rng.next() % 2001) as i32 - 1000).collect();
+        let mut dense = LinearOp::dense("fc", n, n, 8, weight, bias, identity_table()).unwrap();
+        (dense.input, dense.output) = ("t0".into(), "t1".into());
+        dense.matmul = matmul;
+        let integers = rotary_integers(&mut rng, n);
+        let rotary =
+            RotaryOp::new("rotary", "t1", "t2", [6, 2], 3, 15, integers, relu_table()).unwrap();
+        let x: Vec<i8> = (0..n).map(|_| rng.int8()).collect();
+        let ops: Vec<Op> = vec![dense.into(), rotary.into()];
+        fixture_of(Model::new(ops).unwrap(), x)
+    }
+
+    fn rotated(matmul: Matmul) -> Fixture {
+        (1..400)
+            .map(|seed| rotated_with(matmul, seed))
+            .find(|f| {
+                let w = &f.witness.layers[1];
+                w.q.iter().any(|&q| !(-128..=127).contains(&q))
+                    && w.q.iter().any(|&q| (2..100).contains(&q))
+            })
+            .expect("some seed covers every branch")
+    }
+
+    fn rotary_of(f: &Fixture, k: usize) -> &RotaryOp {
+        match &f.model.ops[k] {
+            Op::Rotary(rotary) => rotary,
+            other => panic!("{other:?} is not a rotary"),
+        }
+    }
+
+    #[test]
+    fn honest_rotaries_verify() {
+        let f = quarter_turn_with(identity_table());
+        let w = &f.witness.layers[0];
+        assert_eq!(w.q[6], 128);
+        assert_eq!(
+            w.pre,
+            vec![-40, -50, -60, 10, -20, 30, 127, 6, -1, 127, 5, 0]
+        );
+        assert_eq!(
+            f.commitment.tables,
+            vec![
+                TableSpec::Input { log_size: 4 },
+                TableSpec::Rotary {
+                    ops: vec![0],
+                    log_size: 4,
+                },
+                TableSpec::Rescale {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift: 14,
+                    q_bits: 9,
+                    matmul: Matmul::Rows,
+                },
+                TableSpec::Activation { id: 0 },
+                TableSpec::Range {},
+            ]
+        );
+        let info = &f.commitment.info[0];
+        assert_eq!(
+            (info.kind.as_str(), info.shift, info.q_bits),
+            ("rotary", Some(14), Some(9))
+        );
+        // Each element is read at its own row and at its partner's.
+        assert_eq!(f.model.read_counts(0), vec![2; 12]);
+        for table in [identity_table(), relu_table(), random_table(6)] {
+            let f = quarter_turn_with(table);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{outcome:?}");
+            assert_eq!(f.prove_honest().claimed_sums.len(), 5);
+        }
+        for matmul in Matmul::ALL {
+            let f = rotated(matmul);
+            assert!(f.commitment.tables.len() >= fewest_tables(&f.model));
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{matmul:?}: {outcome:?}");
+            // What was proved is the spec, element by element: channel c
+            // with channel c + 3 or c - 3, at the same position.
+            let (op, t1) = (rotary_of(&f, 1), f.witness.tensor(1));
+            let want: Vec<i64> = (0..12)
+                .map(|at| {
+                    let (channel, position) = (at / 2, at % 2);
+                    let partner = if channel % 6 < 3 {
+                        channel + 3
+                    } else {
+                        channel - 3
+                    };
+                    let acc =
+                        op.cos[at] as i64 * t1[at] + op.sin[at] as i64 * t1[partner * 2 + position];
+                    ((acc + (1 << 14)).div_euclid(1 << 15))
+                        .clamp(-128, 127)
+                        .max(0)
+                })
+                .collect();
+            assert_eq!(f.witness.tensor(2), want);
+        }
+    }
+
+    #[test]
+    fn any_altered_value_of_a_rotary_is_not_accepted() {
+        let f = quarter_turn_with(identity_table());
+        type Edit = fn(&mut LayerWitness);
+        let edits: [(&str, Edit); 8] = [
+            ("acc", |w| w.acc[4] += 1),
+            ("q", |w| w.q[4] += 1),
+            ("r", |w| w.r[4] += 1),
+            ("b_lo", |w| w.b_lo[4] ^= 1),
+            ("b_hi", |w| w.b_hi[4] ^= 1),
+            ("d", |w| w.d[4] += 1),
+            ("pre", |w| w.pre[4] += 1),
+            ("y", |w| w.y[4] += 1),
+        ];
+        for (what, edit) in edits {
+            let outcome = f.attempt_edit(|w, _| edit(w));
+            assert!(!matches!(outcome, Accepted), "{what}: {outcome:?}");
+        }
+        // Any one of the rotary table's three columns altered alone. Where
+        // both integers are not zero the sum no longer holds.
+        let g = rotated(Matmul::Check);
+        assert!(rotary_of(&g, 1).cos[4] != 0 && rotary_of(&g, 1).sin[4] != 0);
+        for column in 0..3 {
+            let outcome = g.attempt_traces(|t| {
+                let rotary = &mut t.layers[1].add;
+                [&mut rotary.a, &mut rotary.b, &mut rotary.acc][column][4] += m31(1);
+            });
+            assert!(matches!(outcome, Refused), "column {column}: {outcome:?}");
+        }
+        // In the quarter turn an element's own value is multiplied by zero:
+        // altered, the sum still holds, and its read does not.
+        let outcome = f.attempt_traces(|t| t.layers[0].add.a[4] += m31(1));
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// An accumulator that is not the sum, with the rescale and output that
+    /// follow; and one made to come out by altering a value the row reads.
+    #[test]
+    fn a_rotary_sum_that_is_not_the_sum_is_not_accepted() {
+        let f = quarter_turn_with(identity_table());
+        // Element 4 is channel 1 at position 1: its partner's -20, turned to
+        // -20. Claim -19.
+        let mut acc = f.witness.layers[0].acc.clone();
+        assert_eq!(acc[4], -20 * ONE as i64);
+        acc[4] += ONE as i64;
+        let layer = LayerWitness::from_accumulators(&f.model.ops[0], acc);
+        let witness = ModelWitness::honest_from(&f.model, &f.x, 1, &[layer]);
+        let io = witness.public_io();
+        assert_eq!(io.output[4], -19);
+        // The rotary table's constraint is what refuses it.
+        let traces = build_traces(&f.model, &witness).unwrap();
+        assert!(matches!(f.attempt(&io, &traces), Refused));
+        // With the partner's value altered to make the sum come out, the
+        // constraint holds and the partner's read does not.
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        traces.layers[0].add.b[4] = m31((-19i32).rem_euclid(P as i32) as u32);
+        assert!(sum_check_rejects(&f.attempt(&io, &traces)));
+        // Or its own value, which the quarter turn multiplies by zero, and the
+        // partner's read alone stays wrong: the same.
+        traces.layers[0].add.a[4] += m31(1);
+        assert!(!matches!(f.attempt(&io, &traces), Accepted));
+    }
+
+    /// Every element rotated with the element of another channel than its
+    /// partner, honestly and completely, and the output claimed.
+    #[test]
+    fn a_rotary_with_a_partner_from_another_channel_is_rejected() {
+        for matmul in Matmul::ALL {
+            let f = rotated(matmul);
+            let op = rotary_of(&f, 1);
+            let t1 = f.witness.tensor(1).to_vec();
+            // Channel c with channel c + 1 in place of c + 3 or c - 3.
+            let wrong = |at: usize| (at / 2 + 1) % 6 * 2 + at % 2;
+            let acc: Vec<i64> = (0..12)
+                .map(|at| op.cos[at] as i64 * t1[at] + op.sin[at] as i64 * t1[wrong(at)])
+                .collect();
+            assert_ne!(acc, f.witness.layers[1].acc);
+            let layers = [
+                f.witness.layers[0].clone(),
+                LayerWitness::from_accumulators(&f.model.ops[1], acc),
+            ];
+            let forged = ModelWitness::honest_from(&f.model, &f.x, 2, &layers);
+            let io = forged.public_io();
+            assert_ne!(io.output, f.io.output);
+            let mut traces = build_traces(&f.model, &forged).unwrap();
+            for at in 0..12 {
+                traces.layers[1].add.b[at] = felt(t1[wrong(at)]);
+            }
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{matmul:?}: {outcome:?}");
+        }
+    }
+
+    /// The rotary computed with other integers than the committed ones,
+    /// honestly and completely: refused under this model's commitment, and
+    /// the other model's own proof rejected under it.
+    #[test]
+    fn a_rotary_with_other_integers_is_not_accepted() {
+        let f = quarter_turn_with(identity_table());
+        let op = rotary_of(&f, 0).clone();
+        let mut sin = op.sin.clone();
+        sin[4] = -sin[4];
+        let other = RotaryOp::new(
+            "turn",
+            "x",
+            "y",
+            [4, 3],
+            1,
+            14,
+            [op.cos.clone(), sin],
+            identity_table(),
+        )
+        .unwrap();
+        let g = fixture_of(Model::new(vec![other]).unwrap(), f.x.clone());
+        assert_ne!(g.io.output, f.io.output);
+        let traces = build_traces(&f.model, &g.witness).unwrap();
+        assert!(matches!(f.attempt(&g.io, &traces), Refused));
+        assert_eq!(g.commitment.tables, f.commitment.tables);
+        assert_ne!(
+            g.commitment.preprocessed_root,
+            f.commitment.preprocessed_root
+        );
+        assert!(verify(&f.commitment, &g.io, g.prove_honest()).is_err());
+        // Another pairing is another model too.
+        let half2 = RotaryOp::new(
+            "turn",
+            "x",
+            "y",
+            [4, 3],
+            2,
+            14,
+            [op.cos.clone(), op.sin.clone()],
+            identity_table(),
+        )
+        .unwrap();
+        let h = fixture_of(Model::new(vec![half2]).unwrap(), f.x.clone());
+        assert_ne!(h.io.output, f.io.output);
+        assert!(verify(&f.commitment, &h.io, h.prove_honest()).is_err());
+    }
+
+    #[test]
+    fn a_commitment_with_other_tables_for_a_rotary_is_refused() {
+        let f = quarter_turn_with(identity_table());
+        let rescale = |shift, q_bits, matmul| TableSpec::Rescale {
+            ops: vec![0],
+            log_size: 4,
+            shift,
+            q_bits,
+            matmul,
+        };
+        type Edit = Box<dyn Fn(&mut Vec<TableSpec>)>;
+        let edits: [(&str, Edit); 5] = [
+            (
+                "another rescale shift",
+                Box::new(move |t| t[2] = rescale(13, 9, Matmul::Rows)),
+            ),
+            (
+                "a narrower quotient",
+                Box::new(move |t| t[2] = rescale(14, 8, Matmul::Rows)),
+            ),
+            (
+                "a rescale that waits for a matmul sum",
+                Box::new(move |t| t[2] = rescale(14, 9, Matmul::Check)),
+            ),
+            ("no rescale", Box::new(|t| drop(t.remove(2)))),
+            (
+                "a product table in its place",
+                Box::new(|t| {
+                    t[1] = TableSpec::Product {
+                        ops: vec![0],
+                        log_size: 4,
                     }
                 }),
             ),

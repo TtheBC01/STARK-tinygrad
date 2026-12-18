@@ -827,6 +827,145 @@ impl ProductOp {
     }
 }
 
+/// The largest size of a rotary's integers: 15 bits and a sign.
+pub const ROTARY_MAX: i32 = (1 << 15) - 1;
+
+/// Rotary position encoding: each channel paired with another and turned by
+/// an angle for each position.
+///
+/// ```text
+/// acc[c, p] = cos[c, p] * x[c, p] + sin[c, p] * x[partner(c), p]
+/// ```
+///
+/// rescaled by `shift`, saturated and passed through the table as a layer's
+/// accumulator is. Channels are paired in runs of `2 * half`: channel `i` of
+/// a run with channel `i + half`. `cos` and `sin` are part of the model, as
+/// weights are, one for each element, at most [`ROTARY_MAX`] in size. For a
+/// rotation the first of a pair has the sine's negative; nothing here
+/// requires them to be a rotation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotaryOp {
+    pub name: String,
+    pub input: String,
+    pub output: String,
+    pub channels: usize,
+    pub positions: usize,
+    pub half: usize,
+    pub shift: u32,
+    pub cos: Vec<i32>,
+    pub sin: Vec<i32>,
+    pub bound: AccumulatorBound,
+    /// The activation table: entry `x + 128` is the output for input `x`.
+    pub table: Vec<i8>,
+}
+
+impl RotaryOp {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: &str,
+        input: &str,
+        output: &str,
+        [channels, positions]: [usize; 2],
+        half: usize,
+        shift: u32,
+        [cos, sin]: [Vec<i32>; 2],
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
+            check_name(what, text)?;
+        }
+        let n = channels
+            .checked_mul(positions)
+            .filter(|&n| n > 0 && n <= 1 << MAX_LOG_TABLE_SIZE)
+            .ok_or_else(|| {
+                ModelError(format!(
+                    "{name}: a rotary needs at least one element and not absurdly many"
+                ))
+            })?;
+        if half == 0 || !channels.is_multiple_of(2 * half) {
+            return err(format!(
+                "{name}: a rotary pairs runs of {} channels, and has {channels}",
+                2 * half
+            ));
+        }
+        if cos.len() != n || sin.len() != n {
+            return err(format!(
+                "{name}: a rotary has a cos and a sin for each of its {n} elements"
+            ));
+        }
+        if cos
+            .iter()
+            .chain(&sin)
+            .any(|v| v.unsigned_abs() > ROTARY_MAX as u32)
+        {
+            return err(format!(
+                "{name}: a rotary's integers are at most {ROTARY_MAX} in size"
+            ));
+        }
+        check_table(&table)?;
+        if shift == 0 {
+            return err(format!(
+                "{name}: a rotary must rescale by a shift of at least 1"
+            ));
+        }
+        // Each input is an int8, at most 128 in size.
+        let largest = cos
+            .iter()
+            .zip(&sin)
+            .map(|(c, s)| c.unsigned_abs() as u64 + s.unsigned_abs() as u64)
+            .max()
+            .unwrap_or(0);
+        let bound = rescale_bound(128 * largest, shift)?;
+        Ok(Self {
+            name: name.into(),
+            input: input.into(),
+            output: output.into(),
+            channels,
+            positions,
+            half,
+            shift,
+            cos,
+            sin,
+            bound,
+            table,
+        })
+    }
+
+    pub fn n(&self) -> usize {
+        self.channels * self.positions
+    }
+
+    /// The channel `channel` is paired with.
+    pub fn partner_channel(&self, channel: usize) -> usize {
+        match channel % (2 * self.half) < self.half {
+            true => channel + self.half,
+            false => channel - self.half,
+        }
+    }
+
+    /// The element element `at` is paired with: the same position of the
+    /// partner channel.
+    pub fn partner(&self, at: usize) -> usize {
+        let (channel, position) = (at / self.positions, at % self.positions);
+        self.partner_channel(channel) * self.positions + position
+    }
+
+    /// The accumulators, before the rescale.
+    pub fn accumulate(&self, x: &[i8]) -> Vec<i64> {
+        assert_eq!(x.len(), self.n());
+        (0..self.n())
+            .map(|at| {
+                self.cos[at] as i64 * x[at] as i64
+                    + self.sin[at] as i64 * x[self.partner(at)] as i64
+            })
+            .collect()
+    }
+
+    pub fn activate(&self, x: i8) -> i8 {
+        self.table[(x as i16 + 128) as usize]
+    }
+}
+
 /// A max pooling over a (channels, height, width) tensor, then a table
 /// activation: `y[c][p] = table[max of the window of channel c at p]`.
 ///
@@ -1703,6 +1842,8 @@ pub enum Op {
     Add(AddOp),
     /// Two tensors multiplied element by element.
     Product(ProductOp),
+    /// Rotary position encoding.
+    Rotary(RotaryOp),
     MaxPool(MaxPoolOp),
     Dot(DotOp),
     Softmax(SoftmaxOp),
@@ -1742,6 +1883,12 @@ impl From<ProductOp> for Op {
     }
 }
 
+impl From<RotaryOp> for Op {
+    fn from(op: RotaryOp) -> Self {
+        Op::Rotary(op)
+    }
+}
+
 impl From<MaxPoolOp> for Op {
     fn from(op: MaxPoolOp) -> Self {
         Op::MaxPool(op)
@@ -1772,6 +1919,7 @@ impl Op {
             Op::Linear(op) => &op.name,
             Op::Add(op) => &op.name,
             Op::Product(op) => &op.name,
+            Op::Rotary(op) => &op.name,
             Op::MaxPool(op) => &op.name,
             Op::Dot(op) => &op.name,
             Op::Softmax(op) => &op.name,
@@ -1786,6 +1934,7 @@ impl Op {
             Op::Linear(op) => &op.output,
             Op::Add(op) => &op.output,
             Op::Product(op) => &op.output,
+            Op::Rotary(op) => &op.output,
             Op::MaxPool(op) => &op.output,
             Op::Dot(op) => &op.output,
             Op::Softmax(op) => &op.output,
@@ -1801,6 +1950,7 @@ impl Op {
             Op::Linear(op) => vec![&op.input],
             Op::Add(op) => vec![&op.a, &op.b],
             Op::Product(op) => vec![&op.a, &op.b],
+            Op::Rotary(op) => vec![&op.input],
             Op::MaxPool(op) => vec![&op.input],
             Op::Dot(op) => vec![&op.a, &op.b],
             Op::Softmax(op) => vec![&op.scores, &op.values],
@@ -1816,6 +1966,7 @@ impl Op {
             Op::Linear(op) => vec![op.n_in],
             Op::Add(op) => vec![op.n, op.n],
             Op::Product(op) => vec![op.n, op.n],
+            Op::Rotary(op) => vec![op.n()],
             Op::MaxPool(op) => vec![op.n_in],
             Op::Dot(op) => vec![op.channels * op.a_positions, op.channels * op.b_positions],
             Op::Softmax(op) => vec![op.runs() * op.keys, op.channels * op.keys],
@@ -1831,6 +1982,7 @@ impl Op {
             Op::Linear(op) => op.n_out,
             Op::Add(op) => op.n,
             Op::Product(op) => op.n,
+            Op::Rotary(op) => op.n(),
             Op::MaxPool(op) => op.n_out,
             Op::Dot(op) => op.n_out,
             Op::Softmax(op) => op.n_out(),
@@ -1847,6 +1999,7 @@ impl Op {
             Op::Linear(op) => Some(&op.table),
             Op::Add(op) => Some(&op.table),
             Op::Product(op) => Some(&op.table),
+            Op::Rotary(op) => Some(&op.table),
             Op::MaxPool(op) => Some(&op.table),
             Op::Dot(op) => Some(&op.table),
             Op::Softmax(op) => Some(&op.table),
@@ -1862,13 +2015,14 @@ impl Op {
     }
 
     /// The rescale shift and quotient width of an operation that rescales:
-    /// a dense layer, a convolution, an add with shifts, a product, or a
-    /// channel dot.
+    /// a dense layer, a convolution, an add with shifts, a product, a rotary,
+    /// or a channel dot.
     pub fn rescale(&self) -> Option<(u32, u32)> {
         match self {
             Op::Linear(op) => Some((op.shift, op.bound.q_bits)),
             Op::Add(op) => op.bound.map(|bound| (op.shift, bound.q_bits)),
             Op::Product(op) => Some((op.shift, op.bound.q_bits)),
+            Op::Rotary(op) => Some((op.shift, op.bound.q_bits)),
             Op::MaxPool(_) | Op::Softmax(_) | Op::Norm(_) | Op::Copy(_) | Op::Constant(_) => None,
             Op::Dot(op) => Some((op.shift, op.bound.q_bits)),
         }
@@ -2176,7 +2330,8 @@ impl Model {
     /// How often each element of tensor `t` is read, by every operation
     /// that reads it. A table with a row per multiply reads an element once
     /// per multiply; a matmul check table reads it once for every place it
-    /// has in the layer's unfold; an add or a product reads it once, and so does each side
+    /// has in the layer's unfold; an add or a product reads it once, a rotary
+    /// twice, and so does each side
     /// of a channel dot or of a softmax, and a layer normalization; a max
     /// pooling reads it once for every window it is in; a join or a part reads
     /// it once for every copy it makes of it, which may be none. The last tensor is the model's
@@ -2198,6 +2353,8 @@ impl Model {
                             }
                         }
                     }
+                    // Each element is read at its own row and at its partner's.
+                    Op::Rotary(_) => counts.iter_mut().for_each(|c| *c += 2),
                     // A masked score is not read.
                     Op::Softmax(op) if which == 0 => {
                         for (at, count) in counts.iter_mut().enumerate() {
@@ -2287,6 +2444,14 @@ enum OperationJson {
         shift: u32,
         table: Vec<i64>,
     },
+    Rotary {
+        name: String,
+        input: String,
+        output: String,
+        shift: u32,
+        half: usize,
+        table: Vec<i64>,
+    },
     MaxPool2d {
         name: String,
         input: String,
@@ -2348,6 +2513,7 @@ impl OperationJson {
             | OperationJson::Conv2d { name, .. }
             | OperationJson::Add { name, .. }
             | OperationJson::Product { name, .. }
+            | OperationJson::Rotary { name, .. }
             | OperationJson::MaxPool2d { name, .. }
             | OperationJson::ChannelDot { name, .. }
             | OperationJson::SoftmaxAverage { name, .. }
@@ -2465,6 +2631,11 @@ impl Model {
                 // A constant is its values.
                 OperationJson::Constant { .. } => {
                     weight_keys.push(format!("{name}.value"));
+                    continue;
+                }
+                // No wiring either, but two integers for each element.
+                OperationJson::Rotary { .. } => {
+                    weight_keys.extend(["cos", "sin"].map(|part| format!("{name}.{part}")));
                     continue;
                 }
                 // No wiring either, but two integers for each channel.
@@ -2678,6 +2849,48 @@ impl Model {
                     let table = int8_table(table)?;
                     ops.push(ProductOp::new(name, a, b, output, n, *shift, table)?.into());
                     output_shapes.push(shape.to_vec());
+                }
+                OperationJson::Rotary {
+                    name,
+                    input,
+                    output,
+                    shift,
+                    half,
+                    table,
+                } => {
+                    let [channels, h, w] = shape_of(input)?[..] else {
+                        return err(format!(
+                            "{name}: a rotary reads a (channels, height, width) tensor"
+                        ));
+                    };
+                    let positions = h
+                        .checked_mul(w)
+                        .ok_or_else(|| ModelError("tensor is too large".into()))?;
+                    let mut read = |part: &str| -> Result<Vec<i32>, ModelError> {
+                        let array = weights.array(&key(part), DType::I32)?;
+                        if array.shape != [channels, h, w] {
+                            return err(format!(
+                                "{name}: its {part} must have the input's shape ({channels}, {h}, \
+                                 {w})"
+                            ));
+                        }
+                        Ok(array.data.iter().map(|&v| v as i32).collect())
+                    };
+                    let (cos, sin) = (read("cos")?, read("sin")?);
+                    ops.push(
+                        RotaryOp::new(
+                            name,
+                            input,
+                            output,
+                            [channels, positions],
+                            *half,
+                            *shift,
+                            [cos, sin],
+                            int8_table(table)?,
+                        )?
+                        .into(),
+                    );
+                    output_shapes.push(vec![channels, h, w]);
                 }
                 OperationJson::MaxPool2d {
                     name,
@@ -3163,6 +3376,7 @@ impl LayerWitness {
                 Self::from_accumulators(op, sums)
             }
             Op::Dot(dot) => Self::from_accumulators(op, dot.accumulate(inputs[0], inputs[1])),
+            Op::Rotary(rotary) => Self::from_accumulators(op, rotary.accumulate(inputs[0])),
             Op::Product(product) => {
                 assert!(inputs[0].len() == product.n && inputs[1].len() == product.n);
                 let products = inputs[0]
@@ -3296,7 +3510,7 @@ impl ModelWitness {
         const NORM_HINTS: [&str; 3] = ["sum", "squares", "root"];
         let hints = |op: &Op| -> &'static [&'static str] {
             match op {
-                Op::Linear(_) | Op::Dot(_) | Op::Product(_) => &LINEAR_HINTS,
+                Op::Linear(_) | Op::Dot(_) | Op::Product(_) | Op::Rotary(_) => &LINEAR_HINTS,
                 // An add with shifts has an accumulator and a rescale.
                 Op::Add(add) if add.is_scaled() => &LINEAR_HINTS,
                 Op::Add(_) => &ADD_HINTS,
@@ -4665,6 +4879,84 @@ mod tests {
         assert!(ProductOp::new("p", "a", "b", "y", 0, 7, identity_table()).is_err());
         assert!(ProductOp::new("p", "a", "b", "y", 4, 7, vec![0; 3]).is_err());
         assert!(ProductOp::new("p", "a", "b", "", 4, 7, identity_table()).is_err());
+    }
+
+    #[test]
+    fn a_rotary_by_hand() {
+        // Two pairs of channels, (0, 1) and (2, 3), at two positions.
+        let rotary = |half, shift, cos: Vec<i32>, sin: Vec<i32>| {
+            RotaryOp::new(
+                "r",
+                "x",
+                "y",
+                [4, 2],
+                half,
+                shift,
+                [cos, sin],
+                identity_table(),
+            )
+        };
+        let one = 1 << 14;
+        // A quarter turn: the first of a pair takes minus its partner, the
+        // second its partner.
+        let op = rotary(
+            1,
+            14,
+            vec![0; 8],
+            vec![-one, -one, one, one, -one, -one, one, one],
+        )
+        .unwrap();
+        assert_eq!((op.partner(0), op.partner(2), op.partner(5)), (2, 0, 7));
+        assert_eq!(op.bound.abs_acc, 128 * one as u64);
+        let op: Op = op.into();
+        assert_eq!(op.input_lens(), vec![8]);
+        let x = [10i8, -20, 30, 40, -128, 5, 127, -6];
+        let w = LayerWitness::honest(&op, &[&x]);
+        assert_eq!(
+            w.acc.iter().map(|a| a / one as i64).collect::<Vec<_>>(),
+            [-30, -40, 10, -20, -127, 6, -128, 5]
+        );
+        assert_eq!(w.pre, vec![-30, -40, 10, -20, -127, 6, -128, 5]);
+        // Halves of a channel's runs: with half 2, channel 0 pairs with 2
+        // and 1 with 3, as with half 1 for four channels in a run of two
+        // runs; with four channels and half 2 the partners are c + 2 and
+        // c - 2.
+        let op = rotary(2, 14, vec![one; 8], vec![0; 8]).unwrap();
+        assert_eq!(
+            (0..4).map(|c| op.partner_channel(c)).collect::<Vec<_>>(),
+            [2, 3, 0, 1]
+        );
+        let op = rotary(1, 14, vec![one; 8], vec![0; 8]).unwrap();
+        assert_eq!(
+            (0..4).map(|c| op.partner_channel(c)).collect::<Vec<_>>(),
+            [1, 0, 3, 2]
+        );
+        // Rounding: (3 * 5 + 1 * 7) / 4 = 5.5, up to 6.
+        let op: Op = rotary(1, 2, vec![3; 8], vec![1; 8]).unwrap().into();
+        let w = LayerWitness::honest(&op, &[&[5, 0, 7, 0, 0, 0, 0, 0]]);
+        assert_eq!((w.acc[0], w.q[0]), (22, 6));
+        // Refusals: no pairs, pairs that do not fill the channels, integers
+        // too large, too few of them, no rescale, and a rescale the quotient
+        // does not fit beside.
+        assert!(rotary(0, 14, vec![0; 8], vec![0; 8]).is_err());
+        assert!(RotaryOp::new(
+            "r",
+            "x",
+            "y",
+            [6, 2],
+            2,
+            14,
+            [vec![0; 12], vec![0; 12]],
+            identity_table()
+        )
+        .is_err());
+        assert!(rotary(1, 14, vec![ROTARY_MAX; 8], vec![-ROTARY_MAX; 8]).is_ok());
+        assert!(rotary(1, 14, vec![ROTARY_MAX + 1; 8], vec![0; 8]).is_err());
+        assert!(rotary(1, 14, vec![0; 8], vec![-ROTARY_MAX - 1; 8]).is_err());
+        assert!(rotary(1, 14, vec![0; 7], vec![0; 8]).is_err());
+        assert!(rotary(1, 0, vec![one; 8], vec![0; 8]).is_err());
+        assert!(rotary(1, 22, vec![ROTARY_MAX; 8], vec![ROTARY_MAX; 8]).is_ok());
+        assert!(rotary(1, 29, vec![ROTARY_MAX; 8], vec![ROTARY_MAX; 8]).is_err());
     }
 
     #[test]
