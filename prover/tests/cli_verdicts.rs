@@ -10,8 +10,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use stark_tinygrad_prover::chain::{ChainCommitment, ChainProof, Link};
 use stark_tinygrad_prover::commitment::{Commitment, PARAMETERS_INSECURE_TEST};
-use stark_tinygrad_prover::model::{relu_table, LinearOp, Matmul, Model, ModelWitness, PublicIo};
+use stark_tinygrad_prover::model::{
+    identity_table, relu_table, LinearOp, MacWiring, Matmul, Model, ModelWitness, PublicIo,
+};
 use stark_tinygrad_prover::prove::{build_traces, prove, setup};
 use stark_tinygrad_prover::verify::Proof;
 
@@ -71,6 +74,11 @@ impl Fixture {
 /// An uncompressed `.npz` holding the public input `x` and output `y`, as
 /// `numpy.savez` would write it.
 fn npz(io: &PublicIo) -> Vec<u8> {
+    npz_named(("x", &io.input), ("y", &io.output))
+}
+
+/// The same, with the arrays' names given.
+fn npz_named(input: (&str, &[i8]), output: (&str, &[i8])) -> Vec<u8> {
     use std::io::Write;
     fn npy(values: &[i8]) -> Vec<u8> {
         let mut header = format!(
@@ -90,7 +98,7 @@ fn npz(io: &PublicIo) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for (key, values) in [("x", &io.input), ("y", &io.output)] {
+    for (key, values) in [input, output] {
         writer.start_file(format!("{key}.npy"), options).unwrap();
         writer.write_all(&npy(values)).unwrap();
     }
@@ -197,4 +205,165 @@ fn structurally_altered_proofs_are_rejected() {
     let (status, stdout) = f.verify(&proof);
     assert_eq!(status, Some(1), "{stdout}");
     assert!(stdout.starts_with("REJECTED"), "{stdout}");
+}
+
+/// A model of two dense layers, `t0` to `t1` to `t2`, proved as a chain of
+/// two segments of one layer each. Returns the directory holding the chain's
+/// `commitment.json`, `io.npz` and `proof.bin`, and the first segment's own
+/// `commitment.json`, `io.npz` and `proof.bin` beside them.
+struct ChainFixture {
+    dir: PathBuf,
+    proof: ChainProof,
+    first_proof: Proof,
+}
+
+impl ChainFixture {
+    fn new(name: &str) -> Self {
+        let layer = |k: usize, n_in: usize, n_out: usize, table: Vec<i8>| {
+            let weight = (0..n_in * n_out)
+                .map(|i| ((i * 37 + k * 11) % 251) as u8 as i8)
+                .collect();
+            let bias = (0..n_out).map(|i| 100 * i as i32 - 200).collect();
+            let wiring = MacWiring::dense(n_in, n_out);
+            LinearOp::new(
+                &format!("op{k}"),
+                &format!("t{k}"),
+                &format!("t{}", k + 1),
+                n_in,
+                n_out,
+                6,
+                weight,
+                bias,
+                wiring,
+                table,
+            )
+            .unwrap()
+        };
+        let mut input = vec![5, -6, 7, -128, 127, 0, 33, 9];
+        let mut commitments = Vec::new();
+        let mut links = Vec::new();
+        let mut proofs = Vec::new();
+        let mut first_proof = None;
+        for (k, op) in [
+            layer(0, 8, 6, relu_table()),
+            layer(1, 6, 4, identity_table()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let model = Model::single(op);
+            let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
+            let witness = ModelWitness::honest(&model, &input);
+            let io = witness.public_io();
+            let traces = build_traces(&model, &witness).unwrap();
+            let proof = prove(&model, commitment.config, &io, &traces).unwrap();
+            proofs.push(proof.to_bytes());
+            if k == 0 {
+                links.push(Link::Public(io.output.clone()));
+                first_proof = Some(proof);
+            }
+            commitments.push(commitment);
+            input = io.output;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "stark-tinygrad-cli-chain-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let x: Vec<i8> = vec![5, -6, 7, -128, 127, 0, 33, 9];
+        let first = commitments[0].clone();
+        let chain = ChainCommitment::new(commitments).unwrap();
+        let proof = ChainProof { links, proofs };
+        let write = |file: &str, bytes: &[u8]| std::fs::write(dir.join(file), bytes).unwrap();
+        write(
+            "commitment.json",
+            serde_json::to_string(&chain).unwrap().as_bytes(),
+        );
+        write("io.npz", &npz_named(("t0", &x), ("t2", &input)));
+        write(
+            "first.json",
+            serde_json::to_string(&first).unwrap().as_bytes(),
+        );
+        let Link::Public(boundary) = &proof.links[0];
+        write("first.npz", &npz_named(("t0", &x), ("t1", boundary)));
+        let first_proof = first_proof.unwrap();
+        Self {
+            dir,
+            proof,
+            first_proof,
+        }
+    }
+
+    fn verify(&self, commitment: &str, io: &str, proof: &[u8]) -> (Option<i32>, String) {
+        let path = self.dir.join("proof.bin");
+        std::fs::write(&path, proof).unwrap();
+        run_verify(&self.dir.join(commitment), &self.dir.join(io), &path)
+    }
+}
+
+impl Drop for ChainFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn a_chain_is_verified_by_the_same_command() {
+    let f = ChainFixture::new("verify");
+    let (status, stdout) = f.verify("commitment.json", "io.npz", &f.proof.to_bytes());
+    assert_eq!(status, Some(0), "{stdout}");
+    assert!(
+        stdout
+            .contains("The committed chain of 2 segments, on the given t0, produces the given t2."),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Anyone can forge"), "{stdout}");
+
+    // A boundary changed: the segment that wrote it refuses it.
+    let mut proof = f.proof.clone();
+    let Link::Public(values) = &mut proof.links[0];
+    values[0] ^= 1;
+    let (status, stdout) = f.verify("commitment.json", "io.npz", &proof.to_bytes());
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.starts_with("REJECTED: segment 0:"), "{stdout}");
+
+    // A chain's commitment with a single model's proof, and the reverse.
+    let (status, stdout) = f.verify("commitment.json", "io.npz", &f.first_proof.to_bytes());
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.starts_with("REJECTED: unreadable proof"), "{stdout}");
+    let (status, stdout) = f.verify("first.json", "first.npz", &f.first_proof.to_bytes());
+    assert_eq!(status, Some(0), "{stdout}");
+    let (status, stdout) = f.verify("first.json", "first.npz", &f.proof.to_bytes());
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.starts_with("REJECTED: unreadable proof"), "{stdout}");
+
+    // The public values are the chain's ends: the first segment's io.npz
+    // names another output.
+    let (status, stdout) = f.verify("commitment.json", "first.npz", &f.proof.to_bytes());
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(
+        stdout.starts_with("REJECTED: unreadable public values"),
+        "{stdout}"
+    );
+}
+
+/// A proof file larger than the decoder looks at is refused before it is
+/// read. The files are sparse, so they take no room.
+#[test]
+fn a_proof_file_too_large_is_refused_unread() {
+    use stark_tinygrad_prover::chain::MAX_CHAIN_PROOF_BYTES;
+    use stark_tinygrad_prover::verify::MAX_PROOF_BYTES;
+    let f = ChainFixture::new("large");
+    for (commitment, io, limit) in [
+        ("commitment.json", "io.npz", MAX_CHAIN_PROOF_BYTES),
+        ("first.json", "first.npz", MAX_PROOF_BYTES),
+    ] {
+        let path = f.dir.join("large.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(limit as u64 + 1).unwrap();
+        let (status, stdout) = run_verify(&f.dir.join(commitment), &f.dir.join(io), &path);
+        assert_eq!(status, Some(1), "{stdout}");
+        assert!(stdout.contains("more than"), "{stdout}");
+        std::fs::remove_file(&path).unwrap();
+    }
 }

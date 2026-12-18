@@ -8,10 +8,12 @@
 //! - [`air`] holds the tables and their constraints.
 //! - [`commitment`] is what a verifier holds about a model.
 //! - [`verify`] is verification.
+//! - [`chain`] is a model proved as a chain of segments, and its verification.
 //! - `prove` is setup and proving (with the `prover` feature).
 //! - [`orientation`] holds the milestone 0 probes of the Stwo library.
 
 pub mod air;
+pub mod chain;
 pub mod commitment;
 pub mod model;
 pub mod npy;

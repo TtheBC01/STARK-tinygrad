@@ -10,6 +10,10 @@
 //!     exit status 0: accepted.  1: not accepted.  2: usage error.
 //! ```
 //!
+//! A model too large for one proof is a chain of segments (see
+//! `docs/SEGMENTED_PROVING.md`). `verify` tells a chain by its commitment's
+//! `schema_version`, 2, and then reads a chain proof.
+//!
 //! `verify` reads only the commitment, the public input and output, and the
 //! proof. It never sees the weights or the witness.
 //!
@@ -21,9 +25,12 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use stark_tinygrad_prover::commitment::{Commitment, PARAMETERS_INSECURE_TEST};
+use stark_tinygrad_prover::chain::{
+    verify_chain, ChainCommitment, ChainProof, CHAIN_SCHEMA_VERSION, MAX_CHAIN_PROOF_BYTES,
+};
+use stark_tinygrad_prover::commitment::{Commitment, PublicTensor, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::PublicIo;
-use stark_tinygrad_prover::verify::{verify, Proof};
+use stark_tinygrad_prover::verify::{verify, Proof, MAX_PROOF_BYTES};
 
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
@@ -94,10 +101,69 @@ fn read_commitment(path: &Path) -> Result<Commitment, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn read_io(path: &Path, commitment: &Commitment) -> Result<PublicIo, String> {
-    let (input, output) = (&commitment.public_input, &commitment.public_output);
+/// A commitment of either schema: a model's, or a chain's.
+enum AnyCommitment {
+    Model(Commitment),
+    Chain(ChainCommitment),
+}
+
+impl AnyCommitment {
+    fn read(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let schema = value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64);
+        let read = |e: serde_json::Error| format!("{}: {e}", path.display());
+        if schema == Some(CHAIN_SCHEMA_VERSION as u64) {
+            serde_json::from_value(value).map(Self::Chain).map_err(read)
+        } else {
+            serde_json::from_value(value).map(Self::Model).map_err(read)
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Model(c) => c.validate(),
+            Self::Chain(c) => c.validate(),
+        }
+    }
+
+    fn ends(&self) -> (&PublicTensor, &PublicTensor) {
+        match self {
+            Self::Model(c) => (&c.public_input, &c.public_output),
+            Self::Chain(c) => (c.public_input(), c.public_output()),
+        }
+    }
+
+    fn parameters(&self) -> &str {
+        match self {
+            Self::Model(c) => &c.parameters,
+            Self::Chain(c) => &c.parameters,
+        }
+    }
+}
+
+fn read_io(
+    path: &Path,
+    (input, output): (&PublicTensor, &PublicTensor),
+) -> Result<PublicIo, String> {
     PublicIo::load(path, (&input.name, input.len), (&output.name, output.len))
         .map_err(|e| e.to_string())
+}
+
+/// A file's bytes, if it is no larger than `limit`. Its size is looked at
+/// before it is read.
+fn read_at_most(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > limit as u64 {
+        return Err(format!(
+            "{} is {size} bytes, more than {limit}",
+            path.display()
+        ));
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "prover")]
@@ -267,7 +333,7 @@ fn cmd_verify(args: &Args) -> ExitCode {
         println!("REJECTED: {why}");
         ExitCode::from(EXIT_FAILED)
     };
-    let commitment = match read_commitment(Path::new(commitment_path)) {
+    let commitment = match AnyCommitment::read(Path::new(commitment_path)) {
         Ok(commitment) => commitment,
         Err(e) => return reject(format!("unreadable commitment: {e}")),
     };
@@ -276,25 +342,46 @@ fn cmd_verify(args: &Args) -> ExitCode {
     if let Err(e) = commitment.validate() {
         return reject(format!("unusable commitment: {e}"));
     }
-    let io = match read_io(Path::new(io_path), &commitment) {
+    let (input, output) = commitment.ends();
+    let io = match read_io(Path::new(io_path), (input, output)) {
         Ok(io) => io,
         Err(e) => return reject(format!("unreadable public values: {e}")),
     };
-    let proof = match std::fs::read(proof_path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| Proof::from_bytes(&bytes).map_err(|e| e.to_string()))
-    {
-        Ok(proof) => proof,
-        Err(e) => return reject(format!("unreadable proof: {e}")),
+    let proof_path = Path::new(proof_path);
+    let verdict = match &commitment {
+        AnyCommitment::Model(commitment) => {
+            match read_at_most(proof_path, MAX_PROOF_BYTES)
+                .and_then(|bytes| Proof::from_bytes(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(proof) => verify(commitment, &io, proof).map_err(|e| e.to_string()),
+                Err(e) => return reject(format!("unreadable proof: {e}")),
+            }
+        }
+        AnyCommitment::Chain(commitment) => {
+            match read_at_most(proof_path, MAX_CHAIN_PROOF_BYTES)
+                .and_then(|bytes| ChainProof::from_bytes(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(proof) => verify_chain(commitment, &io, &proof).map_err(|e| e.to_string()),
+                Err(e) => return reject(format!("unreadable proof: {e}")),
+            }
+        }
     };
-    match verify(&commitment, &io, proof) {
+    match verdict {
         Ok(()) => {
-            println!("ACCEPTED (parameters: {})", commitment.parameters);
-            println!(
-                "The committed model, on the given {}, produces the given {}.",
-                commitment.public_input.name, commitment.public_output.name
-            );
-            if commitment.parameters == PARAMETERS_INSECURE_TEST {
+            println!("ACCEPTED (parameters: {})", commitment.parameters());
+            match &commitment {
+                AnyCommitment::Model(_) => println!(
+                    "The committed model, on the given {}, produces the given {}.",
+                    input.name, output.name
+                ),
+                AnyCommitment::Chain(chain) => println!(
+                    "The committed chain of {} segments, on the given {}, produces the given {}.",
+                    chain.segments.len(),
+                    input.name,
+                    output.name
+                ),
+            }
+            if commitment.parameters() == PARAMETERS_INSECURE_TEST {
                 println!(
                     "WARNING: these parameters are for tests. Anyone can forge a proof that is \
                      accepted under them, so this one shows nothing."
@@ -302,7 +389,7 @@ fn cmd_verify(args: &Args) -> ExitCode {
             }
             ExitCode::from(EXIT_OK)
         }
-        Err(e) => reject(e.to_string()),
+        Err(e) => reject(e),
     }
 }
 
