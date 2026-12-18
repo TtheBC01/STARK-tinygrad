@@ -426,7 +426,7 @@ def test_the_proved_tensor_is_normalized(normalized):
 def test_what_setup_writes_for_a_layer_normalization(normalized):
     s = normalized
     commitment = json.loads(s.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m21"
+    assert commitment["arithmetizer"] == "stark-tinygrad-air/m24"
     tables = commitment["tables"]
     bits = [s.description.ops[k].params.bound.bits for k in (1, 4)]
     norms = [(t["ops"], t["bits"]) for t in tables if t["kind"] == "layer_norm"]

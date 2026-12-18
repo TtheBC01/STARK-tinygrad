@@ -847,6 +847,7 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::Rescale { .. } => "rescale",
         TableSpec::Add { .. } => "add",
         TableSpec::ScaledAdd { .. } => "scaled_add",
+        TableSpec::Product { .. } => "product",
         TableSpec::MaxPool { .. } => "max_pool",
         TableSpec::Copy { .. } => "copy",
         TableSpec::Constant { .. } => "constant",
@@ -1019,7 +1020,12 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         .iter()
         .map(|op| match op {
             Op::Linear(_) | Op::Dot(_) | Op::Softmax(_) => op.n_out() as u64 - 1,
-            Op::Add(_) | Op::MaxPool(_) | Op::Norm(_) | Op::Copy(_) | Op::Constant(_) => 0,
+            Op::Add(_)
+            | Op::Product(_)
+            | Op::MaxPool(_)
+            | Op::Norm(_)
+            | Op::Copy(_)
+            | Op::Constant(_) => 0,
         })
         .sum();
     let total = size(&commitment.tables);

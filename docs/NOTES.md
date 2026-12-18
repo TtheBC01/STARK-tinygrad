@@ -2106,6 +2106,54 @@ the gated product, item 6 of [`REAL_MODELS.md`](REAL_MODELS.md); or a layer norm
 more room, so that numbers of 16 or more fit 1,024 channels; or both. Each is a change to the
 quantization spec. The measurement can be rerun as it is once one exists.
 
+## Milestone 24: text encoders, step 3, the product
+
+On 2026-12-18. The product of two tensors, element by element, in the prover: the gate of a gated
+feed-forward layer.
+
+**What was built.**
+
+- `ProductOp` in `model.rs`, read from a `product` entry of `model.json`: two tensors of one shape, a
+  shift of at least 1, and a table. The bound takes both sides at -128, so the accumulator is at most
+  2^14 and the quotient needs at most 9 signed bits at a shift of 7.
+- A `product` table in `air.rs`, a row for each output element: it reads `a` and `b`, commits to `acc`
+  with the one constraint `acc = a · b`, and puts `acc` on the bus for a rescale table, which takes
+  accumulators over the bus as it does for a scaled add. Products share one table, which has no
+  parameter. It comes between the scaled add tables and the softmax tables.
+- The prover's trace keeps a product's three columns beside an add's, in `AddTrace`, which gained an
+  `acc`. The product table's `acc` is the witness's accumulator, as the rescale table's is, so a
+  witness whose accumulator is not the product is refused by the product table's constraint.
+- The arithmetizer name is now `m24`, for the whole milestone. The example models' `model.json`
+  files were changed to it; nothing else in them changed.
+
+**Why a column and not an expression.** A scaled add puts its sum on the bus as an expression over
+its two values, with no column. A product there would be an expression of degree 2, and the lookup
+pairs two entries into one constraint, which would then be above the framework's degree bound. One
+committed column with a constraint of degree 2 costs a column per product row.
+
+**Tests.** In the prover: a product by hand, including every int8 value against a few others; the
+table list's order and links; an honest square and an honest gated layer, with either way of
+proving the dense layers; every hint and every column of the product table altered alone; an
+accumulator that is not the product, with the rescale and output that follow, refused by the
+constraint, and caught by the bus where the product table hands on the true product; an operand
+altered to make a false product come out, caught by its read; every element's first operand taken
+from the next element, with everything after it consistent; the two operands exchanged between the
+columns; and a commitment with other tables for the product. On the command line,
+`tests/test_product_proof.py`: a gated model with two products, set up, proved and verified on each
+device but the emulator; altered values; and a description that the spec cannot prove, refused at
+setup.
+
+**Removal checks.** 14 conditions removed or altered in turn, in a copy of the repository: the
+constraint, the constraint with `a · a`, each read, both reads of one tensor, the rescale's link, the
+table's place and kind, the bound, the definition, the refusal of a shift of 0 and the check of the
+shapes. 13 were caught on the first run. The one that was not changed the definition only where an
+operand was 3, which no test multiplied; a sweep over every int8 value was added to the test by hand,
+and the change and a broader one were then caught. The definition is the prover's own witness, not a
+condition the verifier relies on.
+
+**Not done in this step.** A product is not measured in `measure.rs` yet, and the search for second
+answers is step 7's.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

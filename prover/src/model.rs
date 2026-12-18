@@ -37,7 +37,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m21";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m24";
 pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
 
@@ -749,6 +749,77 @@ impl AddOp {
     /// The value before any rescale: the sum of the two shifted inputs.
     pub fn sum(&self, a: i8, b: i8) -> i64 {
         ((a as i64) << self.input_shifts[0]) + ((b as i64) << self.input_shifts[1])
+    }
+
+    pub fn activate(&self, x: i8) -> i8 {
+        self.table[(x as i16 + 128) as usize]
+    }
+}
+
+/// The product of two tensors of the same length, element by element:
+/// `acc[i] = a[i] * b[i]`, which is rescaled by `shift`, saturated and passed
+/// through the table as a layer's accumulator is. A gated feed-forward
+/// layer's gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductOp {
+    pub name: String,
+    pub a: String,
+    pub b: String,
+    pub output: String,
+    /// Elements of each tensor.
+    pub n: usize,
+    /// The rescale shift, at least 1.
+    pub shift: u32,
+    pub bound: AccumulatorBound,
+    /// The activation table: entry `x + 128` is the output for input `x`.
+    pub table: Vec<i8>,
+}
+
+impl ProductOp {
+    pub fn new(
+        name: &str,
+        a: &str,
+        b: &str,
+        output: &str,
+        n: usize,
+        shift: u32,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        for (what, text) in [
+            ("operation", name),
+            ("tensor", a),
+            ("tensor", b),
+            ("tensor", output),
+        ] {
+            check_name(what, text)?;
+        }
+        if n == 0 || n > 1 << MAX_LOG_TABLE_SIZE {
+            return err("a product needs at least one element and not absurdly many");
+        }
+        check_table(&table)?;
+        if shift == 0 {
+            return err(format!(
+                "{name}: a product must rescale by a shift of at least 1"
+            ));
+        }
+        // Neither side is fixed by the model, so both are taken at their
+        // largest: two int8 values of -128.
+        let bound = rescale_bound(128 * 128, shift)?;
+        Ok(Self {
+            name: name.into(),
+            a: a.into(),
+            b: b.into(),
+            output: output.into(),
+            n,
+            shift,
+            bound,
+            table,
+        })
+    }
+
+    /// The value before the rescale.
+    pub fn product(a: i8, b: i8) -> i64 {
+        a as i64 * b as i64
     }
 
     pub fn activate(&self, x: i8) -> i8 {
@@ -1584,6 +1655,8 @@ pub enum Op {
     /// A dense layer or a convolution.
     Linear(LinearOp),
     Add(AddOp),
+    /// Two tensors multiplied element by element.
+    Product(ProductOp),
     MaxPool(MaxPoolOp),
     Dot(DotOp),
     Softmax(SoftmaxOp),
@@ -1617,6 +1690,12 @@ impl From<AddOp> for Op {
     }
 }
 
+impl From<ProductOp> for Op {
+    fn from(op: ProductOp) -> Self {
+        Op::Product(op)
+    }
+}
+
 impl From<MaxPoolOp> for Op {
     fn from(op: MaxPoolOp) -> Self {
         Op::MaxPool(op)
@@ -1646,6 +1725,7 @@ impl Op {
         match self {
             Op::Linear(op) => &op.name,
             Op::Add(op) => &op.name,
+            Op::Product(op) => &op.name,
             Op::MaxPool(op) => &op.name,
             Op::Dot(op) => &op.name,
             Op::Softmax(op) => &op.name,
@@ -1659,6 +1739,7 @@ impl Op {
         match self {
             Op::Linear(op) => &op.output,
             Op::Add(op) => &op.output,
+            Op::Product(op) => &op.output,
             Op::MaxPool(op) => &op.output,
             Op::Dot(op) => &op.output,
             Op::Softmax(op) => &op.output,
@@ -1673,6 +1754,7 @@ impl Op {
         match self {
             Op::Linear(op) => vec![&op.input],
             Op::Add(op) => vec![&op.a, &op.b],
+            Op::Product(op) => vec![&op.a, &op.b],
             Op::MaxPool(op) => vec![&op.input],
             Op::Dot(op) => vec![&op.a, &op.b],
             Op::Softmax(op) => vec![&op.scores, &op.values],
@@ -1687,6 +1769,7 @@ impl Op {
         match self {
             Op::Linear(op) => vec![op.n_in],
             Op::Add(op) => vec![op.n, op.n],
+            Op::Product(op) => vec![op.n, op.n],
             Op::MaxPool(op) => vec![op.n_in],
             Op::Dot(op) => vec![op.channels * op.a_positions, op.channels * op.b_positions],
             Op::Softmax(op) => vec![op.runs() * op.keys, op.channels * op.keys],
@@ -1701,6 +1784,7 @@ impl Op {
         match self {
             Op::Linear(op) => op.n_out,
             Op::Add(op) => op.n,
+            Op::Product(op) => op.n,
             Op::MaxPool(op) => op.n_out,
             Op::Dot(op) => op.n_out,
             Op::Softmax(op) => op.n_out(),
@@ -1716,6 +1800,7 @@ impl Op {
         match self {
             Op::Linear(op) => Some(&op.table),
             Op::Add(op) => Some(&op.table),
+            Op::Product(op) => Some(&op.table),
             Op::MaxPool(op) => Some(&op.table),
             Op::Dot(op) => Some(&op.table),
             Op::Softmax(op) => Some(&op.table),
@@ -1731,11 +1816,13 @@ impl Op {
     }
 
     /// The rescale shift and quotient width of an operation that rescales:
-    /// a dense layer, a convolution, an add with shifts, or a channel dot.
+    /// a dense layer, a convolution, an add with shifts, a product, or a
+    /// channel dot.
     pub fn rescale(&self) -> Option<(u32, u32)> {
         match self {
             Op::Linear(op) => Some((op.shift, op.bound.q_bits)),
             Op::Add(op) => op.bound.map(|bound| (op.shift, bound.q_bits)),
+            Op::Product(op) => Some((op.shift, op.bound.q_bits)),
             Op::MaxPool(_) | Op::Softmax(_) | Op::Norm(_) | Op::Copy(_) | Op::Constant(_) => None,
             Op::Dot(op) => Some((op.shift, op.bound.q_bits)),
         }
@@ -2043,7 +2130,7 @@ impl Model {
     /// How often each element of tensor `t` is read, by every operation
     /// that reads it. A table with a row per multiply reads an element once
     /// per multiply; a matmul check table reads it once for every place it
-    /// has in the layer's unfold; an add reads it once, and so does each side
+    /// has in the layer's unfold; an add or a product reads it once, and so does each side
     /// of a channel dot or of a softmax, and a layer normalization; a max
     /// pooling reads it once for every window it is in; a join or a part reads
     /// it once for every copy it makes of it, which may be none. The last tensor is the model's
@@ -2065,7 +2152,7 @@ impl Model {
                             }
                         }
                     }
-                    Op::Add(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => {
+                    Op::Add(_) | Op::Product(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => {
                         counts.iter_mut().for_each(|c| *c += 1)
                     }
                     Op::Copy(op) => {
@@ -2141,6 +2228,13 @@ enum OperationJson {
         input_shifts: [u32; 2],
         shift: u32,
     },
+    Product {
+        name: String,
+        inputs: [String; 2],
+        output: String,
+        shift: u32,
+        table: Vec<i64>,
+    },
     MaxPool2d {
         name: String,
         input: String,
@@ -2198,6 +2292,7 @@ impl OperationJson {
             OperationJson::Linear { name, .. }
             | OperationJson::Conv2d { name, .. }
             | OperationJson::Add { name, .. }
+            | OperationJson::Product { name, .. }
             | OperationJson::MaxPool2d { name, .. }
             | OperationJson::ChannelDot { name, .. }
             | OperationJson::SoftmaxAverage { name, .. }
@@ -2302,6 +2397,7 @@ impl Model {
                 // None of these has weights, or wiring that is not its
                 // shapes'.
                 OperationJson::Add { .. }
+                | OperationJson::Product { .. }
                 | OperationJson::ChannelDot { .. }
                 | OperationJson::SoftmaxAverage { .. }
                 | OperationJson::Concat { .. }
@@ -2500,6 +2596,27 @@ impl Model {
                     ops.push(
                         AddOp::scaled(name, a, b, output, n, *input_shifts, *shift, table)?.into(),
                     );
+                    output_shapes.push(shape.to_vec());
+                }
+                OperationJson::Product {
+                    name,
+                    inputs: [a, b],
+                    output,
+                    shift,
+                    table,
+                } => {
+                    let shape = shape_of(a)?;
+                    if shape_of(b)? != shape {
+                        return err(format!(
+                            "{name}: a product needs two tensors of the same shape"
+                        ));
+                    }
+                    let n = shape
+                        .iter()
+                        .try_fold(1usize, |n, &d| n.checked_mul(d))
+                        .ok_or_else(|| ModelError("tensor is too large".into()))?;
+                    let table = int8_table(table)?;
+                    ops.push(ProductOp::new(name, a, b, output, n, *shift, table)?.into());
                     output_shapes.push(shape.to_vec());
                 }
                 OperationJson::MaxPool2d {
@@ -2977,6 +3094,15 @@ impl LayerWitness {
                 Self::from_accumulators(op, sums)
             }
             Op::Dot(dot) => Self::from_accumulators(op, dot.accumulate(inputs[0], inputs[1])),
+            Op::Product(product) => {
+                assert!(inputs[0].len() == product.n && inputs[1].len() == product.n);
+                let products = inputs[0]
+                    .iter()
+                    .zip(inputs[1])
+                    .map(|(&a, &b)| ProductOp::product(a, b))
+                    .collect();
+                Self::from_accumulators(op, products)
+            }
             Op::MaxPool(pool) => {
                 let (pre, arg) = pool.pool(inputs[0]);
                 Self {
@@ -3092,7 +3218,7 @@ impl ModelWitness {
         const NORM_HINTS: [&str; 3] = ["sum", "squares", "root"];
         let hints = |op: &Op| -> &'static [&'static str] {
             match op {
-                Op::Linear(_) | Op::Dot(_) => &LINEAR_HINTS,
+                Op::Linear(_) | Op::Dot(_) | Op::Product(_) => &LINEAR_HINTS,
                 // An add with shifts has an accumulator and a rescale.
                 Op::Add(add) if add.is_scaled() => &LINEAR_HINTS,
                 Op::Add(_) => &ADD_HINTS,
@@ -4420,6 +4546,47 @@ mod tests {
         let w = LayerWitness::honest(&op, &[&[127, -128, 1, 0], &[127, -128, 0, -1]]);
         assert_eq!(w.pre, vec![127, -128, 1, 0]);
         assert_eq!(op.rescale(), Some((1, 9)));
+    }
+
+    #[test]
+    fn a_product_by_hand() {
+        let product = |shift| ProductOp::new("p", "a", "b", "y", 4, shift, identity_table());
+        // The bound takes both sides at -128.
+        let op = product(7).unwrap();
+        assert_eq!(op.bound.abs_acc, 128 * 128);
+        assert_eq!((op.bound.abs_q, op.bound.q_bits), (129, 9));
+        let op: Op = op.into();
+        assert_eq!(op.rescale(), Some((7, 9)));
+        assert_eq!(op.input_lens(), vec![4, 4]);
+        let w = LayerWitness::honest(&op, &[&[100, -128, 127, -3], &[100, -128, -127, 50]]);
+        assert_eq!(w.acc, vec![10000, 16384, -16129, -150]);
+        // 78.125, 128 (saturated), -126.008 and -1.17.
+        assert_eq!(w.q, vec![78, 128, -126, -1]);
+        assert_eq!(w.pre, vec![78, 127, -126, -1]);
+        for (j, &acc) in w.acc.iter().enumerate() {
+            assert_eq!(acc + 64, w.q[j] * 128 + w.r[j]);
+        }
+        // A half rounds up: 64/128 and -64/128.
+        let w = LayerWitness::honest(&op, &[&[8, -8, 0, 1], &[8, 8, 0, 1]]);
+        assert_eq!(w.q, vec![1, 0, 0, 0]);
+        // Every int8 value against a few others.
+        let every: Vec<i8> = (-128..=127).collect();
+        let wide: Op = ProductOp::new("p", "a", "b", "y", 256, 7, identity_table())
+            .unwrap()
+            .into();
+        for b in [-128i8, -7, -1, 0, 1, 3, 127] {
+            let w = LayerWitness::honest(&wide, &[&every, &[b; 256]]);
+            let want: Vec<i64> = every.iter().map(|&a| a as i64 * b as i64).collect();
+            assert_eq!(w.acc, want, "{b}");
+        }
+        // A shift of 0 does not rescale, and one the quotient's bits do not
+        // fit beside is outside the spec.
+        assert!(product(0).is_err());
+        assert!(product(28).is_ok());
+        assert!(product(29).is_err());
+        assert!(ProductOp::new("p", "a", "b", "y", 0, 7, identity_table()).is_err());
+        assert!(ProductOp::new("p", "a", "b", "y", 4, 7, vec![0; 3]).is_err());
+        assert!(ProductOp::new("p", "a", "b", "", 4, 7, identity_table()).is_err());
     }
 
     #[test]

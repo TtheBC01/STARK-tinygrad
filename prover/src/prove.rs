@@ -36,7 +36,7 @@ use crate::commitment::{
 };
 use crate::model::{
     softmax_limbs, AddOp, CopyKind, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError,
-    ModelWitness, NormOp, NormSums, Op, PublicIo, SoftmaxOp, ARITHMETIZER, FIELD,
+    ModelWitness, NormOp, NormSums, Op, ProductOp, PublicIo, SoftmaxOp, ARITHMETIZER, FIELD,
     MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
@@ -214,6 +214,8 @@ fn real_rows(op: &Op) -> (usize, usize) {
         // An add that shifts has a row in a rescale table for each element.
         Op::Add(op) if op.is_scaled() => (op.n, op.n),
         Op::Add(op) => (op.n, 0),
+        // So has a product.
+        Op::Product(op) => (op.n, op.n),
         Op::MaxPool(op) => (op.n_out, 0),
         Op::Dot(op) => (op.channels * dot_shape(op).rows_per_group(), op.n_out),
         Op::Softmax(op) => (op.terms() * op.shape().rows_per_group(), op.n_out()),
@@ -323,6 +325,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut rescales: Vec<Group<(Matmul, u32, u32)>> = Vec::new();
     let mut adds: Vec<Group<()>> = Vec::new();
     let mut scaled_adds: Vec<Group<[u32; 2]>> = Vec::new();
+    let mut products: Vec<Group<()>> = Vec::new();
     let mut pools: Vec<Group<u32>> = Vec::new();
     let mut copies: Vec<Group<()>> = Vec::new();
     let mut constants: Vec<Group<()>> = Vec::new();
@@ -352,6 +355,12 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 }
                 None => join(&mut adds, (), op_id, main_rows, cap),
             },
+            // Its products go to a rescale table as a scaled add's sums do.
+            Op::Product(op) => {
+                join(&mut products, (), op_id, main_rows, cap);
+                let key = (Matmul::Rows, op.shift, op.bound.q_bits);
+                join(&mut rescales, key, op_id, rescale_rows, cap);
+            }
             Op::MaxPool(op) => join(&mut pools, op.window as u32, op_id, main_rows, cap),
             Op::Dot(op) => {
                 join(&mut dots, dot_shape(op), op_id, main_rows, cap);
@@ -399,6 +408,10 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         log_size: log_table_size(group.rows),
         shift_a: group.key[0],
         shift_b: group.key[1],
+    }));
+    tables.extend(products.into_iter().map(|group| TableSpec::Product {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
     }));
     tables.extend(softmaxes.into_iter().map(|group| TableSpec::Softmax {
         ops: group.ops,
@@ -1214,6 +1227,7 @@ impl Preprocessed {
                     let mut columns = match &model.ops[k] {
                         Op::Linear(linear) => rescale_columns(linear, len, &counts),
                         Op::Add(add) => add_rescale_columns(add.n, len, &counts),
+                        Op::Product(product) => add_rescale_columns(product.n, len, &counts),
                         Op::Dot(dot) => dot_rescale_columns(dot.n_out, len, &counts),
                         _ => unreachable!("an operation with no rescale"),
                     };
@@ -1236,7 +1250,7 @@ impl Preprocessed {
                     ]);
                     columns
                 }
-                (TableSpec::ScaledAdd { .. }, _) => {
+                (TableSpec::ScaledAdd { .. } | TableSpec::Product { .. }, _) => {
                     let n = model.ops[k].n_out();
                     vec![
                         named("idx", padded((0..n).map(M31::from), len)),
@@ -1374,6 +1388,8 @@ pub struct RescaleTrace {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddTrace {
     pub a: Vec<M31>,
+    /// A product table's committed product. An add has none.
+    pub acc: Vec<M31>,
     pub b: Vec<M31>,
     pub b_lo: Vec<M31>,
     pub b_hi: Vec<M31>,
@@ -1844,6 +1860,36 @@ fn scaled_add_trace(
     }
 }
 
+/// A product: the two values and the accumulator in its own table, and a
+/// rescale table's columns from the hints as given. Both tables' accumulator
+/// is the hint, so a hint that is not the product fails the product table's
+/// constraint.
+fn product_trace(
+    op: &ProductOp,
+    a: &[i64],
+    b: &[i64],
+    hints: &crate::model::LayerWitness,
+    main_len: usize,
+    rescale_len: usize,
+) -> LayerTrace {
+    LayerTrace {
+        rescale: rescale_trace(
+            (op.shift, op.bound.q_bits),
+            hints,
+            op.activate(0),
+            rescale_len,
+        ),
+        add: AddTrace {
+            a: scalar_column(a, 0, main_len),
+            b: scalar_column(b, 0, main_len),
+            acc: scalar_column(&hints.acc, 0, main_len),
+            ..AddTrace::default()
+        },
+        activation_mult: zeros(BYTE_TABLE_ROWS),
+        ..LayerTrace::default()
+    }
+}
+
 fn add_trace(
     op: &AddOp,
     a: &[i64],
@@ -1863,6 +1909,7 @@ fn add_trace(
             d: scalar_column(&hints.d, 0, len),
             y_sat: scalar_column(&hints.pre, 0, len),
             y: scalar_column(&hints.y, op.activate(0) as i64, len),
+            ..AddTrace::default()
         },
         activation_mult: zeros(BYTE_TABLE_ROWS),
         ..LayerTrace::default()
@@ -2141,6 +2188,7 @@ fn build_traces_on(
             // An add that shifts rescales, as a layer does.
             Op::Add(add) if add.is_scaled() => (n, n, 0),
             Op::Add(_) => (0, n, 0),
+            Op::Product(_) => (n, n, 0),
             Op::MaxPool(_) => (0, 0, n),
             Op::Copy(_) | Op::Constant(_) => (0, 0, 0),
         };
@@ -2218,6 +2266,14 @@ fn build_traces_on(
                     witness.tensor(inputs[1]),
                     hints,
                     layout.main(k).len,
+                ),
+                Op::Product(op) => product_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    witness.tensor(inputs[1]),
+                    hints,
+                    layout.main(k).len,
+                    layout.rescale(k).len,
                 ),
                 Op::MaxPool(op) => {
                     max_pool_trace(op, witness.tensor(inputs[0]), hints, layout.main(k).len)
@@ -2819,6 +2875,11 @@ fn main_columns<'a>(
             across(blocks, |op| &layer(op).add.a),
             across(blocks, |op| &layer(op).add.b),
         ],
+        TableSpec::Product { .. } => vec![
+            across(blocks, |op| &layer(op).add.a),
+            across(blocks, |op| &layer(op).add.b),
+            across(blocks, |op| &layer(op).add.acc),
+        ],
         TableSpec::MaxPool { window, .. } => {
             let window = window as usize;
             let mut columns: Vec<_> = (0..window)
@@ -3052,6 +3113,31 @@ fn bus_entries(
                     col(pre.col("acc_bus")),
                     pre.col("idx"),
                     &sum,
+                ),
+            ]
+        }
+        TableSpec::Product { .. } => {
+            let [a, b, acc] = main else {
+                unreachable!("a product table has three columns")
+            };
+            vec![
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("a_tensor")),
+                    pre.col("idx"),
+                    a,
+                ),
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("b_tensor")),
+                    pre.col("idx"),
+                    b,
+                ),
+                Entry::new(
+                    emit(pre.col("is_real")),
+                    col(pre.col("acc_bus")),
+                    pre.col("idx"),
+                    acc,
                 ),
             ]
         }
@@ -3426,6 +3512,7 @@ impl<'a> ModelProver<'a> {
                             Op::Linear(op) if op.conv.is_some() => "conv2d",
                             Op::Linear(_) => "linear",
                             Op::Add(_) => "add",
+                            Op::Product(_) => "product",
                             Op::MaxPool(_) => "max_pool2d",
                             Op::Dot(_) => "channel_dot",
                             Op::Softmax(_) => "softmax_average",
@@ -3756,9 +3843,10 @@ mod tests {
         let scaled_rescales: BTreeSet<(u32, u32)> = model
             .ops
             .iter()
-            .filter(|op| matches!(op, Op::Add(_)))
+            .filter(|op| matches!(op, Op::Add(_) | Op::Product(_)))
             .filter_map(|op| op.rescale())
             .collect();
+        let products = model.ops.iter().any(|op| matches!(op, Op::Product(_))) as usize;
         let pools: BTreeSet<usize> = model
             .ops
             .iter()
@@ -3768,10 +3856,10 @@ mod tests {
             })
             .collect();
         let activations: BTreeSet<&[i8]> = model.ops.iter().filter_map(Op::table).collect();
-        // An add's rescale table may also be a dense layer's, so this may
-        // count a table twice; it is only ever compared as a lower bound
-        // where no model has both.
-        let adds = adds + scaled.len() + scaled_rescales.len();
+        // An add's or a product's rescale table may also be a dense layer's,
+        // so this may count a table twice; it is only ever compared as a
+        // lower bound where no model has both.
+        let adds = adds + scaled.len() + products + scaled_rescales.len();
         2 + by_rows + checks.len() + rescales.len() + adds + pools.len() + activations.len()
     }
 
@@ -5789,7 +5877,7 @@ mod tests {
 
     // ---- convolution -------------------------------------------------------
 
-    use crate::model::{AddOp, CheckLayout, ConvShape, Op};
+    use crate::model::{AddOp, CheckLayout, ConvShape, Op, ProductOp};
 
     /// One convolution, with random weights and input.
     fn conv_fixture(
@@ -7072,6 +7160,267 @@ mod tests {
                     shift_b: 22,
                 }
             }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment.tables);
+            assert_ne!(commitment.tables, f.commitment.tables, "{what}");
+            assert!(
+                verify(&commitment, &f.io, f.prove_honest()).is_err(),
+                "{what} was accepted"
+            );
+        }
+    }
+
+    // ---- product -------------------------------------------------------------
+
+    /// The input squared, element by element: `y = round(x * x / 2^7)`,
+    /// saturated, through `table`.
+    fn squaring_with(table: Vec<i8>) -> Fixture {
+        let x: Vec<i8> = vec![100, -128, 127, -3, 8, -8, 0, 1, 50, -51, 90, 11, -127];
+        let product = ProductOp::new("square", "x", "x", "y", x.len(), 7, table).unwrap();
+        fixture_of(Model::new(vec![product]).unwrap(), x)
+    }
+
+    /// A gated layer: two dense layers from one input, one through a table
+    /// and one not, and the product of their outputs,
+    /// `t3 = round(t1 * t2 / 2^6)`. The product reads two different tensors,
+    /// so which column reads which can be told apart.
+    fn gated(matmul: Matmul) -> Fixture {
+        (1..400)
+            .map(|seed| {
+                let mut rng = Lcg(seed);
+                let n = 9;
+                let mut dense = |name: &str, output: &str, table: Vec<i8>| {
+                    let weight: Vec<i8> = (0..n * n).map(|_| rng.int8()).collect();
+                    let bias: Vec<i32> =
+                        (0..n).map(|_| (rng.next() % 2001) as i32 - 1000).collect();
+                    let mut op = LinearOp::dense(name, n, n, 8, weight, bias, table).unwrap();
+                    (op.input, op.output) = ("t0".into(), output.into());
+                    op.matmul = matmul;
+                    op
+                };
+                let gate = dense("gate", "t1", random_table(seed));
+                let up = dense("up", "t2", identity_table());
+                let x: Vec<i8> = (0..n).map(|_| rng.int8()).collect();
+                let product =
+                    ProductOp::new("product", "t1", "t2", "t3", n, 6, identity_table()).unwrap();
+                let ops: Vec<Op> = vec![gate.into(), up.into(), product.into()];
+                fixture_of(Model::new(ops).unwrap(), x)
+            })
+            .find(|f| {
+                let q = &f.witness.layers[2].q;
+                q.iter().any(|&q| !(-128..=127).contains(&q))
+                    && q.iter().any(|&q| (2..100).contains(&q))
+                    && f.witness.tensor(1) != f.witness.tensor(2)
+            })
+            .expect("some seed covers every branch")
+    }
+
+    #[test]
+    fn honest_products_verify() {
+        let f = squaring_with(identity_table());
+        let w = &f.witness.layers[0];
+        assert_eq!(
+            w.acc,
+            vec![10000, 16384, 16129, 9, 64, 64, 0, 1, 2500, 2601, 8100, 121, 16129]
+        );
+        // Rounded, with halves up, and the square of -128 saturated.
+        assert_eq!(w.q, vec![78, 128, 126, 0, 1, 1, 0, 0, 20, 20, 63, 1, 126]);
+        assert_eq!(w.pre, vec![78, 127, 126, 0, 1, 1, 0, 0, 20, 20, 63, 1, 126]);
+        for (j, &acc) in w.acc.iter().enumerate() {
+            assert_eq!(acc + 64, 128 * w.q[j] + w.r[j]);
+        }
+        assert_eq!(
+            f.commitment.tables,
+            vec![
+                TableSpec::Input { log_size: 4 },
+                TableSpec::Product {
+                    ops: vec![0],
+                    log_size: 4,
+                },
+                TableSpec::Rescale {
+                    ops: vec![0],
+                    log_size: 4,
+                    shift: 7,
+                    q_bits: 9,
+                    matmul: Matmul::Rows,
+                },
+                TableSpec::Activation { id: 0 },
+                TableSpec::Range {},
+            ]
+        );
+        let info = &f.commitment.info[0];
+        assert_eq!(
+            (info.kind.as_str(), info.shift, info.q_bits),
+            ("product", Some(7), Some(9))
+        );
+        assert_eq!(f.model.read_counts(0), vec![2; 13]);
+        for table in [identity_table(), relu_table(), random_table(5)] {
+            let f = squaring_with(table);
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{outcome:?}");
+            assert_eq!(f.prove_honest().claimed_sums.len(), 5);
+        }
+        for matmul in Matmul::ALL {
+            let f = gated(matmul);
+            assert!(f.commitment.tables.len() >= fewest_tables(&f.model));
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{matmul:?}: {outcome:?}");
+            // What was proved is the spec: t1 t2, a rounded 64th of it,
+            // saturated.
+            let (t1, t2) = (f.witness.tensor(1), f.witness.tensor(2));
+            let want: Vec<i64> = t1
+                .iter()
+                .zip(t2)
+                .map(|(&a, &b)| (a * b + 32).div_euclid(64).clamp(-128, 127))
+                .collect();
+            assert_eq!(f.witness.tensor(3), want);
+        }
+    }
+
+    #[test]
+    fn any_altered_value_of_a_product_is_not_accepted() {
+        let f = squaring_with(identity_table());
+        type Edit = fn(&mut LayerWitness);
+        let edits: [(&str, Edit); 8] = [
+            ("acc", |w| w.acc[8] += 1),
+            ("q", |w| w.q[8] += 1),
+            ("r", |w| w.r[8] += 1),
+            ("b_lo", |w| w.b_lo[8] ^= 1),
+            ("b_hi", |w| w.b_hi[8] ^= 1),
+            ("d", |w| w.d[8] += 1),
+            ("pre", |w| w.pre[8] += 1),
+            ("y", |w| w.y[8] += 1),
+        ];
+        for (what, edit) in edits {
+            let outcome = f.attempt_edit(|w, _| edit(w));
+            assert!(!matches!(outcome, Accepted), "{what}: {outcome:?}");
+        }
+        // Any one of the product table's three columns altered alone: the
+        // product no longer holds.
+        for column in 0..3 {
+            let outcome = f.attempt_traces(|t| {
+                let product = &mut t.layers[0].add;
+                [&mut product.a, &mut product.b, &mut product.acc][column][8] += m31(1);
+            });
+            assert!(matches!(outcome, Refused), "column {column}: {outcome:?}");
+        }
+    }
+
+    /// An accumulator that is not the product of the two values read, with
+    /// the rescale that follows from it and the false output claimed.
+    #[test]
+    fn a_product_that_is_not_the_product_is_not_accepted() {
+        let f = squaring_with(identity_table());
+        // Row 8 is 50 * 50 = 2500, which rescales to 20. Claim 21.
+        let edit = |w: &mut LayerWitness, io: &mut PublicIo| {
+            w.acc[8] += 128;
+            w.q[8] += 1;
+            w.pre[8] += 1;
+            w.y[8] += 1;
+            io.output[8] += 1;
+        };
+        // The product table's constraint is what refuses it.
+        let outcome = f.attempt_edit(edit);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // Were that constraint missing, the product table could hand on the
+        // true product: then the bus is what fails.
+        let mut witness = f.witness.clone();
+        let mut io = f.io.clone();
+        edit(&mut witness.layers[0], &mut io);
+        assert_eq!(io, witness.public_io());
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        traces.layers[0].add.acc[8] = m31(2500);
+        assert!(sum_check_rejects(&f.attempt(&io, &traces)));
+        // An operand altered to make the product come out, 50 * 53 = 2650,
+        // which rescales to 21: the constraint holds, and the read of the
+        // operand does not.
+        let mut acc = f.witness.layers[0].acc.clone();
+        acc[8] = 2650;
+        let layer = LayerWitness::from_accumulators(&f.model.ops[0], acc);
+        let witness = ModelWitness::honest_from(&f.model, &f.x, 1, &[layer]);
+        let mut traces = build_traces(&f.model, &witness).unwrap();
+        traces.layers[0].add.b[8] = m31(53);
+        let io = witness.public_io();
+        assert_eq!(io.output[8], 21);
+        assert!(sum_check_rejects(&f.attempt(&io, &traces)));
+    }
+
+    /// Every element's first operand taken from the next element, the
+    /// products of those pairs rescaled honestly, and the output claimed.
+    /// Every constraint holds; the product table reads values at indices
+    /// that do not hold them.
+    #[test]
+    fn a_product_with_an_operand_from_another_element_is_rejected() {
+        for matmul in Matmul::ALL {
+            let f = gated(matmul);
+            let (t1, t2) = (f.witness.tensor(1).to_vec(), f.witness.tensor(2).to_vec());
+            let n = t1.len();
+            let next = |j: usize| t1[(j + 1) % n];
+            let acc: Vec<i64> = (0..n).map(|j| next(j) * t2[j]).collect();
+            assert_ne!(acc, f.witness.layers[2].acc);
+            let layers = [
+                f.witness.layers[0].clone(),
+                f.witness.layers[1].clone(),
+                LayerWitness::from_accumulators(&f.model.ops[2], acc),
+            ];
+            let forged = ModelWitness::honest_from(&f.model, &f.x, 3, &layers);
+            let io = forged.public_io();
+            assert_ne!(io.output, f.io.output);
+            let mut traces = build_traces(&f.model, &forged).unwrap();
+            for j in 0..n {
+                traces.layers[2].add.a[j] = felt(next(j));
+            }
+            let outcome = f.attempt(&io, &traces);
+            assert!(sum_check_rejects(&outcome), "{matmul:?}: {outcome:?}");
+            // The two operands exchanged between the columns: the product is
+            // the same, and each column reads the other tensor's values.
+            let outcome = f.attempt_traces(|t| {
+                let product = &mut t.layers[2].add;
+                std::mem::swap(&mut product.a, &mut product.b);
+            });
+            assert!(sum_check_rejects(&outcome), "{matmul:?}: {outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_commitment_with_other_tables_for_a_product_is_refused() {
+        let f = squaring_with(identity_table());
+        let rescale = |shift, q_bits, matmul| TableSpec::Rescale {
+            ops: vec![0],
+            log_size: 4,
+            shift,
+            q_bits,
+            matmul,
+        };
+        type Edit = Box<dyn Fn(&mut Vec<TableSpec>)>;
+        let edits: [(&str, Edit); 6] = [
+            (
+                "another rescale shift",
+                Box::new(move |t| t[2] = rescale(8, 9, Matmul::Rows)),
+            ),
+            (
+                "a narrower quotient",
+                Box::new(move |t| t[2] = rescale(7, 8, Matmul::Rows)),
+            ),
+            (
+                "a rescale that waits for a matmul sum",
+                Box::new(move |t| t[2] = rescale(7, 9, Matmul::Check)),
+            ),
+            ("no rescale", Box::new(|t| drop(t.remove(2)))),
+            ("no product table", Box::new(|t| drop(t.remove(1)))),
+            (
+                "a scaled add in its place",
+                Box::new(|t| {
+                    t[1] = TableSpec::ScaledAdd {
+                        ops: vec![0],
+                        log_size: 4,
+                        shift_a: 0,
+                        shift_b: 0,
+                    }
+                }),
+            ),
         ];
         for (what, edit) in edits {
             let mut commitment = f.commitment.clone();

@@ -17,6 +17,7 @@
 //! | Rescale | one per output element | takes an accumulator, proves the rescale, saturates, applies the activation, and emits the output element |
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
 //! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
+//! | Product | one per output element | reads an element of each of two tensors, proves their product, and emits it as an accumulator for a rescale table |
 //! | Max pooling | one per output element | reads the elements of a window, proves which is the largest, applies the activation, and emits the output element |
 //! | Copy | one per output element | reads an element of some tensor and emits it as an element of another: tensors joined, or a part of one |
 //! | Constant | one per element | emits the elements of a tensor that is part of the model |
@@ -40,6 +41,7 @@
 //!   proved the same way.
 //! * An add table holds adds.
 //! * A scaled add table holds the adds with one pair of input shifts.
+//! * A product table holds products.
 //! * A max pooling table holds poolings with windows of one size.
 //! * A copy table holds any joins and parts, and a constant table any constants.
 //! * A softmax table holds softmaxes whatever their shapes, as long as a row
@@ -364,6 +366,13 @@ pub enum TableSpec {
         shift_a: u32,
         shift_b: u32,
     },
+    /// Every product of two tensors, element by element. A row commits to
+    /// `a * b` and emits it as an accumulator, and the product's rescale
+    /// table, which takes accumulators over the bus, does the rest.
+    Product {
+        ops: Vec<u32>,
+        log_size: u32,
+    },
     /// The max poolings with one size of window, each with its activation.
     MaxPool {
         ops: Vec<u32>,
@@ -513,6 +522,8 @@ pub const ADD_PREPROCESSED: [&str; 7] = [
 /// add's rescale table reads it.
 pub const SCALED_ADD_PREPROCESSED: [&str; 5] =
     ["idx", "is_real", "a_tensor", "b_tensor", "acc_bus"];
+/// A scaled add's: `acc_bus` is where the product's rescale table reads it.
+pub const PRODUCT_PREPROCESSED: [&str; 5] = ["idx", "is_real", "a_tensor", "b_tensor", "acc_bus"];
 /// A max pooling table's columns before those of its window: `src` is the
 /// bus id of the tensor a row reads. After them come, for each element of
 /// the window, the index of the input element it reads and whether it reads
@@ -586,6 +597,7 @@ impl TableSpec {
             | TableSpec::Rescale { log_size, .. }
             | TableSpec::Add { log_size, .. }
             | TableSpec::ScaledAdd { log_size, .. }
+            | TableSpec::Product { log_size, .. }
             | TableSpec::MaxPool { log_size, .. }
             | TableSpec::Copy { log_size, .. }
             | TableSpec::Constant { log_size, .. } => log_size,
@@ -609,6 +621,7 @@ impl TableSpec {
             | TableSpec::Rescale { ops, .. }
             | TableSpec::Add { ops, .. }
             | TableSpec::ScaledAdd { ops, .. }
+            | TableSpec::Product { ops, .. }
             | TableSpec::MaxPool { ops, .. }
             | TableSpec::Copy { ops, .. }
             | TableSpec::Constant { ops, .. } => ops,
@@ -673,6 +686,7 @@ impl TableSpec {
             },
             TableSpec::Add { .. } => &ADD_PREPROCESSED,
             TableSpec::ScaledAdd { .. } => &SCALED_ADD_PREPROCESSED,
+            TableSpec::Product { .. } => &PRODUCT_PREPROCESSED,
             TableSpec::MaxPool { .. } => &MAX_POOL_PREPROCESSED,
             TableSpec::Copy { .. } => &COPY_PREPROCESSED,
             TableSpec::Constant { .. } => &CONSTANT_PREPROCESSED,
@@ -724,6 +738,7 @@ impl TableSpec {
             TableSpec::Rescale { .. } => format!("op{}/rescale", first()),
             TableSpec::Add { .. } => format!("op{}/add", first()),
             TableSpec::ScaledAdd { .. } => format!("op{}/scaled_add", first()),
+            TableSpec::Product { .. } => format!("op{}/product", first()),
             TableSpec::MaxPool { .. } => format!("op{}/max_pool", first()),
             TableSpec::Copy { .. } => format!("op{}/copy", first()),
             TableSpec::Constant { .. } => format!("op{}/constant", first()),
@@ -2088,6 +2103,66 @@ impl FrameworkEval for ScaledAddEval {
 }
 
 // ---------------------------------------------------------------------------
+// Product
+// ---------------------------------------------------------------------------
+
+/// One row per output element. The row reads `a` and `b` from their
+/// tensors, commits to their product `acc`, and puts `acc` on the bus as the
+/// element's accumulator. The product's rescale table reads it there and
+/// proves the rescale, the saturation and the activation, as it does for a
+/// scaled add.
+///
+/// The one constraint is `acc = a * b`. The product is a column rather than
+/// an expression in the accumulator's tuple: a lookup's fraction pairs two
+/// entries, and an entry of degree 2 would put the pair's constraint at a
+/// degree above the framework's bound. Both values are int8, because they
+/// are read from tensors, so the product is at most 2^14 in size and is the
+/// integer product.
+///
+/// A padding row reads and emits nothing, and holds zeros, which the
+/// constraint allows.
+#[derive(Clone)]
+pub struct ProductEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for ProductEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let is_real = pre(&mut eval, "is_real");
+        let tensor_a = pre(&mut eval, "a_tensor");
+        let tensor_b = pre(&mut eval, "b_tensor");
+        let acc_bus = pre(&mut eval, "acc_bus");
+
+        let a = eval.next_trace_mask();
+        let b = eval.next_trace_mask();
+        let acc = eval.next_trace_mask();
+        eval.add_constraint(acc.clone() - a.clone() * b.clone());
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(E::EF::from(is_real.clone()), tensor_a, idx.clone(), a);
+        entries.add(E::EF::from(is_real.clone()), tensor_b, idx.clone(), b);
+        // The accumulator, for the rescale table to read once.
+        entries.add(-E::EF::from(is_real), acc_bus, idx, acc);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Max pooling
 // ---------------------------------------------------------------------------
 
@@ -2404,6 +2479,7 @@ pub enum TableComponent {
     Rescale(FrameworkComponent<RescaleEval>),
     Add(FrameworkComponent<AddEval>),
     ScaledAdd(FrameworkComponent<ScaledAddEval>),
+    Product(FrameworkComponent<ProductEval>),
     MaxPool(FrameworkComponent<MaxPoolEval>),
     Copy(FrameworkComponent<CopyEval>),
     Constant(FrameworkComponent<ConstantEval>),
@@ -2428,6 +2504,7 @@ impl TableComponent {
             TableComponent::Rescale(c) => c.logup_counts(),
             TableComponent::Add(c) => c.logup_counts(),
             TableComponent::ScaledAdd(c) => c.logup_counts(),
+            TableComponent::Product(c) => c.logup_counts(),
             TableComponent::MaxPool(c) => c.logup_counts(),
             TableComponent::Copy(c) => c.logup_counts(),
             TableComponent::Constant(c) => c.logup_counts(),
@@ -2451,6 +2528,7 @@ impl TableComponent {
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
+            TableComponent::Product(c) => c,
             TableComponent::MaxPool(c) => c,
             TableComponent::Copy(c) => c,
             TableComponent::Constant(c) => c,
@@ -2476,6 +2554,7 @@ impl TableComponent {
             TableComponent::Rescale(c) => c,
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
+            TableComponent::Product(c) => c,
             TableComponent::MaxPool(c) => c,
             TableComponent::Copy(c) => c,
             TableComponent::Constant(c) => c,
@@ -2557,6 +2636,11 @@ pub fn components(
                 TableSpec::ScaledAdd { .. } => TableComponent::ScaledAdd(FrameworkComponent::new(
                     a,
                     ScaledAddEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Product { .. } => TableComponent::Product(FrameworkComponent::new(
+                    a,
+                    ProductEval { spec, relation },
                     sum,
                 )),
                 TableSpec::MaxPool { .. } => TableComponent::MaxPool(FrameworkComponent::new(

@@ -398,7 +398,7 @@ def test_the_proved_tensors_are_the_scaled_sums(scaled):
 def test_what_setup_writes_for_scaled_adds(scaled):
     s = scaled
     commitment = json.loads(s.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m21"
+    assert commitment["arithmetizer"] == "stark-tinygrad-air/m24"
     tables = commitment["tables"]
     scaled_tables = [table for table in tables if table["kind"] == "scaled_add"]
     assert scaled_tables == [

@@ -307,6 +307,13 @@ The details, and what would be needed, are in
 [`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-2-the-measurement). As decided, int8 is kept
 for now: steps 3 to 6 build the operations, and wider numbers are a later question.
 
+## Step 3, built
+
+On 2026-12-18: the product in the prover, a `product` table with the constraint `acc = a · b`, its
+accumulators taken by a rescale table, and the arithmetizer name moved to `m24`. A gated model with
+two products is set up, proved and verified on the command line. The details are in
+[`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-3-the-product).
+
 ## Steps
 
 Each ends with its tests passing and a report. Steps 1 and 2 are Python only.

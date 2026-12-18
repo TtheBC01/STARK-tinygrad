@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "arithmetizer": "stark-tinygrad-air/m21",
+  "arithmetizer": "stark-tinygrad-air/m24",
   "field": "m31",
   "quantization": "stark-tinygrad-quant-v0",
   "tensors": [
