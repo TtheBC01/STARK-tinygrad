@@ -1976,6 +1976,62 @@ step. What was built departs from the plan in four places, which
   line's own memory while proving a chain was not measured either. The DeiT-Tiny test asks for a
   machine of 12 GB; in `measure.rs` its four segments peak at 3.8 GB.
 
+## Milestone 24: text encoders, step 1
+
+The plan, and the owner's decisions on it, are in [`TEXT_ENCODERS.md`](TEXT_ENCODERS.md). Step 1 is
+Python only; nothing here can be set up or proved yet.
+
+**The four operations** (`quant.py`, `trace.py`, `export.py`, `run.py`, `evaluate.py`)
+
+- `st.product(a, b, shift=)`: `a * b`, rescaled and saturated.
+- `st.rotary(x, cos, sin, shift=, half=)`: `cos * x + sin * x'`, where `x'` is the partner channel
+  in each run of `2 * half`. `cos` and `sin` are int32 of up to 15 bits, with the sine's sign folded
+  in.
+- `st.softmax_average(..., mask=)`: a uint8 matrix of queries by keys, part of the model. The
+  largest score, the weights and the total are over the kept keys alone, and each query keeps one.
+- `st.embedding(ids, rows)`: the model's input is token ids, int32, and this is its first layer and
+  the only reader of the ids. `st.export(model, (tokens,), vocab=V)`, and `model.json`'s first
+  tensor carries `vocab`.
+- The gather of an embedding is done in numpy everywhere. tinygrad's indexing sums over every row of
+  the table, tens of billions of operations for Laya's; and a compiled batch function cannot hold a
+  numpy step, so batched evaluation takes it before the compiled part and starts from its output.
+
+**The real-number side and the quantizer** (`real.py`, `quantizer.py`)
+
+- `real.embedding`, `real.product`, `real.rotary`, `real.rotary_numbers`, `real.window_mask`, and
+  `mask=` on `real.softmax_average`.
+- `st.quantize` takes token ids as samples. An embedding's scale is from its whole table, so that no
+  row is cut; a rotary's integers are at scale 14; a product is scaled as a channel dot.
+- A layer normalization may now begin a residual stream: ModernBERT's does, after the embedding.
+  Its gains are divided by the channels' numbers.
+
+**Laya** (`examples/laya.py`)
+
+Its decision model in real numbers, at any size, reading its published weight names. Held to its
+reference implementation, Hugging Face's ModernBERT with Laya's head in PyTorch, on a small one with
+random weights: `tools/laya_reference.py` made `tests/data/laya_reference.npz` with PyTorch 2.16.0
+and `transformers` 5.27.1 in a scratch environment; neither is a dependency. The example matches it
+to within 1e-7.
+
+Learned:
+
+- **A reference can fail to test what it is meant to.** With weights as small as initialization
+  gives, attention is nearly an even average, and the first reference barely moved when the rotary
+  was paired wrongly: 5e-6. Queries and keys 25 times larger make attention sharp; then a wrong
+  pairing, window, set of global layers or rotary base each move the scores by 1.3e-4 to 1.7e-3,
+  against 7e-8 for the right model. Tests hold that.
+- **tinygrad's `LayerNorm` ignores its gains when it has no offsets.** The example first removed the
+  offsets of ModernBERT's normalizations, which have none, and the quantizer's check of its record
+  caught the difference. `real.layer_norm` now refuses such a layer.
+- **Offsets of zero were recorded as offsets.** Where an add reads a normalization, as the residual
+  stream does, an offset step cannot be folded into anything and became a convolution of its own: an
+  extra rounding after each of ModernBERT's 57 normalizations. Offsets that are all zero are now
+  none.
+- **Small Laya in int8**, random weights with that sharp attention, least-error scales and numbers
+  up to 4: its scores correlate above 0.98 with the real model's, and it gives the same top token
+  for 12 of 16 inputs. That checks that the int8 model follows; accuracy is step 2's, on Laya's own
+  weights.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

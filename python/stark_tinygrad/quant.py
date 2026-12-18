@@ -42,14 +42,27 @@ Operations
   256-entry table ``W``, and for each channel of the values
   ``y = floor((2 * sum_j w_j * v_j + total) / (2 * total))`` with ``total``
   the sum of the row's weights: their weighted average, rounded half up.
+  With a mask, which is part of the model, only the keys it keeps take
+  part: the largest score, the weights and the total are over them alone.
+* Product of two tensors: ``acc = a * b`` for each element, then rescale and
+  saturate, as for a linear layer.
+* Rotary: ``acc = cos * x + sin * x'`` for each element, where ``x'`` is the
+  element at the same position of the channel paired with this one, and
+  ``cos`` and ``sin`` are integers of the model, one for each element. Then
+  rescale and saturate.
 * Layer normalization: for the channels ``x_k`` of one position, scaled by
   integers ``a_k``, with ``m`` their sum, ``v = n * sum_k (a_k * x_k)**2 -
   m**2`` and ``d = (isqrt(v) + 1) * 2**s``: the quotient of
   ``(n * a_k * x_k - m) * g_k`` by ``d``, rounded half up, then saturate.
 
-Three more compute nothing: joining tensors, taking part of one, and a
-constant, a tensor that is the same for every input. Their elements are
-other tensors' elements, or the model's own, unchanged.
+Four more compute nothing: joining tensors, taking part of one, a
+constant, a tensor that is the same for every input, and an embedding, the
+rows of a table of the model read by the token ids that are the model's
+input. Their elements are other tensors' elements, or the model's own,
+unchanged.
+
+Token ids are the one input that is not int8: integers from 0 to the
+vocabulary's size, read by an embedding and by nothing else.
 """
 
 from __future__ import annotations
@@ -456,15 +469,38 @@ class SoftmaxParams:
     #: The height and width of the output, whose product is the number of
     #: queries.
     shape: tuple[int, int]
+    #: uint8, shape (queries, keys), 1 where a query may attend to a key and
+    #: 0 where it may not; the same for every group. None: every key.
+    mask: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         validate_softmax_weights(self.weights)
         object.__setattr__(self, "shape", _pair(self.shape, "shape", 1))
+        if self.mask is not None:
+            mask = self.mask
+            if isinstance(mask, np.ndarray) and mask.dtype == np.bool_:
+                mask = mask.astype(np.uint8)
+            if not isinstance(mask, np.ndarray) or mask.dtype != np.uint8 or mask.ndim != 2:
+                raise QuantError("a softmax's mask is a uint8 numpy array of (queries, keys)")
+            if mask.max(initial=0) > 1:
+                raise QuantError("a softmax's mask holds only 0 and 1")
+            if not mask.any(axis=1).all():
+                raise QuantError("a softmax's mask must keep at least one key for every query")
+            object.__setattr__(self, "mask", mask)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SoftmaxParams):
             return NotImplemented
-        return self.shape == other.shape and np.array_equal(self.weights, other.weights)
+        if (self.mask is None) != (other.mask is None):
+            return False
+        same_mask = self.mask is None or np.array_equal(self.mask, other.mask)
+        return same_mask and self.shape == other.shape and np.array_equal(self.weights, other.weights)
+
+    def keep(self, queries: int, keys: int) -> np.ndarray:
+        """Which keys each query attends to, as booleans of (queries, keys)."""
+        if self.mask is None:
+            return np.ones((queries, keys), dtype=bool)
+        return self.mask.astype(bool)
 
     def output_shape(
         self, scores_shape: tuple[int, ...], values_shape: tuple[int, ...]
@@ -489,6 +525,11 @@ class SoftmaxParams:
             raise QuantError(
                 f"a softmax with {queries} rows of scores cannot write a tensor of height and "
                 f"width {self.shape}"
+            )
+        if self.mask is not None and self.mask.shape != (queries, keys):
+            raise QuantError(
+                f"a softmax's mask has shape {self.mask.shape}, and its scores are "
+                f"{queries} queries by {keys} keys"
             )
         return (int(channels), *self.shape)
 
@@ -772,6 +813,163 @@ class ConstantLayer:
         if not isinstance(other, ConstantLayer):
             return NotImplemented
         return np.array_equal(self.value, other.value)
+
+
+# --------------------------------------------------------------------------
+# Product, rotary and embedding
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProductParams:
+    """The product of two tensors of one shape, element by element, rescaled
+    and saturated: a gated feed-forward layer's gate.
+
+    Neither side is fixed by the model, so the bound takes both at their
+    largest: ``128 * 128``.
+    """
+
+    #: The rescale shift s = f_a + f_b - f_y, at least 1.
+    shift: int
+    bound: AccumulatorBound = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        _check_shift(self.shift)
+        object.__setattr__(self, "shift", int(self.shift))
+        abs_acc = INT8_ABS_MAX * INT8_ABS_MAX
+        object.__setattr__(self, "bound", rescale_bound(abs_acc, self.shift, "product"))
+
+    def output_shape(
+        self, a_shape: tuple[int, ...], b_shape: tuple[int, ...]
+    ) -> tuple[int, ...]:
+        if tuple(a_shape) != tuple(b_shape):
+            raise QuantError(
+                f"a product reads two tensors of one shape, not {tuple(a_shape)} and "
+                f"{tuple(b_shape)}"
+            )
+        return tuple(int(n) for n in a_shape)
+
+
+#: The largest magnitude of a rotary's integers: they have 15 bits and a sign.
+ROTARY_MAX = (1 << 15) - 1
+
+
+def rotary_partners(channels: int, half: int) -> np.ndarray:
+    """For each channel, the channel it is paired with: in each run of
+    ``2 * half`` channels, the first half with the second, in order."""
+    if half < 1 or channels % (2 * half):
+        raise QuantError(f"a rotary pairs runs of {2 * half} channels, and has {channels}")
+    c = np.arange(channels)
+    return np.where(c % (2 * half) < half, c + half, c - half)
+
+
+@dataclass(frozen=True, eq=False)
+class RotaryParams:
+    """A rotation of each pair of channels, by an angle for each position:
+    ``acc = cos * x + sin * x'``, where ``x'`` is the paired channel's
+    element at the same position, then rescale and saturate.
+
+    ``cos`` and ``sin`` are int32 of the input's shape, at most ``ROTARY_MAX``
+    in size, and part of the model as weights are. For a rotation by ``a``,
+    the first of a pair has ``-sin(a)`` and the second ``+sin(a)``: the sign
+    is in the integers. Nothing here requires them to be a rotation.
+    """
+
+    cos: np.ndarray
+    sin: np.ndarray
+    #: The rescale shift s = f_x + f_c - f_y, at least 1, where ``f_c`` is
+    #: the integers' scale.
+    shift: int
+    #: Channels are paired in runs of ``2 * half``: channel ``i`` of a run
+    #: with channel ``i + half``. A head's channels, for attention.
+    half: int
+    bound: AccumulatorBound = field(init=False)
+
+    def __post_init__(self) -> None:
+        for name in ("cos", "sin"):
+            a = getattr(self, name)
+            if not isinstance(a, np.ndarray) or a.dtype != np.int32 or a.ndim != 3:
+                raise QuantError(f"a rotary's {name} is an int32 numpy array of (channels, h, w)")
+            if a.size and np.abs(a.astype(np.int64)).max() > ROTARY_MAX:
+                raise QuantError(f"a rotary's {name} is at most {ROTARY_MAX} in size")
+        if self.cos.shape != self.sin.shape:
+            raise QuantError("a rotary's cos and sin have one shape")
+        if not isinstance(self.half, (int, np.integer)) or isinstance(self.half, bool):
+            raise QuantError(f"half must be an integer, got {self.half!r}")
+        object.__setattr__(self, "half", int(self.half))
+        rotary_partners(self.cos.shape[0], self.half)
+        _check_shift(self.shift)
+        object.__setattr__(self, "shift", int(self.shift))
+        largest = np.abs(self.cos.astype(np.int64)) + np.abs(self.sin.astype(np.int64))
+        abs_acc = INT8_ABS_MAX * int(largest.max(initial=0))
+        object.__setattr__(self, "bound", rescale_bound(abs_acc, self.shift, "rotary"))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, RotaryParams):
+            return NotImplemented
+        return (
+            (self.shift, self.half) == (other.shift, other.half)
+            and np.array_equal(self.cos, other.cos)
+            and np.array_equal(self.sin, other.sin)
+        )
+
+    def output_shape(self, x_shape: tuple[int, ...]) -> tuple[int, ...]:
+        if tuple(x_shape) != self.cos.shape:
+            raise QuantError(
+                f"a rotary for tensors of shape {self.cos.shape} cannot read one of shape "
+                f"{tuple(x_shape)}"
+            )
+        return self.cos.shape
+
+
+#: The most entries an embedding's table may have: as any table, 2**26.
+MAX_EMBEDDING_ENTRIES = 1 << 26
+
+
+@dataclass(frozen=True, eq=False)
+class EmbeddingLayer:
+    """The rows of a table read by token ids: for ids of shape (tokens,), a
+    tensor of (channels, 1, tokens) whose column ``t`` is row ``ids[t]``.
+
+    It computes nothing, as a constant does. Its table is part of the model.
+    """
+
+    #: int8, shape (vocabulary, channels).
+    rows: np.ndarray
+    table: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        rows = self.rows
+        if not isinstance(rows, np.ndarray) or rows.dtype != np.int8 or rows.ndim != 2:
+            raise QuantError("an embedding's rows are an int8 numpy array of (vocabulary, channels)")
+        if rows.size == 0 or rows.size > MAX_EMBEDDING_ENTRIES:
+            raise QuantError(
+                f"an embedding has 1 to {MAX_EMBEDDING_ENTRIES} entries, not {rows.size}"
+            )
+
+    @property
+    def vocab(self) -> int:
+        return int(self.rows.shape[0])
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, EmbeddingLayer):
+            return NotImplemented
+        return np.array_equal(self.rows, other.rows)
+
+    def output_shape(self, ids_shape: tuple[int, ...]) -> tuple[int, int, int]:
+        if len(ids_shape) != 1:
+            raise QuantError(f"an embedding reads ids of shape (tokens,), not {tuple(ids_shape)}")
+        return (int(self.rows.shape[1]), 1, int(ids_shape[0]))
+
+
+def check_ids(ids: np.ndarray, vocab: int) -> np.ndarray:
+    """Token ids as int64, refused unless each is below ``vocab``."""
+    if not isinstance(ids, np.ndarray) or not np.issubdtype(ids.dtype, np.integer):
+        raise QuantError("token ids are an integer numpy array")
+    ids = ids.astype(np.int64)
+    if ids.size and (ids.min() < 0 or ids.max() >= vocab):
+        raise QuantError(f"token ids are from 0 to {vocab - 1}")
+    return ids
 
 
 # --------------------------------------------------------------------------
@@ -1091,6 +1289,48 @@ def channel_dot_ref(a: np.ndarray, b: np.ndarray, params: DotParams) -> np.ndarr
     return saturate_ref(rescale_ref(channel_dot_accumulate_ref(a, b, params), params.shift))
 
 
+def product_accumulate_ref(a: np.ndarray, b: np.ndarray, params: ProductParams) -> np.ndarray:
+    """acc = a * b, element by element, in int64."""
+    _check_int8_array(a, "a")
+    _check_int8_array(b, "b")
+    params.output_shape(a.shape, b.shape)
+    return a.astype(np.int64) * b.astype(np.int64)
+
+
+def product_ref(a: np.ndarray, b: np.ndarray, params: ProductParams) -> np.ndarray:
+    """Product, rescale and saturate."""
+    return saturate_ref(rescale_ref(product_accumulate_ref(a, b, params), params.shift))
+
+
+def rotary_accumulate_ref(x: np.ndarray, params: RotaryParams) -> np.ndarray:
+    """acc = cos * x + sin * x', in int64. Written as the definition: a loop
+    over the channels."""
+    _check_int8_array(x, "x")
+    params.output_shape(x.shape)
+    partners = rotary_partners(x.shape[0], params.half)
+    x64 = x.astype(np.int64)
+    cos, sin = params.cos.astype(np.int64), params.sin.astype(np.int64)
+    acc = np.empty(x.shape, dtype=np.int64)
+    for c in range(x.shape[0]):
+        acc[c] = cos[c] * x64[c] + sin[c] * x64[partners[c]]
+    return acc
+
+
+def rotary_ref(x: np.ndarray, params: RotaryParams) -> np.ndarray:
+    """Rotary, rescale and saturate."""
+    return saturate_ref(rescale_ref(rotary_accumulate_ref(x, params), params.shift))
+
+
+def embedding_ref(ids: np.ndarray, layer: EmbeddingLayer) -> np.ndarray:
+    """The rows the ids name, as (channels, 1, tokens) int8."""
+    channels, _, tokens = layer.output_shape(ids.shape)
+    ids = check_ids(ids, layer.vocab)
+    out = np.empty((channels, 1, tokens), dtype=np.int8)
+    for t in range(tokens):
+        out[:, 0, t] = layer.rows[ids[t]]
+    return out
+
+
 @dataclass
 class SoftmaxHints:
     """Every value of a softmax average, in int64: what the prover supplies,
@@ -1126,14 +1366,18 @@ def softmax_hints_ref(
     per_group = channels // groups
     s64, v64 = scores.astype(np.int64), values.astype(np.int64).reshape(channels, keys)
     table = params.weights.astype(np.int64)
+    keep = params.keep(queries, keys)
     largest, arg, total = (np.empty((groups, queries), dtype=np.int64) for _ in range(3))
-    weight = np.empty((groups, queries, keys), dtype=np.int64)
+    weight = np.zeros((groups, queries, keys), dtype=np.int64)
     acc, y, r = (np.empty((channels, queries), dtype=np.int64) for _ in range(3))
     for g in range(groups):
         for i in range(queries):
             row = s64[g, i]
-            largest[g, i], arg[g, i] = row.max(), row.argmax()
-            weight[g, i] = table[row.max() - row]
+            kept = np.flatnonzero(keep[i])
+            # The largest of the kept scores, and the first kept key with it.
+            largest[g, i] = row[kept].max()
+            arg[g, i] = kept[np.argmax(row[kept])]
+            weight[g, i, kept] = table[largest[g, i] - row[kept]]
             total[g, i] = t = weight[g, i].sum()
             for c in range(g * per_group, (g + 1) * per_group):
                 acc[c, i] = (weight[g, i] * v64[c]).sum()
@@ -1165,9 +1409,12 @@ def softmax_hints(scores: np.ndarray, values: np.ndarray, params: SoftmaxParams)
     _check_int8_array(values, "values")
     channels, oh, ow = params.output_shape(scores.shape, values.shape)
     groups, queries, keys = scores.shape
-    s64 = scores.astype(np.int64)
+    keep = params.keep(queries, keys)[None]
+    # Below every int8 score, so that a key not kept is never the largest.
+    s64 = np.where(keep, scores.astype(np.int64), INT8_MIN - 1)
     largest, arg = s64.max(axis=2), s64.argmax(axis=2)
-    weight = params.weights.astype(np.int64)[largest[:, :, None] - s64]
+    distance = np.where(keep, largest[:, :, None] - s64, 0)
+    weight = np.where(keep, params.weights.astype(np.int64)[distance], 0)
     total = weight.sum(axis=2)
     # In float64, where numpy has a fast product. Every sum is an integer of
     # at most 255 * 128 * 8192, so it is exact.
@@ -1450,13 +1697,25 @@ def softmax_sums(
     groups, queries, keys = scores.shape
     per_group = channels // groups
     s = scores.cast(dtypes.int32)
-    table = Tensor(params.weights.astype(np.int32), device=scores.device)
-    weight = table[s.max(axis=2, keepdim=True) - s]
+    weight = softmax_weight_of(s, params, axis=2)
     # (groups, k, 1, j) * (groups, 1, i, j), summed over the keys j.
     v = values.cast(dtypes.int32).reshape(groups, per_group, 1, keys)
     acc = (v * weight.reshape(groups, 1, queries, keys)).sum(axis=3)
     total = weight.sum(axis=2).reshape(groups, 1, queries).expand(groups, per_group, queries)
     return acc.reshape(channels, oh, ow), total.reshape(channels, oh, ow)
+
+
+def softmax_weight_of(s: Tensor, params: SoftmaxParams, axis: int) -> Tensor:
+    """The weight of each score of int32 scores ``s`` whose last two axes
+    are (queries, keys): ``W[max - s]`` over the keys a query keeps, and 0
+    for the others. ``axis`` is the keys' axis."""
+    table = Tensor(params.weights.astype(np.int32), device=s.device)
+    if params.mask is None:
+        return table[s.max(axis=axis, keepdim=True) - s]
+    queries, keys = s.shape[-2:]
+    keep = Tensor(params.keep(queries, keys), device=s.device)
+    largest = keep.where(s, INT8_MIN - 1).max(axis=axis, keepdim=True)
+    return keep.where(table[keep.where(largest - s, 0)], 0)
 
 
 def rounded_quotient(acc: Tensor, total: Tensor) -> Tensor:
@@ -1470,6 +1729,61 @@ def rounded_quotient(acc: Tensor, total: Tensor) -> Tensor:
 def softmax_average(scores: Tensor, values: Tensor, params: SoftmaxParams) -> Tensor:
     """Softmax and the product after it. int8 in, int8 out."""
     return rounded_quotient(*softmax_sums(scores, values, params)).cast(dtypes.int8)
+
+
+def product_accumulate(a: Tensor, b: Tensor, params: ProductParams) -> Tensor:
+    """acc = a * b, as int32. `ProductParams` guarantees the result fits."""
+    _require_dtype(a, dtypes.int8, "a")
+    _require_dtype(b, dtypes.int8, "b")
+    params.output_shape(tuple(a.shape), tuple(b.shape))
+    return a.cast(dtypes.int32) * b.cast(dtypes.int32)
+
+
+def product(a: Tensor, b: Tensor, params: ProductParams) -> Tensor:
+    """Product, rescale and saturate."""
+    return saturate(rescale(product_accumulate(a, b, params), params.shift))
+
+
+def rotary_partner(x: Tensor, half: int) -> Tensor:
+    """Each channel's partner, in its place: the halves of each run of
+    ``2 * half`` channels exchanged. ``x`` may have a batch axis before the
+    channels."""
+    lead, (channels, *rest) = x.shape[:-3], x.shape[-3:]
+    runs = x.reshape(*lead, channels // (2 * half), 2, half, *rest)
+    return runs.flip(len(lead) + 1).reshape(x.shape)
+
+
+def rotary_accumulate(x: Tensor, params: RotaryParams) -> Tensor:
+    """acc = cos * x + sin * x', as int32. `RotaryParams` guarantees the
+    result fits."""
+    _require_dtype(x, dtypes.int8, "x")
+    params.output_shape(tuple(x.shape))
+    h = x.cast(dtypes.int32)
+    cos = Tensor(params.cos, device=x.device)
+    sin = Tensor(params.sin, device=x.device)
+    return cos * h + sin * rotary_partner(h, params.half)
+
+
+def rotary(x: Tensor, params: RotaryParams) -> Tensor:
+    """Rotary, rescale and saturate."""
+    return saturate(rescale(rotary_accumulate(x, params), params.shift))
+
+
+def embedding(ids: Tensor, layer: EmbeddingLayer) -> Tensor:
+    """The rows the ids name: int32 ids of (tokens,), or of (n, tokens) for a
+    batch, to int8 of (channels, 1, tokens) or (n, channels, 1, tokens).
+
+    A gather from a table of millions of rows, which tinygrad does as a sum
+    over all of them, so it is done in numpy: it is a copy, with no
+    arithmetic to differ."""
+    _require_dtype(ids, dtypes.int32, "ids")
+    values = check_ids(ids.numpy(), layer.vocab)
+    if values.ndim == 1:
+        out = embedding_ref(values, layer)
+    else:
+        layer.output_shape(values.shape[1:])
+        out = layer.rows[values].transpose(0, 2, 1)[:, :, None, :]
+    return Tensor(np.ascontiguousarray(out), device=ids.device)
 
 
 def concat(tensors: Sequence[Tensor], layer: ConcatLayer) -> Tensor:
@@ -1617,6 +1931,30 @@ class SoftmaxLayer:
     """A softmax average followed by an optional table activation."""
 
     softmax: SoftmaxParams
+    table: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class ProductLayer:
+    """A product of two tensors followed by an optional table activation."""
+
+    product: ProductParams
+    table: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class RotaryLayer:
+    """A rotary followed by an optional table activation."""
+
+    rotary: RotaryParams
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:

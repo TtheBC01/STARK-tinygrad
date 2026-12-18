@@ -23,8 +23,11 @@ from .quant import (
     ConvLayer,
     DenseLayer,
     DotLayer,
+    EmbeddingLayer,
     LayerNormLayer,
+    ProductLayer,
     QuantError,
+    RotaryLayer,
     SoftmaxLayer,
     TakeLayer,
 )
@@ -35,10 +38,13 @@ from .trace import (
     concat,
     constant,
     conv2d,
+    embedding,
     flatten,
     layer_norm,
     linear,
     max_pool2d,
+    product,
+    rotary,
     softmax_average,
     take,
 )
@@ -70,6 +76,9 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
             if isinstance(layer, ConstantLayer):
                 values.append(constant(layer.value, device=x.device))
                 continue
+            if isinstance(layer, EmbeddingLayer):
+                values.append(embedding(values[inputs[0]], layer.rows))
+                continue
             h = values[inputs[0]]
             if isinstance(layer, DenseLayer):
                 y = linear(h if len(h.shape) == 1 else flatten(h), layer.linear)
@@ -84,7 +93,14 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
                 )
             elif isinstance(layer, SoftmaxLayer):
                 softmax = layer.softmax
-                y = softmax_average(h, values[inputs[1]], softmax.weights, shape=softmax.shape)
+                y = softmax_average(
+                    h, values[inputs[1]], softmax.weights, shape=softmax.shape, mask=softmax.mask
+                )
+            elif isinstance(layer, ProductLayer):
+                y = product(h, values[inputs[1]], shift=layer.product.shift)
+            elif isinstance(layer, RotaryLayer):
+                r = layer.rotary
+                y = rotary(h, r.cos, r.sin, shift=r.shift, half=r.half)
             elif isinstance(layer, LayerNormLayer):
                 y = layer_norm(h, layer.norm)
             elif isinstance(layer, ConcatLayer):
@@ -141,13 +157,18 @@ def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
         left = h.reshape(n, groups, -1, pa, 1)
         right = inputs[1].cast(dtypes.int32).reshape(n, groups, -1, 1, pb)
         return (left * right).sum(axis=2)
+    if isinstance(layer, ProductLayer):
+        return h * inputs[1].cast(dtypes.int32)
+    if isinstance(layer, RotaryLayer):
+        r = layer.rotary
+        return int32(r.cos) * h + int32(r.sin) * quant.rotary_partner(h, r.half)
     if isinstance(layer, SoftmaxLayer):
         values = inputs[1].cast(dtypes.int32)
         channels, oh, ow = layer.softmax.output_shape(
             tuple(inputs[0].shape[1:]), tuple(values.shape[1:])
         )
         groups, queries, keys = inputs[0].shape[1:]
-        weight = int32(layer.softmax.weights)[h.max(axis=3, keepdim=True) - h]
+        weight = quant.softmax_weight_of(h, layer.softmax, axis=3)
         # (n, groups, k, 1, j) * (n, groups, 1, i, j), summed over the keys.
         products = values.reshape(n, groups, -1, 1, keys) * weight.unsqueeze(2)
         total = weight.sum(axis=3).unsqueeze(2)
@@ -169,6 +190,8 @@ def _move(layer: Layer, inputs: list[Tensor], x: Tensor) -> Tensor | None:
     if isinstance(layer, ConstantLayer):
         value = Tensor(layer.value, device=x.device)
         return value.unsqueeze(0).expand(x.shape[0], *value.shape).contiguous()
+    if isinstance(layer, EmbeddingLayer):
+        return quant.embedding(inputs[0], layer)
     return None
 
 
@@ -179,6 +202,10 @@ def _shift(layer: Layer) -> int:
         return layer.conv.shift
     if isinstance(layer, DotLayer):
         return layer.dot.shift
+    if isinstance(layer, ProductLayer):
+        return layer.product.shift
+    if isinstance(layer, RotaryLayer):
+        return layer.rotary.shift
     # A max pooling, a softmax and a layer normalization have none.
     return layer.shift if isinstance(layer, AddLayer) else 0
 
@@ -194,8 +221,13 @@ def _activate(pre: Tensor, table: np.ndarray | None) -> Tensor:
 def evaluate_steps(steps: Sequence[Step], x: Tensor) -> list[tuple[Tensor, Tensor]]:
     """Every operation on the int8 batch ``x``: the value it saturates, and
     its output. For one that computes nothing the two are the same."""
-    values, out = [x], []
-    for layer, inputs in steps:
+    values, out, first = [x], [], 0
+    if steps and isinstance(steps[0][0], EmbeddingLayer) and x.dtype == dtypes.int8:
+        # The embedding was taken outside, in numpy, and ``x`` is its output.
+        out.append((x, x))
+        values.append(x)
+        first = 1
+    for layer, inputs in steps[first:]:
         moved = _move(layer, [values[i] for i in inputs], x)
         if moved is not None:
             moved = moved.realize()
@@ -213,6 +245,17 @@ def evaluate_steps(steps: Sequence[Step], x: Tensor) -> list[tuple[Tensor, Tenso
     return out
 
 
+def embedder(layer: EmbeddingLayer) -> Callable[[np.ndarray], np.ndarray]:
+    """The embedding of a batch of ids, in numpy: a gather from a table that
+    may have millions of rows, which a compiled function cannot hold."""
+
+    def embed(ids: np.ndarray) -> np.ndarray:
+        rows = layer.rows[quant.check_ids(ids, layer.vocab)]
+        return np.ascontiguousarray(rows.transpose(0, 2, 1)[:, :, None, :])
+
+    return embed
+
+
 class Batched:
     """A function of a batch, compiled once for full batches. A smaller one,
     as the last may be, runs as it is.
@@ -221,10 +264,15 @@ class Batched:
     be read before then.
     """
 
-    def __init__(self, fn: Callable, batch: int) -> None:
+    def __init__(self, fn: Callable, batch: int, before: Callable | None = None) -> None:
         self.fn, self.batch, self.compiled = fn, batch, TinyJit(fn)
+        #: What is done to a batch in numpy before it goes in: an embedding,
+        #: which a compiled function cannot hold.
+        self.before = before
 
     def __call__(self, x: np.ndarray, device: str | None = None):
+        if self.before is not None:
+            x = self.before(x)
         part = Tensor(x, device=device).realize()
         return (self.compiled if part.shape[0] == self.batch else self.fn)(part)
 
@@ -242,8 +290,14 @@ def evaluate_batch(
     This is for measuring a model. It proves nothing and keeps nothing: use
     `run` and `prove` for that. The outputs are the ones `run` gives.
     """
-    if not isinstance(x, np.ndarray) or x.dtype != np.int8:
-        raise QuantError("a batch of inputs must be an int8 numpy array")
+    ids = description.vocab is not None
+    if not isinstance(x, np.ndarray) or (
+        not np.issubdtype(x.dtype, np.integer) if ids else x.dtype != np.int8
+    ):
+        raise QuantError(
+            "a batch of inputs must be an "
+            + ("integer numpy array of token ids" if ids else "int8 numpy array")
+        )
     if x.shape[1:] != description.input_shape or len(x) == 0:
         raise QuantError(
             f"a batch of inputs must have shape (n, {', '.join(map(str, description.input_shape))}), "
@@ -252,7 +306,7 @@ def evaluate_batch(
     if batch < 1:
         raise QuantError("batch must be at least 1")
     steps = steps_of(description.ops, description.input_name)
-
-    outputs = Batched(lambda part: evaluate_steps(steps, part)[-1][1], batch)
+    before = embedder(description.ops[0].layer) if ids else None
+    outputs = Batched(lambda part: evaluate_steps(steps, part)[-1][1], batch, before)
     parts = (x[start : start + batch] for start in range(0, len(x), batch))
     return np.concatenate([outputs(part, device).numpy() for part in parts])

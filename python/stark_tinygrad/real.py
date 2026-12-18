@@ -31,6 +31,12 @@ A block of a transformer, on tokens that are the places of a
     h = real.activation(real.conv2d(h, net.up), Tensor.gelu)
     x = real.add(x, real.conv2d(h, net.down))
 
+A model of text reads a batch of token ids, (n, tokens) integers, and its
+first layer is `embedding`, which gives (n, channels, 1, tokens): the tokens
+are the places. Rotary position encoding is `rotary`, attention to the
+tokens near each one a ``mask`` of `softmax_average`, and a gated
+feed-forward layer `product`.
+
 Nothing here is part of what a proof certifies.
 """
 
@@ -50,11 +56,15 @@ from .quant import (
     QuantError,
     TakeLayer,
     _pair,
+    check_ids,
+    rotary_partner,
+    rotary_partners,
 )
 
 LINEAR, CONV2D, ADD, MAX_POOL2D, AVG_POOL2D = "linear", "conv2d", "add", "max_pool2d", "avg_pool2d"
 CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM = "channel_dot", "softmax_average", "layer_norm"
 CONCAT, TAKE, CONSTANT = "concat", "take", "constant"
+PRODUCT, ROTARY, EMBEDDING = "product", "rotary", "embedding"
 #: A gain and an offset for each channel: a batch normalization, or the offset
 #: of a layer normalization. `fold_affines` leaves none in a record.
 AFFINE = "affine"
@@ -97,7 +107,16 @@ class RealOp:
     #: How a join joins, or which part is taken.
     move: ConcatLayer | TakeLayer | None = None
     #: A constant's values, in float64, of shape (channels, height, width).
+    #: An embedding's table, in float32, of (vocabulary, channels).
     value: np.ndarray | None = None
+    #: A rotary's numbers, in float64, of the shape of what it reads, and the
+    #: half of each run of channels it pairs.
+    cos: np.ndarray | None = None
+    sin: np.ndarray | None = None
+    half: int = 0
+    #: The keys a softmax's queries attend to, as booleans of (queries,
+    #: keys), or None for all.
+    mask: np.ndarray | None = None
 
 
 def _relu(x: Tensor) -> Tensor:
@@ -345,6 +364,14 @@ def _without(
 # --------------------------------------------------------------------------
 
 
+def embed(table: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """The rows of ``table`` that a batch of ids names, as (n, channels, 1,
+    tokens). In numpy: a gather from millions of rows, which tinygrad does as
+    a sum over all of them."""
+    rows = table[check_ids(ids, len(table))]
+    return np.ascontiguousarray(rows.transpose(0, 2, 1)[:, :, None, :])
+
+
 def _passes_channels(op: RealOp) -> bool:
     """Whether a layer's output holds each channel as its inputs do."""
     if op.activation is not None:
@@ -360,7 +387,8 @@ def streams(ops: list[RealOp]) -> list[list[int]]:
     The tensors of a set are tied together by adds, and by joins and parts of
     positions, which have nothing to do with the numbers as long as all they
     read and write have the same ones. What writes to the set from outside is
-    a convolution or a constant, whose own weights or values can be divided.
+    a convolution, a constant or a layer normalization, whose own weights,
+    values or gains can be divided.
     What reads it is a layer normalization, which is given the numbers, or a
     convolution or dense layer, whose weights can be multiplied. The model's
     input and output are in no set.
@@ -382,7 +410,9 @@ def streams(ops: list[RealOp]) -> list[list[int]]:
 
     def writes(t: int) -> bool:
         op = ops[t - 1]
-        return _passes_channels(op) or (op.kind in (CONV2D, CONSTANT) and op.activation is None)
+        return _passes_channels(op) or (
+            op.kind in (CONV2D, CONSTANT, LAYER_NORM) and op.activation is None
+        )
 
     found = []
     for tensors in sets.values():
@@ -414,6 +444,8 @@ def hold_channels(ops: list[RealOp], tensors: list[int], numbers: np.ndarray) ->
                 each = numbers.reshape(-1, *[1] * 3)
                 if op.kind == CONSTANT:
                     op = replace(op, value=op.value / each[:, 0])
+                elif op.kind == LAYER_NORM:
+                    op = replace(op, gain=op.gain / numbers)
                 else:
                     op = replace(op, weight=op.weight / each, bias=op.bias / numbers)
         out.append(op)
@@ -562,6 +594,11 @@ def layer_norm(x: Tensor, layer: nn.LayerNorm | nn.LayerNorm2d) -> Tensor:
         raise QuantError(
             f"{what} is over the {channels} channels alone, not {tuple(layer.normalized_shape)}"
         )
+    if (layer.weight is None) != (layer.bias is None):
+        raise QuantError(
+            f"{what} has gains and no offsets, or offsets and no gains, and tinygrad then uses "
+            "neither; give it both, the offsets zero where it has none"
+        )
     if isinstance(layer, nn.LayerNorm2d):
         out = layer(x)
     else:
@@ -572,7 +609,9 @@ def layer_norm(x: Tensor, layer: nn.LayerNorm | nn.LayerNorm2d) -> Tensor:
         op = RealOp(
             kind=LAYER_NORM, inputs=(recorder.index(x, what),), gain=gain, eps=float(layer.eps)
         )
-        if layer.bias is None:
+        # Offsets of zero are none: an affine that adds nothing could only
+        # become a layer of its own where an add reads the normalization.
+        if layer.bias is None or not _numpy(layer.bias).any():
             recorder.append(op, out)
         else:
             recorder.append_before(op, out)
@@ -610,12 +649,101 @@ def channel_dot(a: Tensor, b: Tensor, *, groups: int = 1) -> Tensor:
     return out
 
 
+def embedding(ids: Tensor, table: np.ndarray) -> Tensor:
+    """The rows of ``table``, real numbers of (vocabulary, channels), that a
+    batch of token ids names, as `st.embedding`: (n, tokens) ids give (n,
+    channels, 1, tokens). The ids are the model's input, and this is its
+    first layer."""
+    what = "an embedding"
+    table = table.numpy() if isinstance(table, Tensor) else np.asarray(table)
+    if table.dtype.kind != "f" or table.ndim != 2:
+        raise QuantError(f"{what}'s table is real numbers of (vocabulary, channels)")
+    if not isinstance(ids, Tensor) or dtypes.is_float(ids.dtype) or len(ids.shape) != 2:
+        raise QuantError(f"{what} reads a batch of token ids, integers of (n, tokens)")
+    table = table.astype(np.float32)
+    out = Tensor(embed(table, ids.numpy()), device=ids.device)
+    recorder = _active.get()
+    if recorder is not None:
+        if recorder.index(ids, what) != 0 or recorder.ops:
+            raise QuantError(f"{what} reads the model's input, and is its first layer")
+        recorder.append(RealOp(kind=EMBEDDING, inputs=(0,), value=table), out)
+    return out
+
+
+def product(a: Tensor, b: Tensor) -> Tensor:
+    """The product of two batches of one shape, element by element, as
+    `st.product`: the gate of a gated feed-forward layer."""
+    what = "a product"
+    for x in (a, b):
+        if not isinstance(x, Tensor) or not dtypes.is_float(x.dtype):
+            raise QuantError(f"{what} reads Tensors of real numbers")
+    if tuple(a.shape) != tuple(b.shape):
+        raise QuantError(f"{what} reads two batches of one shape, not {a.shape} and {b.shape}")
+    out = a * b
+    recorder = _active.get()
+    if recorder is not None:
+        inputs = (recorder.index(a, what), recorder.index(b, what))
+        recorder.append(RealOp(kind=PRODUCT, inputs=inputs), out)
+    return out
+
+
+def rotary(x: Tensor, cos: np.ndarray, sin: np.ndarray, *, half: int) -> Tensor:
+    """Rotary position encoding, as `st.rotary`: ``cos * x + sin * x'``,
+    where ``x'`` is the channel paired with each, ``half`` channels on in
+    each run of ``2 * half``. ``cos`` and ``sin`` are real numbers of the shape
+    of a sample, (channels, height, width), with the sign of the sine for
+    the first of each pair folded in: see `rotary_numbers`."""
+    what = "a rotary"
+    _batch(x, 4, what)
+    cos, sin = (np.asarray(a, dtype=np.float64) for a in (cos, sin))
+    if cos.shape != tuple(x.shape[1:]) or sin.shape != cos.shape:
+        raise QuantError(f"{what}'s numbers have the shape of a sample, {tuple(x.shape[1:])}")
+    if not isinstance(half, int) or isinstance(half, bool):
+        raise QuantError(f"{what}'s half is an integer, got {half!r}")
+    rotary_partners(int(x.shape[1]), half)
+    device = x.device
+    turned = Tensor(sin.astype(np.float32), device=device) * rotary_partner(x, half)
+    out = Tensor(cos.astype(np.float32), device=device) * x + turned
+    recorder = _active.get()
+    if recorder is not None:
+        op = RealOp(kind=ROTARY, inputs=(recorder.index(x, what),), cos=cos, sin=sin, half=half)
+        recorder.append(op, out)
+    return out
+
+
+def rotary_numbers(
+    channels: int, positions: int, *, head: int, base: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """The numbers of the rotary position encoding of Llama and ModernBERT,
+    for a (channels, 1, positions) tensor of heads of ``head`` channels: in
+    each head, channel ``i < head / 2`` is paired with ``i + head / 2``, and
+    both are turned by ``p * base**(-2i / head)`` at position ``p``. Give
+    ``half = head // 2`` to `rotary`."""
+    if head % 2 or channels % head:
+        raise QuantError(f"heads of {head} channels must be even and divide {channels}")
+    half = head // 2
+    i = np.arange(channels) % head % half
+    angle = np.arange(positions)[None, :] * base ** (-2.0 * i / head)[:, None]
+    first = (np.arange(channels) % head < half)[:, None]
+    cos = np.cos(angle)
+    sin = np.where(first, -np.sin(angle), np.sin(angle))
+    return cos.reshape(channels, 1, positions), sin.reshape(channels, 1, positions)
+
+
+def window_mask(tokens: int, reach: int) -> np.ndarray:
+    """Attention to the tokens at most ``reach`` away from each, and to
+    itself: a (tokens, tokens) boolean mask for `softmax_average`."""
+    position = np.arange(tokens)
+    return np.abs(position[:, None] - position[None, :]) <= reach
+
+
 def softmax_average(
     scores: Tensor,
     values: Tensor,
     *,
     temperature: float = 1.0,
     shape: tuple[int, int] | None = None,
+    mask: np.ndarray | None = None,
 ) -> Tensor:
     """Softmax over each row of ``scores / temperature``, and the average of
     ``values`` with the probabilities it gives, as `st.softmax_average`.
@@ -641,13 +769,24 @@ def softmax_average(
         raise QuantError(f"{what} with {queries} rows of scores cannot write places of shape {shape}")
     if not isinstance(temperature, (int, float)) or not 0 < temperature < float("inf"):
         raise QuantError(f"a softmax's temperature must be a positive number, got {temperature!r}")
-    probabilities = (scores / temperature).softmax(-1)
+    scaled = scores / temperature
+    if mask is not None:
+        mask = np.asarray(mask).astype(bool)
+        if mask.shape != (queries, keys) or not mask.any(axis=1).all():
+            raise QuantError(
+                f"{what}'s mask is booleans of (queries, keys), {(queries, keys)}, keeping a key "
+                "for every query"
+            )
+        scaled = Tensor(mask, device=scores.device).where(scaled, float("-inf"))
+    probabilities = scaled.softmax(-1)
     out = values.reshape(n, groups, channels // groups, keys) @ probabilities.transpose(2, 3)
     out = out.reshape(n, channels, *shape)
     recorder = _active.get()
     if recorder is not None:
         inputs = (recorder.index(scores, what), recorder.index(values, what))
-        op = RealOp(kind=SOFTMAX_AVERAGE, inputs=inputs, temperature=float(temperature))
+        op = RealOp(
+            kind=SOFTMAX_AVERAGE, inputs=inputs, temperature=float(temperature), mask=mask
+        )
         recorder.append(op, out)
     return out
 
@@ -827,6 +966,15 @@ def run_ops(ops: list[RealOp], x: Tensor) -> list[tuple[Tensor, Tensor]]:
         return Tensor(a.astype(np.float32), device=x.device)
 
     for op in ops:
+        if op.kind == EMBEDDING:
+            # In numpy, unless it was done already: then ``x`` is its output.
+            if dtypes.is_float(x.dtype):
+                pre = x
+            else:
+                pre = Tensor(embed(op.value, x.numpy()), device=x.device).realize()
+            out.append((pre, pre))
+            values.append(pre)
+            continue
         h = values[op.inputs[0]] if op.inputs else x
         if op.kind == CONV2D:
             pre = h.conv2d(
@@ -846,8 +994,16 @@ def run_ops(ops: list[RealOp], x: Tensor) -> list[tuple[Tensor, Tensor]]:
             pre = channel_dot(h, values[op.inputs[1]], groups=op.groups)
         elif op.kind == SOFTMAX_AVERAGE:
             pre = softmax_average(
-                h, values[op.inputs[1]], temperature=op.temperature, shape=op.shape[1:]
+                h,
+                values[op.inputs[1]],
+                temperature=op.temperature,
+                shape=op.shape[1:],
+                mask=op.mask,
             )
+        elif op.kind == PRODUCT:
+            pre = h * values[op.inputs[1]]
+        elif op.kind == ROTARY:
+            pre = float32(op.cos) * h + float32(op.sin) * rotary_partner(h, op.half)
         elif op.kind == CONCAT:
             pre = concat([values[t] for t in op.inputs], axis=op.move.axis, shape=op.move.shape)
         elif op.kind == TAKE:
@@ -875,11 +1031,17 @@ __all__ = [
     "concat",
     "constant",
     "conv2d",
+    "embed",
+    "embedding",
     "flatten",
     "layer_norm",
     "linear",
     "max_pool2d",
+    "product",
     "relu",
+    "rotary",
+    "rotary_numbers",
     "softmax_average",
     "take",
+    "window_mask",
 ]

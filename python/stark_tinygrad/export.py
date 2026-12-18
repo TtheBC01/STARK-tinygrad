@@ -35,12 +35,17 @@ from .quant import (
     DenseLayer,
     DotLayer,
     DotParams,
+    EmbeddingLayer,
     LayerNormLayer,
     LayerNormParams,
     LinearParams,
     MaxPoolLayer,
     MaxPoolParams,
+    ProductLayer,
+    ProductParams,
     QuantError,
+    RotaryLayer,
+    RotaryParams,
     SoftmaxLayer,
     SoftmaxParams,
     TakeLayer,
@@ -51,10 +56,13 @@ from .trace import (
     CONCAT,
     CONSTANT,
     CONV2D,
+    EMBEDDING,
     LAYER_NORM,
     LINEAR,
     MAX_POOL2D,
     MOVING_KINDS,
+    PRODUCT,
+    ROTARY,
     SOFTMAX_AVERAGE,
     TAKE,
     record,
@@ -78,6 +86,9 @@ WIRING_PARTS_BY_KIND = {
     CONCAT: (),
     TAKE: (),
     CONSTANT: (),
+    PRODUCT: (),
+    ROTARY: (),
+    EMBEDDING: (),
 }
 
 Layer = (
@@ -91,6 +102,9 @@ Layer = (
     | ConcatLayer
     | TakeLayer
     | ConstantLayer
+    | ProductLayer
+    | RotaryLayer
+    | EmbeddingLayer
 )
 KIND_OF_LAYER = {
     DenseLayer: LINEAR,
@@ -103,9 +117,12 @@ KIND_OF_LAYER = {
     ConcatLayer: CONCAT,
     TakeLayer: TAKE,
     ConstantLayer: CONSTANT,
+    ProductLayer: PRODUCT,
+    RotaryLayer: ROTARY,
+    EmbeddingLayer: EMBEDDING,
 }
 #: The kinds of operation that read two tensors.
-TWO_INPUT_KINDS = (ADD, CHANNEL_DOT, SOFTMAX_AVERAGE)
+TWO_INPUT_KINDS = (ADD, CHANNEL_DOT, SOFTMAX_AVERAGE, PRODUCT)
 
 
 @dataclass(frozen=True)
@@ -163,9 +180,12 @@ class OpDescription:
         | DotParams
         | SoftmaxParams
         | LayerNormParams
+        | ProductParams
+        | RotaryParams
         | ConcatLayer
         | TakeLayer
         | ConstantLayer
+        | EmbeddingLayer
         | None
     ):
         """The parameters of the layer; None for an add. A layer that computes
@@ -179,6 +199,8 @@ class OpDescription:
             CHANNEL_DOT: lambda: self.layer.dot,
             SOFTMAX_AVERAGE: lambda: self.layer.softmax,
             LAYER_NORM: lambda: self.layer.norm,
+            PRODUCT: lambda: self.layer.product,
+            ROTARY: lambda: self.layer.rotary,
         }.get(self.kind, lambda: None)()
 
     @property
@@ -215,6 +237,12 @@ class OpDescription:
             return self.layer.output_shape(input_shapes[0])
         if self.kind == CONSTANT:
             return self.layer.value.shape
+        if self.kind == PRODUCT:
+            return self.layer.product.output_shape(*input_shapes)
+        if self.kind == ROTARY:
+            return self.layer.rotary.output_shape(input_shapes[0])
+        if self.kind == EMBEDDING:
+            return self.layer.output_shape(input_shapes[0])
         if input_shapes[0] != input_shapes[1]:
             raise QuantError(f"{self.name}: an add needs two tensors of the same shape")
         return input_shapes[0]
@@ -230,6 +258,9 @@ class ModelDescription:
     #: The shape of the model's input. Left out, it is the input count of the
     #: first operation that reads it, which must be a dense layer.
     input_shape: tuple[int, ...] | None = None
+    #: For a model whose input is token ids, the vocabulary's size: the ids
+    #: are from 0 to one less. None for an int8 input.
+    vocab: int | None = None
     #: The shape of every tensor, by name, in the order they are produced.
     shapes: dict[str, tuple[int, ...]] = field(init=False, compare=False)
     #: The name of the model's input: the first tensor read that no operation
@@ -267,6 +298,22 @@ class ModelDescription:
                 raise QuantError(f"tensor {op.output!r} is produced twice")
             shapes[op.output] = op.output_shape([shapes[name] for name in op.inputs])
         object.__setattr__(self, "shapes", shapes)
+        readers = [op for op in self.ops if self.input_name in op.inputs]
+        if self.vocab is not None:
+            if not isinstance(self.vocab, (int, np.integer)) or self.vocab < 1:
+                raise QuantError(f"a vocabulary's size is a positive integer, not {self.vocab!r}")
+            object.__setattr__(self, "vocab", int(self.vocab))
+            if len(shape) != 1:
+                raise QuantError("token ids have one dimension")
+            if readers != [self.ops[0]] or self.ops[0].kind != EMBEDDING:
+                raise QuantError("token ids are read by the model's first layer, an embedding, alone")
+            if self.ops[0].layer.vocab != self.vocab:
+                raise QuantError(
+                    f"the embedding has {self.ops[0].layer.vocab} rows, and the vocabulary "
+                    f"{self.vocab} tokens"
+                )
+        elif any(op.kind == EMBEDDING for op in self.ops):
+            raise QuantError("an embedding reads token ids, and this model's input is not ids")
 
     @property
     def output_name(self) -> str:
@@ -318,6 +365,9 @@ class ModelDescription:
                 entry["inputs"] = list(op.inputs)
                 entry["output"] = op.output
                 entry["weights"] = [int(w) for w in op.params.weights]
+                if op.params.mask is not None:
+                    entry["mask"] = True
+                    weights[f"{op.name}.mask"] = op.params.mask
             elif op.kind == LAYER_NORM:
                 entry["input"] = op.input
                 entry["output"] = op.output
@@ -337,6 +387,21 @@ class ModelDescription:
             elif op.kind == CONSTANT:
                 entry["output"] = op.output
                 weights[f"{op.name}.value"] = op.layer.value
+            elif op.kind == PRODUCT:
+                entry["inputs"] = list(op.inputs)
+                entry["output"] = op.output
+                entry["shift"] = int(op.params.shift)
+            elif op.kind == ROTARY:
+                entry["input"] = op.input
+                entry["output"] = op.output
+                entry["shift"] = int(op.params.shift)
+                entry["half"] = int(op.params.half)
+                weights[f"{op.name}.cos"] = op.params.cos
+                weights[f"{op.name}.sin"] = op.params.sin
+            elif op.kind == EMBEDDING:
+                entry["input"] = op.input
+                entry["output"] = op.output
+                weights[f"{op.name}.rows"] = op.layer.rows
             elif op.kind == MAX_POOL2D:
                 # No weights and no rescale: there is nothing to shift.
                 entry["input"] = op.input
@@ -363,7 +428,8 @@ class ModelDescription:
             "quantization": quant.SPEC_ID,
             "tensors": [
                 {"name": name, "shape": list(shape), "scale": 0}
-                for name, shape in self.shapes.items()
+                | ({"vocab": self.vocab} if self.vocab is not None and k == 0 else {})
+                for k, (name, shape) in enumerate(self.shapes.items())
             ],
             "operations": operations,
         }
@@ -375,6 +441,7 @@ class ModelDescription:
         """Reads back what :meth:`write` wrote."""
         model_dir = Path(model_dir)
         input_shape, entries = read_layers(model_dir)
+        vocab = read_vocab(model_dir)
         with np.load(model_dir / "wiring.npz") as wiring:
             ops = tuple(
                 OpDescription(
@@ -386,7 +453,7 @@ class ModelDescription:
                 )
                 for entry in entries
             )
-        return cls(ops=ops, input_shape=input_shape)
+        return cls(ops=ops, input_shape=input_shape, vocab=vocab)
 
 
 def _integers(values: list, dtype: type) -> np.ndarray:
@@ -397,6 +464,15 @@ def _integers(values: list, dtype: type) -> np.ndarray:
         return np.array(values, dtype=dtype)
     except OverflowError as error:
         raise QuantError(f"a table in model.json does not fit {np.dtype(dtype).name}") from error
+
+
+def read_vocab(model_dir: Path) -> int | None:
+    """The vocabulary's size, for a model whose input is token ids."""
+    description = json.loads((Path(model_dir) / "model.json").read_text())
+    vocab = description["tensors"][0].get("vocab")
+    if vocab is not None and type(vocab) is not int:
+        raise QuantError("a vocabulary's size in model.json is an integer")
+    return vocab
 
 
 def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
@@ -429,10 +505,20 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 channels = shapes[op["inputs"][0]][0]
                 layer = DotLayer(dot=DotParams(channels, op["shift"], op["groups"]), table=table)
             elif kind == SOFTMAX_AVERAGE:
+                mask = weights[f"{name}.mask"] if op.get("mask") is True else None
                 params = SoftmaxParams(
-                    _integers(op["weights"], np.uint8), shapes[op["output"]][1:]
+                    _integers(op["weights"], np.uint8), shapes[op["output"]][1:], mask
                 )
                 layer = SoftmaxLayer(softmax=params, table=table)
+            elif kind == PRODUCT:
+                layer = ProductLayer(product=ProductParams(op["shift"]), table=table)
+            elif kind == ROTARY:
+                params = RotaryParams(
+                    weights[f"{name}.cos"], weights[f"{name}.sin"], op["shift"], op["half"]
+                )
+                layer = RotaryLayer(rotary=params, table=table)
+            elif kind == EMBEDDING:
+                layer = EmbeddingLayer(weights[f"{name}.rows"])
             elif kind == LAYER_NORM:
                 params = LayerNormParams(
                     weights[f"{name}.scale"], weights[f"{name}.gain"], op["shift"]
@@ -675,6 +761,9 @@ HINT_PARTS_BY_KIND = {
     CONCAT: (),
     TAKE: (),
     CONSTANT: (),
+    PRODUCT: HINT_PARTS,
+    ROTARY: HINT_PARTS,
+    EMBEDDING: (),
 }
 #: Every hint, of any operation. These are int64 in ``witness.npz``.
 ALL_HINT_PARTS = (
@@ -812,7 +901,11 @@ def evaluate_ref(
     and are the spec's reference on tensors of the declared shapes. This is
     the independent re-evaluation that an exported model is checked against.
     """
-    if x.dtype != np.int8 or x.size != description.n_in:
+    if description.vocab is not None:
+        # The embedding checks each id against its rows.
+        if x.size != description.n_in:
+            raise QuantError(f"x must be {description.n_in} token ids")
+    elif x.dtype != np.int8 or x.size != description.n_in:
         raise QuantError(f"x must be an int8 array of {description.n_in} elements")
     tensors = {description.input_name: x.reshape(-1)}
     values = []
@@ -845,6 +938,16 @@ def evaluate_ref(
             layer = MovedValues(quant.take_ref(x, op.layer).reshape(-1))
         elif op.kind == CONSTANT:
             layer = MovedValues(op.layer.value.reshape(-1))
+        elif op.kind == EMBEDDING:
+            layer = MovedValues(quant.embedding_ref(inputs[0], op.layer).reshape(-1))
+        elif op.kind == PRODUCT:
+            a, b = (x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs))
+            acc = quant.product_accumulate_ref(a, b, op.params)
+            layer = dot_values(op, a, b, acc, quant.rescale_ref(acc, op.params.shift))
+        elif op.kind == ROTARY:
+            x = inputs[0].reshape(description.shapes[op.input])
+            acc = quant.rotary_accumulate_ref(x, op.params)
+            layer = layer_values(op, x, acc, quant.rescale_ref(acc, op.params.shift))
         elif op.kind == LAYER_NORM:
             layer = norm_values(op, inputs[0].reshape(description.shapes[op.input]))
         else:
@@ -872,10 +975,15 @@ def evaluate_ref(
     return values
 
 
-def _probe_input(shape: tuple[int, ...]) -> np.ndarray:
+def _probe_input(shape: tuple[int, ...], vocab: int | None = None) -> np.ndarray:
     """A fixed input that exercises the extremes."""
     rng = np.random.default_rng(0x5EED)
     n_in = int(np.prod(shape))
+    if vocab is not None:
+        ids = rng.integers(0, vocab, size=n_in)
+        ids[rng.random(n_in) < 0.1] = 0
+        ids[rng.random(n_in) < 0.1] = vocab - 1
+        return ids.astype(np.int32).reshape(shape)
     x = rng.integers(-128, 128, size=n_in, dtype=np.int64)
     x[rng.random(n_in) < 0.1] = -128
     x[rng.random(n_in) < 0.1] = 127
@@ -883,9 +991,17 @@ def _probe_input(shape: tuple[int, ...]) -> np.ndarray:
 
 
 def export(
-    model: Callable[[Tensor], Tensor], input_shape: tuple[int, ...] | int, *, device: str | None = None
+    model: Callable[[Tensor], Tensor],
+    input_shape: tuple[int, ...] | int,
+    *,
+    vocab: int | None = None,
+    device: str | None = None,
 ) -> ModelDescription:
     """Records ``model`` and returns its description.
+
+    For a model of text, whose input is token ids read by an `embedding`,
+    ``input_shape`` is the number of tokens and ``vocab`` the vocabulary's
+    size.
 
     The model is called once on a probe input. The description is then
     evaluated in numpy from its own arrays, and every accumulator must equal
@@ -896,7 +1012,9 @@ def export(
         raise QuantError(
             "a model's input has one dimension, or three: (channels, height, width)"
         )
-    probe = _probe_input(shape)
+    if vocab is not None and len(shape) != 1:
+        raise QuantError("token ids have one dimension: the number of tokens")
+    probe = _probe_input(shape, vocab)
     recorded = record(model, Tensor(probe, device=device))
 
     ops = []
@@ -917,6 +1035,10 @@ def export(
             layer, wiring = SoftmaxLayer(softmax=op.params, table=op.table), {}
         elif op.kind == LAYER_NORM:
             layer, wiring = LayerNormLayer(norm=op.params, table=op.table), {}
+        elif op.kind == PRODUCT:
+            layer, wiring = ProductLayer(product=op.params, table=op.table), {}
+        elif op.kind == ROTARY:
+            layer, wiring = RotaryLayer(rotary=op.params, table=op.table), {}
         elif op.kind in MOVING_KINDS:
             layer, wiring = op.params, {}
         else:
@@ -925,7 +1047,7 @@ def export(
             )
             wiring = {}
         ops.append(OpDescription(layer=layer, wiring=wiring, **common))
-    description = ModelDescription(ops=tuple(ops), input_shape=shape)
+    description = ModelDescription(ops=tuple(ops), input_shape=shape, vocab=vocab)
 
     for k, (got, want) in enumerate(zip(recorded.ops, evaluate_ref(description, probe))):
         checks = [("output", got.output.numpy(), want.y)]

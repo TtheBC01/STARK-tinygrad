@@ -40,6 +40,8 @@ from .trace import (
     LAYER_NORM,
     MAX_POOL2D,
     MOVING_KINDS,
+    PRODUCT,
+    ROTARY,
     SOFTMAX_AVERAGE,
     TAKE,
     record,
@@ -86,6 +88,9 @@ class Witness:
                 arrays[f"{op.name}.{part}"] = getattr(layer, part)
         for key, array in arrays.items():
             expected = np.int64 if key.rsplit(".", 1)[-1] in ALL_HINT_PARTS else np.int8
+            if key == description.input_name and description.vocab is not None:
+                # Token ids.
+                expected = np.int32
             if array.dtype != expected:
                 raise QuantError(f"witness array {key} must be {np.dtype(expected).name}")
             if array.ndim != 1:
@@ -100,7 +105,7 @@ class Witness:
 def _same_params(a, b, kind: str) -> bool:
     if a is b:
         return True
-    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM, *MOVING_KINDS):
+    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM, PRODUCT, ROTARY, *MOVING_KINDS):
         return a == b
     if kind == MAX_POOL2D:
         return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
@@ -168,7 +173,7 @@ def run(
             values = scaled_add_values(op, inputs[0], inputs[1], acc, q)
         elif op.kind == ADD:
             values = add_values(op, inputs[0], inputs[1], q)
-        elif op.kind == CHANNEL_DOT:
+        elif op.kind in (CHANNEL_DOT, PRODUCT):
             acc = got.acc.numpy().astype(np.int64)
             values = dot_values(op, inputs[0], inputs[1], acc, q)
         elif op.kind == SOFTMAX_AVERAGE:

@@ -35,8 +35,16 @@ from tinygrad import Tensor
 from tinygrad.helpers import TRAINING
 
 from . import ptq, quant, real
-from .evaluate import Batched, Step, evaluate_batch, evaluate_steps, model_from_steps, steps_of
-from .export import ModelDescription, export, read_layers
+from .evaluate import (
+    Batched,
+    Step,
+    embedder,
+    evaluate_batch,
+    evaluate_steps,
+    model_from_steps,
+    steps_of,
+)
+from .export import ModelDescription, export, read_layers, read_vocab
 from .quant import (
     INT8_MAX,
     INT8_MIN,
@@ -47,11 +55,16 @@ from .quant import (
     DenseLayer,
     DotLayer,
     DotParams,
+    EmbeddingLayer,
     LayerNormLayer,
     LinearParams,
     MaxPoolLayer,
     MaxPoolParams,
+    ProductLayer,
+    ProductParams,
     QuantError,
+    RotaryLayer,
+    RotaryParams,
     SoftmaxLayer,
     SoftmaxParams,
 )
@@ -62,9 +75,12 @@ from .real import (
     CONCAT,
     CONSTANT,
     CONV2D,
+    EMBEDDING,
     LAYER_NORM,
     LINEAR,
     MAX_POOL2D,
+    PRODUCT,
+    ROTARY,
     SOFTMAX_AVERAGE,
     TAKE,
     RealOp,
@@ -88,6 +104,9 @@ CHECK_TOLERANCE = 1e-3
 #: A difference that is always allowed, as a share of the largest output.
 #: Folding and float32 rounding give about a millionth.
 ROUNDING_TOLERANCE = 1e-5
+#: The scale of a rotary's integers: a cosine of 1 is 2**14, well inside the
+#: 15 bits they may have.
+ROTARY_SCALE = 14
 
 
 # --------------------------------------------------------------------------
@@ -190,8 +209,11 @@ class Quantized:
 
     def to_input(self, x: np.ndarray | Tensor) -> np.ndarray:
         """Real inputs, one or a batch, as the int8 the model reads: rounded
-        to nearest, and cut to the int8 range."""
+        to nearest, and cut to the int8 range. Token ids are read as they
+        are, as int32."""
         x = x.numpy() if isinstance(x, Tensor) else np.asarray(x)
+        if self.description.vocab is not None:
+            return quant.check_ids(x, self.description.vocab).astype(np.int32)
         if x.dtype.kind != "f":
             raise QuantError(f"to_input takes real numbers, got {x.dtype}")
         return ptq.quantize_values(x, self.input_scale)
@@ -239,6 +261,7 @@ def load_quantized(directory: Path, *, device: str | None = None) -> Quantized:
     if version != QUANTIZED_SCHEMA_VERSION:
         raise QuantError(f"{QUANTIZED_FILE} has version {version!r}, not {QUANTIZED_SCHEMA_VERSION}")
     input_shape, entries = read_layers(directory)
+    vocab = read_vocab(directory)
     index, steps = {"t0": 0}, []
     for k, entry in enumerate(entries):
         unknown = [name for name in entry["inputs"] if name not in index]
@@ -246,7 +269,7 @@ def load_quantized(directory: Path, *, device: str | None = None) -> Quantized:
             raise QuantError(f"{directory} does not hold a model written by this package")
         steps.append((entry["layer"], tuple(index[name] for name in entry["inputs"])))
         index[entry["output"]] = k + 1
-    description = export(model_from_steps(steps), input_shape, device=device)
+    description = export(model_from_steps(steps), input_shape, vocab=vocab, device=device)
     report = dict(contents["report"])
     # A percentile is a number, and the other way of measuring a word.
     report["scores"] = {p: float(s) for p, s in report["scores"]}
@@ -320,7 +343,12 @@ def _errors(value: Tensor, scales: Tensor) -> Tensor:
 
 
 def _least_error_sizes(
-    ops: list[RealOp], samples: np.ndarray, largest: list[tuple[float, float]], batch: int, device
+    ops: list[RealOp],
+    samples: np.ndarray,
+    largest: list[tuple[float, float]],
+    batch: int,
+    device,
+    before: Callable | None = None,
 ) -> list[tuple[float, float]]:
     """For each layer's value before its activation and after, the size that
     stands for the scale of least error: the largest value it holds."""
@@ -341,7 +369,7 @@ def _least_error_sizes(
         ]
         return Tensor.stack(*rows).realize()
 
-    run = Batched(errors, batch)
+    run = Batched(errors, batch, before)
     total = np.zeros((2 * len(ops), ERROR_SCALES))
     for start in range(0, len(samples), batch):
         total += run(samples[start : start + batch], device).numpy()
@@ -354,7 +382,12 @@ def _least_error_sizes(
 
 
 def _channel_sizes(
-    ops: list[RealOp], streams: list[list[int]], samples: np.ndarray, batch: int, device
+    ops: list[RealOp],
+    streams: list[list[int]],
+    samples: np.ndarray,
+    batch: int,
+    device,
+    before: Callable | None = None,
 ) -> list[np.ndarray]:
     """For each stream, how large each of its channels gets: the root mean
     square over the samples, in whichever of its tensors that is largest."""
@@ -366,7 +399,7 @@ def _channel_sizes(
             for tensors in streams
         ]
 
-    run, total = Batched(squares, batch), [0.0] * len(streams)
+    run, total = Batched(squares, batch, before), [0.0] * len(streams)
     for start in range(0, len(samples), batch):
         for k, part in enumerate(run(samples[start : start + batch], device)):
             total[k] = total[k] + part.numpy().astype(np.float64)
@@ -542,7 +575,29 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
         f_pre = given[1]
         table, f_y = _table(op, f_pre, size_out)
         weights = quant.softmax_weights(f_x, op.temperature)
-        layer = SoftmaxLayer(SoftmaxParams(weights, op.shape[1:]), table)
+        mask = None if op.mask is None else op.mask.astype(np.uint8)
+        layer = SoftmaxLayer(SoftmaxParams(weights, op.shape[1:], mask), table)
+    elif op.kind == PRODUCT:
+        # As a channel dot's: a product has both scales.
+        f_pre = min(ptq.scale_for(size), sum(given) - 1)
+        if f_pre < 0:
+            raise QuantError("both of its inputs are at scale 0, which leaves no shift")
+        shift = sum(given) - f_pre
+        table, f_y = _table(op, f_pre, size_out)
+        layer = ProductLayer(ProductParams(shift), table)
+    elif op.kind == ROTARY:
+        cos, sin = (
+            np.rint(a * 2.0**ROTARY_SCALE).astype(np.int32) for a in (op.cos, op.sin)
+        )
+        f_pre = min(ptq.scale_for(size), f_x + ROTARY_SCALE - 1)
+        shift = f_x + ROTARY_SCALE - f_pre
+        table, f_y = _table(op, f_pre, size_out)
+        layer = RotaryLayer(RotaryParams(cos, sin, shift, op.half), table)
+    elif op.kind == EMBEDDING:
+        # The largest entry of the whole table, and not only of the rows the
+        # samples read, so that no row is cut.
+        f_pre = f_y = ptq.scale_for(float(np.abs(op.value).max()))
+        layer = EmbeddingLayer(ptq.quantize_values(op.value, f_pre))
     elif op.kind == LAYER_NORM:
         f_pre = ptq.scale_for(size)
         table, f_y = _table(op, f_pre, size_out)
@@ -581,18 +636,20 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
 def _compare(ops, run, converted, sizes, samples, device) -> tuple[TensorReport, ...]:
     """Runs both models on the samples and compares them, tensor by tensor."""
     choices, input_scale = converted.choices, converted.scales[0]
+    first = converted.steps[0][0]
+    ids = isinstance(first, EmbeddingLayer)
 
     def held(x: Tensor) -> list[tuple[Tensor, Tensor]]:
         values = evaluate_steps(converted.steps, x)
         return [values[choice.tensor - 1] for choice in choices]
 
-    run_int8 = Batched(held, run.batch)
+    run_int8 = Batched(held, run.batch, embedder(first) if ids else None)
     counts = np.zeros(len(ops))
     saturated, squares, magnitudes = (np.zeros(len(ops)) for _ in range(3))
     for start in range(0, len(samples), run.batch):
         part = samples[start : start + run.batch]
         reals = run(part, device)
-        integers = run_int8(ptq.quantize_values(part, input_scale), device)
+        integers = run_int8(part if ids else ptq.quantize_values(part, input_scale), device)
         for k, ((_, want), (q, got), choice) in enumerate(zip(reals, integers, choices)):
             q = q.numpy()
             want = want.numpy().astype(np.float64)
@@ -625,6 +682,13 @@ def _compare(ops, run, converted, sizes, samples, device) -> tuple[TensorReport,
 
 def _checked_samples(samples) -> np.ndarray:
     samples = samples.numpy() if isinstance(samples, Tensor) else np.asarray(samples)
+    if samples.dtype.kind in "iu":
+        # Token ids, for a model of text.
+        if samples.ndim != 2 or 0 in samples.shape:
+            raise QuantError(f"token ids are a batch of shape (n, tokens), got {samples.shape}")
+        if samples.min() < 0 or samples.max() > np.iinfo(np.int32).max:
+            raise QuantError("token ids are not negative")
+        return samples.astype(np.int32)
     if samples.dtype.kind != "f":
         raise QuantError(f"samples must be real numbers, as the model reads them, got {samples.dtype}")
     if samples.ndim not in (2, 4) or 0 in samples.shape:
@@ -721,12 +785,17 @@ def quantize(
             "statistics; quantize outside of Context(TRAINING=1)"
         )
     samples = _checked_samples(samples)
+    ids = samples.dtype == np.int32
     percentiles = _checked_percentiles(percentile)
     if len(percentiles) > 1 and score is None:
         raise QuantError("to choose among several percentiles, give a score")
     if batch < 1:
         raise QuantError("batch must be at least 1")
-    if input_scale is None:
+    if ids:
+        if input_scale is not None:
+            raise QuantError("token ids have no scale")
+        input_scale = 0
+    elif input_scale is None:
         input_scale = _input_scale(samples)
     elif not isinstance(input_scale, int) or not 0 <= input_scale <= ptq.MAX_SCALE:
         raise QuantError(f"input_scale must be an integer from 0 to {ptq.MAX_SCALE}")
@@ -736,7 +805,18 @@ def quantize(
 
     batch = min(batch, len(samples))
     ops, output = real.record_real(model, Tensor(samples[:batch], device=device))
-    run = Batched(lambda x: real.run_ops(ops, x), batch)
+    vocab = None
+    if ids:
+        if ops[0].kind != EMBEDDING:
+            raise QuantError("a model that reads token ids begins with an embedding")
+        vocab = len(ops[0].value)
+
+        def before(x: np.ndarray) -> np.ndarray:
+            return real.embed(ops[0].value, x)
+
+    else:
+        before = None
+    run = Batched(lambda x: real.run_ops(ops, x), batch, before)
     # The layers were noted on the first batch. A model that does something
     # else to other inputs, as one that branches on its data may, is not the
     # record, and the int8 model would silently follow the record. So every
@@ -750,10 +830,10 @@ def quantize(
 
     streams = real.streams(ops) if channel_numbers > 1 else []
     if streams:
-        channels = _channel_sizes(ops, streams, samples, batch, device)
+        channels = _channel_sizes(ops, streams, samples, batch, device, before)
         for tensors, each in zip(streams, channels):
             ops = real.hold_channels(ops, tensors, ptq.channel_scales(each, channel_numbers))
-        run = Batched(lambda x: real.run_ops(ops, x), batch)
+        run = Batched(lambda x: real.run_ops(ops, x), batch, before)
         # It must still be the same model.
         _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
 
@@ -762,12 +842,14 @@ def quantize(
         numbers.append(100.0)
     sizes = _measure(ops, run, samples, numbers, device)
     if LEAST_ERROR in percentiles:
-        sizes[LEAST_ERROR] = _least_error_sizes(ops, samples, sizes[100.0], batch, device)
+        sizes[LEAST_ERROR] = _least_error_sizes(
+            ops, samples, sizes[100.0], batch, device, before
+        )
     shape = tuple(samples.shape[1:])
     best, best_score, scores = None, None, {}
     for p in percentiles:
         converted = _choose(ops, sizes[p], shape, input_scale)
-        description = export(model_from_steps(converted.steps), shape, device=device)
+        description = export(model_from_steps(converted.steps), shape, vocab=vocab, device=device)
         scales = dict(zip(description.shapes, converted.scales, strict=True))
         candidate = Quantized(description, scales, Report(len(samples), p, {}, ()))
         if score is not None:

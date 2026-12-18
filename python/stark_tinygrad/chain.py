@@ -159,7 +159,11 @@ def segment(
                 f"{MAX_SEGMENT_OPS}. Cut it further"
             )
         input_name = description.input_name if start == 0 else description.ops[start - 1].output
-        part = ModelDescription(ops=tuple(ops), input_shape=description.shapes[input_name])
+        part = ModelDescription(
+            ops=tuple(ops),
+            input_shape=description.shapes[input_name],
+            vocab=description.vocab if start == 0 else None,
+        )
         if part.input_name != input_name:
             raise AssertionError(f"segment {index} reads {part.input_name}, not {input_name}")
         segments.append(part)

@@ -14,6 +14,9 @@ Called normally, the functions just compute, with tinygrad. Called while a
 keep every intermediate tensor. The exporter and the run mode are both a
 recorded call of the model; neither looks inside tinygrad.
 
+A model of a text reads token ids, int32, and its first layer is the
+`embedding` that turns them into int8 tensors; nothing else reads them.
+
 A recorded model is a graph of layers. A layer may read the model's input or
 the output of any earlier layer, and a tensor may be read more than once. A
 tensor is recognised by identity, so a model that applies a tinygrad
@@ -37,10 +40,13 @@ from .quant import (
     ConstantLayer,
     ConvParams,
     DotParams,
+    EmbeddingLayer,
     LayerNormParams,
     LinearParams,
     MaxPoolParams,
+    ProductParams,
     QuantError,
+    RotaryParams,
     SoftmaxParams,
     TakeLayer,
 )
@@ -48,9 +54,10 @@ from .quant import (
 LINEAR, CONV2D, ADD, MAX_POOL2D = "linear", "conv2d", "add", "max_pool2d"
 CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM = "channel_dot", "softmax_average", "layer_norm"
 CONCAT, TAKE, CONSTANT = "concat", "take", "constant"
+PRODUCT, ROTARY, EMBEDDING = "product", "rotary", "embedding"
 #: The kinds that compute nothing. They have no activation, and no values but
 #: their output.
-MOVING_KINDS = (CONCAT, TAKE, CONSTANT)
+MOVING_KINDS = (CONCAT, TAKE, CONSTANT, EMBEDDING)
 
 
 @dataclass
@@ -68,9 +75,12 @@ class RecordedOp:
         | DotParams
         | SoftmaxParams
         | LayerNormParams
+        | ProductParams
+        | RotaryParams
         | ConcatLayer
         | TakeLayer
         | ConstantLayer
+        | EmbeddingLayer
     )
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
@@ -108,6 +118,8 @@ class Recorder:
         self._known: dict[int, int] = {id(x): 0}
         self._alive: list[Tensor] = [x]
         self._read: set[int] = set()
+        #: Whether the input is token ids, which an embedding alone reads.
+        self.ids = x.dtype == dtypes.int32
         #: What the model returned: its last layer's output, as the model
         #: shaped it.
         self.result: Tensor | None = None
@@ -136,6 +148,8 @@ class Recorder:
                 "layer, unchanged. A tensor that went through any other operation is not one "
                 "the proof can account for."
             )
+        if index == 0 and self.ids:
+            raise QuantError(f"{what} cannot read token ids: an embedding reads them, and nothing else")
         return index
 
     def _append(self, kind, params, inputs, tensors, acc, q) -> Tensor:
@@ -196,6 +210,18 @@ class Recorder:
         q = quant.rounded_quotient(acc, total).realize()
         return self._append(SOFTMAX_AVERAGE, params, inputs, (scores, values), acc, q)
 
+    def product(self, a: Tensor, b: Tensor, params: ProductParams) -> Tensor:
+        ia, ib = self._require(a, "a product"), self._require(b, "a product")
+        acc = quant.product_accumulate(a, b, params).realize()
+        q = quant.rescale(acc, params.shift).realize()
+        return self._append(PRODUCT, params, (ia, ib), (a, b), acc, q)
+
+    def rotary(self, x: Tensor, params: RotaryParams) -> Tensor:
+        index = self._require(x, "a rotary")
+        acc = quant.rotary_accumulate(x, params).realize()
+        q = quant.rescale(acc, params.shift).realize()
+        return self._append(ROTARY, params, (index,), (x,), acc, q)
+
     def layer_norm(self, x: Tensor, params: LayerNormParams) -> Tensor:
         index = self._require(x, "a layer normalization")
         params.output_shape(tuple(x.shape))
@@ -237,6 +263,13 @@ class Recorder:
     def constant(self, layer: ConstantLayer) -> Tensor:
         value = Tensor(layer.value, device=self.input.device)
         return self._append_moved(CONSTANT, layer, (), (), value)
+
+    def embedding(self, ids: Tensor, layer: EmbeddingLayer) -> Tensor:
+        if not self.ids or not isinstance(ids, Tensor) or self._known.get(id(ids)) != 0:
+            raise QuantError("an embedding reads the model's input, which must be token ids")
+        if self.ops:
+            raise QuantError("an embedding of the token ids is the model's first layer")
+        return self._append_moved(EMBEDDING, layer, (0,), (ids,), quant.embedding(ids, layer))
 
     def activation(self, x: Tensor, table: np.ndarray) -> Tensor:
         index = self._require(x, "an activation")
@@ -337,6 +370,7 @@ def softmax_average(
     weights: np.ndarray,
     *,
     shape: tuple[int, int] | None = None,
+    mask: np.ndarray | None = None,
 ) -> Tensor:
     """Softmax over each row of ``scores``, and the average of ``values``
     with the probabilities it gives, as one operation.
@@ -347,14 +381,54 @@ def softmax_average(
     gives for the scores' scale. The output has the values' channels and
     scale, and a position for each query. ``shape`` is its height and width;
     left out, it is the values', which takes as many queries as keys.
+
+    ``mask``, uint8 or bool of (queries, keys), keeps for each query the keys
+    it may attend to: attention to tokens near each one, or to those before
+    it. It is part of the model. Left out, every key is kept.
     """
     if not isinstance(values, Tensor) or len(values.shape) != 3:
         raise QuantError("a softmax's values are a (channels, height, width) tensor")
-    params = SoftmaxParams(weights, tuple(values.shape[1:]) if shape is None else shape)
+    params = SoftmaxParams(weights, tuple(values.shape[1:]) if shape is None else shape, mask)
     recorder = _active.get()
     if recorder is None:
         return quant.softmax_average(scores, values, params)
     return recorder.softmax_average(scores, values, params)
+
+
+def product(a: Tensor, b: Tensor, *, shift: int) -> Tensor:
+    """The product of two int8 tensors of one shape, element by element,
+    rescaled by ``shift`` and saturated: the gate of a gated feed-forward
+    layer, ``activation(up) * gate``. ``shift`` is ``f_a + f_b - f_y``."""
+    params = ProductParams(shift)
+    recorder = _active.get()
+    if recorder is None:
+        return quant.product(a, b, params)
+    return recorder.product(a, b, params)
+
+
+def rotary(
+    x: Tensor, cos: np.ndarray, sin: np.ndarray, *, shift: int, half: int
+) -> Tensor:
+    """Rotary position encoding of a (channels, height, width) int8 tensor:
+    each channel paired with the one ``half`` after it, in runs of ``2 *
+    half``, and rotated by the integers ``cos`` and ``sin`` of its position,
+    rescaled by ``shift`` and saturated. See `quant.RotaryParams`."""
+    params = RotaryParams(cos, sin, shift, half)
+    recorder = _active.get()
+    if recorder is None:
+        return quant.rotary(x, params)
+    return recorder.rotary(x, params)
+
+
+def embedding(ids: Tensor, rows: np.ndarray) -> Tensor:
+    """The rows of ``rows``, int8 of (vocabulary, channels), that the token
+    ids name: int32 ids of (tokens,) give a (channels, 1, tokens) int8
+    tensor. The ids are the model's input, and this is its first layer."""
+    layer = EmbeddingLayer(rows)
+    recorder = _active.get()
+    if recorder is None:
+        return quant.embedding(ids, layer)
+    return recorder.embedding(ids, layer)
 
 
 def layer_norm(x: Tensor, params: LayerNormParams) -> Tensor:
@@ -477,10 +551,12 @@ def flatten(x: Tensor) -> Tensor:
 
 def record(model: Callable[[Tensor], Tensor], x: Tensor) -> Recorder:
     """Runs ``model`` on ``x`` and returns what it did."""
-    if not isinstance(x, Tensor) or x.dtype != dtypes.int8 or len(x.shape) not in (1, 3):
+    ids = isinstance(x, Tensor) and x.dtype == dtypes.int32 and len(x.shape) == 1
+    int8 = isinstance(x, Tensor) and x.dtype == dtypes.int8 and len(x.shape) in (1, 3)
+    if not (ids or int8):
         raise QuantError(
             "a model's input must be an int8 Tensor of one dimension, or of three: "
-            "(channels, height, width)"
+            "(channels, height, width); or token ids, an int32 Tensor of one"
         )
     if _active.get() is not None:
         raise QuantError("a model is already being recorded")

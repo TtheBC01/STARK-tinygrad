@@ -86,11 +86,14 @@ def evaluate(model_dir, x):
                         out.append(rescale(total, op["shift"]))
         elif kind == "softmax_average":
             (groups, queries, keys), channels = sizes[0], sizes[1][0]
+            mask = weights[f"{name}.mask"] if op.get("mask") else [[1] * keys] * queries
             for c in range(channels):
                 g = c // (channels // groups)
                 for i in range(queries):
                     row = read[0][(g * queries + i) * keys :][:keys]
-                    share = [op["weights"][max(row) - s] for s in row]
+                    # Only the keys the mask keeps take part.
+                    top = max(s for s, kept in zip(row, mask[i]) if kept)
+                    share = [op["weights"][top - s] if kept else 0 for s, kept in zip(row, mask[i])]
                     total = sum(share)
                     acc = sum(a * v for a, v in zip(share, read[1][c * keys :][:keys]))
                     out.append((2 * acc + total) // (2 * total))
@@ -125,6 +128,24 @@ def evaluate(model_dir, x):
                         out.append(read[0][c * places + p])
         elif kind == "constant":
             out = [v for plane in weights[f"{name}.value"] for row in plane for v in row]
+        elif kind == "product":
+            out = [rescale(a * b, op["shift"]) for a, b in zip(*read, strict=True)]
+        elif kind == "rotary":
+            channels, half = sizes[0][0], op["half"]
+            places = len(read[0]) // channels
+            cos = [v for plane in weights[f"{name}.cos"] for row in plane for v in row]
+            sin = [v for plane in weights[f"{name}.sin"] for row in plane for v in row]
+            for c in range(channels):
+                # The first half of each run of 2 * half with the second.
+                partner = c + half if c % (2 * half) < half else c - half
+                for p in range(places):
+                    at = c * places + p
+                    total = cos[at] * read[0][at] + sin[at] * read[0][partner * places + p]
+                    out.append(rescale(total, op["shift"]))
+        elif kind == "embedding":
+            rows, ids = weights[f"{name}.rows"], read[0]
+            assert model["tensors"][0]["vocab"] == len(rows)
+            out = [rows[i][c] for c in range(len(rows[0])) for i in ids]
         else:
             raise AssertionError(kind)
         assert len(out) == math.prod(shape), name
