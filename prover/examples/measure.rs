@@ -110,6 +110,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, TableSpec};
+use stark_tinygrad_prover::chain::{verify_chain, ChainCommitment, ChainProof, Link};
 use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::{
     identity_table, relu_table, AddOp, Axis, ConstantOp, ConvShape, CopyOp, DotOp, LinearOp,
@@ -1174,8 +1175,10 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
     parts.reverse();
 
     let mut input = built.input;
+    let first_input = input.clone();
     let mut rows = Vec::new();
     let mut first_op = 0;
+    let (mut commitments, mut links, mut proofs) = (Vec::new(), Vec::new(), Vec::new());
     for ops in parts {
         let count = ops.len();
         reset_peak();
@@ -1233,8 +1236,32 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
             "peak_mb": peak,
         }));
         first_op += count;
+        proofs.push(proof.to_bytes());
+        commitments.push(commitment);
+        if rows.len() < cuts.len() + 1 {
+            links.push(Link::Public(io.output.clone()));
+        }
         input = io.output;
     }
+
+    // The chain as `verify` takes it: the segments' commitments in one, and
+    // the boundaries and proofs in one proof, verified as a whole.
+    let (chain_verify_ms, chain_proof_bytes) = if rows.len() > 1 {
+        let commitment = ChainCommitment::new(commitments)?;
+        let proof = ChainProof { links, proofs };
+        let bytes = proof.to_bytes();
+        let decoded = ChainProof::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let io = stark_tinygrad_prover::model::PublicIo {
+            input: first_input,
+            output: input.clone(),
+        };
+        let start = Instant::now();
+        verify_chain(&commitment, &io, &decoded)
+            .map_err(|e| format!("the chain was not accepted: {e}"))?;
+        (Some(ms(start.elapsed())), Some(bytes.len()))
+    } else {
+        (None, None)
+    };
 
     // The chain's output is the whole model's. The whole model's witness
     // is held for that, so a model larger than this is not checked.
@@ -1273,6 +1300,8 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         "verify_ms": sum("verify_ms"),
         "proof_bytes": sum("proof_bytes"),
         "peak_mb": rows.iter().map(|row| field(row, "peak_mb")).fold(f64::NAN, f64::max),
+        "chain_verify_ms": chain_verify_ms,
+        "chain_proof_bytes": chain_proof_bytes,
         "parts": rows,
     }))
 }

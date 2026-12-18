@@ -304,3 +304,35 @@ def test_inferences_on_photographs_are_proved(
     assert sum(a == b for a, b in zip(result["classes"], labels[pick])) >= 2
     commitment = json.loads(result["commitment"].read_text())
     assert commitment["parameters"] == deit.DRAFT_PARAMETERS
+
+
+def test_deit_tiny_proved_in_four_segments(prover_binary, tmp_path, stored):
+    """Milestone 23's exit test, in part: the stored DeiT-Tiny cut between
+    its blocks into four segments, set up, run, proved and verified, states
+    the output the whole model computes. Four segments prove in about a
+    third of the memory of one, so unlike the tests above this one runs on
+    a machine of 16 GB."""
+    pages, size = os.sysconf("SC_PHYS_PAGES"), os.sysconf("SC_PAGE_SIZE")
+    if pages * size < 12 * 2**30:
+        pytest.skip("proving DeiT-Tiny in four segments takes about 4 GB of memory")
+    description = stored.description
+    # After the second residual add of blocks 2, 5 and 8.
+    cuts = [description.ops[16 + 12 * block].output for block in (2, 5, 8)]
+    chain = st.segment(description, cuts=cuts)
+    assert [len(part.ops) for part in chain.segments] == [41, 36, 36, 40]
+    prover = st.Prover(prover_binary)
+    commitment = st.setup(chain, tmp_path / "model", parameters="insecure-test", prover=prover)
+
+    image = np.random.default_rng(23).integers(0, 256, (1, *deit.INPUT_SHAPE)).astype(np.uint8)
+    x = deit.preprocess(image)[0]
+    y = st.run_chain(chain, Tensor(x), tmp_path / "run").numpy()
+    whole, _ = st.run(stored.model, Tensor(x), description)
+    assert np.array_equal(y, whole.numpy())
+
+    proof = st.prove_chain(tmp_path / "model", tmp_path / "run", prover=prover)
+    with pytest.warns(st.InsecureParametersWarning):
+        assert st.verify(commitment, public_input=x, public_output=y, proof=proof, prover=prover)
+    wrong = y.copy()
+    wrong[int(np.argmax(y))] -= 1
+    assert not st.verify(commitment, public_input=x, public_output=wrong, proof=proof, prover=prover)
+    assert st.check_commitment(commitment, tmp_path / "model", prover=prover)

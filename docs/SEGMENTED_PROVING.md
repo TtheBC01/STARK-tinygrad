@@ -1,8 +1,9 @@
 # Segmented proving: a plan for milestone 23
 
 Written on 2026-12-17. The owner accepted it the same day, with the four choices as proposed (see
-[the decisions](#decided)), and asked for steps 1 and 2. The measurements are from this machine on that
-day; the estimates beyond them are extrapolation and say so.
+[the decisions](#decided)), and all six steps were built that day, in one pull request with a commit
+for each. Where what was built departs from what is written below, [Built](#built) says so. The
+measurements are from this machine on that day.
 
 ## The short version
 
@@ -288,6 +289,25 @@ and `docs/measurements/m23.jsonl`.
 - **At 485 tokens one block to a segment** peaks at about 22 GB, inside the 40 GB limit. A block has
   a second place to cut, between its attention and its feed-forward layers, so a segment can be half a
   block where memory is shorter.
+
+## Built
+
+All six steps, on 2026-12-17. Departures from the plan above:
+
+- **No `model.json` for the whole chain.** The plan gave the whole model's `model.json` a list of
+  cuts. The segments' directories are the model and the cuts are where they meet, so there is nothing
+  more to write, and a reader of `model.json` would have had a second kind to tell apart.
+- **`st.prove_chain(model_dir, run_dir)`** proves a chain, in place of `st.prove(chain, ...)`:
+  `st.prove` takes a witness, and a chain's witnesses are written segment by segment by
+  `st.run_chain`, which also writes the chain's `io.npz`.
+- **A stopped run goes on by verifying what is there.** `prove` skips a segment whose `proof.bin` is
+  accepted for its `io.npz` against its commitment, which is what "the same commitment and the same two
+  tensors" asks.
+- **The exit test at 128 and 512 tokens was run by `measure.rs`**, in one process through the same
+  library calls as the command line, with the chain commitment and chain proof assembled and verified
+  as `verify` does. Writing the files of a model of 355 million weights from Python, and running it in
+  tinygrad, was not done. DeiT-Tiny in four segments was run through the whole command line, and is a
+  test.
 
 ## Steps
 

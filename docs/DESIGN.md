@@ -505,6 +505,18 @@ Stwo's `verify` checks that the committed columns satisfy the constraints. It do
 | `io.npz` is laid out as numpy writes it, with every byte accounted for: the members from the first byte, the directory that lists them, the end record | The verifier checks one output and numpy shows another. A zip reader may start from the end record, a zip64 record or the members' own headers, and numpy takes a file that does not begin with a member for a pickle. |
 | The numbers in a commitment are within the spec, compared so that no sum can wrap | A number near 2^32 passes a check that adds first, and the verifier crashes further on in place of refusing |
 
+A chain of segments (milestone 23, [`SEGMENTED_PROVING.md`](SEGMENTED_PROVING.md)) adds its own checks, in `chain.rs`, before each segment's proof is verified as above:
+
+| Check | What goes wrong without it |
+| --- | --- |
+| The chain proof has one proof for each segment of the commitment and one boundary between each two | A segment is left out, or one is proved twice, and the chain says what its segments do not |
+| Each segment is verified against its entry of the chain commitment, in order, on the boundary before it and the boundary after it | Segments are exchanged, or a segment of another model stands in |
+| Each boundary is read once and is both segments' public value | What left one segment is not what entered the next, and the segments are each honest while the chain is not |
+| The first segment's input is the statement's input, and the last segment's output its output | The chain proves something of other ends |
+| Each segment's output is the next one's input, by name and by length | A commitment of segments that do not fit is taken |
+| Every segment has the chain's parameter set | One weak segment stands for the chain |
+| The chain proof's bytes are the ones its contents encode to | One chain proof has many files |
+
 ### Matrix multiplication: two strategies
 
 **Baseline: one row per multiply.** Simple and local, but the trace is as long as the model's operation count. It is used for dense layers through milestone 4, where an MNIST-scale MLP needs about 2^19 rows. It is never built for convolution, where the count is output channels × kernel size × output positions.
@@ -889,7 +901,7 @@ Points that tests settled:
 
 The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m21`. Each file carries a `schema_version` so the prover can reject a mismatch.
 
-Ten changes have been agreed since the freeze:
+Eleven changes have been agreed since the freeze:
 
 - **Milestone 5.** The proof carries one matmul claim per checked layer, which took `proof.bin` from version 1 to 2; the commitment's table list gained the `matmul_check` table and a `matmul` field on the rescale table; and the arithmetizer name moved from `m4` to `m5`.
 - **Milestone 6, additions only.** `model.json` gained two operation types, `conv2d` (with `kernel`, `stride` and `padding`) and `add` (with `inputs`, two tensor names, in place of `input`, and no `shift`), and a tensor's shape may have three dimensions. `wiring.npz` gained one array per convolution, `<operation>.unfold_index`. `witness.npz` holds an add's `pre`, `b_lo`, `b_hi` and `d`, and no accumulator or rescale hints for it. The commitment's table list gained the `add` table; the `mac` and `matmul_check` tables name the tensor they read, and `matmul_check` has `c_out`, `positions`, `w_cols` and `x_cols` in place of `n_out`; each entry of `info` has a `kind`. The arithmetizer name moved to `m6`. `proof.bin` kept its layout and its version. What a dense-only model's files contain did not change, apart from the arithmetizer name.
@@ -909,6 +921,8 @@ Ten changes have been agreed since the freeze:
 - **Milestone 20, additions only.** `model.json` gained the operation type `layer_norm`, with `input`, `output`, `shift` and `table`. `weights.npz` holds for it `<operation>.scale` and `<operation>.gain`, both int32 with one entry for each channel. It has no wiring. `witness.npz` holds for it `sum`, `squares` and `root`, int64 with one entry for each position, and `pre`. The commitment's table list gained the `layer_norm` table, with `ops`, `log_size` and `bits`, and after it the `root` table, with `ops` and `log_size`, between the `division` and the `add` tables. Its entry of `info` has the kind `layer_norm`. The arithmetizer name moved from `m19` to `m20`. `wiring.npz` and `proof.bin` are unchanged. A commitment made before does not verify.
 
 - **Milestone 21, additions only.** `model.json` gained three operation types, none with a `table`. `concat` has `inputs`, two tensor names or more, `output`, and `axis`, which is `channels` or `positions`. `take` has `input`, `output`, `axis`, `start` and `stop`. `constant` has `output` alone, and `weights.npz` holds its elements as `<operation>.value`, int8 of shape (channels, height, width). None has wiring. `witness.npz` holds the output of each and nothing else, so no `pre`. The model's input is the first tensor an operation reads that none before it has written, which is what the first operation reads unless that is a constant. The commitment's table list gained the `copy` table and after it the `constant` table, each with `ops` and `log_size`, between the `max_pool` and the `activation` tables. An entry of `info` may have the kind `concat`, whose `n_in` counts all it joins, `take`, or `constant`, whose `n_in` is 0. The arithmetizer name moved from `m20` to `m21`. `wiring.npz` and `proof.bin` are unchanged. A commitment made before does not verify.
+
+- **Milestone 23, chains, additions only.** A model may be proved as a chain of segments. A chain's model directory holds `segments/000`, `segments/001` and so on, each a model directory as before with its own `commitment.json`, and no `model.json` of its own; its run directory holds the runs of the segments the same way, and `io.npz`, the chain's public input and output. The chain's `commitment.json` has `schema_version` 2, `field`, `hash`, `quantization`, `statement` `inference-chain`, `parameters`, `config`, and `segments`, the segments' commitments in order, each a schema 1 commitment. The chain's `proof.bin` is the marker `STGC`, format version 1, then the postcard encoding of `links`, one between each two segments, and `proofs`, each the bytes of a segment's `proof.bin`. A link is `Public`, the boundary tensor's int8 elements. A single model's files and proofs are unchanged.
 
 **As built**, the arrays are in `.npz` archives as the table says, with three rules the table does not state:
 
@@ -956,6 +970,7 @@ stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
 - **The statement is `io.npz`, separately from the witness.** `prove` reads both. If they disagree it still runs, and the proof does not verify.
 - **The public values' range check is their element type.** `io.npz` must hold int8 arrays of the committed lengths, under the tensor names the commitment gives.
 - **`prove` checks that the model files still match `commitment.json`** and stops if they do not. `--allow-commitment-mismatch` skips that check; it exists so tests can make the proof a dishonest prover would.
+- **A chain is told by its model directory, and its commitment.** `setup` on a directory of segments sets each up in turn and writes the chain's commitment. `prove` proves the segments in order, each prepared once for every run and let go, skips a segment whose `proof.bin` is already accepted, and writes each run's chain proof. `verify` reads the commitment's `schema_version`. The three entry points stay three.
 - **`setup` enforces the spec itself**: the accumulator bound, the activation table's size and range, and that the wiring arrays really describe a dense layer. Anyone recomputing a commitment relies on setup for that, so it cannot be left to the Python side.
 - **The activation table is in `model.json`**, as 256 integers per operation. A layer with no activation is written with the identity table.
 
@@ -1153,7 +1168,7 @@ Milestone 7 proposes an order for what comes next, in [`MEASUREMENTS.md`](MEASUR
 - Dynamic activation scales, which transformers need.
 - Limb-decomposed accumulators for layers that fail the fan-in bound.
 - An in-process PyO3 binding.
-- Segmenting long traces and merging proofs by recursion.
+- Merging proofs by recursion. Segmenting a model into a chain of proofs was built at milestone 23.
 - A Cairo implementation of this AIR for Starknet verification.
 - GPU proving, including the experiment of generating prover kernels with tinygrad.
 - Private inputs, which need zero-knowledge blinding that Stwo's core does not have.

@@ -271,3 +271,10 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-17. Milestone 23, step 2: One process proves all of a chain's segments. Memory freed by one segment is reused by the next, and later segments peak no higher than the first.
 - 2026-12-17. Milestone 23, step 2: The proposed default budget for `st.segment` is 10 million tensor elements, about 10 to 15 GB a segment. Step 5 sets it.
 - 2026-12-17. Milestone 23: The owner asked for steps 3 to 6 in the same pull request as steps 1 and 2, with a commit for each step.
+- 2026-12-17. Milestone 23, step 3: A chain's commitment repeats each segment's schema 1 commitment whole, so that a segment can be verified by itself with the same file. A chain has 2 to 4,096 segments; a model of one segment is written as schema 1.
+- 2026-12-17. Milestone 23, step 3: Consecutive segments must agree on the boundary's name as well as its length. Tensors keep their names from the whole model, so an honest chain always does, and a mixed-up one is refused before any proof is read.
+- 2026-12-17. Milestone 23, step 3: A chain proof holds each segment's proof as the bytes of its own `proof.bin`, decoded when that segment is verified, so a segment's proof means the same alone and in a chain.
+- 2026-12-17. Milestone 23, step 3: `verify` looks at a proof file's size before reading it: at most 1 GiB for a model's proof and 4 GiB for a chain's.
+- 2026-12-17. Milestone 23, step 4: A chain's model directory has no `model.json` of its own, where the plan gave the whole model's one a list of cuts. The segments' directories are the model.
+- 2026-12-17. Milestone 23, step 4: `prove` skips a segment whose `proof.bin` is accepted for its `io.npz`, so a stopped run goes on; it checks that each segment's input is the previous one's output before it writes a run's chain proof.
+- 2026-12-17. Milestone 23, step 5: `st.prove_chain(model_dir, run_dir)` proves a chain, as `st.prove` takes a witness that a chain does not have in one piece. `st.run_chain` writes the chain's `io.npz`, and a chain of one segment is written, run and proved as a model.

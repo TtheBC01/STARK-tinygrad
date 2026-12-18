@@ -1906,6 +1906,76 @@ Learned:
   an error that began "Unic", reading `model.rs`, which is plain ASCII. Three further runs passed. It
   now reads the file as UTF-8, which removes any dependence on the locale. The cause is not known.
 
+## Milestone 23: segmented proving, steps 3 to 6
+
+The owner asked for the rest of the plan in the same pull request as steps 1 and 2, a commit for each
+step. What was built departs from the plan in four places, which
+[`SEGMENTED_PROVING.md`](SEGMENTED_PROVING.md#built) lists.
+
+**Step 3: the chain commitment, the chain proof and their verification** (`prover/src/chain.rs`)
+
+- A chain's `commitment.json` is schema 2: the shared fields once, and `segments`, each segment's whole
+  schema 1 commitment, in order. Validation adds: 2 to 4,096 segments, each valid by itself, all under
+  the chain's parameter set, each one's output the next one's input by name and length, and different
+  names at the two ends.
+- A chain's `proof.bin` is `STGC`, version 1, then postcard: the links, each a boundary's int8
+  elements, and each segment's `proof.bin` as bytes. Only the encoding its contents give is read.
+- `verify_chain` checks the counts, the public values' lengths and each boundary's, then verifies each
+  segment against its entry on the boundary before it and after it, the statement's input and output
+  at the ends, and stops at the first segment it refuses, naming it.
+- The command line's `verify` tells a chain by `schema_version` and looks at a proof file's size before
+  reading it.
+- 13 tests in `chain.rs` and 2 on the command line. Each of the 28 conditions was removed in turn in a
+  copy, and a test failed each time. One was first tried against text the formatter had moved, and when tried again was caught too.
+
+**Step 4: `setup` and `prove` for a chain** (`prover/src/main.rs`)
+
+- A chain's model directory holds `segments/000` and on, each a model directory, and no `model.json`;
+  anything else there is refused. `setup` sets each segment up in turn, writes its `commitment.json`,
+  prints its cells, and writes the chain's.
+- `prove` prepares one segment at a time for every run, skips a segment whose `proof.bin` is accepted
+  for its `io.npz`, checks that each segment's input is the previous one's output, and writes each
+  run's chain proof.
+- `tests/test_chain_prover.py` drives the binary: 6 tests, of setup, of several runs in one call
+  giving the proofs that one at a time gives, of a stopped run going on, of segments that do not meet,
+  of model files that are not the commitment's, and of the layout. Each of 8 conditions was removed in
+  turn, and a test failed each time. One did not at first: a stopped run would have kept a proof that
+  read well but was another run's. The test now plants one.
+
+**Step 5: the Python API** (`bridge.py`, `chain.py`)
+
+- `st.setup` takes a chain, `st.run_chain` also writes the chain's `io.npz`, `st.prove_chain` proves
+  it, `st.verify` takes a chain's commitment, and `st.check_commitment` recomputes a chain's
+  commitment and names the segment that differs, as `segments[1].preprocessed_root`.
+- A chain of one segment is written, run and proved as a model, so the same calls work at any size.
+- `tests/test_chain_api.py` has 4 tests, and the README an example of a chain that its test runs. Each
+  of 8 conditions was removed in turn, and a test failed each time.
+
+**Step 6: the exit test**
+
+- **DeiT-Tiny in four segments**, cut after blocks 2, 5 and 8, through the whole command line, gives
+  the whole model's output, is accepted for it and refused for another, and its commitment checks
+  against its files. It takes 25 s and is a test, `test_deit_tiny_proved_in_four_segments`. It needs
+  12 GB of memory where proving DeiT-Tiny in one piece needs 24, so it runs on GitHub's runners,
+  which the single proof does not.
+- **28 blocks 1,024 wide**, with `measure.rs`, which now builds each chain's commitment and proof and
+  verifies them with `verify_chain`, as the command line does:
+
+  | Tokens | Segments | Cells | Witness | Prepare | Prove | Verify the chain | Chain proof | Peak memory |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 122 | 7 | 3.78 B | 43 s | 8 s | 49 s | 0.38 s | 11.3 MB | 13.8 GB |
+  | 122 | 28 | 3.74 B | 43 s | 8 s | 65 s | 1.44 s | 37.0 MB | 5.7 GB |
+  | 485 | 28 | 20.2 B | 175 s | 60 s | 539 s | 3.96 s | 49.4 MB | 28.0 GB |
+
+  Both are under the plan's 40 GB, and memory does not grow with the number of segments. At 122 tokens
+  each chain's output was the whole model's; at 485 the whole model's witness is too large to compute
+  for that check. The chain proof is the segments' proofs and the boundaries: 13 MB of the 49 at 485
+  tokens are boundaries.
+- **Not done:** the 28-block model through the command line. Writing its files from Python and running
+  it in tinygrad was not tried; `measure.rs` runs the same library calls in one process. The command
+  line's own memory while proving a chain was not measured either. The DeiT-Tiny test asks for a
+  machine of 12 GB; in `measure.rs` its four segments peak at 3.8 GB.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
