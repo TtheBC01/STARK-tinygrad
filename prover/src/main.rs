@@ -21,7 +21,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use stark_tinygrad_prover::commitment::Commitment;
+use stark_tinygrad_prover::commitment::{Commitment, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::PublicIo;
 use stark_tinygrad_prover::verify::{verify, Proof};
 
@@ -294,6 +294,12 @@ fn cmd_verify(args: &Args) -> ExitCode {
                 "The committed model, on the given {}, produces the given {}.",
                 commitment.public_input.name, commitment.public_output.name
             );
+            if commitment.parameters == PARAMETERS_INSECURE_TEST {
+                println!(
+                    "WARNING: these parameters are for tests. Anyone can forge a proof that is \
+                     accepted under them, so this one shows nothing."
+                );
+            }
             ExitCode::from(EXIT_OK)
         }
         Err(e) => reject(e.to_string()),

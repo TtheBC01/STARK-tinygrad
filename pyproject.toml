@@ -55,5 +55,8 @@ tinygrad = { git = "https://github.com/tinygrad/tinygrad", rev = "6f87158d77f66a
 testpaths = ["tests"]
 pythonpath = ["python"]
 addopts = "-ra"
-# The tests use the insecure parameters on purpose. One test checks the warning.
-filterwarnings = ["ignore:setting up with the \"insecure-test\" parameters"]
+# The tests use the insecure parameters on purpose. Two tests check the warnings.
+filterwarnings = [
+    "ignore:setting up with the \"insecure-test\" parameters",
+    "ignore:the proof was accepted under the \"insecure-test\" parameters",
+]

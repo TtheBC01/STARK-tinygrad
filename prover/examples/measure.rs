@@ -953,6 +953,16 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         .flatten()
         .flatten()
         .count();
+    // And what it adds to them: for a column opened at two points, a third
+    // term that checks the column repeats as a short one should.
+    let batched_values = opened_values
+        + proof
+            .stark_proof
+            .sampled_values
+            .iter()
+            .flatten()
+            .filter(|samples| samples.len() == 2)
+            .count();
 
     let mut verify_time = None;
     if raw.is_none() {
@@ -1025,6 +1035,7 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         "cells": total.cells,
         "cells_by_kind": by_kind,
         "opened_values": opened_values,
+        "batched_values": batched_values,
         "constraints": constraint_count(&commitment.tables),
         "matmul_degree": matmul_degree,
         "inference_ms": ms(inference),

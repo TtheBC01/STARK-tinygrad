@@ -1799,6 +1799,21 @@ Two were not caught at first. No test ran a stream that a layer with weights rea
 - **Proving it in CI.** It takes more memory than a standard runner has, and the tests that do are skipped there. So are those that need the photographs.
 - **A larger pre-trained model.** DeiT-Small is twice as wide, with four times the weights. Most committed cells go with the width, so it may need about twice the time and memory. That is a guess: it was not tried.
 
+## The soundness audit's fixes
+
+What was found, and what was done, is in [`SOUNDNESS_AUDIT.md`](SOUNDNESS_AUDIT.md). Learned on the way:
+
+- **Counting lookups from the constraints beats counting them by hand.** Stwo's components say how many entries each row puts on the bus. The audit's own count, written by hand for each kind of table, had only the reads and would have needed an edit for each new table.
+- **Two readers of one zip file can disagree in more ways than one thinks of.** Each way found was closed, and then the next was looked for. Accepting only the layout numpy writes ended that.
+- **A guard can look tested and not be.** Five of the conditions on a zip file's layout could be removed with every test passing, because another condition refused the same files. Each now has a file that it alone refuses.
+- **A tinygrad tensor can change and stay the same object.** `h += 1` does. Both recorders know a tensor by identity, so neither sees it. The comparisons after recording do.
+- **Random files found what reading and hand-made files did not.** After the `.npz` reader was fixed by hand, 150,000 random files showed 750 it accepted that numpy refuses, one kind of which numpy reads as a pickle when allowed to. The list of things to refuse was never going to be complete. The rule that every byte belongs to a member, the directory or the end record is.
+- **The first fix was wrong about real files, and only a real file showed it.** It refused a zip64 record unless the end record's fields were full. numpy writes one for any archive over 2 GiB, where they are not. No test had a file that size. One does now, run by hand.
+- **numpy decides what a file is by its first bytes, and a zip reader by its last.** So bytes in front of an archive are a different file to each.
+- **Two numbers from a file, added before they are compared, can wrap.** A rescale width of 2^32 − 1 passed the check in a release build and crashed the verifier later. A debug build would have stopped at the sum, which is why the tests, run both ways, never saw one answer.
+- **Stwo's verifier panics on some altered proofs**, about one in 2,400 of those tried, at `vcs_lifted/verifier.rs` lines 132 and 143 and at `point.rs` line 50 of the constraint framework. The catch around it has been earning its place.
+- **The two Fiat–Shamir papers attack protocols where the statement can know its own challenge**: a circuit whose values are not committed (GKR), or a statement the verifier generates by running a program. Neither is the case here, and the reason is in `SOUNDNESS_AUDIT.md`. The rule to keep is that the verifier's transcript holds the constraint system itself and never a program that makes it.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

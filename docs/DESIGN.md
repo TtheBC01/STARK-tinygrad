@@ -500,6 +500,10 @@ Stwo's `verify` checks that the committed columns satisfy the constraints. It do
 | Every field element in the proof is in canonical form, below the modulus | Stwo's field type deserializes any 32-bit value and its arithmetic assumes reduced inputs. No accepted proof was found without this check; it is a second guard, not a known hole. |
 | The proof carries exactly one claimed sum for each table of the commitment | A proof with too few makes the verifier panic; one with too many carries bytes that mean nothing. Until milestone 9 the proof also carried a matmul claim for each checked layer, and their number was checked the same way. There are none now: a layer's two tables are linked by the bus. |
 | The last FRI polynomial's stored size matches its coefficient count | Stwo stores the size beside the coefficients and never compares them. In a release build a size off by a multiple of 64 changes no verdict, so one proof has several byte strings. Found when a bit-flipped proof was accepted. |
+| The tables put fewer entries on the lookup bus than the field has elements | A value that is in no table, looked up exactly 2^31 − 1 times, adds nothing to the lookup sum. Every range check rests on this. Found missing by the [soundness audit](SOUNDNESS_AUDIT.md). |
+| The proof's bytes are the ones its contents encode to | The decoder takes padded numbers, so one proof has many files. The same audit found this. |
+| `io.npz` is laid out as numpy writes it, with every byte accounted for: the members from the first byte, the directory that lists them, the end record | The verifier checks one output and numpy shows another. A zip reader may start from the end record, a zip64 record or the members' own headers, and numpy takes a file that does not begin with a member for a pickle. |
+| The numbers in a commitment are within the spec, compared so that no sum can wrap | A number near 2^32 passes a check that adds first, and the verifier crashes further on in place of refusing |
 
 ### Matrix multiplication: two strategies
 
@@ -1054,7 +1058,7 @@ The cost is that a new input shape needs a new root. The mitigation is that setu
 
 ### Reproducibility
 
-Setup is deterministic and uses no secret, so the project ships a command that recomputes the roots from a repository and compares them with the published file. This makes trust in the publisher optional. It matters most for commitments published by someone other than the model's author, which carry no endorsement and are credible only because anyone can check them.
+Setup is deterministic and uses no secret, so the project ships a command that recomputes a model's commitment from its files and compares it with a published one: `python -m stark_tinygrad check-commitment <commitment.json> <model dir>`, or `st.check_commitment`. This makes trust in the publisher optional. It matters most for commitments published by someone other than the model's author, which carry no endorsement and are credible only because anyone can check them.
 
 ### Which models
 

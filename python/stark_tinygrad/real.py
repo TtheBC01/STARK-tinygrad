@@ -548,7 +548,9 @@ def layer_norm(x: Tensor, layer: nn.LayerNorm | nn.LayerNorm2d) -> Tensor:
     ``nn.LayerNorm2d`` made for that many channels.
 
     Its gains are part of the int8 operation. Its offsets are folded into the
-    layers that read it.
+    layers that read it. What it adds to the variance, ``eps``, has no int8
+    counterpart and is left out: where a place's channels vary by little more
+    than that, the int8 model differs, and the report's error shows it.
     """
     what = "a layer normalization"
     kinds = (nn.LayerNorm, nn.LayerNorm2d)

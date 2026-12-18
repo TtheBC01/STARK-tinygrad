@@ -9,7 +9,8 @@ the inputs it will see. The steps:
    normalizations, and the offsets of layer normalizations, folded into the
    layers beside them.
 2. Check the record: run from its own weights, it must give the model's
-   outputs. A mistake in recording or folding stops here.
+   outputs on every sample. A mistake in recording or folding stops here, and
+   so does a model that does not do the same to every input.
 3. Run all the samples and note how large each tensor gets.
 4. Choose a power-of-two scale for each tensor and round the weights, with
    the rules of `ptq`.
@@ -80,9 +81,13 @@ DEFAULT_PERCENTILE = 99.9
 LEAST_ERROR = "least error"
 #: How many scales are tried for it, from the one that holds every value.
 ERROR_SCALES = 6
-#: How far the recorded model may be from the original, as a share of the
-#: largest output. Folding and float32 rounding give about a millionth.
+#: How far the recorded model may be from the original, as a share of how much
+#: an output varies over the samples. An offset that all samples have does not
+#: make a difference smaller, so it is left out.
 CHECK_TOLERANCE = 1e-3
+#: A difference that is always allowed, as a share of the largest output.
+#: Folding and float32 rounding give about a millionth.
+ROUNDING_TOLERANCE = 1e-5
 
 
 # --------------------------------------------------------------------------
@@ -656,7 +661,9 @@ def _check_record(got: np.ndarray, want: np.ndarray) -> None:
     got, want = got.astype(np.float64).reshape(want.shape), want.astype(np.float64)
     if not np.isfinite(want).all():
         raise QuantError("the model gives outputs that are not finite on the samples")
-    allowed = CHECK_TOLERANCE * np.abs(want).max()
+    # Of one sample there is only how its outputs differ from each other.
+    varies = np.abs(want - want.mean(axis=0 if len(want) > 1 else None)).max()
+    allowed = max(CHECK_TOLERANCE * varies, ROUNDING_TOLERANCE * np.abs(want).max())
     difference = np.abs(got - want).max()
     # Written so that a difference that is not a number fails too.
     if not difference <= allowed:
@@ -730,7 +737,16 @@ def quantize(
     batch = min(batch, len(samples))
     ops, output = real.record_real(model, Tensor(samples[:batch], device=device))
     run = Batched(lambda x: real.run_ops(ops, x), batch)
-    _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
+    # The layers were noted on the first batch. A model that does something
+    # else to other inputs, as one that branches on its data may, is not the
+    # record, and the int8 model would silently follow the record. So every
+    # sample is compared.
+    got, want = [run(samples[:batch], device)[-1][1].numpy()], [output.numpy()]
+    for start in range(batch, len(samples), batch):
+        part = samples[start : start + batch]
+        got.append(run(part, device)[-1][1].numpy())
+        want.append(model(Tensor(part, device=device)).numpy())
+    _check_record(np.concatenate(got), np.concatenate(want))
 
     streams = real.streams(ops) if channel_numbers > 1 else []
     if streams:

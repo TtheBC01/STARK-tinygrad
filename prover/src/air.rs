@@ -2413,6 +2413,30 @@ pub enum TableComponent {
 }
 
 impl TableComponent {
+    /// How many entries this table puts on the bus, over all its rows.
+    fn bus_entries(&self) -> u64 {
+        let counts = match self {
+            TableComponent::Input(c) => c.logup_counts(),
+            TableComponent::Mac(c) => c.logup_counts(),
+            TableComponent::MatmulCheck(c) => c.logup_counts(),
+            TableComponent::DotCheck(c) => c.logup_counts(),
+            TableComponent::Softmax(c) => c.logup_counts(),
+            TableComponent::Division(c) => c.logup_counts(),
+            TableComponent::LayerNorm(c) => c.logup_counts(),
+            TableComponent::Root(c) => c.logup_counts(),
+            TableComponent::Exponential(c) => c.logup_counts(),
+            TableComponent::Rescale(c) => c.logup_counts(),
+            TableComponent::Add(c) => c.logup_counts(),
+            TableComponent::ScaledAdd(c) => c.logup_counts(),
+            TableComponent::MaxPool(c) => c.logup_counts(),
+            TableComponent::Copy(c) => c.logup_counts(),
+            TableComponent::Constant(c) => c.logup_counts(),
+            TableComponent::Activation(c) => c.logup_counts(),
+            TableComponent::Range(c) => c.logup_counts(),
+        };
+        counts.values().map(|&n| n as u64).sum()
+    }
+
     pub fn as_component(&self) -> &dyn Component {
         match self {
             TableComponent::Input(c) => c,
@@ -2575,6 +2599,17 @@ pub fn column_log_sizes(tables: &[TableSpec]) -> TreeVec<Vec<u32>> {
     );
     sizes[0] = preprocessed_log_sizes(tables);
     sizes
+}
+
+/// How many entries all the tables put on the bus, reads and emissions
+/// together: each table's entries a row times its rows. Counted from the
+/// constraints themselves, so a new table cannot be left out.
+pub fn bus_entries(tables: &[TableSpec]) -> u64 {
+    let zeros = vec![SecureField::zero(); tables.len()];
+    components(tables, &Challenges::dummy(), &zeros)
+        .iter()
+        .map(TableComponent::bus_entries)
+        .sum()
 }
 
 /// The number of constraints over all tables.

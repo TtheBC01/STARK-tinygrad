@@ -124,6 +124,9 @@ fn an_honest_proof_is_accepted() {
         let (status, stdout) = f.verify(&f.proof);
         assert_eq!(status, Some(0), "{matmul:?}: {stdout}");
         assert!(stdout.starts_with("ACCEPTED"), "{matmul:?}: {stdout}");
+        // The fixtures use the test parameters, and the verdict says what
+        // such a proof is worth.
+        assert!(stdout.contains("Anyone can forge"), "{matmul:?}: {stdout}");
         assert_eq!(f.commitment.tables.len(), 5);
         assert_eq!(f.io.output.len(), 5);
         // One claimed sum for each table, and nothing else beside the proof.

@@ -49,6 +49,8 @@ pub enum ProofDecodeError {
     UnsupportedVersion(u8),
     Malformed(String),
     TrailingBytes(usize),
+    /// The bytes decode to a proof whose own encoding is other bytes.
+    NotCanonical,
 }
 
 impl fmt::Display for ProofDecodeError {
@@ -63,6 +65,9 @@ impl fmt::Display for ProofDecodeError {
             ),
             ProofDecodeError::Malformed(why) => write!(f, "proof does not decode: {why}"),
             ProofDecodeError::TrailingBytes(n) => write!(f, "{n} unexpected bytes after the proof"),
+            ProofDecodeError::NotCanonical => {
+                f.write_str("proof is not written the one way its contents are written")
+            }
         }
     }
 }
@@ -79,6 +84,10 @@ impl Proof {
 
     /// Decodes a `proof.bin`. The bytes come from an untrusted prover: every
     /// failure is an error, and nothing after the proof is tolerated.
+    ///
+    /// Only the bytes [`Proof::to_bytes`] writes are read. The decoder takes a
+    /// number with padding, such as `85 00` for 5, so without that check one
+    /// proof would have many files.
     ///
     /// Decoding does not validate the proof's contents. In particular a
     /// decoded field element may be out of range; [`verify`] checks that.
@@ -100,6 +109,9 @@ impl Proof {
             .map_err(|e| ProofDecodeError::Malformed(e.to_string()))?;
         if !rest.is_empty() {
             return Err(ProofDecodeError::TrailingBytes(rest.len()));
+        }
+        if proof.to_bytes() != bytes {
+            return Err(ProofDecodeError::NotCanonical);
         }
         Ok(proof)
     }

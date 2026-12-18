@@ -344,6 +344,49 @@ def test_a_record_that_is_not_the_model_is_caught(monkeypatch):
         broken(change)
 
 
+def test_a_model_that_is_not_one_function_of_its_input_is_caught():
+    """The layers are noted on the first batch. What the model does to the
+    other samples is compared with them too."""
+    net, other, samples = SmallNet(3), nn.Linear(16, 5), normal(9, 12, 3, 8, 8)
+    last = net.last
+    samples[6:] += 1
+
+    def branches(x):
+        net.last = other if float(x.numpy().mean()) > 0.5 else last
+        return net(x)
+
+    st.quantize(net, samples, batch=6)
+    with pytest.raises(QuantError, match="do not give the model's outputs"):
+        st.quantize(branches, samples, batch=6)
+    # The last batch alone, and it is of one sample.
+    samples[6:-1] -= 1
+    with pytest.raises(QuantError, match="do not give the model's outputs"):
+        st.quantize(branches, samples, batch=11)
+
+
+def test_an_offset_on_every_output_does_not_hide_a_difference():
+    """`h += 1` changes the tensor and leaves it the same object, so the
+    recorder cannot see it. The comparison does, however large the outputs."""
+    Tensor.manual_seed(5)
+    conv, last, samples = nn.Conv2d(3, 4, 3), nn.Linear(4 * 36, 5), normal(9, 12, 3, 8, 8)
+    last.bias = Tensor([3000.0, -3000.0, 0.0, 10.0, 2000.0])
+
+    def model(x, step):
+        h = real.conv2d(x, conv)
+        if step:
+            h += step
+        return real.linear(real.flatten(h), last)
+
+    st.quantize(lambda x: model(x, 0), samples)
+    x = Tensor(samples)
+    off = np.abs(model(x, 1).numpy() - model(x, 0).numpy()).max()
+    # Under a thousandth of the largest output, and far more than that of how
+    # much the outputs vary.
+    assert 0.1 < off < 3
+    with pytest.raises(QuantError, match="do not give the model's outputs"):
+        st.quantize(lambda x: model(x, 1), samples)
+
+
 # --------------------------------------------------------------------------
 # Sizes and scales
 # --------------------------------------------------------------------------

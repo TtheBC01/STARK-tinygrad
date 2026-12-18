@@ -1,0 +1,42 @@
+"""Command line.
+
+    python -m stark_tinygrad check-commitment <commitment.json> <model dir>
+
+Computes the commitment of the model in a directory again, from its
+``model.json``, ``weights.npz`` and ``wiring.npz``, and compares it with a
+published one. Exit status 0: it is that model's. 1: it is not. 2: there is
+no answer, because a file is missing or setup refuses the model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .bridge import ProverError, commitment_differences
+
+
+def main(arguments: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m stark_tinygrad")
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser(
+        "check-commitment", help="check that a commitment is the one of a model"
+    )
+    check.add_argument("commitment", type=Path, help="the published commitment.json")
+    check.add_argument("model_dir", type=Path, help="the directory with the model's files")
+    args = parser.parse_args(arguments)
+    try:
+        differences = commitment_differences(args.commitment, args.model_dir)
+    except (OSError, ValueError, ProverError) as error:
+        print(f"no answer: {error}", file=sys.stderr)
+        return 2
+    if differences:
+        print(f"DIFFERENT: not this model's commitment. They differ in: {', '.join(differences)}")
+        return 1
+    print("SAME: this is the model's commitment.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

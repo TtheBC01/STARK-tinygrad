@@ -31,8 +31,8 @@ use crate::air::{
     ROOT_PLAN, ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET, ROOT_SUM_PLAN,
 };
 use crate::commitment::{
-    named_parameters, op_places, Commitment, OpInfo, OpPlace, PublicTensor, HASH,
-    MIN_LOG_TABLE_SIZE, STATEMENT,
+    named_parameters, op_places, validate_bus_entries, Commitment, OpInfo, OpPlace, PublicTensor,
+    HASH, MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
     softmax_limbs, AddOp, CopyKind, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError,
@@ -3347,6 +3347,8 @@ impl<'a> ModelProver<'a> {
         let start = Instant::now();
         check_provable(model)?;
         let tables = table_specs(model);
+        // Checked again with the commitment. Here it comes before the work.
+        validate_bus_entries(&tables, model.n_in() + model.n_out())?;
         let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
         let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
         let layout = Layout::new(model, &tables);
@@ -4128,6 +4130,23 @@ mod tests {
             Proof::from_bytes(&trailing).unwrap_err(),
             E::TrailingBytes(1)
         );
+
+        // The same numbers written with padding. `85 00` is 5 to the decoder,
+        // as `05` is. The first byte after the header is the number of
+        // claimed sums.
+        assert!(good[5] < 0x80);
+        let mut padded = good.clone();
+        padded[5] |= 0x80;
+        padded.insert(6, 0);
+        assert!(postcard::take_from_bytes::<Proof>(&padded[5..]).is_ok());
+        assert_eq!(Proof::from_bytes(&padded).unwrap_err(), E::NotCanonical);
+        // The last number in the file, too: nothing about the first is special.
+        let last = good.len() - 1;
+        assert!(good[last] < 0x80);
+        let mut padded = good.clone();
+        padded[last] |= 0x80;
+        padded.push(0);
+        assert_eq!(Proof::from_bytes(&padded).unwrap_err(), E::NotCanonical);
 
         // Every proper prefix is an error.
         for len in 0..good.len() {

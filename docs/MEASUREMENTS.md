@@ -213,6 +213,8 @@ For the measured proofs under the draft set, in bits:
 | `resnet:3:16:64` | 2^16 | 4,130 | 97.7 | 95.4 | 100.7 | 95.4 | 69.8 |
 | `resnet:3:32:64` | 2^17 | 4,154 | 96.7 | 94.4 | 100.7 | 94.4 | 68.8 |
 
+The batching figures are slightly too high. The opened values counted here are the ones in the proof, and the library adds one more for each column opened at two points. For DeiT-Tiny's shape that is 399 on top of 2,153, and 0.2 bits. The measuring program counts them since the [soundness audit](SOUNDNESS_AUDIT.md), and this table has not been measured again.
+
 The lookup figure is a lower bound: it counts every pair of cells in the interaction tree as a lookup entry, and some are the matmul check's columns.
 
 - **The query round can be set to any level. The rounds before it cannot.** The batching and lookup rounds depend only on the proof's shape and the field's size. More queries, more blowup and more proof of work leave them where they are. A larger blowup makes the batching round slightly worse.

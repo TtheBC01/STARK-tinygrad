@@ -50,6 +50,14 @@ wrong[0] ^= 1
 assert not st.verify(commitment, public_input=x.numpy(), public_output=wrong, proof=proof)
 ```
 
+`st.verify` warns here that the proof could be forged, because the `insecure-test` parameters are for tests.
+
+A proof is about a commitment, and a commitment is a hash of a model. Anyone with the model's files can check that the two belong together, with `st.check_commitment(commitment, "work/model")` or:
+
+```bash
+python -m stark_tinygrad check-commitment commitment.json work/model
+```
+
 ### From a trained model
 
 `st.quantize` turns a trained model in real numbers into an int8 one like the model above. Write the network once, with the functions of `stark_tinygrad.real` around tinygrad's own `nn` layers, and train it as usual:

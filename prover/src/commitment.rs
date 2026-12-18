@@ -1,10 +1,11 @@
 //! The model commitment: everything a verifier holds about a model.
 
 use serde::{Deserialize, Serialize};
+use stwo::core::fields::m31::P;
 use stwo::core::pcs::PcsConfig;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 
-use crate::air::TableSpec;
+use crate::air::{bus_entries, TableSpec};
 use crate::model::{
     Matmul, ARITHMETIZER, FIELD, MAX_INPUT_SHIFT, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_POOL_WINDOW,
     MAX_RESCALE_BITS, MAX_SOFTMAX_KEYS, QUANTIZATION, SCHEMA_VERSION,
@@ -130,7 +131,8 @@ impl Commitment {
         if self.public_input.name == self.public_output.name {
             return Err("the public input and output must have different names".into());
         }
-        validate_tables(&self.tables)
+        validate_tables(&self.tables)?;
+        validate_bus_entries(&self.tables, self.public_input.len + self.public_output.len)
     }
 }
 
@@ -445,7 +447,13 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
             // numbers, and the proof's meaning depends on their sum staying
             // within the field.
             TableSpec::Rescale { shift, q_bits, .. } => {
-                if shift < 1 || q_bits < 1 || q_bits + shift > MAX_RESCALE_BITS {
+                // Compared one at a time: a sum of two numbers from a file
+                // can wrap round to a small one.
+                if shift < 1
+                    || q_bits < 1
+                    || shift > MAX_RESCALE_BITS
+                    || q_bits > MAX_RESCALE_BITS - shift
+                {
                     return Err(format!(
                         "rescale shift {shift} and quotient width {q_bits} are outside the spec"
                     ));
@@ -546,7 +554,7 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
             debug_assert_eq!(place.rescale.map(|(table, _)| table), Some(index));
             let main = &tables[place.main.0];
             if let Some(shape) = main.check_shape().or(main.dot_shape()) {
-                rows += shape.c_out as u64 * shape.positions as u64;
+                rows = rows.saturating_add(shape.c_out as u64 * shape.positions as u64);
             }
         }
         if rows > 1u64 << log_size {
@@ -554,6 +562,28 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                 "a rescale or division table of 2^{log_size} rows cannot hold {rows} output elements"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuses tables that put as many entries on the bus as the field has
+/// elements, or more. `n_public` is how many the verifier adds itself.
+///
+/// A read adds `1 / (z - value)` to a sum in a field of characteristic `P`.
+/// The same value read exactly `P` times adds nothing, whether or not any
+/// table has it, so every lookup in the proof means something only while
+/// fewer than `P` are made. Emissions are counted with the reads. That is
+/// more than the argument needs, and leaves nothing to keep in step with the
+/// constraints.
+///
+/// The list must have passed [`validate_tables`].
+pub fn validate_bus_entries(tables: &[TableSpec], n_public: usize) -> Result<(), String> {
+    let entries = bus_entries(tables) + n_public as u64;
+    if entries >= P as u64 {
+        return Err(format!(
+            "the tables put {entries} entries on the lookup bus. The lookups are sound only \
+             below {P}: prove a smaller model, or this one in parts"
+        ));
     }
     Ok(())
 }
@@ -718,6 +748,10 @@ mod tests {
             Box::new(|c| set_rescale(c, 3, 0)),
             Box::new(|c| set_rescale(c, 3, 28)),
             Box::new(|c| set_rescale(c, 29, 2)),
+            // Numbers whose sum wraps round to one within the spec.
+            Box::new(|c| set_rescale(c, u32::MAX, 12)),
+            Box::new(|c| set_rescale(c, 5, u32::MAX - 2)),
+            Box::new(|c| set_rescale(c, 2, u32::MAX)),
         ];
         for (i, edit) in edits.iter().enumerate() {
             let mut c = sample();
@@ -1170,6 +1204,29 @@ mod tests {
             matmul: Matmul::Check,
         };
         assert!(validate_tables(&small).is_err());
+        // Two layers in one rescale table, with 48 outputs between them and
+        // then with 2^64 + 1, which is still too many for its 64 rows.
+        let of = |ops: &[u32], c_out: u32, positions: u32| TableSpec::MatmulCheck {
+            ops: ops.to_vec(),
+            log_size: 5,
+            c_out,
+            positions,
+            w_cols: 1,
+            x_cols: 1,
+        };
+        let two = |first: TableSpec, second: TableSpec| {
+            vec![
+                TableSpec::Input { log_size: 4 },
+                first,
+                second,
+                rescale_of(&[0, 1], Matmul::Check),
+                TableSpec::Activation { id: 0 },
+                TableSpec::Range {},
+            ]
+        };
+        validate_tables(&two(of(&[0], 2, 8), of(&[1], 4, 8))).unwrap();
+        let wraps = two(of(&[0], u32::MAX, u32::MAX), of(&[1], 1 << 17, 1 << 16));
+        assert!(validate_tables(&wraps).is_err());
         // Two tables may have the same parameters, as when a prover splits
         // a table that would be too tall. Their columns still have different
         // names: a table is named after its first operation.
@@ -1668,6 +1725,74 @@ mod tests {
         let mut list = tables.clone();
         list[5] = norm(&[3, 4], 30);
         assert_eq!(validate_tables(&list), Ok(()));
+    }
+
+    /// The same value looked up `P` times adds nothing to the lookup sum, so
+    /// a list that allows that many lookups proves nothing.
+    #[test]
+    fn as_many_bus_entries_as_the_field_has_elements_are_refused() {
+        // By hand, for the sample: the input table has 2 entries a row; the
+        // multiply table 2; the rescale table 11, which are an accumulator,
+        // three lookups of r below 2^3 and q and its distance below 2^12,
+        // the activation and the output; each byte table 1.
+        let entries = |c: &Commitment| bus_entries(&c.tables);
+        let small = sample();
+        let rescale = 1 + 2 + 2 * 3 + 1 + 1;
+        assert_eq!(entries(&small), 16 * 2 + 64 * 2 + 16 * rescale + 2 * 256);
+
+        // Poolings with the largest window, in the largest tables.
+        let with_poolings = |n: u32| {
+            let mut c = sample();
+            let pools = (1..=n).map(|op| TableSpec::MaxPool {
+                ops: vec![op],
+                log_size: MAX_LOG_TABLE_SIZE,
+                window: MAX_POOL_WINDOW as u32,
+            });
+            c.tables.splice(3..3, pools);
+            c
+        };
+        for (n, ok) in [(0, true), (1, false), (8, false)] {
+            let c = with_poolings(n);
+            assert_eq!(validate_tables(&c.tables), Ok(()), "{n}");
+            assert_eq!(entries(&c) < P as u64, ok, "{n}");
+            assert_eq!(c.validate().is_ok(), ok, "{n}");
+        }
+        let why = with_poolings(8).validate().unwrap_err();
+        assert!(why.contains("lookup bus"), "{why}");
+
+        // The limit itself, with the verifier's own entries making it up.
+        let room = P as usize - entries(&small) as usize;
+        validate_bus_entries(&small.tables, room - 1).unwrap();
+        assert!(validate_bus_entries(&small.tables, room).is_err());
+        assert!(validate_bus_entries(&small.tables, room + 1).is_err());
+
+        // A commitment counts its own public values.
+        let mut c = sample();
+        let tall = |op, log_size| TableSpec::Constant {
+            ops: vec![op],
+            log_size,
+        };
+        // 31 tables of 2^26 rows and one entry a row, then smaller ones, up
+        // to just under the limit.
+        let mut left = P as u64 - entries(&c) - 16;
+        let mut constants = vec![];
+        for log_size in (MIN_LOG_TABLE_SIZE..=MAX_LOG_TABLE_SIZE).rev() {
+            while left >= 1 << log_size {
+                constants.push(tall(constants.len() as u32 + 1, log_size));
+                left -= 1 << log_size;
+            }
+        }
+        c.tables.splice(3..3, constants);
+        let room = (P as u64 - entries(&c)) as usize;
+        assert!((16..48).contains(&room), "{room}");
+        c.public_input.len = 8;
+        c.public_output.len = room - 9;
+        c.validate().unwrap();
+        c.public_output.len += 1;
+        assert!(c.validate().is_err());
+        c.public_output.len -= 1;
+        c.public_input.len += 1;
+        assert!(c.validate().is_err());
     }
 
     #[test]

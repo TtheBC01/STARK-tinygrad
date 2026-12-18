@@ -4,7 +4,7 @@ kept, and the hints the prover needs."""
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -35,11 +35,13 @@ from .quant import QuantError
 from .trace import (
     ADD,
     CHANNEL_DOT,
+    CONCAT,
     CONV2D,
     LAYER_NORM,
     MAX_POOL2D,
     MOVING_KINDS,
     SOFTMAX_AVERAGE,
+    TAKE,
     record,
 )
 
@@ -108,22 +110,31 @@ def _same_params(a, b, kind: str) -> bool:
     return same
 
 
-def _same_layer(recorded, op, tensor_index: dict[str, int]) -> bool:
+def _same_layer(recorded, op, tensor_index: dict[str, int], shape: tuple[int, ...]) -> bool:
     """Whether a recorded layer is the described one: the same kind, reading
-    the same tensors, with the same parameters and table."""
+    the same tensors, with the same parameters and table, and writing a tensor
+    of the described ``shape``."""
     if recorded.kind != op.kind:
         return False
     if recorded.inputs != tuple(tensor_index[name] for name in op.inputs):
         return False
+    if tuple(recorded.output.shape) != shape:
+        return False
     if op.kind == ADD:
         if recorded.params != op.layer.params:
             return False
+    elif op.kind in (CONCAT, TAKE):
+        # The shape of the positions may be left out of one and not the other,
+        # as it is where a description was read back. The output's is compared.
+        if replace(recorded.params, shape=None) != replace(op.params, shape=None):
+            return False
     elif not _same_params(recorded.params, op.params, op.kind):
         return False
-    ta, tb = recorded.table, op.layer.table
-    if ta is None or tb is None:
-        return ta is None and tb is None
-    return np.array_equal(ta, tb)
+    if op.kind in MOVING_KINDS:
+        return True
+    # No activation is the identity table: the files know only that.
+    table = quant.identity_table() if recorded.table is None else recorded.table
+    return np.array_equal(table, op.table)
 
 
 def run(
@@ -145,7 +156,7 @@ def run(
     tensor_index = {name: i for i, name in enumerate(description.shapes)}
     layers = []
     for got, op in zip(recorded.ops, description.ops):
-        if not _same_layer(got, op, tensor_index):
+        if not _same_layer(got, op, tensor_index, description.shapes[op.output]):
             raise QuantError(f"layer {op.name} ran differently from the exported one")
         if op.kind in MOVING_KINDS:
             layers.append(MovedValues(got.output.numpy().reshape(-1)))

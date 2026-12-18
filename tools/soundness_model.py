@@ -141,8 +141,8 @@ class Shape:
     n_queries: int
     #: Grinding before the queries are drawn.
     pow_bits: int
-    #: Values opened at the out-of-domain point, combined with powers of one
-    #: challenge before FRI.
+    #: Values combined with powers of one challenge before FRI: those opened
+    #: at the out-of-domain point, and one more for each column opened at two.
     opened_values: int
     n_constraints: int
     #: Entries on the lookup bus, over all tables.
@@ -253,7 +253,9 @@ def shape_of(measurement: dict) -> Shape:
         log_blowup=measurement["log_blowup"],
         n_queries=measurement["n_queries"],
         pow_bits=measurement["pow_bits"],
-        opened_values=measurement["opened_values"],
+        # Measurements before 2026-12-17 have only the values in the proof,
+        # which is too few: for DeiT-Tiny, by 399 of 2,552, or 0.2 bits.
+        opened_values=measurement.get("batched_values", measurement["opened_values"]),
         n_constraints=measurement["constraints"],
         # A lookup column holds two entries a row, and takes four cells of
         # the interaction trace. The matmul check's columns are in that

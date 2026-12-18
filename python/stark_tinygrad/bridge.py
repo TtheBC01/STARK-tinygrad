@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sysconfig
@@ -181,8 +182,8 @@ class ProverError(RuntimeError):
 
 
 class InsecureParametersWarning(UserWarning):
-    """A model was set up with parameters whose proofs can be forged,
-    without naming them."""
+    """A model was set up with parameters whose proofs can be forged, without
+    naming them, or a proof made with them was accepted."""
 
 
 PROVER_NAME = "stark-tinygrad-prover"
@@ -364,6 +365,13 @@ def verify(
     Needs only the commitment, the two public arrays and the proof. The
     arrays must be int8; they are written to a temporary ``io.npz`` under the
     tensor names the commitment gives.
+
+    If the commitment names the ``"insecure-test"`` parameters, an accepted
+    proof comes with an :class:`InsecureParametersWarning`: anyone can forge
+    one. Whoever made the commitment chose them, and the caller may not know.
+
+    The commitment is taken as it is. :func:`check_commitment` says whether
+    it is the commitment of a given model.
     """
     names = json.loads(Path(commitment).read_text())
     arrays = {
@@ -377,4 +385,64 @@ def verify(
         result = (prover or Prover()).verify(Path(commitment), io_path, Path(proof))
     if result.returncode == USAGE_ERROR:
         raise ProverError(f"verify was invoked incorrectly: {result.stderr.strip()}")
-    return result.returncode == ACCEPTED
+    accepted = result.returncode == ACCEPTED
+    if accepted and names["parameters"] == INSECURE_TEST_PARAMETERS:
+        warnings.warn(
+            f'the proof was accepted under the "{INSECURE_TEST_PARAMETERS}" parameters, which '
+            "this commitment names. Anyone can forge a proof under them, so it shows nothing.",
+            InsecureParametersWarning,
+            stacklevel=2,
+        )
+    return accepted
+
+
+#: What a model directory holds before setup.
+MODEL_FILES = ("model.json", "weights.npz", "wiring.npz")
+
+
+def commitment_differences(
+    commitment: Path, model_dir: Path, *, prover: Prover | None = None
+) -> list[str]:
+    """The fields in which a commitment is not the one `setup` computes from
+    the model files in ``model_dir``. Empty if it is that commitment.
+
+    Setup runs on a copy of the files, with the proof parameters and the way
+    of proving products that the commitment names. A commitment already in
+    ``model_dir`` is neither read nor changed.
+    """
+    stated = json.loads(Path(commitment).read_text())
+    if not isinstance(stated, dict) or not isinstance(stated.get("tables"), list):
+        raise ValueError(f"{commitment} is not a model commitment")
+    by_rows = any(isinstance(t, dict) and t.get("kind") == "mac" for t in stated["tables"])
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in MODEL_FILES:
+            shutil.copyfile(Path(model_dir) / name, Path(tmp) / name)
+        result = (prover or Prover()).setup(
+            Path(tmp),
+            str(stated.get("parameters")),
+            matmul=MATMUL_ROWS if by_rows else MATMUL_CHECK,
+        )
+        if result.returncode != 0:
+            raise ProverError(f"setup failed: {result.stderr.strip()}")
+        computed = json.loads((Path(tmp) / "commitment.json").read_text())
+    return sorted(
+        key
+        for key in stated.keys() | computed.keys()
+        if key not in stated or key not in computed or stated[key] != computed[key]
+    )
+
+
+def check_commitment(
+    commitment: Path, model_dir: Path, *, prover: Prover | None = None
+) -> bool:
+    """Whether a commitment is the one of the model in ``model_dir``.
+
+    A proof is about a commitment, and a commitment is a hash. Unless it
+    comes from someone the caller trusts, this is what ties it to a model:
+    it needs the model's files (``model.json``, ``weights.npz`` and
+    ``wiring.npz``) and no secret, so anyone can run it. On the command line
+    it is ``python -m stark_tinygrad check-commitment``.
+
+    It says nothing of where the model files themselves come from.
+    """
+    return not commitment_differences(commitment, model_dir, prover=prover)

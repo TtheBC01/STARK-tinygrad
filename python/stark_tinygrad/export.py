@@ -389,6 +389,16 @@ class ModelDescription:
         return cls(ops=ops, input_shape=input_shape)
 
 
+def _integers(values: list, dtype: type) -> np.ndarray:
+    """A list read from JSON, as an array. numpy would cut 1.9 down to 1."""
+    if any(type(v) is not int for v in values):
+        raise QuantError("a table in model.json holds something that is not an integer")
+    try:
+        return np.array(values, dtype=dtype)
+    except OverflowError as error:
+        raise QuantError(f"a table in model.json does not fit {np.dtype(dtype).name}") from error
+
+
 def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
     """Reads what :meth:`ModelDescription.write_layers` wrote: the shape of
     the model's input, and for each operation its ``name``, ``inputs``,
@@ -401,7 +411,7 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
     with np.load(model_dir / "weights.npz") as weights:
         for op in description["operations"]:
             name, kind = op["name"], op["type"]
-            table = None if kind in MOVING_KINDS else np.array(op["table"], dtype=np.int8)
+            table = None if kind in MOVING_KINDS else _integers(op["table"], np.int8)
             if kind in (CONCAT, TAKE):
                 # Along the channels the positions are the input's.
                 shape = shapes[op["output"]][1:] if op["axis"] == POSITIONS else None
@@ -420,7 +430,7 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 layer = DotLayer(dot=DotParams(channels, op["shift"], op["groups"]), table=table)
             elif kind == SOFTMAX_AVERAGE:
                 params = SoftmaxParams(
-                    np.array(op["weights"], dtype=np.uint8), shapes[op["output"]][1:]
+                    _integers(op["weights"], np.uint8), shapes[op["output"]][1:]
                 )
                 layer = SoftmaxLayer(softmax=params, table=table)
             elif kind == LAYER_NORM:
