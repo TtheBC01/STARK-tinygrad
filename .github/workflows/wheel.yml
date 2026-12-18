@@ -96,11 +96,16 @@ jobs:
           # The README is the wheel's own description.
           readme = metadata.metadata("stark-tinygrad").get_payload()
           examples = re.findall(r"```python\n(.*?)```", readme, re.DOTALL)
-          assert len(examples) == 2 and "assert st.verify(" in examples[0]
+          assert len(examples) == 3 and "assert st.verify(" in examples[0]
           print(st.__version__, st.Prover().binary)
-          for example in examples:
-              exec(compile(example, "README.md", "exec"), {"__name__": "readme"})
+          # The chain example takes the first example's model and input.
+          first, quantizing, chained = examples
+          names = {"__name__": "readme"}
+          exec(compile(first, "README.md", "exec"), names)
+          exec(compile(chained, "README.md", "exec"), names)
+          exec(compile(quantizing, "README.md", "exec"), {"__name__": "readme"})
           files = [str(f) for f in metadata.files("stark-tinygrad")]
           assert any(f.endswith("licenses/LICENSES-THIRD-PARTY") for f in files)
           PYTHON
           test -s work/run/proof.bin
+          test -s work/chain-run/proof.bin
