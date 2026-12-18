@@ -23,8 +23,12 @@
 //! mistake a usage error for a verdict.
 
 use std::path::Path;
+#[cfg(feature = "prover")]
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(feature = "prover")]
+use stark_tinygrad_prover::chain::Link;
 use stark_tinygrad_prover::chain::{
     verify_chain, ChainCommitment, ChainProof, CHAIN_SCHEMA_VERSION, MAX_CHAIN_PROOF_BYTES,
 };
@@ -49,6 +53,14 @@ proof parameters:
 
 prove writes proof.bin into each run directory, in the order given, and
 stops at the first run it cannot prove. The model is prepared once for all.
+
+a model directory holding segments/000, segments/001, ... in place of a
+model.json is a chain, each segment a model directory of its own. setup
+writes each segment's commitment.json and then the chain's. prove takes
+the segments in turn, proves each segment of every run in
+<run dir>/segments/NNN, skipping one whose proof.bin is already accepted,
+and then writes each run's chain proof. verify tells a chain by its
+commitment.
 
 how a dense layer's products are proved (default: check):
   check           the randomized matmul check
@@ -94,11 +106,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
     }
     Some(parsed)
-}
-
-fn read_commitment(path: &Path) -> Result<Commitment, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A commitment of either schema: a model's, or a chain's.
@@ -166,10 +173,74 @@ fn read_at_most(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
+/// The directory name of segment `index` of a chain.
+#[cfg(feature = "prover")]
+fn segment_name(index: usize) -> String {
+    format!("{index:03}")
+}
+
+/// A chain's segment directories, in order, or `None` for a single model.
+/// A chain's model directory holds `segments/000`, `segments/001` and so on,
+/// one after another and nothing else, and no `model.json` of its own.
+#[cfg(feature = "prover")]
+fn segment_dirs(model_dir: &Path) -> Result<Option<Vec<PathBuf>>, String> {
+    let root = model_dir.join("segments");
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    if model_dir.join("model.json").exists() {
+        return Err(format!(
+            "{} holds both a model.json and segments",
+            model_dir.display()
+        ));
+    }
+    let mut dirs = Vec::new();
+    while root.join(segment_name(dirs.len())).is_dir() {
+        dirs.push(root.join(segment_name(dirs.len())));
+    }
+    let entries = std::fs::read_dir(&root)
+        .map_err(|e| format!("{}: {e}", root.display()))?
+        .count();
+    if entries != dirs.len() {
+        return Err(format!(
+            "{} holds something other than segments numbered from 000, one after another",
+            root.display()
+        ));
+    }
+    if dirs.len() < 2 {
+        return Err(format!("{} holds fewer than two segments", root.display()));
+    }
+    Ok(Some(dirs))
+}
+
+/// Sets up the model in `model_dir` and writes its `commitment.json`.
+#[cfg(feature = "prover")]
+fn setup_model(
+    model_dir: &Path,
+    params: &str,
+    matmul: stark_tinygrad_prover::model::Matmul,
+) -> Result<Commitment, String> {
+    use stark_tinygrad_prover::model::Model;
+    use stark_tinygrad_prover::prove::setup;
+
+    let model = Model::load(model_dir)
+        .map_err(|e| e.to_string())?
+        .with_matmul(matmul);
+    let commitment = setup(&model, params)?;
+    write_json(&model_dir.join("commitment.json"), &commitment)?;
+    Ok(commitment)
+}
+
+#[cfg(feature = "prover")]
+fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).expect("a commitment serializes");
+    std::fs::write(path, json + "\n").map_err(|e| format!("{}: {e}", path.display()))
+}
+
 #[cfg(feature = "prover")]
 fn cmd_setup(args: &Args) -> ExitCode {
-    use stark_tinygrad_prover::model::{Matmul, Model};
-    use stark_tinygrad_prover::prove::setup;
+    use stark_tinygrad_prover::air::size;
+    use stark_tinygrad_prover::model::Matmul;
 
     let ([model_dir], Some(params), true) = (
         args.positional.as_slice(),
@@ -184,28 +255,160 @@ fn cmd_setup(args: &Args) -> ExitCode {
         Some(None) => return usage(),
     };
     let model_dir = Path::new(model_dir);
-    let model = match Model::load(model_dir) {
-        Ok(model) => model.with_matmul(matmul),
+    let dirs = match segment_dirs(model_dir) {
+        Ok(Some(dirs)) => dirs,
+        Ok(None) => {
+            return match setup_model(model_dir, params, matmul) {
+                Ok(_) => ExitCode::from(EXIT_OK),
+                Err(e) => fail(e),
+            }
+        }
         Err(e) => return fail(e),
     };
-    let commitment = match setup(&model, params) {
-        Ok(commitment) => commitment,
-        Err(e) => return fail(e),
-    };
-    let path = model_dir.join("commitment.json");
-    let json = serde_json::to_string_pretty(&commitment).expect("a commitment serializes");
-    if let Err(e) = std::fs::write(&path, json + "\n") {
-        return fail(format!("{}: {e}", path.display()));
+    // One segment at a time: each is set up, written and let go.
+    let mut commitments = Vec::with_capacity(dirs.len());
+    for (index, dir) in dirs.iter().enumerate() {
+        match setup_model(dir, params, matmul) {
+            Ok(commitment) => {
+                let cells: u64 = size(&commitment.tables).cells.iter().sum();
+                println!(
+                    "segment {}: {} operations, {cells} committed cells",
+                    segment_name(index),
+                    commitment.info.len()
+                );
+                commitments.push(commitment);
+            }
+            Err(e) => return fail(format!("segment {}: {e}", segment_name(index))),
+        }
     }
-    ExitCode::from(EXIT_OK)
+    let chain = match ChainCommitment::new(commitments) {
+        Ok(chain) => chain,
+        Err(e) => return fail(format!("the segments do not form a chain: {e}")),
+    };
+    match write_json(&model_dir.join("commitment.json"), &chain) {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(e) => fail(e),
+    }
 }
 
+/// Proves the model in `model_dir` on each run directory, against its
+/// commitment. With `resume`, a run whose `proof.bin` is already accepted
+/// for its `io.npz` is not proved again.
 #[cfg(feature = "prover")]
-fn cmd_prove(args: &Args) -> ExitCode {
+fn prove_model(
+    model_dir: &Path,
+    commitment: &Commitment,
+    run_dirs: &[PathBuf],
+    allow_mismatch: bool,
+    resume: bool,
+) -> Result<(), String> {
     use stark_tinygrad_prover::commitment::matmul_choices;
     use stark_tinygrad_prover::model::{Matmul, Model, ModelWitness};
     use stark_tinygrad_prover::prove::{build_traces, ModelProver};
 
+    let mut model = Model::load(model_dir).map_err(|e| e.to_string())?;
+    // How each layer's products are proved was chosen at setup and is read
+    // back from the commitment's table list.
+    match matmul_choices(&commitment.tables) {
+        Ok(choices) if choices.len() == model.ops.len() => {
+            for (op, matmul) in model.ops.iter_mut().zip(choices) {
+                match (op.as_linear_mut(), matmul) {
+                    (Some(op), Some(matmul)) if op.conv.is_none() || matmul == Matmul::Check => {
+                        op.matmul = matmul
+                    }
+                    (None, None) => {}
+                    _ => return Err("commitment.json is for a model with other operations".into()),
+                }
+            }
+        }
+        Ok(_) => return Err("commitment.json is for a model with another number of layers".into()),
+        Err(e) => return Err(format!("commitment.json: {e}")),
+    }
+    // The preprocessed columns are built and committed once, for the check
+    // below and for every run.
+    let prepared = ModelProver::new(&model, commitment.config)?;
+    // An honest prover wants to know when its model files no longer match
+    // the commitment. The flag exists so tests can produce exactly the proof
+    // a dishonest prover would.
+    if !allow_mismatch && prepared.commitment(&commitment.parameters)? != *commitment {
+        return Err(
+            "the model files do not match commitment.json; run setup again \
+                    (or pass --allow-commitment-mismatch to prove anyway)"
+                .into(),
+        );
+    }
+    for run_dir in run_dirs {
+        // With several runs, a failure says which.
+        let fail = |message: String| match run_dirs.len() {
+            1 => message,
+            _ => format!("{}: {message}", run_dir.display()),
+        };
+        // The statement is read from io.npz, separately from the witness. If
+        // the two disagree the prover still runs; the proof will not verify.
+        let io = PublicIo::load(
+            &run_dir.join("io.npz"),
+            (model.input_name(), model.n_in()),
+            (model.output_name(), model.n_out()),
+        )
+        .map_err(|e| fail(e.to_string()))?;
+        let path = run_dir.join("proof.bin");
+        if resume {
+            let done = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| Proof::from_bytes(&bytes).ok())
+                .is_some_and(|proof| verify(commitment, &io, proof).is_ok());
+            if done {
+                continue;
+            }
+        }
+        let witness = ModelWitness::load(run_dir, &model).map_err(|e| fail(e.to_string()))?;
+        let traces = build_traces(&model, &witness).map_err(|e| fail(e.to_string()))?;
+        drop(witness);
+        let proof = prepared
+            .prove(&io, &traces)
+            .map_err(|e| fail(format!("the witness does not satisfy the constraints: {e}")))?;
+        std::fs::write(&path, proof.to_bytes())
+            .map_err(|e| fail(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// A run's chain proof, from its segments' `io.npz` and `proof.bin`. Each
+/// segment's input must be the previous one's output.
+#[cfg(feature = "prover")]
+fn chain_proof(chain: &ChainCommitment, run_dir: &Path) -> Result<ChainProof, String> {
+    let n = chain.segments.len();
+    let mut links = Vec::with_capacity(n - 1);
+    let mut proofs = Vec::with_capacity(n);
+    let mut previous: Option<Vec<i8>> = None;
+    for (index, segment) in chain.segments.iter().enumerate() {
+        let dir = run_dir.join("segments").join(segment_name(index));
+        let (input, output) = (&segment.public_input, &segment.public_output);
+        let io = PublicIo::load(
+            &dir.join("io.npz"),
+            (&input.name, input.len),
+            (&output.name, output.len),
+        )
+        .map_err(|e| e.to_string())?;
+        if previous.is_some_and(|previous| previous != io.input) {
+            return Err(format!(
+                "segment {}'s input is not segment {}'s output",
+                segment_name(index),
+                segment_name(index - 1)
+            ));
+        }
+        let path = dir.join("proof.bin");
+        proofs.push(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+        if index < n - 1 {
+            links.push(Link::Public(io.output.clone()));
+        }
+        previous = Some(io.output);
+    }
+    Ok(ChainProof { links, proofs })
+}
+
+#[cfg(feature = "prover")]
+fn cmd_prove(args: &Args) -> ExitCode {
     const MISMATCH_FLAG: &str = "--allow-commitment-mismatch";
     let allow_mismatch = match args.flags.as_slice() {
         [] => false,
@@ -221,88 +424,63 @@ fn cmd_prove(args: &Args) -> ExitCode {
         return usage();
     }
     let model_dir = Path::new(model_dir);
+    let run_dirs: Vec<PathBuf> = run_dirs.iter().map(PathBuf::from).collect();
 
-    let mut model = match Model::load(model_dir) {
-        Ok(model) => model,
-        Err(e) => return fail(e),
-    };
-    let commitment = match read_commitment(&model_dir.join("commitment.json")) {
+    let commitment = match AnyCommitment::read(&model_dir.join("commitment.json")) {
         Ok(commitment) => commitment,
         Err(e) => return fail(format!("{e} (run setup first)")),
     };
     if let Err(e) = commitment.validate() {
         return fail(format!("commitment.json: {e}"));
     }
-    // How each layer's products are proved was chosen at setup and is read
-    // back from the commitment's table list.
-    match matmul_choices(&commitment.tables) {
-        Ok(choices) if choices.len() == model.ops.len() => {
-            for (op, matmul) in model.ops.iter_mut().zip(choices) {
-                match (op.as_linear_mut(), matmul) {
-                    (Some(op), Some(matmul)) if op.conv.is_none() || matmul == Matmul::Check => {
-                        op.matmul = matmul
-                    }
-                    (None, None) => {}
-                    _ => return fail("commitment.json is for a model with other operations"),
-                }
+    let dirs = segment_dirs(model_dir);
+    let chain = match (commitment, dirs) {
+        (_, Err(e)) => return fail(e),
+        (AnyCommitment::Model(commitment), Ok(None)) => {
+            return match prove_model(model_dir, &commitment, &run_dirs, allow_mismatch, false) {
+                Ok(()) => ExitCode::from(EXIT_OK),
+                Err(e) => fail(e),
             }
         }
-        Ok(_) => return fail("commitment.json is for a model with another number of layers"),
-        Err(e) => return fail(format!("commitment.json: {e}")),
-    }
-    // The preprocessed columns are built and committed once, for the check
-    // below and for every run.
-    let prepared = match ModelProver::new(&model, commitment.config) {
-        Ok(prepared) => prepared,
-        Err(e) => return fail(e),
+        (AnyCommitment::Chain(chain), Ok(Some(dirs))) if dirs.len() == chain.segments.len() => {
+            (chain, dirs)
+        }
+        (AnyCommitment::Chain(chain), Ok(Some(dirs))) => {
+            return fail(format!(
+                "commitment.json is a chain of {} segments, and the model directory holds {}",
+                chain.segments.len(),
+                dirs.len()
+            ))
+        }
+        (AnyCommitment::Chain(_), Ok(None)) => {
+            return fail("commitment.json is a chain's, and the model directory holds no segments")
+        }
+        (AnyCommitment::Model(_), Ok(Some(_))) => {
+            return fail(
+                "the model directory holds segments, and commitment.json is a single model's",
+            )
+        }
     };
-    // An honest prover wants to know when its model files no longer match
-    // the commitment. The flag exists so tests can produce exactly the proof
-    // a dishonest prover would.
-    if !allow_mismatch {
-        match prepared.commitment(&commitment.parameters) {
-            Ok(fresh) if fresh == commitment => {}
-            Ok(_) => {
-                return fail(
-                    "the model files do not match commitment.json; run setup again \
-                     (or pass --allow-commitment-mismatch to prove anyway)",
-                )
-            }
-            Err(e) => return fail(e),
+    let (chain, dirs) = chain;
+    // Segment by segment, each prepared once for every run and let go.
+    let n = chain.segments.len();
+    for (index, (dir, segment)) in dirs.iter().zip(&chain.segments).enumerate() {
+        let runs: Vec<PathBuf> = run_dirs
+            .iter()
+            .map(|run| run.join("segments").join(segment_name(index)))
+            .collect();
+        if let Err(e) = prove_model(dir, segment, &runs, allow_mismatch, true) {
+            return fail(format!("segment {}: {e}", segment_name(index)));
         }
+        println!("segment {} of {n} proved", segment_name(index));
     }
-    for run_dir in run_dirs {
-        let run_dir = Path::new(run_dir);
-        // With several runs, a failure says which.
-        let fail = |message: String| match run_dirs.len() {
-            1 => fail(message),
-            _ => fail(format!("{}: {message}", run_dir.display())),
-        };
-        let witness = match ModelWitness::load(run_dir, &model) {
-            Ok(witness) => witness,
-            Err(e) => return fail(e.to_string()),
-        };
-        // The statement is read from io.npz, separately from the witness. If
-        // the two disagree the prover still runs; the proof will not verify.
-        let io = match PublicIo::load(
-            &run_dir.join("io.npz"),
-            (model.input_name(), model.n_in()),
-            (model.output_name(), model.n_out()),
-        ) {
-            Ok(io) => io,
-            Err(e) => return fail(e.to_string()),
-        };
-        let traces = match build_traces(&model, &witness) {
-            Ok(traces) => traces,
-            Err(e) => return fail(e.to_string()),
-        };
-        let proof = match prepared.prove(&io, &traces) {
-            Ok(proof) => proof,
-            Err(e) => return fail(format!("the witness does not satisfy the constraints: {e}")),
-        };
-        let path = run_dir.join("proof.bin");
-        if let Err(e) = std::fs::write(&path, proof.to_bytes()) {
-            return fail(format!("{}: {e}", path.display()));
+    for run_dir in &run_dirs {
+        let written = chain_proof(&chain, run_dir).and_then(|proof| {
+            let path = run_dir.join("proof.bin");
+            std::fs::write(&path, proof.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+        });
+        if let Err(e) = written {
+            return fail(format!("{}: {e}", run_dir.display()));
         }
     }
     ExitCode::from(EXIT_OK)
