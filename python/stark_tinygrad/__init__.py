@@ -30,6 +30,7 @@ from .bridge import (
     ProverError,
     check_commitment,
     prove,
+    prove_chain,
     setup,
     verify,
 )
@@ -129,6 +130,7 @@ __all__ = [
     "load_quantized",
     "max_pool2d",
     "prove",
+    "prove_chain",
     "quantize",
     "real",
     "relu_table",

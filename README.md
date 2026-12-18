@@ -87,6 +87,22 @@ y, witness = st.run(quantized.model, x, description)
 
 `samples` are inputs like those the model will see; they decide the scales, and need no labels. `quantized.evaluate` gives the int8 outputs of a whole batch, to measure accuracy with. A proof is about the int8 model. How closely that follows the original is measured, not proved.
 
+### A model too large for one proof
+
+A model can be proved as a chain of segments, each a proof of its own, linked by the tensor that crosses from one to the next. Memory is then one segment's. A model is cut where one tensor alone crosses, as between a transformer's blocks:
+
+```python
+# The example's model, cut after its first layer. Or cut by size:
+# st.segment(description, max_elements=10_000_000).
+chain = st.segment(description, cuts=st.cuts(description))
+commitment = st.setup(chain, "work/chain", parameters="unreviewed-draft-1")
+y = st.run_chain(chain, x, "work/chain-run")  # one segment's values at a time
+proof = st.prove_chain("work/chain", "work/chain-run")
+assert st.verify(commitment, public_input=x.numpy(), public_output=y.numpy(), proof=proof)
+```
+
+The command line's `setup`, `prove` and `verify` take a chain's directories as they take a model's. Each segment adds about 1.2 MB of proof. A model of 28 blocks 1,024 wide, 355 million weights, proves in this way in 2 to 13 minutes, depending on its length, on a desktop processor. See [`docs/SEGMENTED_PROVING.md`](docs/SEGMENTED_PROVING.md).
+
 ## Installing
 
 On Linux, x86-64, with Python 3.12 to 3.14:

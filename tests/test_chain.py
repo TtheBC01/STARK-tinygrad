@@ -17,7 +17,7 @@ from test_independent_reader import random_model
 from tinygrad import Tensor
 
 import stark_tinygrad as st
-from stark_tinygrad.chain import MAX_SEGMENT_OPS, segment_dir
+from stark_tinygrad.chain import MAX_SEGMENT_OPS, part_dir, segment_dir
 from stark_tinygrad.export import ModelDescription, OpDescription, read_layers
 
 STORED = ["deit_tiny", "mobilenet_cifar10", "transformer_cifar10", "transformer_ln_cifar10"]
@@ -203,7 +203,7 @@ def check_boundaries(chain, run_dir, x, y):
     chain begins at ``x`` and ends at ``y``."""
     previous = x.reshape(-1)
     for index, part in enumerate(chain.segments):
-        with np.load(segment_dir(run_dir, index) / "io.npz") as io:
+        with np.load(part_dir(run_dir, index, len(chain.segments)) / "io.npz") as io:
             assert sorted(io.files) == sorted({part.input_name, part.output_name})
             assert np.array_equal(io[part.input_name], previous), index
             previous = io[part.output_name]

@@ -68,6 +68,7 @@ from .export import (  # noqa: F401 - re-exported
     evaluate_ref,
     layer_values,
 )
+from .chain import Chain
 from .quant import DenseLayer, QuantError
 from .run import Witness
 
@@ -295,7 +296,7 @@ class Prover:
 
 
 def setup(
-    description: ModelDescription,
+    description: ModelDescription | Chain,
     model_dir: Path,
     *,
     parameters: str | None = None,
@@ -313,6 +314,10 @@ def setup(
     ``matmul`` chooses how each layer's products are proved. Both choices
     prove the same statement; they give different commitments, and a proof
     made under one is not a proof under the other.
+
+    Given a :class:`~stark_tinygrad.Chain`, it writes each segment's files
+    under ``model_dir/segments/``, sets each up, and writes the chain's
+    commitment: a list of the segments' commitments.
     """
     if matmul not in MATMUL_CHOICES:
         raise ValueError(f"matmul must be one of {MATMUL_CHOICES}, not {matmul!r}")
@@ -331,6 +336,23 @@ def setup(
     if result.returncode != 0:
         raise ProverError(f"setup failed: {result.stderr.strip()}")
     return model_dir / "commitment.json"
+
+
+def prove_chain(model_dir: Path, run_dir: Path, *, prover: Prover | None = None) -> Path:
+    """Proves a chain on the run that :func:`~stark_tinygrad.run_chain` wrote
+    to ``run_dir``, against the chain set up in ``model_dir``, and returns
+    the path of the chain's ``proof.bin``.
+
+    Segment by segment, one in memory at a time. A segment whose proof is
+    already there and accepted is not proved again, so a run that stopped
+    goes on where it stopped. To prove several runs of one chain, which sets
+    each segment up once for all of them, give them all to
+    ``Prover().prove(model_dir, *run_dirs)``.
+    """
+    result = (prover or Prover()).prove(Path(model_dir), Path(run_dir))
+    if result.returncode != 0:
+        raise ProverError(f"prove failed: {result.stderr.strip()}")
+    return Path(run_dir) / "proof.bin"
 
 
 def prove(
@@ -372,12 +394,16 @@ def verify(
 
     The commitment is taken as it is. :func:`check_commitment` says whether
     it is the commitment of a given model.
+
+    A chain's commitment and proof are taken the same way: the public input
+    and output are the first segment's input and the last segment's output.
     """
     names = json.loads(Path(commitment).read_text())
+    first, last = _ends(names)
     arrays = {
         # A tensor is stated as its elements in row-major order.
-        names["public_input"]["name"]: np.asarray(public_input).reshape(-1),
-        names["public_output"]["name"]: np.asarray(public_output).reshape(-1),
+        first["public_input"]["name"]: np.asarray(public_input).reshape(-1),
+        last["public_output"]["name"]: np.asarray(public_output).reshape(-1),
     }
     with tempfile.TemporaryDirectory() as tmp:
         io_path = Path(tmp) / "io.npz"
@@ -396,8 +422,29 @@ def verify(
     return accepted
 
 
+def _ends(commitment: dict) -> tuple[dict, dict]:
+    """The commitments that name a model's public input and output: a
+    model's own, or a chain's first and last segments'."""
+    if isinstance(commitment, dict) and commitment.get("schema_version") == CHAIN_SCHEMA_VERSION:
+        segments = commitment.get("segments")
+        if not isinstance(segments, list) or not segments:
+            raise ValueError("a chain's commitment has no segments")
+        return segments[0], segments[-1]
+    return commitment, commitment
+
+
 #: What a model directory holds before setup.
 MODEL_FILES = ("model.json", "weights.npz", "wiring.npz")
+#: The ``schema_version`` of a chain's commitment.
+CHAIN_SCHEMA_VERSION = 2
+
+
+def _differences(stated: dict, computed: dict, prefix: str = "") -> list[str]:
+    return [
+        prefix + key
+        for key in sorted(stated.keys() | computed.keys())
+        if key not in stated or key not in computed or stated[key] != computed[key]
+    ]
 
 
 def commitment_differences(
@@ -409,14 +456,31 @@ def commitment_differences(
     Setup runs on a copy of the files, with the proof parameters and the way
     of proving products that the commitment names. A commitment already in
     ``model_dir`` is neither read nor changed.
+
+    For a chain, ``model_dir`` holds the segments, and a difference in a
+    segment is named with its place, as ``segments[2].preprocessed_root``.
     """
     stated = json.loads(Path(commitment).read_text())
-    if not isinstance(stated, dict) or not isinstance(stated.get("tables"), list):
+    chain = isinstance(stated, dict) and stated.get("schema_version") == CHAIN_SCHEMA_VERSION
+    parts = stated.get("segments") if chain else [stated]
+    if not isinstance(parts, list) or not parts or not all(
+        isinstance(p, dict) and isinstance(p.get("tables"), list) for p in parts
+    ):
         raise ValueError(f"{commitment} is not a model commitment")
-    by_rows = any(isinstance(t, dict) and t.get("kind") == "mac" for t in stated["tables"])
+    by_rows = any(
+        isinstance(t, dict) and t.get("kind") == "mac" for part in parts for t in part["tables"]
+    )
     with tempfile.TemporaryDirectory() as tmp:
-        for name in MODEL_FILES:
-            shutil.copyfile(Path(model_dir) / name, Path(tmp) / name)
+        if chain:
+            source = Path(model_dir) / "segments"
+            for index in range(sum(1 for _ in source.iterdir())):
+                name = f"{index:03d}"
+                (Path(tmp) / "segments" / name).mkdir(parents=True)
+                for file in MODEL_FILES:
+                    shutil.copyfile(source / name / file, Path(tmp) / "segments" / name / file)
+        else:
+            for name in MODEL_FILES:
+                shutil.copyfile(Path(model_dir) / name, Path(tmp) / name)
         result = (prover or Prover()).setup(
             Path(tmp),
             str(stated.get("parameters")),
@@ -425,11 +489,14 @@ def commitment_differences(
         if result.returncode != 0:
             raise ProverError(f"setup failed: {result.stderr.strip()}")
         computed = json.loads((Path(tmp) / "commitment.json").read_text())
-    return sorted(
-        key
-        for key in stated.keys() | computed.keys()
-        if key not in stated or key not in computed or stated[key] != computed[key]
-    )
+    if not chain or not isinstance(computed.get("segments"), list):
+        return _differences(stated, computed)
+    found = [key for key in _differences(stated, computed) if key != "segments"]
+    if len(parts) != len(computed["segments"]):
+        return sorted([*found, "segments"])
+    for index, (a, b) in enumerate(zip(parts, computed["segments"])):
+        found += _differences(a, b, f"segments[{index}].")
+    return sorted(found)
 
 
 def check_commitment(
@@ -440,8 +507,9 @@ def check_commitment(
     A proof is about a commitment, and a commitment is a hash. Unless it
     comes from someone the caller trusts, this is what ties it to a model:
     it needs the model's files (``model.json``, ``weights.npz`` and
-    ``wiring.npz``) and no secret, so anyone can run it. On the command line
-    it is ``python -m stark_tinygrad check-commitment``.
+    ``wiring.npz``, or for a chain those of each segment) and no secret, so
+    anyone can run it. On the command line it is
+    ``python -m stark_tinygrad check-commitment``.
 
     It says nothing of where the model files themselves come from.
     """

@@ -15,8 +15,9 @@ boundary is a tensor of the model, so its shape is one the prover takes for
 an input: one or three dimensions, and at most 2^26 elements.
 
 See ``docs/SEGMENTED_PROVING.md``. This module cuts a description and runs
-the chain; tying the segments' commitments and proofs into one is not built
-yet.
+the chain. ``st.setup`` takes a chain and writes its commitment, a list of
+the segments' commitments; ``st.prove_chain`` proves it, and ``st.verify``
+verifies the chain's proof.
 """
 
 from __future__ import annotations
@@ -43,6 +44,12 @@ def segment_dir(root: Path, index: int) -> Path:
     """Where segment ``index`` of a chain keeps its files under a model or a
     run directory."""
     return Path(root) / "segments" / f"{index:03d}"
+
+
+def part_dir(root: Path, index: int, count: int) -> Path:
+    """Where segment ``index`` of ``count`` keeps its files. A chain of one
+    segment is a model, and keeps them in ``root`` itself."""
+    return Path(root) if count == 1 else segment_dir(root, index)
 
 
 def crossings(description: ModelDescription) -> list[tuple[str, ...]]:
@@ -103,9 +110,10 @@ class Chain:
 
     def write(self, model_dir: Path) -> None:
         """Writes each segment's ``model.json``, ``weights.npz`` and
-        ``wiring.npz`` to its directory under ``model_dir``."""
+        ``wiring.npz`` to its directory under ``model_dir``. A chain of one
+        segment is written as a model."""
         for index, segment in enumerate(self.segments):
-            segment.write(segment_dir(model_dir, index))
+            segment.write(part_dir(model_dir, index, len(self.segments)))
 
 
 def _elements(description: ModelDescription) -> int:
@@ -227,12 +235,18 @@ def run_chain(chain: Chain, x: Tensor | np.ndarray, run_dir: Path) -> Tensor:
     segment's output, are written to its directory under ``run_dir`` and
     then let go, so that one segment's values are held at a time. The
     segments run as their descriptions say, with the package's int8 layer
-    functions.
+    functions. ``run_dir/io.npz`` gets the chain's public input and output,
+    the statement a chain proof is verified on.
     """
     h = x if isinstance(x, Tensor) else Tensor(np.asarray(x, dtype=np.int8))
+    first = h.numpy().reshape(-1)
     for index, part in enumerate(chain.segments):
         model = model_from_steps(steps_of(part.ops, part.input_name))
         h, witness = run(model, h, part)
-        witness.write(segment_dir(run_dir, index), part)
+        witness.write(part_dir(run_dir, index, len(chain.segments)), part)
         del witness
+    np.savez(
+        Path(run_dir) / "io.npz",
+        **{chain.description.input_name: first, chain.description.output_name: h.numpy().reshape(-1)},
+    )
     return h
