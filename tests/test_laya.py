@@ -182,3 +182,26 @@ def test_an_embeddings_scale_holds_its_whole_table():
     rows = conversion.steps[0][0].rows
     scale = conversion.scales[1]
     assert np.allclose(rows[0] * 2.0**-scale, 8.0)
+
+
+def test_an_embedding_read_by_normalizations_fills_each_row():
+    """Laya's special tokens have rows 50 times the others'. One scale for
+    the table would leave the other rows at a step or two; read by a layer
+    normalization alone, each row fills the int8 range by itself."""
+    rng = np.random.default_rng(11)
+    table = (0.04 * rng.normal(size=(30, 16))).astype(np.float32)
+    table[0] = 2.0
+    norm = laya.nn.LayerNorm(16)
+    norm.weight = Tensor(rng.uniform(0.5, 1.5, 16).astype(np.float32))
+    norm.bias = Tensor(rng.normal(0, 0.1, 16).astype(np.float32))
+
+    def model(ids):
+        return laya.real.layer_norm(laya.real.embedding(ids, table), norm)
+
+    samples = np.concatenate([np.zeros((8, 1)), rng.integers(1, 30, (8, 5))], axis=1).astype(np.int32)
+    quantized = st.quantize(model, samples, batch=8)
+    rows = quantized.description.ops[0].layer.rows
+    assert (np.abs(rows.astype(np.int16)).max(axis=1) == 127).all()
+    got = quantized.to_real(quantized.evaluate(quantized.to_input(samples)))
+    want = model(Tensor(samples)).numpy().reshape(got.shape)
+    assert np.sqrt(np.mean((got - want) ** 2) / np.mean(want**2)) < 0.05

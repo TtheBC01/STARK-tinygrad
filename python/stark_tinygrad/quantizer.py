@@ -471,6 +471,9 @@ class _Choice:
     shift: int
     pre_scale: int
     scale: int
+    #: An embedding whose rows each fill the int8 range, which has no one
+    #: scale; see `_convert`.
+    rows: bool = False
 
 
 class _Conversion:
@@ -597,6 +600,20 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
         # The largest entry of the whole table, and not only of the rows the
         # samples read, so that no row is cut.
         f_pre = f_y = ptq.scale_for(float(np.abs(op.value).max()))
+        readers = [o for o in c.ops if 1 in o.inputs]
+        if readers and all(o.kind == LAYER_NORM for o in readers):
+            # Read by layer normalizations alone, whose output is the same
+            # for a token's row times any positive number: the int8 one has
+            # no epsilon. So each row fills the range by itself. One scale for
+            # the table would leave most entries at a step or two, where a
+            # few rows, like Laya's special tokens', are 50 times the rest.
+            largest = np.abs(op.value).max(axis=1, keepdims=True)
+            stretch = np.divide(INT8_MAX, largest, out=np.zeros_like(largest), where=largest > 0)
+            rows = np.clip(np.rint(op.value * stretch), INT8_MIN, INT8_MAX).astype(np.int8)
+            layer = EmbeddingLayer(rows)
+            c.place.append(c.step(layer, inputs, f_y))
+            c.choices.append(_Choice(c.place[-1], None, 0, f_pre, f_y, rows=True))
+            return
         layer = EmbeddingLayer(ptq.quantize_values(op.value, f_pre))
     elif op.kind == LAYER_NORM:
         f_pre = ptq.scale_for(size)
@@ -658,6 +675,11 @@ def _compare(ops, run, converted, sizes, samples, device) -> tuple[TensorReport,
             saturated[k] += np.count_nonzero((q < INT8_MIN) | (q > INT8_MAX))
             squares[k] += np.square(got - want).sum()
             magnitudes[k] += np.square(want).sum()
+    for k, choice in enumerate(choices):
+        if choice.rows:
+            # Its rows have no one scale to compare at; the normalization
+            # that reads it is compared.
+            squares[k] = magnitudes[k] = 0.0
     return tuple(
         TensorReport(
             tensor=f"t{choice.tensor}",

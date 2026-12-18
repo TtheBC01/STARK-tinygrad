@@ -297,6 +297,16 @@ On 2026-12-17: the four operations in the package's Python, Laya's decision mode
   tokens and 16 heads that is millions of Python steps for each of Laya's 30 attentions; at 128 it is
   a sixteenth. Step 2 measures at 128.
 
+## Step 2, measured
+
+On 2026-12-18, with Laya's weights: **int8 is not enough.** On held-out questions the int8 model
+picks the real model's option 75% of the time for yes-or-no questions, 62% for choices of four and
+36% for scores, and the residual stream's error passes 60% by the ninth layer of 28. Numbers for the
+stream's channels above about 4 are refused by the layer normalization's bounds at 1,024 channels.
+The details, and what would be needed, are in
+[`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-2-the-measurement). As decided, int8 is kept
+for now: steps 3 to 6 build the operations, and wider numbers are a later question.
+
 ## Steps
 
 Each ends with its tests passing and a report. Steps 1 and 2 are Python only.

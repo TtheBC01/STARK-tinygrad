@@ -11,6 +11,16 @@ PyTorch and `transformers`, which the package does not depend on:
 Nothing is downloaded: the configuration is made here, and the weights are
 random. The test that reads the file (`tests/test_laya.py`) needs neither
 PyTorch nor `transformers`.
+
+With Laya's own weights, it scores questions instead, for the measurement of
+step 2 of milestone 24:
+
+    python tools/laya_reference.py --laya LAYA_DIR QUESTIONS.npz OUT.npz
+
+`LAYA_DIR` holds Laya's `model.safetensors` and `encoder/config.json`, and
+`QUESTIONS.npz` is from `tools/laya_questions.py`. `OUT.npz` has `scores`,
+every token's score for each question, and `hidden`, the encoder's output for
+the first few.
 """
 
 from __future__ import annotations
@@ -112,5 +122,43 @@ def main(path: str) -> None:
           f"transformers {transformers.__version__}")
 
 
+def score_questions(laya: str, questions: str, out: str, batch: int = 16, keep_hidden: int = 4) -> None:
+    import json
+    from pathlib import Path
+
+    from safetensors.torch import load_file
+
+    torch.set_grad_enabled(False)
+    settings = json.loads((Path(laya) / "encoder" / "config.json").read_text())
+    config = ModernBertConfig(**settings)
+    config._attn_implementation = "eager"
+    encoder = ModernBertModel(config).eval()
+    head = Head(config.hidden_size).eval()
+    weights = {k: v.float() for k, v in load_file(str(Path(laya) / "model.safetensors")).items()}
+    left = encoder.load_state_dict({k[8:]: v for k, v in weights.items() if k.startswith("encoder.")}, strict=True)
+    mine = {k: v for k, v in weights.items() if k.split(".")[0] in ("head", "type_emb", "scorer")}
+    head.load_state_dict(mine, strict=True)
+    print("loaded", left)
+    with np.load(questions) as z:
+        ids, types = z["ids"], z["question_type"]
+    scores, hidden = [], []
+    for start in range(0, len(ids), batch):
+        x = torch.from_numpy(ids[start : start + batch].astype(np.int64))
+        h = encoder(input_ids=x, attention_mask=torch.ones_like(x)).last_hidden_state
+        if len(hidden) * batch < keep_hidden:
+            hidden.append(h.numpy())
+        scores.append(head(h, torch.from_numpy(types[start : start + batch].astype(np.int64))).numpy())
+        print(f"{start + len(x)} of {len(ids)}", flush=True)
+    np.savez(
+        out,
+        scores=np.concatenate(scores).astype(np.float32),
+        hidden=np.concatenate(hidden)[:keep_hidden].astype(np.float32),
+        versions=np.array([torch.__version__, transformers.__version__]),
+    )
+
+
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "--laya":
+        score_questions(*sys.argv[2:5])
+    else:
+        main(sys.argv[1])

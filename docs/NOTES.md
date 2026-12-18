@@ -2032,6 +2032,80 @@ Learned:
   for 12 of 16 inputs. That checks that the int8 model follows; accuracy is step 2's, on Laya's own
   weights.
 
+## Milestone 24: text encoders, step 2, the measurement
+
+Laya's decision model in int8 against the same model in real numbers, with Laya's own weights
+(revision `ed6524f5`, `model.safetensors` SHA-256 `891102d3…8cbc8d86c`). On 2026-12-18.
+
+**Int8 is not enough for Laya.** As the plan decided, it is kept for now; this is the report.
+
+**How**
+
+- **Questions:** `tools/laya_questions.py` builds 460 decision questions from pools of sentences whose
+  answers are known by construction: routing a support ticket (90), its urgency (90), whether its
+  writer is angry (90), a review's rating (50), whether it reports a delivery problem (50), a fact
+  checked against a passage (50) and a message's emotion (40). Each is exactly 128 tokens, built as
+  Laya's `build_sequence` builds them, with the sentences the answer rests on checked to survive the
+  cut. Another 460, from another seed, were the calibration samples.
+- **The real model checked:** `tools/laya_reference.py --laya` scored all 460 with Hugging Face's
+  ModernBERT and Laya's head in PyTorch. `examples/laya.py` in tinygrad agrees: the largest
+  difference at an option's marker is 3e-4 on scores up to 21, and the chosen option is the same for
+  all 460.
+- **The int8 model:** `tools/measure_laya.py`, one model for each of the three question types,
+  quantized with `st.quantize` at least-error scales on 32 calibration questions of that type, and
+  measured on all the held-out questions of that type.
+
+**What the real model gets right** on these questions: 81% of the yes-or-no ones (anger 100%,
+delivery 62%, fact checks 66%), 90% of the choices (emotion 100%, routing 86%), 59% of the scores
+(ratings 70%, urgency 52%). These are its own errors, and the baseline.
+
+**What int8 gives**
+
+| Type | Questions | Real right | Numbers | Same choice as real | Int8 right | Probability off by |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| yes or no | 190 | 81% | 1 | 71% | 53% | 0.44 |
+| | | | 4 | 75% | 58% | 0.26 |
+| choice of 4 | 130 | 90% | 1 | 31% | 32% | 0.64 |
+| | | | 4 | 62% | 59% | 0.46 |
+| score of 4 or 5 | 140 | 59% | 1 | 23% | 26% | 0.50 |
+| | | | 4 | 36% | 36% | 0.43 |
+
+"Probability off by" is the mean, over questions, of the largest difference in any option's
+probability, with Laya's temperatures. A yes-or-no question agrees half the time by chance.
+
+**Where it goes wrong.** The residual stream's error, relative to its size, with numbers up to 4:
+18% after the first layer, about 33% after the fifth, 64% to 81% after the ninth, and 99% from the
+twentieth on. The final scores are uncorrelated or barely correlated with the real ones (0.46 to
+0.60 at the markers). Three causes, in order:
+
+1. **Very large values in the middle of the encoder.** At layer 10 the gated feed-forward layer's
+   values reach the hundreds: the product and the residual stream go to scale 0, where an ordinary
+   value of about 1 is 0 or ±1. The stream's error goes from 35% to 73% in that one layer and does not
+   come back.
+2. **The spec allows only small numbers at this width.** A layer normalization's variance must fit in
+   36 bits, so the squares of the numbers of 1,024 channels can add up to about 4,160, an average of
+   about 2. With numbers up to 16 they added to 21,529, and the head's first normalization was
+   refused; numbers up to 64 are refused the same way.
+3. **Laya's head.** Its attention scores are 81% to 94% saturated, and its residual stream up to 49%,
+   at scale 0.
+
+**Found and fixed on the way**
+
+- **The embedding lost almost everything** at one scale: Laya's table has entries up to 2.27, in the
+  special tokens' rows, and a typical entry of 0.044, one or two int8 steps. Its error was 103%.
+  Read only by a layer normalization, as in ModernBERT, each row is now stretched to fill the int8
+  range, which changes nothing the normalization computes. The first normalization's error went from
+  15% to 7%.
+- **Two limits of the machine, not the package:** the quantizer holds every tensor of a batch, and
+  Laya has about 900, so batches of 2 fit in 10 GB of GPU memory; and tinygrad's NV backend refuses one
+  of the least-error kernels at this size ("0x3880 does not fit"), which its CUDA backend runs. A
+  quantization of the full model on 32 questions takes five to six minutes.
+
+**What would be needed**, none of it in this milestone: wider numbers for the residual stream and
+the gated product, item 6 of [`REAL_MODELS.md`](REAL_MODELS.md); or a layer normalization with
+more room, so that numbers of 16 or more fit 1,024 channels; or both. Each is a change to the
+quantization spec. The measurement can be rerun as it is once one exists.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

@@ -1,0 +1,177 @@
+"""Measures Laya's decision model in int8 against the real one.
+
+Step 2 of milestone 24 (`docs/TEXT_ENCODERS.md`). For each kind of question,
+which is a model of its own: Laya in real numbers (`examples/laya.py`) is
+held to PyTorch's scores on the same questions, then quantized with
+`st.quantize` on one set of questions, with numbers for the channels of the
+residual stream up to 1, 4, 16 and 64, and measured on another set:
+
+- how often the int8 model picks the option the real one picks;
+- how often each is right;
+- how far its probabilities are from the real ones, with Laya's temperature;
+- how close each block's output is, from the quantizer's report.
+
+    python tools/measure_laya.py LAYA_DIR CALIBRATION.npz QUESTIONS.npz TORCH.npz OUT.json
+
+The questions are from `tools/laya_questions.py`, and `TORCH.npz` from
+`tools/laya_reference.py --laya` on `QUESTIONS.npz`.
+
+Each quantization of the full model on 32 questions takes about six minutes
+on one GPU, and holds every tensor of a batch at once: batches of 2 fit in
+10 GB. On tinygrad's NV backend one of the quantizer's kernels is refused
+("does not fit"); `DEV=CUDA` runs it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from tinygrad import Tensor
+
+import stark_tinygrad as st
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_laya():
+    spec = importlib.util.spec_from_file_location("laya", ROOT / "examples" / "laya.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["laya"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+laya = load_laya()
+
+
+def real_scores(model, ids: np.ndarray, batch: int) -> np.ndarray:
+    out = [model(Tensor(ids[s : s + batch])).numpy().reshape(len(ids[s : s + batch]), -1) for s in range(0, len(ids), batch)]
+    return np.concatenate(out)
+
+
+def decisions(scores: np.ndarray, markers: np.ndarray, temperature: float) -> list[np.ndarray]:
+    return [laya.decide(s, m[m >= 0], temperature) for s, m in zip(scores, markers)]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("laya")
+    parser.add_argument("calibration")
+    parser.add_argument("questions")
+    parser.add_argument("torch")
+    parser.add_argument("out")
+    parser.add_argument("--numbers", default="1,4,16,64")
+    parser.add_argument("--types", default="choice,score,noul")
+    parser.add_argument("--batch", type=int, default=2)
+    parser.add_argument("--calibration-count", type=int, default=32)
+    parser.add_argument("--tokens", type=int, default=128)
+    args = parser.parse_args()
+
+    weights = laya.read_safetensors(Path(args.laya) / "model.safetensors")
+    temperatures = weights["temperature"]
+    with np.load(args.questions) as z:
+        questions = {k: z[k] for k in z.files}
+    with np.load(args.calibration) as z:
+        calibration = {k: z[k] for k in z.files}
+    with np.load(args.torch) as z:
+        torch_scores = z["scores"]
+    config = laya.Config(tokens=args.tokens)
+    results = {"tokens": args.tokens, "types": {}}
+
+    for name in args.types.split(","):
+        t = laya.QUESTION_TYPES.index(name)
+        pick = questions["question_type"] == t
+        ids, markers = questions["ids"][pick], questions["markers"][pick]
+        answers, families = questions["answer"][pick], questions["family"][pick]
+        samples = calibration["ids"][calibration["question_type"] == t][: args.calibration_count]
+        model = laya.Laya(config, name)
+        laya.load_weights(model, weights)
+
+        start = time.time()
+        reals = real_scores(model, ids, args.batch)
+        want = torch_scores[pick]
+        at = [(i, m) for i, row in enumerate(markers) for m in row if m >= 0]
+        to_torch = {
+            "all tokens": float(np.abs(reals - want).max()),
+            "markers": float(max(abs(reals[i, m] - want[i, m]) for i, m in at)),
+            "scale": float(np.abs(want).max()),
+        }
+        p_real = decisions(reals, markers, float(temperatures[t]))
+        p_torch = decisions(want, markers, float(temperatures[t]))
+        choice_real = np.array([p.argmax() for p in p_real])
+        entry = {
+            "questions": int(pick.sum()),
+            "calibration": len(samples),
+            "families": sorted(set(families.tolist())),
+            "against PyTorch": to_torch
+            | {"same choice": float(np.mean(choice_real == [p.argmax() for p in p_torch]))},
+            "real right": float(np.mean(choice_real == answers)),
+            "real right by family": {
+                f: float(np.mean(choice_real[families == f] == answers[families == f])) for f in sorted(set(families))
+            },
+            "real seconds": time.time() - start,
+            "int8": {},
+        }
+        print(name, json.dumps(entry, indent=1), flush=True)
+
+        for numbers in [int(n) for n in args.numbers.split(",")]:
+            start = time.time()
+            try:
+                quantized = st.quantize(
+                    model, samples, percentile="least error", channel_numbers=numbers, batch=args.batch
+                )
+            except st.QuantError as error:
+                # Larger numbers can take a normalization past the spec's bounds.
+                entry["int8"][numbers] = {"refused": str(error)}
+                print(name, numbers, "refused:", error, flush=True)
+                results["types"][name] = entry
+                Path(args.out).write_text(json.dumps(results, indent=1))
+                continue
+            seconds = time.time() - start
+            ints = quantized.evaluate(quantized.to_input(ids), batch=args.batch)
+            got = quantized.to_real(ints).reshape(len(ids), -1)
+            p_int8 = decisions(got, markers, float(temperatures[t]))
+            choice_int8 = np.array([p.argmax() for p in p_int8])
+            report = quantized.report
+            streams = [r for r in report.tensors if r.kind == "add"]
+            entry["int8"][numbers] = {
+                "same choice": float(np.mean(choice_int8 == choice_real)),
+                "right": float(np.mean(choice_int8 == answers)),
+                "right by family": {
+                    f: float(np.mean(choice_int8[families == f] == answers[families == f])) for f in sorted(set(families))
+                },
+                "probability difference, mean": float(np.mean([np.abs(a - b).max() for a, b in zip(p_int8, p_real)])),
+                "probability difference, largest": float(max(np.abs(a - b).max() for a, b in zip(p_int8, p_real))),
+                "score correlation at markers": float(
+                    np.corrcoef([got[i, m] for i, m in at], [reals[i, m] for i, m in at])[0, 1]
+                ),
+                "quantize seconds": seconds,
+                "output error": report.tensors[-1].error / report.tensors[-1].magnitude,
+                "stream errors": [round(r.error / r.magnitude, 4) for r in streams],
+                "stream saturated": [round(r.saturated, 5) for r in streams],
+                "tensors": [
+                    {
+                        "tensor": r.tensor,
+                        "kind": r.kind,
+                        "scale": r.scale,
+                        "saturated": r.saturated,
+                        "error": r.error / r.magnitude if r.magnitude else None,
+                    }
+                    for r in report.tensors
+                ],
+            }
+            short = {k: v for k, v in entry["int8"][numbers].items() if k not in ("tensors",)}
+            print(name, numbers, json.dumps(short, indent=1), flush=True)
+            results["types"][name] = entry
+            Path(args.out).write_text(json.dumps(results, indent=1))
+    Path(args.out).write_text(json.dumps(results, indent=1))
+
+
+if __name__ == "__main__":
+    main()
