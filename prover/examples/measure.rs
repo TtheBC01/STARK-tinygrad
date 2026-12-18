@@ -849,6 +849,8 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::ScaledAdd { .. } => "scaled_add",
         TableSpec::Product { .. } => "product",
         TableSpec::Rotary { .. } => "rotary",
+        TableSpec::Embedding { .. } => "embedding",
+        TableSpec::Entries { .. } => "entries",
         TableSpec::MaxPool { .. } => "max_pool",
         TableSpec::Copy { .. } => "copy",
         TableSpec::Constant { .. } => "constant",
@@ -1024,6 +1026,7 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
             Op::Add(_)
             | Op::Product(_)
             | Op::Rotary(_)
+            | Op::Embedding(_)
             | Op::MaxPool(_)
             | Op::Norm(_)
             | Op::Copy(_)
@@ -1260,7 +1263,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         let bytes = proof.to_bytes();
         let decoded = ChainProof::from_bytes(&bytes).map_err(|e| e.to_string())?;
         let io = stark_tinygrad_prover::model::PublicIo {
-            input: first_input,
+            input: first_input.iter().map(|&v| v as i32).collect(),
             output: input.clone(),
         };
         let start = Instant::now();

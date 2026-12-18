@@ -74,7 +74,8 @@ impl Fixture {
 /// An uncompressed `.npz` holding the public input `x` and output `y`, as
 /// `numpy.savez` would write it.
 fn npz(io: &PublicIo) -> Vec<u8> {
-    npz_named(("x", &io.input), ("y", &io.output))
+    let input: Vec<i8> = io.input.iter().map(|&v| v as i8).collect();
+    npz_named(("x", &input), ("y", &io.output))
 }
 
 /// The same, with the arrays' names given.

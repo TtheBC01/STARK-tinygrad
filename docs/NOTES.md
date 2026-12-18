@@ -2244,6 +2244,65 @@ list's one form, not a condition the proof's soundness rests on.
 break the constraint, where cos is 0 and only the read can catch it. Both tests were corrected, and
 the second checks the read.
 
+## Milestone 24: text encoders, step 6, embeddings and token ids
+
+On 2026-12-18. An embedding in the prover, and token ids as a model's input.
+
+**What was built.**
+
+- `EmbeddingOp` in `model.rs`, read from an `embedding` entry of `model.json` and its `rows` in
+  `weights.npz`, int8 of (vocabulary, channels), at most 2^26 entries. A model's input is token ids
+  exactly when embeddings read it: then only embeddings read it, they read nothing else, and they
+  have one vocabulary. `model.json` must say so on the first tensor, with `vocab`, and nowhere else.
+- Two tables in `air.rs`. An **entries** table for each embedding, a row for each entry, its key
+  `channel × vocab + id` and its value preprocessed, and how often it is looked up as a witness, as
+  for an activation table; a padding row's multiplicity must be zero, or its key and value of zero
+  would be an entry. An **embedding** table, shared, a row for each output element: it reads its
+  token's id from the input, looks up `(base + id, value)` with `base = channel × vocab`
+  preprocessed, and emits the value. The entries take the last free kind of bus tuple.
+- **The key's layout.** With the channel first, the key is a preprocessed base plus the id, of degree
+  1, and embeddings can share a table. With the id first, the key would be the id times a number of
+  channels, which differs between embeddings and would have to be a preprocessed column: degree 2 in
+  a lookup. A side effect: an id outside the vocabulary has no entry in its last channel, if too
+  large, or in its first, if negative, so every token's lookups cannot all hold.
+- **The statement.** The public input is int32 in the prover's types. The commitment's
+  `public_input` states the vocabulary's size, and the verifier rejects an id that is negative or not
+  below it, as it rejects an int8 value out of range. A model of ids binds the word `ids`, the size
+  and each id whole to the transcript; an int8 model's transcript is as it was. `io.npz` and
+  `witness.npz` hold ids as int32, which the readers require, and `PublicIo::load` checks the range.
+- `st.verify` casts integer ids to int32 where no value changes, so ids as numpy makes them, int64,
+  are the same statement; an id that does not fit is left as it is and refused.
+- The chain is unchanged in what it proves: its first segment may take ids, and boundaries stay int8.
+
+**Tests.** In the prover: honest embeddings with ids past int8, read counts, the entries looked up,
+and two embeddings of one vocabulary sharing a table; an output that is not the id's row, with the
+rest of the model consistent; the row of another token, with the id each row reads altered to
+match; ids outside the vocabulary, refused by the verifier before it reads the proof, and a witness
+for one; ids changed after proving; counts of entries moved, and a padding row of the entries used
+as an entry; operations other than embeddings reading ids, embeddings reading other tensors, and
+two vocabularies; ids given to a model of int8, and the reverse, including a proof of small ids
+checked as int8; and commitments with a vocabulary on the output or of no tokens. The table list's
+order and helpers for embeddings. On the command line, `tests/test_embedding_proof.py`: a model of
+six ids of a vocabulary of 500 set up, proved and verified on each device but the emulator; what
+setup writes; ids out of range through `st.verify`, one of which wraps to the proved id; ids
+changed; altered values; int8 for ids and the reverse; and descriptions written by hand. The audit's
+random `io.npz` files, `tests/test_npz_reads_as_numpy.py`, now run twice: on the int8 model and on a
+model of ids, whose input is an int32 array.
+
+**Removal checks.** 16 conditions removed or altered in turn: the verifier's range check, its
+bounds at either end, and the binding of ids to the transcript; the read of the id and the lookup of
+the entry; the padding rows' multiplicity; the three rules on which operations read ids; the checks
+of `model.json`'s and `io.npz`'s ids; a vocabulary on the output or of no tokens; an embedding without
+its entries table; and `st.verify`'s cast. All 16 were caught on the first run.
+
+**Found on the way.** A check that a model of ids has an input of one dimension could never fail,
+since an embedding refuses any other shape first; it was removed. Another operation reading the ids
+cannot be written in `model.json` past its own shape check, so that refusal is tested in the prover,
+where a model is built directly.
+
+**Not done in this step.** The cost of the entries table at Laya's size, 51.6 million entries, is
+measured in step 7.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

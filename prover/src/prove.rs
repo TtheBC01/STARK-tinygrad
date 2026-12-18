@@ -35,9 +35,9 @@ use crate::commitment::{
     HASH, MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
-    softmax_limbs, AddOp, CopyKind, DotOp, LinearOp, Matmul, MaxPoolOp, Model, ModelError,
-    ModelWitness, NormOp, NormSums, Op, ProductOp, PublicIo, RotaryOp, SoftmaxOp, ARITHMETIZER,
-    FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
+    softmax_limbs, AddOp, CopyKind, DotOp, EmbeddingOp, LinearOp, Matmul, MaxPoolOp, Model,
+    ModelError, ModelWitness, NormOp, NormSums, Op, ProductOp, PublicIo, RotaryOp, SoftmaxOp,
+    ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
@@ -201,6 +201,16 @@ fn softmax_rows(op: &SoftmaxOp) -> usize {
     op.runs() * op.keys.div_ceil(op.score_cols)
 }
 
+/// How many rows an embedding has in its entries table: one for each entry.
+/// The table is its own, never shared, so it does not set the height that
+/// shared tables may grow to. Zero for any other operation.
+fn entries_rows(op: &Op) -> usize {
+    match op {
+        Op::Embedding(op) => op.vocab * op.channels,
+        _ => 0,
+    }
+}
+
 /// How many rows an operation has in its softmax table or its root table. Zero
 /// for an operation that has neither.
 fn helper_rows(op: &Op) -> usize {
@@ -228,6 +238,8 @@ fn real_rows(op: &Op) -> (usize, usize) {
         // So have a product and a rotary.
         Op::Product(op) => (op.n, op.n),
         Op::Rotary(op) => (op.n(), op.n()),
+        // Its entries are in a table of its own: see `entries_rows`.
+        Op::Embedding(op) => (op.n_out(), 0),
         Op::MaxPool(op) => (op.n_out, 0),
         Op::Dot(op) => (op.channels * dot_shape(op).rows_per_group(), op.n_out),
         Op::Softmax(op) => (op.terms() * op.shape().rows_per_group(), op.n_out()),
@@ -339,6 +351,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut scaled_adds: Vec<Group<[u32; 2]>> = Vec::new();
     let mut products: Vec<Group<()>> = Vec::new();
     let mut rotaries: Vec<Group<()>> = Vec::new();
+    let mut embeddings: Vec<Group<()>> = Vec::new();
+    let mut entries = Vec::new();
     let mut pools: Vec<Group<u32>> = Vec::new();
     let mut copies: Vec<Group<()>> = Vec::new();
     let mut constants: Vec<Group<()>> = Vec::new();
@@ -373,6 +387,13 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 join(&mut products, (), op_id, main_rows, cap);
                 let key = (Matmul::Rows, op.shift, op.bound.q_bits);
                 join(&mut rescales, key, op_id, rescale_rows, cap);
+            }
+            Op::Embedding(_) => {
+                join(&mut embeddings, (), op_id, main_rows, cap);
+                entries.push(TableSpec::Entries {
+                    op: op_id,
+                    log_size: log_table_size(entries_rows(op)),
+                });
             }
             Op::Rotary(op) => {
                 join(&mut rotaries, (), op_id, main_rows, cap);
@@ -481,10 +502,15 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         ops: group.ops,
         log_size: log_table_size(group.rows),
     }));
+    tables.extend(embeddings.into_iter().map(|group| TableSpec::Embedding {
+        ops: group.ops,
+        log_size: log_table_size(group.rows),
+    }));
     let (_, activation_first) = activation_tables(model);
     tables.extend((0..activation_first.len() as u32).map(|id| TableSpec::Activation { id }));
     let (_, exponential_first) = exponential_tables(model);
     tables.extend((0..exponential_first.len() as u32).map(|id| TableSpec::Exponential { id }));
+    tables.extend(entries);
     tables.push(TableSpec::Range {});
     tables
 }
@@ -543,6 +569,7 @@ impl Layout {
                         let real = match table {
                             TableSpec::Rescale { .. } | TableSpec::Division { .. } => rescale,
                             TableSpec::Softmax { .. } | TableSpec::Root { .. } => helper_rows(held),
+                            TableSpec::Entries { .. } => entries_rows(held),
                             _ => main,
                         };
                         let block = Block {
@@ -1289,6 +1316,44 @@ impl Preprocessed {
                         named("acc_bus", constant_column(bus::accumulator(k as u32), len)),
                     ]
                 }
+                (TableSpec::Embedding { .. }, _) => {
+                    let Op::Embedding(embedding) = &model.ops[k] else {
+                        unreachable!("an embedding table holds embeddings")
+                    };
+                    let (n, tokens) = (embedding.n_out(), embedding.tokens);
+                    let mut columns = element_columns(n, len, &model.read_counts(k + 1));
+                    columns.extend([
+                        named(
+                            "token",
+                            padded((0..n).map(|at| M31::from(at % tokens)), len),
+                        ),
+                        named(
+                            "base",
+                            padded(
+                                (0..n).map(|at| M31::from(embedding.key(0, at / tokens))),
+                                len,
+                            ),
+                        ),
+                        named("src", constant_column(tensor_id(inputs[0]), len)),
+                        named("tensor", constant_column(output, len)),
+                        named("entry_bus", constant_column(bus::entry(k as u32), len)),
+                    ]);
+                    columns
+                }
+                (TableSpec::Entries { .. }, _) => {
+                    let Op::Embedding(embedding) = &model.ops[k] else {
+                        unreachable!("an entries table is an embedding's")
+                    };
+                    let n = entries_rows(&model.ops[k]);
+                    vec![
+                        named("key", padded((0..n).map(M31::from), len)),
+                        named(
+                            "value",
+                            padded((0..n).map(|key| felt(embedding.entry(key) as i64)), len),
+                        ),
+                        named("is_real", padded((0..n).map(|_| m31(1)), len)),
+                    ]
+                }
                 (TableSpec::Rotary { .. }, _) => {
                     let Op::Rotary(rotary) = &model.ops[k] else {
                         unreachable!("a rotary table holds rotaries")
@@ -1447,6 +1512,13 @@ pub struct AddTrace {
     pub y: Vec<M31>,
 }
 
+/// The witness columns of an embedding table, in row order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddingTrace {
+    pub id: Vec<M31>,
+    pub value: Vec<M31>,
+}
+
 /// The witness columns of a max pooling table, in row order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MaxPoolTrace {
@@ -1543,6 +1615,9 @@ pub struct LayerTrace {
     pub root: RootTrace,
     pub copy: Vec<M31>,
     pub activation_mult: Vec<M31>,
+    pub embedding: EmbeddingTrace,
+    /// How often each entry of an embedding's table is looked up.
+    pub entries_mult: Vec<M31>,
     pub exponential_mult: Vec<M31>,
 }
 
@@ -1694,6 +1769,28 @@ impl SoftmaxTrace {
     }
 }
 
+impl LayerTrace {
+    /// How often each entry of an embedding's table is looked up, from its
+    /// rows as they stand. A lookup of a key and value that is no entry is
+    /// not counted, which leaves the lookup unbalanced.
+    fn count_entries(&mut self, op: &EmbeddingOp) {
+        let mut uses = vec![0u32; self.entries_mult.len()];
+        for at in 0..op.n_out() {
+            let key = op.key(0, at / op.tokens) as u64 + self.embedding.id[at].0 as u64;
+            let Some(key) = usize::try_from(key)
+                .ok()
+                .filter(|&k| k < op.vocab * op.channels)
+            else {
+                continue;
+            };
+            if felt(op.entry(key) as i64) == self.embedding.value[at] {
+                uses[key] += 1;
+            }
+        }
+        self.entries_mult = uses.into_iter().map(m31).collect();
+    }
+}
+
 impl Traces {
     /// Recomputes the Range table's multiplicities, and every Activation
     /// and Exponential table's, from the tables that use them as they stand. A looked-up
@@ -1702,6 +1799,10 @@ impl Traces {
     pub fn recount_multiplicities(&mut self, model: &Model) {
         let mut range = vec![0u32; BYTE_TABLE_ROWS];
         for (op, layer) in model.ops.iter().zip(&mut self.layers) {
+            if let Op::Embedding(embedding) = op {
+                layer.count_entries(embedding);
+                continue;
+            }
             if op.table().is_none() {
                 // It looks nothing up.
                 continue;
@@ -1969,6 +2070,31 @@ fn rotary_trace(
         activation_mult: zeros(BYTE_TABLE_ROWS),
         ..LayerTrace::default()
     }
+}
+
+/// An embedding: for each output element its token's id and its value, the
+/// value as the witness gives it; and how often each entry is looked up,
+/// counted from those. A padding row reads id 0 and holds entry 0's value,
+/// and is not read or looked up.
+fn embedding_trace(
+    op: &EmbeddingOp,
+    ids: &[i64],
+    hints: &crate::model::LayerWitness,
+    main_len: usize,
+    entries_len: usize,
+) -> LayerTrace {
+    let n = op.n_out();
+    let id: Vec<i64> = (0..n).map(|at| ids[at % op.tokens]).collect();
+    let mut layer = LayerTrace {
+        embedding: EmbeddingTrace {
+            id: scalar_column(&id, 0, main_len),
+            value: scalar_column(&hints.y, 0, main_len),
+        },
+        entries_mult: zeros(entries_len),
+        ..LayerTrace::default()
+    };
+    layer.count_entries(op);
+    layer
 }
 
 fn add_trace(
@@ -2274,6 +2400,7 @@ fn build_traces_on(
             Op::Add(add) if add.is_scaled() => (n, n, 0),
             Op::Add(_) => (0, n, 0),
             Op::Product(_) | Op::Rotary(_) => (n, n, 0),
+            Op::Embedding(_) => (0, 0, 0),
             Op::MaxPool(_) => (0, 0, n),
             Op::Copy(_) | Op::Constant(_) => (0, 0, 0),
         };
@@ -2377,6 +2504,13 @@ fn build_traces_on(
                     ..LayerTrace::default()
                 },
                 Op::Constant(_) => LayerTrace::default(),
+                Op::Embedding(op) => embedding_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    hints,
+                    layout.main(k).len,
+                    layout.helper(k).len,
+                ),
                 Op::Dot(op) => dot_trace(
                     op,
                     witness.tensor(inputs[0]),
@@ -2986,6 +3120,11 @@ fn main_columns<'a>(
         TableSpec::Copy { .. } => vec![across(blocks, |op| &layer(op).copy)],
         // Its values are preprocessed.
         TableSpec::Constant { .. } => vec![],
+        TableSpec::Embedding { .. } => vec![
+            across(blocks, |op| &layer(op).embedding.id),
+            across(blocks, |op| &layer(op).embedding.value),
+        ],
+        TableSpec::Entries { .. } => vec![across(blocks, |op| &layer(op).entries_mult)],
         // How often each entry is used, over every operation that uses the
         // table.
         TableSpec::Activation { id } => vec![Cow::Owned(total_uses(
@@ -3453,6 +3592,43 @@ fn bus_entries(
             pre.col("x"),
             pre.col("y"),
         )],
+        TableSpec::Embedding { .. } => {
+            let [id, value] = main else {
+                unreachable!("an embedding table has two columns")
+            };
+            let key: Vec<M31> = pre
+                .col("base")
+                .iter()
+                .zip(id.iter())
+                .map(|(&base, &id)| base + id)
+                .collect();
+            vec![
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("src")),
+                    pre.col("token"),
+                    id,
+                ),
+                Entry::new(
+                    read(pre.col("is_real")),
+                    col(pre.col("entry_bus")),
+                    &key,
+                    value,
+                ),
+                Entry::new(
+                    emit(pre.col("read_count")),
+                    col(pre.col("tensor")),
+                    pre.col("idx"),
+                    value,
+                ),
+            ]
+        }
+        TableSpec::Entries { op, .. } => vec![Entry::new(
+            emit(&main[0]),
+            konst(bus::entry(op)),
+            pre.col("key"),
+            pre.col("value"),
+        )],
         TableSpec::Range {} => vec![Entry {
             num: emit(&main[0]),
             values: vec![
@@ -3611,10 +3787,12 @@ impl<'a> ModelProver<'a> {
             public_input: PublicTensor {
                 name: self.model.input_name().into(),
                 len: self.model.n_in(),
+                vocab: self.model.vocab(),
             },
             public_output: PublicTensor {
                 name: self.model.output_name().into(),
                 len: self.model.n_out(),
+                vocab: None,
             },
             tables: self.tables.clone(),
             info: self
@@ -3631,6 +3809,7 @@ impl<'a> ModelProver<'a> {
                             Op::Add(_) => "add",
                             Op::Product(_) => "product",
                             Op::Rotary(_) => "rotary",
+                            Op::Embedding(_) => "embedding",
                             Op::MaxPool(_) => "max_pool2d",
                             Op::Dot(_) => "channel_dot",
                             Op::Softmax(_) => "softmax_average",
@@ -3716,7 +3895,7 @@ impl<'a> ModelProver<'a> {
         commitment_scheme.commit_tree(MaybeOwned::Borrowed(&self.tree), channel);
         timings.preprocessed = lap();
 
-        mix_statement(channel, tables, io);
+        mix_statement(channel, tables, io, self.model.vocab());
 
         // Tree 1: main trace, table by table. A table's columns are its
         // operations' columns one after another.
@@ -3877,6 +4056,11 @@ mod tests {
         identity_table, relu_table, Axis, ConstantOp, CopyOp, DotLayout, LayerWitness,
     };
     use crate::verify::{verify, VerifyError};
+
+    /// An int8 input as a statement holds it.
+    fn wide(x: &[i8]) -> Vec<i32> {
+        x.iter().map(|&v| v as i32).collect()
+    }
 
     /// A small deterministic generator, so tests need no random-number crate.
     struct Lcg(u64);
@@ -4246,7 +4430,7 @@ mod tests {
         assert!(w.pre.iter().zip(&w.y).any(|(&pre, &y)| pre < 0 && y == 0));
         assert!(w.pre.iter().zip(&w.y).any(|(&pre, &y)| pre > 0 && y == pre));
         // The public statement is the witness's input and output.
-        assert_eq!(f.io.input, f.x);
+        assert_eq!(f.io.input, wide(&f.x));
         assert_eq!(f.io.output.len(), 9);
     }
 
@@ -4919,7 +5103,7 @@ mod tests {
             let traces = build_traces(&f.model, &other).unwrap();
             // Statement: the real input, with the other input's output.
             let io = PublicIo {
-                input: f.x.clone(),
+                input: wide(&f.x),
                 output: other.public_io().output,
             };
             let outcome = f.attempt(&io, &traces);
@@ -5099,7 +5283,7 @@ mod tests {
             );
             let traces = build_traces(&f.model, &other).unwrap();
             let io = PublicIo {
-                input: f.x.clone(),
+                input: wide(&f.x),
                 output: other.public_io().output,
             };
             let outcome = f.attempt(&io, &traces);
@@ -5125,7 +5309,7 @@ mod tests {
             let mut traces = build_traces(&f.model, &other).unwrap();
             traces.input_value = f.traces.input_value.clone();
             let io = PublicIo {
-                input: f.x.clone(),
+                input: wide(&f.x),
                 output: other.public_io().output,
             };
             let outcome = f.attempt(&io, &traces);
@@ -5344,7 +5528,7 @@ mod tests {
             traces.layers[0] = f.traces.layers[0].clone();
             traces.recount_multiplicities(&f.model);
             let io = PublicIo {
-                input: f.x.clone(),
+                input: wide(&f.x),
                 output: forged.public_io().output,
             };
             let outcome = f.attempt(&io, &traces);
@@ -5372,7 +5556,7 @@ mod tests {
             traces.layers[0] = f.traces.layers[0].clone();
             traces.recount_multiplicities(&f.model);
             let io = PublicIo {
-                input: f.x.clone(),
+                input: wide(&f.x),
                 output: forged.public_io().output,
             };
             let outcome = f.attempt(&io, &traces);
@@ -5389,7 +5573,7 @@ mod tests {
         let intermediate: Vec<i8> = f.witness.layers[0].y.iter().map(|&v| v as i8).collect();
         assert_ne!(intermediate, f.io.output);
         let io = PublicIo {
-            input: f.x.clone(),
+            input: wide(&f.x),
             output: intermediate,
         };
         let outcome = f.attempt(&io, &f.traces);
@@ -5842,7 +6026,7 @@ mod tests {
             let mut traces = build_traces(&f.model, &forged).unwrap();
             traces.input_value = f.traces.input_value.clone();
             let io = PublicIo {
-                input: f.x.clone(),
+                input: wide(&f.x),
                 output: forged.public_io().output,
             };
             assert_ne!(io.output, f.io.output, "{what}: the claim must be false");
@@ -5996,7 +6180,7 @@ mod tests {
 
     // ---- convolution -------------------------------------------------------
 
-    use crate::model::{AddOp, CheckLayout, ConvShape, Op, ProductOp, ROTARY_MAX};
+    use crate::model::{AddOp, CheckLayout, ConvShape, EmbeddingOp, Op, ProductOp, ROTARY_MAX};
 
     /// One convolution, with random weights and input.
     fn conv_fixture(
@@ -6414,7 +6598,7 @@ mod tests {
             let mut traces = build_traces(&f.model, &forged).unwrap();
             traces.input_value = f.traces.input_value.clone();
             let io = PublicIo {
-                input: f.x.clone(),
+                input: wide(&f.x),
                 output: forged.public_io().output,
             };
             assert_ne!(io.output, f.io.output, "{what}: the claim must be false");
@@ -7868,6 +8052,348 @@ mod tests {
                 "{what} was accepted"
             );
         }
+    }
+
+    // ---- embedding -----------------------------------------------------------
+
+    const VOCAB: usize = 300;
+
+    /// A fixture for a model whose input is token ids. `x` is left empty:
+    /// the input is `witness.x`.
+    fn fixture_of_ids(model: Model, ids: Vec<i64>) -> Fixture {
+        let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
+        let witness = ModelWitness::honest_ids(&model, &ids);
+        let io = witness.public_io();
+        let traces = build_traces(&model, &witness).unwrap();
+        Fixture {
+            model,
+            commitment,
+            x: vec![],
+            witness,
+            io,
+            traces,
+        }
+    }
+
+    /// Random rows for a vocabulary of `vocab` by `channels`.
+    fn embedding_rows(rng: &mut Lcg, vocab: usize, channels: usize) -> Vec<i8> {
+        (0..vocab * channels).map(|_| rng.int8()).collect()
+    }
+
+    /// Five tokens of a vocabulary of 300, ids past int8 among them, read
+    /// by an embedding of three channels, and a dense layer after it.
+    fn embedded() -> Fixture {
+        let mut rng = Lcg(24);
+        let rows = embedding_rows(&mut rng, VOCAB, 3);
+        let embedding = EmbeddingOp::new("embed", "ids", "e", [VOCAB, 3], 5, rows).unwrap();
+        let weight: Vec<i8> = (0..4 * 15).map(|_| rng.int8()).collect();
+        let mut dense =
+            LinearOp::dense("fc", 15, 4, 9, weight, vec![0; 4], identity_table()).unwrap();
+        (dense.input, dense.output) = ("e".into(), "y".into());
+        let ops: Vec<Op> = vec![embedding.into(), dense.into()];
+        fixture_of_ids(Model::new(ops).unwrap(), vec![0, 299, 7, 7, 150])
+    }
+
+    fn embedding_of(f: &Fixture) -> &EmbeddingOp {
+        match &f.model.ops[0] {
+            Op::Embedding(embedding) => embedding,
+            other => panic!("{other:?} is not an embedding"),
+        }
+    }
+
+    #[test]
+    fn honest_embeddings_verify() {
+        let f = embedded();
+        let op = embedding_of(&f);
+        assert_eq!(f.model.vocab(), Some(VOCAB));
+        assert_eq!(f.commitment.public_input.vocab, Some(VOCAB));
+        assert_eq!(f.io.input, vec![0, 299, 7, 7, 150]);
+        // Element (c, t) is entry (ids[t], c).
+        let want: Vec<i64> = (0..15)
+            .map(|at| op.rows[f.io.input[at % 5] as usize * 3 + at / 5] as i64)
+            .collect();
+        assert_eq!(f.witness.tensor(1), want);
+        // Each id is read once for each channel.
+        assert_eq!(f.model.read_counts(0), vec![3; 5]);
+        assert!(f.commitment.tables.contains(&TableSpec::Embedding {
+            ops: vec![0],
+            log_size: 4,
+        }));
+        assert_eq!(
+            f.commitment.tables[f.commitment.tables.len() - 2],
+            TableSpec::Entries {
+                op: 0,
+                log_size: 10,
+            }
+        );
+        assert_eq!(f.commitment.info[0].kind, "embedding");
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        // Entry 7 of each channel is looked up twice, and entries no id
+        // names not at all.
+        let mult = &f.traces.layers[0].entries_mult;
+        assert_eq!(mult.len(), 1024);
+        assert!((0..3).all(|c| mult[c * VOCAB + 7] == m31(2)));
+        assert_eq!(mult.iter().filter(|&&m| m != M31::zero()).count(), 12);
+
+        // Two embeddings of one vocabulary read the ids: one embedding table
+        // for both, and an entries table for each.
+        let mut rng = Lcg(5);
+        let first = EmbeddingOp::new(
+            "a",
+            "ids",
+            "ea",
+            [VOCAB, 2],
+            4,
+            embedding_rows(&mut rng, VOCAB, 2),
+        );
+        let second = EmbeddingOp::new(
+            "b",
+            "ids",
+            "eb",
+            [VOCAB, 2],
+            4,
+            embedding_rows(&mut rng, VOCAB, 2),
+        );
+        let product = ProductOp::new("p", "ea", "eb", "y", 8, 6, identity_table()).unwrap();
+        let ops: Vec<Op> = vec![
+            first.unwrap().into(),
+            second.unwrap().into(),
+            product.into(),
+        ];
+        let f = fixture_of_ids(Model::new(ops).unwrap(), vec![3, 255, 128, 0]);
+        let tables = &f.commitment.tables;
+        assert!(tables.contains(&TableSpec::Embedding {
+            ops: vec![0, 1],
+            log_size: 4,
+        }));
+        let entries: Vec<_> = tables
+            .iter()
+            .filter(|t| matches!(t, TableSpec::Entries { .. }))
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    /// The embedding's output altered at one element, with the rest of the
+    /// model consistent and the output that follows claimed: the value
+    /// looked up is no entry.
+    #[test]
+    fn an_output_that_is_not_the_ids_row_is_rejected() {
+        let f = embedded();
+        let forged = (0..15)
+            .map(|at| {
+                let mut first = f.witness.layers[0].clone();
+                first.y[at] += if first.y[at] < 100 { 9 } else { -9 };
+                ModelWitness::honest_from_input(&f.model, f.witness.x.clone(), 1, &[first])
+            })
+            .find(|w| w.public_io().output != f.io.output)
+            .expect("some element reaches the output");
+        let traces = build_traces(&f.model, &forged).unwrap();
+        let outcome = f.attempt(&forged.public_io(), &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// Token 2's elements are the row of token 1's id, and the id each row
+    /// reads is altered to match: every lookup into the entries holds, and
+    /// the reads of the ids do not.
+    #[test]
+    fn the_row_of_another_token_is_rejected() {
+        let f = embedded();
+        let op = embedding_of(&f);
+        let ids = f.witness.x.clone();
+        assert_ne!(ids[1], ids[2]);
+        let mut first = f.witness.layers[0].clone();
+        for c in 0..3 {
+            first.y[c * 5 + 2] = op.rows[ids[1] as usize * 3 + c] as i64;
+        }
+        assert_ne!(first.y, f.witness.layers[0].y);
+        let forged = ModelWitness::honest_from_input(&f.model, ids.clone(), 1, &[first]);
+        let mut traces = build_traces(&f.model, &forged).unwrap();
+        for c in 0..3 {
+            traces.layers[0].embedding.id[c * 5 + 2] = felt(ids[1]);
+        }
+        traces.recount_multiplicities(&f.model);
+        let outcome = f.attempt(&forged.public_io(), &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // The same claim made honestly, as if token 2 were token 1's id: a
+        // proof for other ids, not for these.
+        let mut other = ids;
+        other[2] = other[1];
+        let g = ModelWitness::honest_ids(&f.model, &other);
+        let traces = build_traces(&f.model, &g).unwrap();
+        let proof = f.prove(&g.public_io(), &traces).unwrap();
+        assert!(verify(&f.commitment, &g.public_io(), proof.clone()).is_ok());
+        let mut io = g.public_io();
+        io.input = f.io.input.clone();
+        assert!(verify(&f.commitment, &io, proof).is_err());
+    }
+
+    /// Ids outside the vocabulary: the verifier refuses the statement
+    /// before it looks at the proof. With this layout of keys no such id has
+    /// an entry in every channel either.
+    #[test]
+    fn an_id_outside_the_vocabulary_is_refused() {
+        let f = embedded();
+        let proof = f.prove_honest();
+        for bad in [VOCAB as i32, VOCAB as i32 + 7, -1, i32::MIN, i32::MAX] {
+            let mut io = f.io.clone();
+            io.input[2] = bad;
+            let outcome = verify(&f.commitment, &io, proof.clone());
+            assert!(
+                matches!(outcome, Err(VerifyError::PublicValueRange)),
+                "{bad}: {outcome:?}"
+            );
+        }
+        // A witness for id 300 in place of 7: channel c looks up key
+        // c * 300 + 300, entry (0, c + 1), and the last channel's key is past
+        // the table.
+        let op = embedding_of(&f);
+        let mut first = f.witness.layers[0].clone();
+        for c in 0..2 {
+            first.y[c * 5 + 2] = op.rows[c + 1] as i64;
+        }
+        let mut ids = f.witness.x.clone();
+        ids[2] = VOCAB as i64;
+        let forged = ModelWitness::honest_from_input(&f.model, ids, 1, &[first]);
+        let traces = build_traces(&f.model, &forged).unwrap();
+        let outcome = f.attempt(&forged.public_io(), &traces);
+        assert!(
+            matches!(outcome, Rejected(VerifyError::PublicValueRange)),
+            "{outcome:?}"
+        );
+    }
+
+    /// An honest proof, with the ids of the statement changed after it was
+    /// made, to other ids in the vocabulary.
+    #[test]
+    fn ids_changed_after_proving_are_rejected() {
+        let f = embedded();
+        let proof = f.prove_honest();
+        assert!(verify(&f.commitment, &f.io, proof.clone()).is_ok());
+        for (at, id) in [(0, 1), (1, 0), (4, 299)] {
+            let mut io = f.io.clone();
+            io.input[at] = id;
+            assert_ne!(io, f.io);
+            assert!(verify(&f.commitment, &io, proof.clone()).is_err(), "{at}");
+        }
+    }
+
+    /// How often each entry is looked up is the prover's to say, as for an
+    /// activation table: a count moved from one entry to another, and a
+    /// padding row of the entries table, which holds key 0 and value 0,
+    /// used as an entry.
+    #[test]
+    fn counts_of_entries_that_are_not_the_lookups_are_not_accepted() {
+        let f = embedded();
+        let outcome = f.attempt_traces(|t| {
+            let mult = &mut t.layers[0].entries_mult;
+            mult[7] -= m31(1);
+            mult[8] += m31(1);
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // Entry (0, 0) is not 0, so a value of 0 for it is no entry; a
+        // padding row says (0, 0).
+        let op = embedding_of(&f);
+        assert_ne!(op.rows[0], 0);
+        let mut first = f.witness.layers[0].clone();
+        first.y[0] = 0;
+        let forged = ModelWitness::honest_from_input(&f.model, f.witness.x.clone(), 1, &[first]);
+        let mut traces = build_traces(&f.model, &forged).unwrap();
+        let mult = &mut traces.layers[0].entries_mult;
+        assert_eq!(mult.len(), 1024);
+        mult[VOCAB * 3] = m31(1);
+        let outcome = f.attempt(&forged.public_io(), &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    #[test]
+    fn only_an_embedding_reads_token_ids() {
+        let mut rng = Lcg(1);
+        let embed = |name: &str, input: &str, output: &str, vocab: usize| {
+            EmbeddingOp::new(name, input, output, [vocab, 3], 5, vec![1; vocab * 3]).unwrap()
+        };
+        let dense = |input: &str, output: &str, n_in: usize, n_out: usize| {
+            let weight: Vec<i8> = (0..n_out * n_in).map(|_| 1).collect();
+            let bias = vec![0; n_out];
+            let mut op =
+                LinearOp::dense("fc", n_in, n_out, 9, weight, bias, identity_table()).unwrap();
+            (op.input, op.output) = (input.into(), output.into());
+            op
+        };
+        let _ = rng.next();
+        // A dense layer reading the ids beside an embedding, both read by a
+        // product.
+        let ops: Vec<Op> = vec![
+            embed("embed", "ids", "e", VOCAB).into(),
+            dense("ids", "h", 5, 15).into(),
+            ProductOp::new("p", "e", "h", "y", 15, 6, identity_table())
+                .unwrap()
+                .into(),
+        ];
+        let refused = Model::new(ops).unwrap_err().to_string();
+        assert!(refused.contains("cannot read token ids"), "{refused}");
+        // An embedding reading something else than the model's input.
+        let ops: Vec<Op> = vec![
+            dense("x", "h", 5, 5).into(),
+            embed("embed", "h", "y", VOCAB).into(),
+        ];
+        let refused = Model::new(ops).unwrap_err().to_string();
+        assert!(refused.contains("must read the model's input"), "{refused}");
+        // Two embeddings of different vocabularies.
+        let ops: Vec<Op> = vec![
+            embed("a", "ids", "ea", VOCAB).into(),
+            embed("b", "ids", "eb", VOCAB + 1).into(),
+            ProductOp::new("p", "ea", "eb", "y", 15, 6, identity_table())
+                .unwrap()
+                .into(),
+        ];
+        let refused = Model::new(ops).unwrap_err().to_string();
+        assert!(refused.contains("same vocabulary"), "{refused}");
+        // An embedding's shape.
+        assert!(EmbeddingOp::new("e", "ids", "y", [0, 3], 5, vec![]).is_err());
+        assert!(EmbeddingOp::new("e", "ids", "y", [4, 3], 5, vec![0; 11]).is_err());
+        assert!(EmbeddingOp::new("e", "ids", "y", [4, 3], 0, vec![0; 12]).is_err());
+        assert!(EmbeddingOp::new("e", "ids", "y", [1 << 24, 5], 1, vec![]).is_err());
+    }
+
+    /// The statement says which kind of input it has: ids given to a model of
+    /// int8, and int8 values out of range given to a model of ids.
+    #[test]
+    fn ids_and_int8_are_not_each_other() {
+        let f = embedded();
+        let g = fixture_with(3, 5, 4, 9, identity_table());
+        let proof = g.prove_honest();
+        let mut io = g.io.clone();
+        io.input[0] = 200;
+        let outcome = verify(&g.commitment, &io, proof);
+        assert!(
+            matches!(outcome, Err(VerifyError::PublicValueRange)),
+            "{outcome:?}"
+        );
+        // The ids model's proof, checked as if its ids were int8.
+        let mut commitment = f.commitment.clone();
+        commitment.public_input.vocab = None;
+        let outcome = verify(&commitment, &f.io, f.prove_honest());
+        assert!(
+            matches!(outcome, Err(VerifyError::PublicValueRange)),
+            "{outcome:?}"
+        );
+        // With ids that are all int8, it is still not the statement the proof
+        // was made for: the transcript says ids.
+        let small = ModelWitness::honest_ids(&f.model, &[0, 1, 2, 3, 4]);
+        let traces = build_traces(&f.model, &small).unwrap();
+        let proof = f.prove(&small.public_io(), &traces).unwrap();
+        assert!(verify(&f.commitment, &small.public_io(), proof.clone()).is_ok());
+        assert!(verify(&commitment, &small.public_io(), proof).is_err());
+        // A vocabulary on the output, or of no tokens, is no commitment.
+        let mut commitment = f.commitment.clone();
+        commitment.public_output.vocab = Some(3);
+        assert!(commitment.validate().is_err());
+        let mut commitment = f.commitment.clone();
+        commitment.public_input.vocab = Some(0);
+        assert!(commitment.validate().is_err());
     }
 
     // ---- convolution with groups --------------------------------------------

@@ -385,8 +385,11 @@ def verify(
     produces ``public_output``.
 
     Needs only the commitment, the two public arrays and the proof. The
-    arrays must be int8; they are written to a temporary ``io.npz`` under the
-    tensor names the commitment gives.
+    arrays must be int8, but for a model whose input is token ids, whose
+    commitment gives the vocabulary's size: its input is integers, which are
+    written as int32 if each fits one, and are accepted only if each is at
+    least 0 and below that size. They are written to a temporary ``io.npz``
+    under the tensor names the commitment gives.
 
     If the commitment names the ``"insecure-test"`` parameters, an accepted
     proof comes with an :class:`InsecureParametersWarning`: anyone can forge
@@ -400,9 +403,18 @@ def verify(
     """
     names = json.loads(Path(commitment).read_text())
     first, last = _ends(names)
+    public_input = np.asarray(public_input).reshape(-1)
+    if "vocab" in first["public_input"] and np.issubdtype(public_input.dtype, np.integer):
+        # Token ids are int32 in io.npz. A cast is made only where it changes
+        # no value: an id that does not fit stays as it is, and is refused.
+        int32 = np.iinfo(np.int32)
+        if public_input.size == 0 or (
+            public_input.min() >= int32.min and public_input.max() <= int32.max
+        ):
+            public_input = public_input.astype(np.int32)
     arrays = {
         # A tensor is stated as its elements in row-major order.
-        first["public_input"]["name"]: np.asarray(public_input).reshape(-1),
+        first["public_input"]["name"]: public_input,
         last["public_output"]["name"]: np.asarray(public_output).reshape(-1),
     }
     with tempfile.TemporaryDirectory() as tmp:

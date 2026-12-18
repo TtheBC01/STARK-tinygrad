@@ -3,8 +3,9 @@
 The product of two tensors, rotary position encoding, attention to the keys a
 mask keeps, and an embedding read by token ids. Each against the spec's
 numpy reference, its checks, and models of text against the reader that
-shares no code with the package. Nothing here is proved yet: that is steps 3
-to 6 of docs/TEXT_ENCODERS.md.
+shares no code with the package. Each is proved in a test of its own:
+test_product_proof.py, test_mask_proof.py, test_rotary_proof.py and
+test_embedding_proof.py.
 """
 
 import numpy as np

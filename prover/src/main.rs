@@ -156,8 +156,12 @@ fn read_io(
     path: &Path,
     (input, output): (&PublicTensor, &PublicTensor),
 ) -> Result<PublicIo, String> {
-    PublicIo::load(path, (&input.name, input.len), (&output.name, output.len))
-        .map_err(|e| e.to_string())
+    PublicIo::load(
+        path,
+        (&input.name, input.len, input.vocab),
+        (&output.name, output.len),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// A file's bytes, if it is no larger than `limit`. Its size is looked at
@@ -347,7 +351,7 @@ fn prove_model(
         // the two disagree the prover still runs; the proof will not verify.
         let io = PublicIo::load(
             &run_dir.join("io.npz"),
-            (model.input_name(), model.n_in()),
+            (model.input_name(), model.n_in(), model.vocab()),
             (model.output_name(), model.n_out()),
         )
         .map_err(|e| fail(e.to_string()))?;
@@ -386,11 +390,12 @@ fn chain_proof(chain: &ChainCommitment, run_dir: &Path) -> Result<ChainProof, St
         let (input, output) = (&segment.public_input, &segment.public_output);
         let io = PublicIo::load(
             &dir.join("io.npz"),
-            (&input.name, input.len),
+            (&input.name, input.len, input.vocab),
             (&output.name, output.len),
         )
         .map_err(|e| e.to_string())?;
-        if previous.is_some_and(|previous| previous != io.input) {
+        let widened = |values: &[i8]| -> Vec<i32> { values.iter().map(|&v| v as i32).collect() };
+        if previous.is_some_and(|previous| widened(&previous) != io.input) {
             return Err(format!(
                 "segment {}'s input is not segment {}'s output",
                 segment_name(index),

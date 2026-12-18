@@ -329,6 +329,14 @@ its sums taken by a rescale table. A convolution and a rotary with real angles a
 and verified on the command line. The details are in
 [`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-5-the-rotary).
 
+## Step 6, built
+
+On 2026-12-18: the embedding and token ids in the prover. An entries table for each embedding, keyed
+`channel × vocab + id`; a shared embedding table that reads each id and looks its row up; the
+vocabulary's size in the commitment, and the verifier's check of each id. A model of six ids is set
+up, proved and verified on the command line. The details are in
+[`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-6-embeddings-and-token-ids).
+
 ## Steps
 
 Each ends with its tests passing and a report. Steps 1 and 2 are Python only.

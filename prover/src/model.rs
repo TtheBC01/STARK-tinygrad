@@ -966,6 +966,99 @@ impl RotaryOp {
     }
 }
 
+/// An embedding: the rows of a table, named by token ids.
+///
+/// ```text
+/// y[c, t] = rows[ids[t], c]
+/// ```
+///
+/// for ids of `tokens` elements and an output of (channels, 1, tokens). It
+/// computes nothing, as a constant does: its table is part of the model. It
+/// reads the model's input, which is then token ids, each below `vocab`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddingOp {
+    pub name: String,
+    pub input: String,
+    pub output: String,
+    pub vocab: usize,
+    pub channels: usize,
+    pub tokens: usize,
+    /// int8, vocabulary by channels, row by row.
+    pub rows: Vec<i8>,
+}
+
+impl EmbeddingOp {
+    pub fn new(
+        name: &str,
+        input: &str,
+        output: &str,
+        [vocab, channels]: [usize; 2],
+        tokens: usize,
+        rows: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
+            check_name(what, text)?;
+        }
+        let limit = 1usize << MAX_LOG_TABLE_SIZE;
+        let entries = vocab.checked_mul(channels).filter(|&n| n > 0 && n <= limit);
+        if entries.is_none() || rows.len() != vocab * channels {
+            return err(format!(
+                "{name}: an embedding has 1 to {limit} entries, vocabulary by channels, and \
+                 {} for its {vocab} by {channels}",
+                rows.len()
+            ));
+        }
+        // A key is `channel * vocab + id`, below 2^26: far below the field.
+        let outputs = channels
+            .checked_mul(tokens)
+            .filter(|&n| n > 0 && n <= limit);
+        if outputs.is_none() {
+            return err(format!(
+                "{name}: an embedding reads at least one token and writes not absurdly many \
+                 elements"
+            ));
+        }
+        Ok(Self {
+            name: name.into(),
+            input: input.into(),
+            output: output.into(),
+            vocab,
+            channels,
+            tokens,
+            rows,
+        })
+    }
+
+    pub fn n_out(&self) -> usize {
+        self.channels * self.tokens
+    }
+
+    /// The key of entry (`id`, `channel`) in the embedding's table of entries:
+    /// a channel's entries are consecutive, so a key is a channel's base plus
+    /// the id.
+    pub fn key(&self, id: usize, channel: usize) -> usize {
+        channel * self.vocab + id
+    }
+
+    /// The value of the entry with key `key`.
+    pub fn entry(&self, key: usize) -> i8 {
+        let (channel, id) = (key / self.vocab, key % self.vocab);
+        self.rows[id * self.channels + channel]
+    }
+
+    /// The rows the ids name. Each id must be below the vocabulary's size.
+    pub fn gather(&self, ids: &[i64]) -> Vec<i64> {
+        assert_eq!(ids.len(), self.tokens);
+        (0..self.n_out())
+            .map(|at| {
+                let (channel, token) = (at / self.tokens, at % self.tokens);
+                let id = usize::try_from(ids[token]).expect("an id is not negative");
+                self.rows[id * self.channels + channel] as i64
+            })
+            .collect()
+    }
+}
+
 /// A max pooling over a (channels, height, width) tensor, then a table
 /// activation: `y[c][p] = table[max of the window of channel c at p]`.
 ///
@@ -1844,6 +1937,8 @@ pub enum Op {
     Product(ProductOp),
     /// Rotary position encoding.
     Rotary(RotaryOp),
+    /// The rows token ids name.
+    Embedding(EmbeddingOp),
     MaxPool(MaxPoolOp),
     Dot(DotOp),
     Softmax(SoftmaxOp),
@@ -1889,6 +1984,12 @@ impl From<RotaryOp> for Op {
     }
 }
 
+impl From<EmbeddingOp> for Op {
+    fn from(op: EmbeddingOp) -> Self {
+        Op::Embedding(op)
+    }
+}
+
 impl From<MaxPoolOp> for Op {
     fn from(op: MaxPoolOp) -> Self {
         Op::MaxPool(op)
@@ -1920,6 +2021,7 @@ impl Op {
             Op::Add(op) => &op.name,
             Op::Product(op) => &op.name,
             Op::Rotary(op) => &op.name,
+            Op::Embedding(op) => &op.name,
             Op::MaxPool(op) => &op.name,
             Op::Dot(op) => &op.name,
             Op::Softmax(op) => &op.name,
@@ -1935,6 +2037,7 @@ impl Op {
             Op::Add(op) => &op.output,
             Op::Product(op) => &op.output,
             Op::Rotary(op) => &op.output,
+            Op::Embedding(op) => &op.output,
             Op::MaxPool(op) => &op.output,
             Op::Dot(op) => &op.output,
             Op::Softmax(op) => &op.output,
@@ -1951,6 +2054,7 @@ impl Op {
             Op::Add(op) => vec![&op.a, &op.b],
             Op::Product(op) => vec![&op.a, &op.b],
             Op::Rotary(op) => vec![&op.input],
+            Op::Embedding(op) => vec![&op.input],
             Op::MaxPool(op) => vec![&op.input],
             Op::Dot(op) => vec![&op.a, &op.b],
             Op::Softmax(op) => vec![&op.scores, &op.values],
@@ -1967,6 +2071,7 @@ impl Op {
             Op::Add(op) => vec![op.n, op.n],
             Op::Product(op) => vec![op.n, op.n],
             Op::Rotary(op) => vec![op.n()],
+            Op::Embedding(op) => vec![op.tokens],
             Op::MaxPool(op) => vec![op.n_in],
             Op::Dot(op) => vec![op.channels * op.a_positions, op.channels * op.b_positions],
             Op::Softmax(op) => vec![op.runs() * op.keys, op.channels * op.keys],
@@ -1983,6 +2088,7 @@ impl Op {
             Op::Add(op) => op.n,
             Op::Product(op) => op.n,
             Op::Rotary(op) => op.n(),
+            Op::Embedding(op) => op.n_out(),
             Op::MaxPool(op) => op.n_out,
             Op::Dot(op) => op.n_out,
             Op::Softmax(op) => op.n_out(),
@@ -1993,7 +2099,7 @@ impl Op {
     }
 
     /// The activation table. None for an operation that computes nothing: a
-    /// join, a part, or a constant.
+    /// join, a part, a constant, or an embedding.
     pub fn table(&self) -> Option<&[i8]> {
         match self {
             Op::Linear(op) => Some(&op.table),
@@ -2004,7 +2110,7 @@ impl Op {
             Op::Dot(op) => Some(&op.table),
             Op::Softmax(op) => Some(&op.table),
             Op::Norm(op) => Some(&op.table),
-            Op::Copy(_) | Op::Constant(_) => None,
+            Op::Copy(_) | Op::Constant(_) | Op::Embedding(_) => None,
         }
     }
 
@@ -2023,7 +2129,12 @@ impl Op {
             Op::Add(op) => op.bound.map(|bound| (op.shift, bound.q_bits)),
             Op::Product(op) => Some((op.shift, op.bound.q_bits)),
             Op::Rotary(op) => Some((op.shift, op.bound.q_bits)),
-            Op::MaxPool(_) | Op::Softmax(_) | Op::Norm(_) | Op::Copy(_) | Op::Constant(_) => None,
+            Op::MaxPool(_)
+            | Op::Softmax(_)
+            | Op::Norm(_)
+            | Op::Copy(_)
+            | Op::Constant(_)
+            | Op::Embedding(_) => None,
             Op::Dot(op) => Some((op.shift, op.bound.q_bits)),
         }
     }
@@ -2193,6 +2304,9 @@ pub struct Model {
     tensor_lens: Vec<usize>,
     /// The name of tensor 0.
     input_name: String,
+    /// For a model whose input is token ids, the vocabulary's size. None for
+    /// a model whose input is int8.
+    vocab: Option<usize>,
 }
 
 impl Model {
@@ -2266,13 +2380,52 @@ impl Model {
                 names[unread]
             ));
         }
+        // Token ids are read by embeddings alone, and embeddings read
+        // nothing else: every other operation's bound assumes int8, and an
+        // embedding's key assumes an id below the vocabulary's size, which
+        // only the verifier's check of the public input ensures.
+        let mut vocab = None;
+        for (op, numbers) in ops.iter().zip(&inputs) {
+            let Op::Embedding(embedding) = op else {
+                continue;
+            };
+            if numbers != &[0] {
+                return err(format!(
+                    "embedding {:?} must read the model's input, token ids",
+                    op.name()
+                ));
+            }
+            if vocab
+                .replace(embedding.vocab)
+                .is_some_and(|v| v != embedding.vocab)
+            {
+                return err("every embedding of a model has the same vocabulary");
+            }
+        }
+        if vocab.is_some() {
+            for (op, numbers) in ops.iter().zip(&inputs) {
+                if !matches!(op, Op::Embedding(_)) && numbers.contains(&0) {
+                    return err(format!(
+                        "operation {:?} cannot read token ids: only an embedding can",
+                        op.name()
+                    ));
+                }
+            }
+        }
         let input_name = input_name.to_string();
         Ok(Self {
             ops,
             inputs,
             tensor_lens,
             input_name,
+            vocab,
         })
+    }
+
+    /// For a model whose input is token ids, the vocabulary's size: each id
+    /// is below it. None for a model whose input is int8.
+    pub fn vocab(&self) -> Option<usize> {
+        self.vocab
     }
 
     /// A model of one layer. Convenient for tests.
@@ -2355,6 +2508,8 @@ impl Model {
                     }
                     // Each element is read at its own row and at its partner's.
                     Op::Rotary(_) => counts.iter_mut().for_each(|c| *c += 2),
+                    // A token's id is read once for each channel of its row.
+                    Op::Embedding(op) => counts.iter_mut().for_each(|c| *c += op.channels as u32),
                     // A masked score is not read.
                     Op::Softmax(op) if which == 0 => {
                         for (at, count) in counts.iter_mut().enumerate() {
@@ -2404,6 +2559,10 @@ struct TensorJson {
     name: String,
     shape: Vec<usize>,
     scale: u32,
+    /// The vocabulary's size, on the input of a model whose input is token
+    /// ids, and only there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vocab: Option<usize>,
 }
 
 /// One operation of `model.json`. `table` is 256 int8 values: entry
@@ -2451,6 +2610,11 @@ enum OperationJson {
         shift: u32,
         half: usize,
         table: Vec<i64>,
+    },
+    Embedding {
+        name: String,
+        input: String,
+        output: String,
     },
     MaxPool2d {
         name: String,
@@ -2514,6 +2678,7 @@ impl OperationJson {
             | OperationJson::Add { name, .. }
             | OperationJson::Product { name, .. }
             | OperationJson::Rotary { name, .. }
+            | OperationJson::Embedding { name, .. }
             | OperationJson::MaxPool2d { name, .. }
             | OperationJson::ChannelDot { name, .. }
             | OperationJson::SoftmaxAverage { name, .. }
@@ -2631,6 +2796,11 @@ impl Model {
                 // A constant is its values.
                 OperationJson::Constant { .. } => {
                     weight_keys.push(format!("{name}.value"));
+                    continue;
+                }
+                // Its rows, and nothing else.
+                OperationJson::Embedding { .. } => {
+                    weight_keys.push(format!("{name}.rows"));
                     continue;
                 }
                 // No wiring either, but two integers for each element.
@@ -2849,6 +3019,27 @@ impl Model {
                     let table = int8_table(table)?;
                     ops.push(ProductOp::new(name, a, b, output, n, *shift, table)?.into());
                     output_shapes.push(shape.to_vec());
+                }
+                OperationJson::Embedding {
+                    name,
+                    input,
+                    output,
+                } => {
+                    let &[tokens] = shape_of(input)? else {
+                        return err(format!("{name}: an embedding reads ids of shape (tokens,)"));
+                    };
+                    let rows = weights.array(&key("rows"), DType::I8)?;
+                    let [vocab, channels] = rows.shape[..] else {
+                        return err(format!(
+                            "{name}: its rows must have shape (vocabulary, channels)"
+                        ));
+                    };
+                    let rows = rows.data.iter().map(|&v| v as i8).collect();
+                    ops.push(
+                        EmbeddingOp::new(name, input, output, [vocab, channels], tokens, rows)?
+                            .into(),
+                    );
+                    output_shapes.push(vec![channels, 1, tokens]);
                 }
                 OperationJson::Rotary {
                     name,
@@ -3157,38 +3348,70 @@ impl Model {
                 ));
             }
         }
+        // The input says it is token ids, and of which vocabulary, exactly
+        // when the model's embeddings read it.
+        for tensor in &json.tensors {
+            let want = (tensor.name == model.input_name())
+                .then_some(model.vocab())
+                .flatten();
+            if tensor.vocab != want {
+                return err(format!(
+                    "tensor {:?} must declare a vocabulary of {want:?}, as the model's \
+                     embeddings read it, not {:?}",
+                    tensor.name, tensor.vocab
+                ));
+            }
+        }
         Ok(model)
     }
 }
 
 /// The public statement of one inference: the model's input and the output
-/// the prover claims for it.
+/// the prover claims for it. The input is int8 values, or token ids for a
+/// model whose input is ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicIo {
-    pub input: Vec<i8>,
+    pub input: Vec<i32>,
     pub output: Vec<i8>,
 }
 
 impl PublicIo {
-    /// Reads `io.npz`. Both arrays must be int8 by element type, which is the
-    /// range check on the public values, and must have the given lengths.
+    /// Reads `io.npz`. The output must be int8 by element type, which is the
+    /// range check on it, and so must the input, unless `vocab` says it is
+    /// token ids: then it is int32, each id at least 0 and below `vocab`. Both
+    /// must have the given lengths.
     pub fn load(
         path: &Path,
-        input: (&str, usize),
+        (input, input_len, vocab): (&str, usize, Option<usize>),
         output: (&str, usize),
     ) -> Result<Self, ModelError> {
         let mut io = Npz::open(path)?;
-        io.require_keys(&[input.0.to_string(), output.0.to_string()])?;
-        let mut read = |(name, len): (&str, usize)| -> Result<Vec<i8>, ModelError> {
-            let array = io.array(name, DType::I8)?;
+        io.require_keys(&[input.to_string(), output.0.to_string()])?;
+        let mut read = |name: &str, len: usize, dtype| -> Result<Vec<i64>, ModelError> {
+            let array = io.array(name, dtype)?;
             if array.shape != [len] {
                 return err(format!("public tensor {name:?} must have shape ({len},)"));
             }
-            Ok(array.data.iter().map(|&v| v as i8).collect())
+            Ok(array.data)
+        };
+        let input = match vocab {
+            Some(vocab) => {
+                let ids = read(input, input_len, DType::I32)?;
+                if let Some(id) = ids.iter().find(|&&id| !(0..vocab as i64).contains(&id)) {
+                    return err(format!(
+                        "token id {id} is outside the vocabulary of {vocab} tokens"
+                    ));
+                }
+                ids
+            }
+            None => read(input, input_len, DType::I8)?,
         };
         Ok(Self {
-            input: read(input)?,
-            output: read(output)?,
+            input: input.iter().map(|&v| v as i32).collect(),
+            output: read(output.0, output.1, DType::I8)?
+                .iter()
+                .map(|&v| v as i8)
+                .collect(),
         })
     }
 }
@@ -3377,6 +3600,7 @@ impl LayerWitness {
             }
             Op::Dot(dot) => Self::from_accumulators(op, dot.accumulate(inputs[0], inputs[1])),
             Op::Rotary(rotary) => Self::from_accumulators(op, rotary.accumulate(inputs[0])),
+            Op::Embedding(_) => unreachable!("an embedding reads token ids: see ModelWitness"),
             Op::Product(product) => {
                 assert!(inputs[0].len() == product.n && inputs[1].len() == product.n);
                 let products = inputs[0]
@@ -3460,28 +3684,50 @@ impl ModelWitness {
         Self::honest_from(model, x, 0, &[])
     }
 
+    /// The same for a model whose input is token ids.
+    pub fn honest_ids(model: &Model, ids: &[i64]) -> Self {
+        Self::honest_from_input(model, ids.to_vec(), 0, &[])
+    }
+
     /// The same, with the first `from` operations' witnesses given and the
     /// rest computed honestly from what those say their outputs are.
     pub fn honest_from(model: &Model, x: &[i8], from: usize, given: &[LayerWitness]) -> Self {
+        let x = x.iter().map(|&v| v as i64).collect();
+        Self::honest_from_input(model, x, from, given)
+    }
+
+    /// [`Self::honest_from`] for an input of either kind: int8 values, or
+    /// token ids, which only embeddings read.
+    pub fn honest_from_input(
+        model: &Model,
+        x: Vec<i64>,
+        from: usize,
+        given: &[LayerWitness],
+    ) -> Self {
         assert_eq!(given.len(), from);
         let int8 = |values: &[i64]| -> Vec<i8> { values.iter().map(|&v| v as i8).collect() };
-        let mut tensors: Vec<Vec<i8>> = vec![x.to_vec()];
+        let mut tensors: Vec<Vec<i8>> = vec![int8(&x)];
         let mut layers = given.to_vec();
         tensors.extend(given.iter().map(|layer| int8(&layer.y)));
         for (k, op) in model.ops.iter().enumerate().skip(from) {
-            let inputs: Vec<&[i8]> = model
-                .inputs(k)
-                .iter()
-                .map(|&t| tensors[t].as_slice())
-                .collect();
-            let layer = LayerWitness::honest(op, &inputs);
+            let layer = match op {
+                Op::Embedding(embedding) => LayerWitness {
+                    y: embedding.gather(&x),
+                    ..LayerWitness::default()
+                },
+                _ => {
+                    let inputs: Vec<&[i8]> = model
+                        .inputs(k)
+                        .iter()
+                        .map(|&t| tensors[t].as_slice())
+                        .collect();
+                    LayerWitness::honest(op, &inputs)
+                }
+            };
             tensors.push(int8(&layer.y));
             layers.push(layer);
         }
-        Self {
-            x: x.iter().map(|&v| v as i64).collect(),
-            layers,
-        }
+        Self { x, layers }
     }
 
     /// Tensor `t` as this witness has it: the model input, or the output of
@@ -3497,7 +3743,7 @@ impl ModelWitness {
     pub fn public_io(&self) -> PublicIo {
         let last = &self.layers[self.layers.len() - 1];
         PublicIo {
-            input: self.x.iter().map(|&v| v as i8).collect(),
+            input: self.x.iter().map(|&v| v as i32).collect(),
             output: last.y.iter().map(|&v| v as i8).collect(),
         }
     }
@@ -3517,7 +3763,7 @@ impl ModelWitness {
                 Op::MaxPool(_) => &MAX_POOL_HINTS,
                 Op::Softmax(_) => &SOFTMAX_HINTS,
                 Op::Norm(_) => &NORM_HINTS,
-                Op::Copy(_) | Op::Constant(_) => &[],
+                Op::Copy(_) | Op::Constant(_) | Op::Embedding(_) => &[],
             }
         };
         // A hint has an entry for each output element, but for some of a
@@ -3546,7 +3792,12 @@ impl ModelWitness {
             }
             Ok(array.data)
         };
-        let x = read(model.input_name().to_string(), DType::I8, model.n_in())?;
+        // Token ids are int32, and int8 values int8.
+        let input_type = match model.vocab() {
+            Some(_) => DType::I32,
+            None => DType::I8,
+        };
+        let x = read(model.input_name().to_string(), input_type, model.n_in())?;
         let mut layers = Vec::with_capacity(model.ops.len());
         for op in &model.ops {
             let n = op.n_out();

@@ -18,6 +18,8 @@
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
 //! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
 //! | Product | one per output element | reads an element of each of two tensors, proves their product, and emits it as an accumulator for a rescale table |
+//! | Embedding | one per output element | reads a token's id, looks up the entry of the id in the output's channel, and emits it as the output element |
+//! | Entries | one per entry of an embedding's table | an embedding's table: its entries by key, and how often each is looked up |
 //! | Rotary | one per output element | reads an element and its partner channel's at the same position, proves `cos * a + sin * b` with the row's own two integers, and emits it as an accumulator for a rescale table |
 //! | Max pooling | one per output element | reads the elements of a window, proves which is the largest, applies the activation, and emits the output element |
 //! | Copy | one per output element | reads an element of some tensor and emits it as an element of another: tensors joined, or a part of one |
@@ -43,6 +45,8 @@
 //! * An add table holds adds.
 //! * A scaled add table holds the adds with one pair of input shifts.
 //! * A product table holds products, and a rotary table rotaries.
+//! * An embedding table holds embeddings. An entries table is one
+//!   embedding's own.
 //! * A max pooling table holds poolings with windows of one size.
 //! * A copy table holds any joins and parts, and a constant table any constants.
 //! * A softmax table holds softmaxes whatever their shapes, as long as a row
@@ -259,6 +263,13 @@ pub mod bus {
     pub const fn root(op: u32) -> u32 {
         numbered(6, op)
     }
+
+    /// `(entry(op), key, value)`: one entry of embedding `op`'s table, with
+    /// key `channel * vocab + id`. This is the last kind `KINDS` has room
+    /// for.
+    pub const fn entry(op: u32) -> u32 {
+        numbered(7, op)
+    }
 }
 
 /// log2 of the height of the Range and Activation tables.
@@ -379,6 +390,18 @@ pub enum TableSpec {
     /// emits it as an accumulator for the rotary's rescale table.
     Rotary {
         ops: Vec<u32>,
+        log_size: u32,
+    },
+    /// Every embedding: a row for each output element, which reads its
+    /// token's id and looks its value up in the embedding's entries table.
+    Embedding {
+        ops: Vec<u32>,
+        log_size: u32,
+    },
+    /// The table of one embedding: a row for each entry, vocabulary by
+    /// channels, at most 2^26.
+    Entries {
+        op: u32,
         log_size: u32,
     },
     /// The max poolings with one size of window, each with its activation.
@@ -535,6 +558,21 @@ pub const PRODUCT_PREPROCESSED: [&str; 5] = ["idx", "is_real", "a_tensor", "b_te
 /// `partner` is the index of the element a row's is paired with, `src` the
 /// bus id of the tensor both are read from, and `cos` and `sin` the row's
 /// two integers.
+/// `token` is the index of the id a row reads, `base` its channel times the
+/// vocabulary's size, `src` the bus id of the ids, `tensor` that of the
+/// output, and `entry_bus` that of the embedding's entries.
+pub const EMBEDDING_PREPROCESSED: [&str; 8] = [
+    "idx",
+    "is_real",
+    "read_count",
+    "token",
+    "base",
+    "src",
+    "tensor",
+    "entry_bus",
+];
+/// An entry's key and value, and whether the row holds one.
+pub const ENTRIES_PREPROCESSED: [&str; 3] = ["key", "value", "is_real"];
 pub const ROTARY_PREPROCESSED: [&str; 7] =
     ["idx", "is_real", "partner", "src", "cos", "sin", "acc_bus"];
 /// A max pooling table's columns before those of its window: `src` is the
@@ -612,6 +650,8 @@ impl TableSpec {
             | TableSpec::ScaledAdd { log_size, .. }
             | TableSpec::Product { log_size, .. }
             | TableSpec::Rotary { log_size, .. }
+            | TableSpec::Embedding { log_size, .. }
+            | TableSpec::Entries { log_size, .. }
             | TableSpec::MaxPool { log_size, .. }
             | TableSpec::Copy { log_size, .. }
             | TableSpec::Constant { log_size, .. } => log_size,
@@ -625,7 +665,7 @@ impl TableSpec {
     /// table that belongs to no operation.
     pub fn ops(&self) -> &[u32] {
         match self {
-            TableSpec::Mac { op, .. } => std::slice::from_ref(op),
+            TableSpec::Mac { op, .. } | TableSpec::Entries { op, .. } => std::slice::from_ref(op),
             TableSpec::MatmulCheck { ops, .. }
             | TableSpec::DotCheck { ops, .. }
             | TableSpec::Softmax { ops, .. }
@@ -637,6 +677,7 @@ impl TableSpec {
             | TableSpec::ScaledAdd { ops, .. }
             | TableSpec::Product { ops, .. }
             | TableSpec::Rotary { ops, .. }
+            | TableSpec::Embedding { ops, .. }
             | TableSpec::MaxPool { ops, .. }
             | TableSpec::Copy { ops, .. }
             | TableSpec::Constant { ops, .. } => ops,
@@ -703,6 +744,8 @@ impl TableSpec {
             TableSpec::ScaledAdd { .. } => &SCALED_ADD_PREPROCESSED,
             TableSpec::Product { .. } => &PRODUCT_PREPROCESSED,
             TableSpec::Rotary { .. } => &ROTARY_PREPROCESSED,
+            TableSpec::Embedding { .. } => &EMBEDDING_PREPROCESSED,
+            TableSpec::Entries { .. } => &ENTRIES_PREPROCESSED,
             TableSpec::MaxPool { .. } => &MAX_POOL_PREPROCESSED,
             TableSpec::Copy { .. } => &COPY_PREPROCESSED,
             TableSpec::Constant { .. } => &CONSTANT_PREPROCESSED,
@@ -756,6 +799,8 @@ impl TableSpec {
             TableSpec::ScaledAdd { .. } => format!("op{}/scaled_add", first()),
             TableSpec::Product { .. } => format!("op{}/product", first()),
             TableSpec::Rotary { .. } => format!("op{}/rotary", first()),
+            TableSpec::Embedding { .. } => format!("op{}/embedding", first()),
+            TableSpec::Entries { op, .. } => format!("op{op}/entries"),
             TableSpec::MaxPool { .. } => format!("op{}/max_pool", first()),
             TableSpec::Copy { .. } => format!("op{}/copy", first()),
             TableSpec::Constant { .. } => format!("op{}/constant", first()),
@@ -2240,6 +2285,105 @@ impl FrameworkEval for RotaryEval {
 }
 
 // ---------------------------------------------------------------------------
+// Embedding
+// ---------------------------------------------------------------------------
+
+/// One row per output element `(c, t)`. The row reads `id`, element `t` of
+/// the token ids, and looks up `(base + id, value)` in the embedding's
+/// entries, where `base = c * vocab` is preprocessed: so `value` is entry
+/// `(id, c)`. It emits `value` as the output element.
+///
+/// There is no constraint besides the lookups. That the key names the entry
+/// of this channel rests on `0 <= id < vocab`, and the ids are the model's
+/// public input, which the verifier checks against the vocabulary's size in
+/// the commitment. Only an embedding may read them.
+#[derive(Clone)]
+pub struct EmbeddingEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for EmbeddingEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let is_real = pre(&mut eval, "is_real");
+        let read_count = pre(&mut eval, "read_count");
+        let token = pre(&mut eval, "token");
+        let base = pre(&mut eval, "base");
+        let src = pre(&mut eval, "src");
+        let tensor = pre(&mut eval, "tensor");
+        let entry_bus = pre(&mut eval, "entry_bus");
+
+        let id = eval.next_trace_mask();
+        let value = eval.next_trace_mask();
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(E::EF::from(is_real.clone()), src, token, id.clone());
+        entries.add(E::EF::from(is_real), entry_bus, base + id, value.clone());
+        entries.add(-E::EF::from(read_count), tensor, idx, value);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+/// One embedding's table: a row for each entry, with its key and value
+/// preprocessed, and how often it is looked up as a witness, as an
+/// activation table's is. Rows past the last entry hold none: their
+/// multiplicity must be zero, or a padding row's key and value of zero
+/// would be an entry.
+#[derive(Clone)]
+pub struct EntriesEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for EntriesEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::Entries { op, .. } = self.spec else {
+            unreachable!("an EntriesEval is built from an Entries spec")
+        };
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let key = pre(&mut eval, "key");
+        let value = pre(&mut eval, "value");
+        let is_real = pre(&mut eval, "is_real");
+        let multiplicity = eval.next_trace_mask();
+        eval.add_constraint(multiplicity.clone() * (constant::<E>(1) - is_real));
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(
+            -E::EF::from(multiplicity),
+            bus_id::<E>(bus::entry(op)),
+            key,
+            value,
+        );
+        eval.finalize_logup();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Max pooling
 // ---------------------------------------------------------------------------
 
@@ -2558,6 +2702,8 @@ pub enum TableComponent {
     ScaledAdd(FrameworkComponent<ScaledAddEval>),
     Product(FrameworkComponent<ProductEval>),
     Rotary(FrameworkComponent<RotaryEval>),
+    Embedding(FrameworkComponent<EmbeddingEval>),
+    Entries(FrameworkComponent<EntriesEval>),
     MaxPool(FrameworkComponent<MaxPoolEval>),
     Copy(FrameworkComponent<CopyEval>),
     Constant(FrameworkComponent<ConstantEval>),
@@ -2584,6 +2730,8 @@ impl TableComponent {
             TableComponent::ScaledAdd(c) => c.logup_counts(),
             TableComponent::Product(c) => c.logup_counts(),
             TableComponent::Rotary(c) => c.logup_counts(),
+            TableComponent::Embedding(c) => c.logup_counts(),
+            TableComponent::Entries(c) => c.logup_counts(),
             TableComponent::MaxPool(c) => c.logup_counts(),
             TableComponent::Copy(c) => c.logup_counts(),
             TableComponent::Constant(c) => c.logup_counts(),
@@ -2609,6 +2757,8 @@ impl TableComponent {
             TableComponent::ScaledAdd(c) => c,
             TableComponent::Product(c) => c,
             TableComponent::Rotary(c) => c,
+            TableComponent::Embedding(c) => c,
+            TableComponent::Entries(c) => c,
             TableComponent::MaxPool(c) => c,
             TableComponent::Copy(c) => c,
             TableComponent::Constant(c) => c,
@@ -2636,6 +2786,8 @@ impl TableComponent {
             TableComponent::ScaledAdd(c) => c,
             TableComponent::Product(c) => c,
             TableComponent::Rotary(c) => c,
+            TableComponent::Embedding(c) => c,
+            TableComponent::Entries(c) => c,
             TableComponent::MaxPool(c) => c,
             TableComponent::Copy(c) => c,
             TableComponent::Constant(c) => c,
@@ -2727,6 +2879,16 @@ pub fn components(
                 TableSpec::Rotary { .. } => TableComponent::Rotary(FrameworkComponent::new(
                     a,
                     RotaryEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Embedding { .. } => TableComponent::Embedding(FrameworkComponent::new(
+                    a,
+                    EmbeddingEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Entries { .. } => TableComponent::Entries(FrameworkComponent::new(
+                    a,
+                    EntriesEval { spec, relation },
                     sum,
                 )),
                 TableSpec::MaxPool { .. } => TableComponent::MaxPool(FrameworkComponent::new(
@@ -3308,6 +3470,7 @@ mod tests {
             ids.extend([bus::tensor(k), bus::accumulator(k), bus::activation(k)]);
             ids.extend([bus::weight(k), bus::total(k), bus::exponential(k)]);
             ids.push(bus::root(k));
+            ids.push(bus::entry(k));
         }
         let unique: std::collections::BTreeSet<u32> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len());

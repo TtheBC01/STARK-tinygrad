@@ -308,10 +308,12 @@ pub fn verify_chain(
         }
     }
     for (index, (segment, bytes)) in segments.iter().zip(&proof.proofs).enumerate() {
+        // The chain's input, which may be token ids, or the int8 boundary
+        // before the segment.
         let input = if index == 0 {
-            &io.input
+            io.input.clone()
         } else {
-            boundaries[index - 1]
+            boundaries[index - 1].iter().map(|&v| v as i32).collect()
         };
         let output = if index == n - 1 {
             &io.output
@@ -322,7 +324,7 @@ pub fn verify_chain(
         let segment_proof =
             Proof::from_bytes(bytes).map_err(|e| fail(format!("unreadable proof: {e}")))?;
         let segment_io = PublicIo {
-            input: input.clone(),
+            input,
             output: output.clone(),
         };
         verify(segment, &segment_io, segment_proof).map_err(|e| fail(e.to_string()))?;
@@ -534,7 +536,7 @@ mod tests {
                 output: changed.clone(),
             };
             let as_input = PublicIo {
-                input: changed,
+                input: changed.iter().map(|&v| v as i32).collect(),
                 output: reader.io.output.clone(),
             };
             assert!(verify(&writer.commitment, &as_output, writer.proof.clone()).is_err());
@@ -656,7 +658,8 @@ mod tests {
         let c = chain();
         let mut others = layers(4);
         let middle = others.drain(1..3).collect();
-        let other = part(middle, &c.parts[1].io.input, PARAMETERS_INSECURE_TEST);
+        let input: Vec<i8> = c.parts[1].io.input.iter().map(|&v| v as i8).collect();
+        let other = part(middle, &input, PARAMETERS_INSECURE_TEST);
         assert_ne!(
             other.commitment.preprocessed_root,
             c.parts[1].commitment.preprocessed_root

@@ -44,6 +44,12 @@ pub fn named_parameters(name: &str) -> Option<PcsConfig> {
 pub struct PublicTensor {
     pub name: String,
     pub len: usize,
+    /// For a model whose input is token ids, on its public input: the
+    /// vocabulary's size. The verifier accepts each id only from 0 to one
+    /// less. Left out for int8 values, which the input otherwise is and the
+    /// output always is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocab: Option<usize>,
 }
 
 /// Facts about an operation, for people reading the file. Verification does
@@ -131,6 +137,18 @@ impl Commitment {
         if self.public_input.name == self.public_output.name {
             return Err("the public input and output must have different names".into());
         }
+        // An embedding's key is a channel's base plus an id, and keys are
+        // below 2^26.
+        if self
+            .public_input
+            .vocab
+            .is_some_and(|vocab| vocab == 0 || vocab > 1 << MAX_LOG_TABLE_SIZE)
+        {
+            return Err("the vocabulary's size is outside the spec".into());
+        }
+        if self.public_output.vocab.is_some() {
+            return Err("a model's output is int8, not token ids".into());
+        }
         validate_tables(&self.tables)?;
         validate_bus_entries(&self.tables, self.public_input.len + self.public_output.len)
     }
@@ -161,6 +179,9 @@ pub enum OpKind {
     /// A rotary: a rotary table and a rescale table that takes its
     /// accumulators over the bus.
     Rotary,
+    /// An embedding: an embedding table, and the entries table of its own
+    /// that it looks its values up in.
+    Embedding,
     MaxPool,
     /// Tensors joined, or a part of one: a copy table.
     Copy,
@@ -179,8 +200,9 @@ pub struct OpPlace {
     /// convolution, a channel dot, a scaled add, a product or a rotary; or the division table of a
     /// softmax, which takes its accumulators the same way.
     pub rescale: Option<(usize, usize)>,
-    /// The softmax table of a softmax, or the root table of a layer
-    /// normalization. Any other operation has none.
+    /// The softmax table of a softmax, the root table of a layer
+    /// normalization, or the entries table of an embedding. Any other
+    /// operation has none.
     pub helper: Option<(usize, usize)>,
 }
 
@@ -203,8 +225,10 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
         TableSpec::MaxPool { .. } => Some(12),
         TableSpec::Copy { .. } => Some(13),
         TableSpec::Constant { .. } => Some(14),
-        TableSpec::Activation { .. } => Some(15),
-        TableSpec::Exponential { .. } => Some(16),
+        TableSpec::Embedding { .. } => Some(15),
+        TableSpec::Activation { .. } => Some(16),
+        TableSpec::Exponential { .. } => Some(17),
+        TableSpec::Entries { .. } => Some(18),
         TableSpec::Input { .. } | TableSpec::Range {} => None,
     }
 }
@@ -215,8 +239,9 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 /// dense layer proved by rows; the matmul check tables; the dot check tables;
 /// the scaled add tables; the product tables; the rotary tables; the softmax tables; the rescale tables; the division
 /// tables; the layer norm tables; the root tables; the add tables; the max
-/// pooling tables; the copy tables; the constant tables; the activation
-/// tables; the exponential tables, if there is a softmax; the Range table.
+/// pooling tables; the copy tables; the constant tables; the embedding
+/// tables; the activation tables; the exponential tables, if there is a
+/// softmax; an entries table for each embedding; the Range table.
 /// Within a kind, tables come in the order of their first operation, and a
 /// table lists its operations in increasing order. Every operation from 0 to
 /// the last is in exactly one multiply, matmul check, dot check, scaled add,
@@ -238,7 +263,8 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
              proved by rows; the matmul_check tables; the dot_check tables; the scaled_add tables; \
              the product tables; the rotary tables; the softmax tables; the rescale tables; the division tables; the layer_norm \
              tables; the root tables; the add tables; the max_pool tables; the copy tables; the constant \
-             tables; the activation tables; the exponential tables; range"
+             tables; the embedding tables; the activation tables; the exponential tables; \
+             the entries tables; range"
         ))
     };
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
@@ -308,6 +334,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     let mut taker: Vec<Option<(usize, usize, Taker)>> = vec![None; n_ops];
     let mut softmax: Vec<Option<(usize, usize)>> = vec![None; n_ops];
     let mut root: Vec<Option<(usize, usize)>> = vec![None; n_ops];
+    let mut entries: Vec<Option<(usize, usize)>> = vec![None; n_ops];
     for (index, table) in middle.iter().enumerate() {
         // The index in the whole list, where the Input table is first.
         let index = index + 1;
@@ -328,6 +355,13 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 TableSpec::ScaledAdd { .. } => Some(OpKind::ScaledAdd),
                 TableSpec::Product { .. } => Some(OpKind::Product),
                 TableSpec::Rotary { .. } => Some(OpKind::Rotary),
+                TableSpec::Embedding { .. } => Some(OpKind::Embedding),
+                TableSpec::Entries { .. } => {
+                    if entries[op].replace((index, position)).is_some() {
+                        return malformed("an operation is in two entries tables");
+                    }
+                    None
+                }
                 TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
                 TableSpec::Copy { .. } => Some(OpKind::Copy),
                 TableSpec::Constant { .. } => Some(OpKind::Constant),
@@ -374,6 +408,15 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         // The rescale table must take its accumulators from the table that
         // is actually there. A list pairing a multiply table with a rescale
         // that waits for a matmul sum, or the reverse, links nothing.
+        // Of the helpers, only a softmax table, a root table or an entries
+        // table, and only one of them.
+        let helpers = [softmax[op], root[op], entries[op]];
+        if helpers.iter().flatten().count() > 1 {
+            return malformed("an operation's tables do not match each other");
+        }
+        if entries[op].is_some() != (kind == OpKind::Embedding) {
+            return malformed("an embedding has one entries table, and nothing else has one");
+        }
         let (kind, rescale) = match (kind, taker, softmax[op], root[op]) {
             (OpKind::Linear(matmul), Some((table, position, Taker::Rescale(way))), None, None)
                 if way == matmul =>
@@ -402,14 +445,15 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 (kind, None)
             }
             (OpKind::LayerNorm, None, None, Some(_)) => (kind, None),
+            (OpKind::Embedding, None, None, None) => (kind, None),
             _ => return malformed("an operation's tables do not match each other"),
         };
         places.push(OpPlace {
             kind,
             main,
             rescale,
-            // No operation has both, as the arms above see to.
-            helper: softmax[op].or(root[op]),
+            // No operation has two, as the checks above see to.
+            helper: softmax[op].or(root[op]).or(entries[op]),
         });
     }
     if places.iter().any(|place| place.kind == OpKind::Softmax) != (exponentials > 0) {
@@ -424,7 +468,7 @@ pub fn n_ops(tables: &[TableSpec]) -> Result<usize, String> {
 }
 
 /// How each operation's products are proved, read back from a table list.
-/// None for an add, a max pooling, a copy or a constant, which has no products, and for a channel
+/// None for an add, a max pooling, a copy, a constant or an embedding, which has no products, and for a channel
 /// dot, a softmax, a product of two tensors or a rotary, where there is no choice.
 pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, String> {
     Ok(op_places(tables)?
@@ -438,6 +482,7 @@ pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, Strin
             | OpKind::ScaledAdd
             | OpKind::Product
             | OpKind::Rotary
+            | OpKind::Embedding
             | OpKind::MaxPool
             | OpKind::Copy
             | OpKind::Constant => None,
@@ -649,10 +694,12 @@ mod tests {
             public_input: PublicTensor {
                 name: "x".into(),
                 len: 8,
+                vocab: None,
             },
             public_output: PublicTensor {
                 name: "y".into(),
                 len: 8,
+                vocab: None,
             },
             tables: vec![
                 TableSpec::Input { log_size: 4 },
@@ -1572,6 +1619,76 @@ mod tests {
         list[3] = product_of(&[3]);
         list.insert(4, product_of(&[4]));
         assert_eq!(validate_tables(&list), Ok(()));
+    }
+
+    #[test]
+    fn table_lists_with_embeddings() {
+        // An embedding, then a dense layer proved by rows: the embedding
+        // table after the multiply and rescale tables, and its entries table
+        // after the activation tables.
+        let tables = vec![
+            TableSpec::Input { log_size: 4 },
+            TableSpec::Mac {
+                op: 1,
+                input: 1,
+                log_size: 6,
+            },
+            rescale_of(&[1], Matmul::Rows),
+            TableSpec::Embedding {
+                ops: vec![0],
+                log_size: 4,
+            },
+            TableSpec::Activation { id: 0 },
+            TableSpec::Entries {
+                op: 0,
+                log_size: 10,
+            },
+            TableSpec::Range {},
+        ];
+        assert_eq!(validate_tables(&tables), Ok(()));
+        assert_eq!(
+            op_places(&tables).unwrap()[0],
+            OpPlace {
+                kind: OpKind::Embedding,
+                main: (3, 0),
+                rescale: None,
+                helper: Some((5, 0)),
+            }
+        );
+        assert_eq!(matmul_choices(&tables).unwrap(), [None, Some(Matmul::Rows)]);
+
+        type Edit = fn(&mut Vec<TableSpec>);
+        let bad: [(&str, Edit); 7] = [
+            ("no entries table", |t| drop(t.remove(5))),
+            ("entries before the activations", |t| t.swap(4, 5)),
+            ("an embedding table after the activations", |t| t.swap(3, 4)),
+            ("two entries tables", |t| {
+                t.insert(
+                    6,
+                    TableSpec::Entries {
+                        op: 0,
+                        log_size: 10,
+                    },
+                )
+            }),
+            ("an entries table for a dense layer", |t| {
+                t[5] = TableSpec::Entries {
+                    op: 1,
+                    log_size: 10,
+                }
+            }),
+            ("an embedding with a rescale", |t| {
+                t[2] = rescale_of(&[0, 1], Matmul::Rows)
+            }),
+            ("an entries table of no embedding", |t| {
+                t.insert(6, TableSpec::Entries { op: 2, log_size: 4 })
+            }),
+        ];
+        for (what, edit) in bad {
+            let mut list = tables.clone();
+            edit(&mut list);
+            assert!(validate_tables(&list).is_err(), "{what} was accepted");
+        }
     }
 
     #[test]

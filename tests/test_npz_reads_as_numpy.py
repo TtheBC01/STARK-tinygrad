@@ -13,6 +13,9 @@ that from outside: they alter an honest file in the ways the formats allow,
 at random from a fixed seed, and whenever the verifier still accepts the
 proof, numpy must read from the file exactly the values that were proved.
 
+Each test runs twice: on a model whose input is int8, and on one whose input
+is token ids, an int32 array.
+
 ``STARK_TINYGRAD_NPZ_CASES`` sets how many files are tried. The audit of
 December 2026 ran 750,000 against the reader as it is now and found none;
 the same generator found 137 that numpy read differently in 30,000 against
@@ -41,22 +44,37 @@ NUMBERS = [0, 1, 2, 8, 20, 45, 0x7F, 0x80, 0xFF, 0x100, 0x7FFF, 0x8000, 0xFFFE, 
            0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF]  # fmt: skip
 
 
-@pytest.fixture(scope="module")
-def proved(prover_binary, tmp_path_factory):
-    """A small model's commitment, its honest ``io.npz`` and a proof."""
+VOCAB = 1000
+
+
+@pytest.fixture(scope="module", params=["int8", "ids"])
+def proved(request, prover_binary, tmp_path_factory):
+    """A small model's commitment, its honest ``io.npz`` and a proof: a
+    dense layer on int8, or an embedding of token ids and a dense layer."""
     root = tmp_path_factory.mktemp("npz")
     prover = st.Prover(prover_binary)
     rng = np.random.default_rng(7)
     layer = st.LinearParams(
         rng.integers(-128, 128, (10, 24), dtype=np.int8), np.zeros(10, dtype=np.int32), 7
     )
+    if request.param == "int8":
 
-    def model(x):
-        return st.linear(x, layer)
+        def model(x):
+            return st.linear(x, layer)
 
-    description = st.export(model, 24)
+        description = st.export(model, 24)
+        x = Tensor(rng.integers(-128, 128, 24, dtype=np.int8))
+    else:
+        rows = rng.integers(-128, 128, (VOCAB, 4), dtype=np.int8)
+
+        def model(ids):
+            return st.linear(st.flatten(st.embedding(ids, rows)), layer)
+
+        description = st.export(model, (6,), vocab=VOCAB)
+        ids = rng.integers(0, VOCAB, 6).astype(np.int32)
+        ids[:2] = [0, VOCAB - 1]
+        x = Tensor(ids)
     commitment = st.setup(description, root / "model", prover=prover, parameters="insecure-test")
-    x = Tensor(rng.integers(-128, 128, 24, dtype=np.int8))
     _, witness = st.run(model, x, description)
     proof = st.prove(description, witness, root / "model", root / "run", prover=prover)
     said = json.loads(commitment.read_text())
@@ -97,7 +115,7 @@ class Proved:
         for name, value in got.items():
             want = self.good[name]
             if not isinstance(value, np.ndarray) or value.dtype != want.dtype:
-                return f"other: {name} is not an int8 array"
+                return f"other: {name} is not a {want.dtype} array"
             if value.shape != want.shape or not np.array_equal(value, want):
                 return f"other: {name} is {value.tolist()[:4]}"
         return f"more keys: {more}" if more else "same"
@@ -116,14 +134,25 @@ def raw_npy(header, body, major=1, minor=0, width=None, length=None, magic=b"\x9
     return magic + bytes([major, minor]) + n.to_bytes(width, "little") + header + body
 
 
+def descr(a):
+    """How numpy writes the array's type in a header: '|i1' or '<i4'."""
+    return repr(a.dtype.str)
+
+
 def honest_npy(a):
-    text = "{'descr': '|i1', 'fortran_order': False, 'shape': (%d,), }" % len(a)
+    text = "{'descr': %s, 'fortran_order': False, 'shape': (%d,), }" % (descr(a), len(a))
     return raw_npy(padded(text).encode(), a.tobytes())
 
 
-DESCRS = ["'|u1'", "'<i1'", "'>i1'", "'=i1'", "'i1'", "'int8'", "'b'", "'B'", "'|b1'", "'<i2'", "'|S1'",
-          "'|i1 '", '"|i1"', "b'|i1'", "'|i1' ''", "'\\x7ci1'", "('|i1')", "[('f','|i1')]",
-          "'|i1', 'descr': '|u1'", "'|u1', 'descr': '|i1'", "'|I1'", "'|V1'", "'?'"]  # fmt: skip
+DESCRS = {
+    "'|i1'": ["'|u1'", "'<i1'", "'>i1'", "'=i1'", "'i1'", "'int8'", "'b'", "'B'", "'|b1'", "'<i2'",
+              "'|S1'", "'|i1 '", '"|i1"', "b'|i1'", "'|i1' ''", "'\\x7ci1'", "('|i1')",
+              "[('f','|i1')]", "'|i1', 'descr': '|u1'", "'|u1', 'descr': '|i1'", "'|I1'", "'|V1'",
+              "'?'"],
+    "'<i4'": ["'<u4'", "'>i4'", "'=i4'", "'i4'", "'int32'", "'i'", "'l'", "'<i8'", "'<i2'", "'<f4'",
+              "'|i1'", "'|S4'", "'<i4 '", '"<i4"', "b'<i4'", "'<i4' ''", "'\\x3ci4'", "('<i4')",
+              "[('f','<i4')]", "'<i4', 'descr': '<u4'", "'<u4', 'descr': '<i4'", "'<I4'", "'|V4'"],
+}  # fmt: skip
 ORDERS = ["True", "0", "1", "not True", "(False)", "False, 'fortran_order': True",
           "True, 'fortran_order': False", "None", "bool()"]  # fmt: skip
 
@@ -138,11 +167,11 @@ def shapes(n):
 def altered_npy(rng, a, b):
     """A member not written the way numpy writes one, whose body may hold
     ``a`` (proved), ``b`` (not), or both."""
-    n = len(a)
-    parts = {"descr": "'|i1'", "fortran_order": "False", "shape": f"({n},)"}
+    n, size = len(a), a.nbytes
+    parts = {"descr": descr(a), "fortran_order": "False", "shape": f"({n},)"}
     how = rng.randrange(8)
     if how == 0:
-        parts["descr"] = rng.choice(DESCRS)
+        parts["descr"] = rng.choice(DESCRS[descr(a)])
     elif how == 1:
         parts["fortran_order"] = rng.choice(ORDERS)
     elif how == 2:
@@ -165,7 +194,9 @@ def altered_npy(rng, a, b):
     header = rng.choice((padded(text, width), padded(text, width), padded(text, width, 16), text))
     header = header.encode("latin1", "replace")
     both = a.tobytes() + b.tobytes()
-    body = rng.choice((a.tobytes(),) * 3 + (b.tobytes(), both, both[n:] + both[:n], both[: n - 1]))
+    body = rng.choice(
+        (a.tobytes(),) * 3 + (b.tobytes(), both, both[size:] + both[:size], both[: size - 1])
+    )
     length = None
     if how == 5:
         length = len(header) + rng.choice((-1, 1, len(body), -len(header), 64, n, -n))
@@ -279,7 +310,7 @@ class Maker:
     def other(self, a):
         b = a.copy()
         for _ in range(self.rng.choice((1, 1, 2, len(b)))):
-            b[self.rng.randrange(len(b))] ^= np.int8(self.rng.randrange(1, 128))
+            b[self.rng.randrange(len(b))] ^= b.dtype.type(self.rng.randrange(1, 128))
         return b
 
     def name_for(self, key):

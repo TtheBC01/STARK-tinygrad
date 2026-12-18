@@ -184,6 +184,9 @@ pub enum VerifyError {
     RootMismatch,
     /// The public input or output does not have the committed length.
     PublicValueShape,
+    /// A public input value is outside its range: an int8, or a token id
+    /// below the committed vocabulary's size.
+    PublicValueRange,
     /// A field element in the proof is not in canonical form.
     NonCanonicalFieldElement,
     /// The tables' claimed sums do not add to zero.
@@ -206,6 +209,9 @@ impl fmt::Display for VerifyError {
             }
             VerifyError::PublicValueShape => {
                 f.write_str("the public input or output has the wrong length")
+            }
+            VerifyError::PublicValueRange => {
+                f.write_str("a public input value is outside its range")
             }
             VerifyError::NonCanonicalFieldElement => {
                 f.write_str("proof holds a field element that is not in canonical form")
@@ -236,12 +242,47 @@ fn mix_int8(channel: &mut Blake2sChannel, values: &[i8]) {
     channel.mix_u32s(&values.iter().map(|&v| v as u8 as u32).collect::<Vec<_>>());
 }
 
+/// The public input: int8 values as an output is mixed, or token ids, each
+/// whole, after the word `ids` and the vocabulary's size, so that one kind is
+/// never read as the other.
+fn mix_input(channel: &mut Blake2sChannel, values: &[i32], vocab: Option<usize>) {
+    match vocab {
+        None => mix_int8(
+            channel,
+            &values.iter().map(|&v| v as i8).collect::<Vec<_>>(),
+        ),
+        Some(vocab) => {
+            mix_text(channel, "ids");
+            channel.mix_u64(vocab as u64);
+            channel.mix_u64(values.len() as u64);
+            channel.mix_u32s(&values.iter().map(|&v| v as u32).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// Whether each public input value is in its range: an int8, or for token
+/// ids from 0 to one less than the vocabulary's size. Everything after this
+/// takes it as given: an id at or past the size would name a row of another
+/// channel of an embedding, and a value past int8 would break every bound.
+pub fn input_in_range(values: &[i32], vocab: Option<usize>) -> bool {
+    let range = match vocab {
+        Some(vocab) => 0..vocab.min(i32::MAX as usize) as i64,
+        None => -128..128,
+    };
+    values.iter().all(|&v| range.contains(&(v as i64)))
+}
+
 /// Binds the statement to the transcript before any challenge is drawn: the
 /// table list, and the public input and output.
 ///
 /// Without the public values here, a prover could look at the lookup
 /// challenges first and then search for an output whose terms balance.
-pub fn mix_statement(channel: &mut Blake2sChannel, tables: &[TableSpec], io: &PublicIo) {
+pub fn mix_statement(
+    channel: &mut Blake2sChannel,
+    tables: &[TableSpec],
+    io: &PublicIo,
+    vocab: Option<usize>,
+) {
     mix_text(channel, ARITHMETIZER);
     mix_text(channel, QUANTIZATION);
     mix_text(channel, STATEMENT);
@@ -249,7 +290,7 @@ pub fn mix_statement(channel: &mut Blake2sChannel, tables: &[TableSpec], io: &Pu
         channel,
         &serde_json::to_string(tables).expect("a table list serializes"),
     );
-    mix_int8(channel, &io.input);
+    mix_input(channel, &io.input, vocab);
     mix_int8(channel, &io.output);
 }
 
@@ -265,18 +306,18 @@ pub const fn output_tensor_id(n_ops: u32) -> u32 {
 /// Returns `None` if a denominator is zero, which happens with negligible
 /// probability and is treated as a rejection.
 pub fn public_logup_sum(relation: &Bus, io: &PublicIo, n_ops: u32) -> Option<SecureField> {
-    let combine = |id: u32, index: usize, value: i8| -> SecureField {
+    let combine = |id: u32, index: usize, value: i64| -> SecureField {
         <Bus as Relation<M31, SecureField>>::combine(
             relation,
-            &[m31(id), M31::from(index), felt(value as i64)],
+            &[m31(id), M31::from(index), felt(value)],
         )
     };
     let mut sum = SecureField::zero();
     for (index, &value) in io.input.iter().enumerate() {
-        sum -= checked_inverse(combine(bus::PUBLIC_INPUT, index, value))?;
+        sum -= checked_inverse(combine(bus::PUBLIC_INPUT, index, value as i64))?;
     }
     for (index, &value) in io.output.iter().enumerate() {
-        sum += checked_inverse(combine(output_tensor_id(n_ops), index, value))?;
+        sum += checked_inverse(combine(output_tensor_id(n_ops), index, value as i64))?;
     }
     Some(sum)
 }
@@ -304,6 +345,9 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
         || io.output.len() != commitment.public_output.len
     {
         return Err(VerifyError::PublicValueShape);
+    }
+    if !input_in_range(&io.input, commitment.public_input.vocab) {
+        return Err(VerifyError::PublicValueRange);
     }
     // The proof carries its own parameters; they must be the commitment's.
     if proof.stark_proof.config != commitment.config {
@@ -333,7 +377,7 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
 
     // The root comes from the commitment, never from the proof.
     commitment_scheme.commit(commitment.preprocessed_root, &sizes[0], channel);
-    mix_statement(channel, tables, io);
+    mix_statement(channel, tables, io, commitment.public_input.vocab);
     commitment_scheme.commit(proof.stark_proof.commitments[1], &sizes[1], channel);
 
     let challenges = Challenges::draw(channel);
