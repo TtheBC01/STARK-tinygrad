@@ -84,6 +84,11 @@ trait DotChecked {
     fn groups(&self) -> usize;
     /// The element of a side's tensor that term `k` takes at `position`.
     fn element(&self, side: Side, k: usize, position: usize) -> usize;
+    /// Whether term `k` reads that element at all. A cell that does not is
+    /// left out of the sum, as a weight of zero is.
+    fn reads(&self, _side: Side, _k: usize, _position: usize) -> bool {
+        true
+    }
 }
 
 impl DotChecked for DotOp {
@@ -137,6 +142,12 @@ impl DotChecked for SoftmaxOp {
             Side::B => group * self.queries + position,
         };
         row * self.keys + key
+    }
+
+    /// A weight is not read where the mask drops its key: the softmax table
+    /// does not emit it, and the weighted sum leaves it out.
+    fn reads(&self, side: Side, k: usize, position: usize) -> bool {
+        side == Side::A || self.keeps(position, k % self.keys)
     }
 }
 
@@ -793,6 +804,9 @@ impl<'a, T: DotChecked> DotReads<'a, T> {
         (0..self.op.terms()).flat_map(move |k| {
             (0..self.rows).filter_map(move |c| {
                 let position = (c * self.cols + t).checked_sub(spare)?;
+                if !self.op.reads(self.side, k, position) {
+                    return None;
+                }
                 let element = self.op.element(self.side, k, position);
                 Some((k * self.rows + c, element))
             })
@@ -920,8 +934,11 @@ fn softmax_columns(op: &SoftmaxOp, len: usize) -> Vec<(String, Vec<M31>)> {
             if c + 1 == rows {
                 uses[row] = M31::from(op.group_channels());
             }
+            // A cell holds a score if the run has one there and the mask
+            // keeps it.
             for (t, column) in real.iter_mut().enumerate() {
-                column[row] = m31((c * op.score_cols + t < op.keys) as u32);
+                let key = c * op.score_cols + t;
+                column[row] = m31((key < op.keys && op.keeps(run % op.queries, key)) as u32);
             }
         }
     }
@@ -1625,7 +1642,10 @@ impl SoftmaxTrace {
         let run_rows = op.keys.div_ceil(op.score_cols);
         for row in 0..rows {
             for (t, (score, weight)) in self.score.iter().zip(&self.weight).enumerate() {
-                if row % run_rows * op.score_cols + t >= op.keys {
+                // A cell with no score, or one the mask drops, looks nothing
+                // up.
+                let key = row % run_rows * op.score_cols + t;
+                if key >= op.keys || !op.keeps(row / run_rows % op.queries, key) {
                     continue;
                 }
                 let distance = (self.max[row] - score[row]).0 as usize;
@@ -1984,8 +2004,12 @@ fn softmax_trace(
                 softmax.score[t][row] = felt(scores[at]);
                 softmax.weight[t][row] = felt(hints.weight[at]);
                 softmax.selector[t][row] = m31(selected as u32);
-                count += m31(selected as u32);
-                total += felt(hints.weight[at]);
+                // Added up as the constraints add them: over the keys the
+                // mask keeps.
+                if op.keeps(run % op.queries, key) {
+                    count += m31(selected as u32);
+                    total += felt(hints.weight[at]);
+                }
             }
             softmax.count[row] = count;
             softmax.total[row] = total;
@@ -10774,9 +10798,15 @@ mod tests {
             for query in 0..op.queries {
                 let at = (channel / per_group * op.queries + query) * keys;
                 let row = &scores[at..at + keys];
-                let largest = row.iter().copied().fold(i64::MIN, i64::max);
+                // Over the keys the mask keeps, which is every key without
+                // one.
+                let kept = |key: &usize| op.keeps(query, *key);
+                let largest = (0..keys)
+                    .filter(kept)
+                    .map(|key| row[key])
+                    .fold(i64::MIN, i64::max);
                 let (mut acc, mut total) = (0i64, 0i64);
-                for (key, score) in row.iter().enumerate() {
+                for (key, score) in row.iter().enumerate().filter(|(key, _)| kept(key)) {
                     let weight = op.weights[(largest - score) as usize] as i64;
                     acc += weight * values[channel * keys + key];
                     total += weight;
@@ -10791,6 +10821,201 @@ mod tests {
             }
         }
         out
+    }
+
+    // ---- masked softmax --------------------------------------------------------
+
+    /// Which keys each of the attention's 12 queries takes, of its 5: all but
+    /// those where `query + key` is a multiple of 3, and always key
+    /// `query % 5`.
+    fn a_mask() -> Vec<u8> {
+        (0..12)
+            .flat_map(|q| (0..5).map(move |k| ((q + k) % 3 != 0 || k == q % 5) as u8))
+            .collect()
+    }
+
+    /// [`attention_with`] over the keys `mask` keeps.
+    fn masked_attention_with(seed: u64, score_cols: Option<usize>, mask: Vec<u8>) -> Fixture {
+        let plain = attention_with(seed, score_cols);
+        let mut ops = plain.model.ops.clone();
+        ops[SOFTMAX] = softmax_of(&plain, SOFTMAX)
+            .clone()
+            .with_mask(mask)
+            .unwrap()
+            .into();
+        fixture_of(Model::new(ops).unwrap(), plain.x.clone())
+    }
+
+    fn masked_attention() -> Fixture {
+        masked_attention_with(3, None, a_mask())
+    }
+
+    #[test]
+    fn honest_masked_softmaxes_verify() {
+        let mask = a_mask();
+        assert!(mask.contains(&0) && mask.contains(&1));
+        for (seed, cols) in [
+            (1, None),
+            (2, Some(1)),
+            (3, Some(5)),
+            (4, Some(2)),
+            (5, Some(3)),
+        ] {
+            let f = masked_attention_with(seed, cols, mask.clone());
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{cols:?}: {outcome:?}");
+            let op = softmax_of(&f, SOFTMAX);
+            let by_definition = softmax_by_definition(op, f.witness.tensor(4), f.witness.tensor(3));
+            assert_eq!(f.witness.layers[SOFTMAX].y, by_definition);
+            // The mask matters: without it the output is another.
+            let plain = attention_with(seed, cols);
+            assert_ne!(plain.witness.layers[SOFTMAX].y, by_definition, "{cols:?}");
+            // A dropped score is not read and has no weight.
+            for (at, &count) in f.model.read_counts(4).iter().enumerate() {
+                assert_eq!(count, op.keeps_score(at) as u32);
+                if !op.keeps_score(at) {
+                    assert_eq!(f.witness.layers[SOFTMAX].weight[at], 0);
+                }
+            }
+        }
+        // One key for each query: the output is that key's value.
+        let one: Vec<u8> = (0..12)
+            .flat_map(|q| (0..5).map(move |k| (k == q % 5) as u8))
+            .collect();
+        let f = masked_attention_with(3, None, one);
+        let outcome = f.attempt(&f.io, &f.traces);
+        assert!(matches!(outcome, Accepted), "{outcome:?}");
+        let values = f.witness.tensor(3);
+        let want: Vec<i64> = (0..6 * 12)
+            .map(|out| values[out / 12 * 5 + out % 12 % 5])
+            .collect();
+        assert_eq!(f.witness.layers[SOFTMAX].y, want);
+    }
+
+    /// A query whose largest score is at a key its mask drops: that score
+    /// claimed as the largest, the kept keys weighted from it, and the
+    /// output that follows.
+    #[test]
+    fn a_largest_score_from_a_dropped_key_is_refused() {
+        let f = masked_attention();
+        let op = softmax_of(&f, SOFTMAX);
+        let scores = f.witness.tensor(4);
+        let honest = &f.witness.layers[SOFTMAX];
+        let claim = |run: usize, key: usize, arg: usize| {
+            let max = scores[run * op.keys + key];
+            let mut weight = honest.weight.clone();
+            for at in run * op.keys..(run + 1) * op.keys {
+                weight[at] = match op.keeps_score(at) {
+                    true => op.weights[(max - scores[at]) as usize] as i64,
+                    false => 0,
+                };
+            }
+            let (mut maxes, mut args) = (honest.max.clone(), honest.arg.clone());
+            (maxes[run], args[run]) = (max, arg as i64);
+            with_weights(&f, maxes, args, weight)
+        };
+        let (run, key) = (0..op.runs())
+            .flat_map(|run| (0..op.keys).map(move |key| (run, key)))
+            .find(|&(run, key)| {
+                let gap = scores[run * op.keys + key] - honest.max[run];
+                !op.keeps(run % op.queries, key)
+                    && (1..40).contains(&gap)
+                    && claim(run, key, key).layers[SOFTMAX].y != honest.y
+            })
+            .expect("a dropped key above every kept one, which moves the output");
+        // The dropped key selected: it is not counted, so nothing is.
+        let witness = claim(run, key, key);
+        assert!(matches!(attempt_witness(&f, &witness), Refused));
+        // A kept key selected: it is not the claimed largest.
+        for kept in (0..op.keys).filter(|&j| op.keeps(run % op.queries, j)) {
+            let witness = claim(run, key, kept);
+            let outcome = attempt_witness(&f, &witness);
+            assert!(matches!(outcome, Refused), "{kept}: {outcome:?}");
+        }
+    }
+
+    /// Weights the mask does not allow: one on a dropped key, and the
+    /// softmax over every key, each with the output that follows.
+    #[test]
+    fn a_softmax_over_dropped_keys_is_not_accepted() {
+        let f = masked_attention();
+        let op = softmax_of(&f, SOFTMAX);
+        let scores = f.witness.tensor(4);
+        let honest = &f.witness.layers[SOFTMAX];
+        let mut tried = 0;
+        for at in (0..scores.len()).filter(|&at| !op.keeps_score(at)) {
+            let Ok(distance) = usize::try_from(honest.max[at / op.keys] - scores[at]) else {
+                continue;
+            };
+            let mut weight = honest.weight.clone();
+            weight[at] = op.weights[distance] as i64;
+            let witness = with_weights(&f, honest.max.clone(), honest.arg.clone(), weight);
+            if witness.layers[SOFTMAX].y == honest.y {
+                continue;
+            }
+            let outcome = attempt_witness(&f, &witness);
+            assert!(sum_check_rejects(&outcome), "{at}: {outcome:?}");
+            tried += 1;
+            if tried == 3 {
+                break;
+            }
+        }
+        assert_eq!(tried, 3);
+        // The softmax without its mask, on the same tensors: every key
+        // weighted and totalled.
+        let plain = attention();
+        assert_eq!(plain.x, f.x);
+        let mut witness = f.witness.clone();
+        witness.layers[SOFTMAX] = plain.witness.layers[SOFTMAX].clone();
+        assert_ne!(witness.public_io().output, f.io.output);
+        let outcome = attempt_witness(&f, &witness);
+        assert!(!matches!(outcome, Accepted), "{outcome:?}");
+        // And the masked softmax claimed for the model without a mask.
+        let mut witness = plain.witness.clone();
+        witness.layers[SOFTMAX] = f.witness.layers[SOFTMAX].clone();
+        let outcome = attempt_witness(&plain, &witness);
+        assert!(!matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_mask_is_checked() {
+        let op = || {
+            let table = identity_table();
+            SoftmaxOp::new("s", ["x", "x"], "y", 1, 1, [2, 3], falling_weights(), table).unwrap()
+        };
+        let ok = op().with_mask(vec![1, 0, 0, 0, 1, 1]).unwrap();
+        assert_eq!(
+            (0..6).map(|at| ok.keeps_score(at)).collect::<Vec<_>>(),
+            [true, false, false, false, true, true]
+        );
+        assert!(op().keeps(1, 2));
+        // A query with no key, a mask of another size, and an entry that is
+        // not 0 or 1.
+        assert!(op().with_mask(vec![1, 0, 0, 0, 0, 0]).is_err());
+        assert!(op().with_mask(vec![0, 0, 0, 1, 1, 1]).is_err());
+        assert!(op().with_mask(vec![1, 0, 0, 0, 1]).is_err());
+        assert!(op().with_mask(vec![1, 0, 0, 0, 1, 1, 1]).is_err());
+        assert!(op().with_mask(vec![1, 0, 0, 0, 2, 1]).is_err());
+    }
+
+    /// The mask is in the preprocessed columns: another mask, or none, has
+    /// the same table list and another root, and a proof under one is not a
+    /// proof under the other.
+    #[test]
+    fn another_mask_is_another_model() {
+        let f = masked_attention();
+        let mut mask = a_mask();
+        let dropped = mask.iter().position(|&m| m == 0).unwrap();
+        mask[dropped] = 1;
+        for other in [attention(), masked_attention_with(3, None, mask)] {
+            assert_eq!(other.commitment.tables, f.commitment.tables);
+            assert_ne!(
+                other.commitment.preprocessed_root,
+                f.commitment.preprocessed_root
+            );
+            assert!(verify(&f.commitment, &other.io, other.prove_honest()).is_err());
+            assert!(verify(&other.commitment, &f.io, f.prove_honest()).is_err());
+        }
     }
 
     /// The witness with the softmax's largest scores, selections and weights

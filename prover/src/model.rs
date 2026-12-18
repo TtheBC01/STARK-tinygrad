@@ -1135,6 +1135,10 @@ pub struct SoftmaxOp {
     pub layout: DotLayout,
     /// Scores held by one row of a softmax table.
     pub score_cols: usize,
+    /// Which keys each query takes, queries by keys, 1 for a key it takes.
+    /// None for a softmax over every key. Every query takes at least one.
+    /// It is the same for every group.
+    pub mask: Option<Vec<u8>>,
 }
 
 /// Entries of a softmax's weight table: one for each distance between two
@@ -1234,7 +1238,49 @@ impl SoftmaxOp {
             table,
             layout: DotLayout::for_positions(channels / groups, queries),
             score_cols: keys.min(Self::SCORE_COLS),
+            mask: None,
         })
+    }
+
+    /// The same softmax over the keys `mask` keeps: queries by keys, row by
+    /// row, each entry 0 or 1, and at least one 1 in every row.
+    pub fn with_mask(mut self, mask: Vec<u8>) -> Result<Self, ModelError> {
+        let name = &self.name;
+        if mask.len() != self.queries * self.keys {
+            return err(format!(
+                "{name}: a mask has an entry for each of {} queries and {} keys, not {}",
+                self.queries,
+                self.keys,
+                mask.len()
+            ));
+        }
+        if mask.iter().any(|&m| m > 1) {
+            return err(format!("{name}: a mask holds only 0 and 1"));
+        }
+        if let Some(query) =
+            (0..self.queries).find(|&q| !mask[q * self.keys..(q + 1) * self.keys].contains(&1))
+        {
+            return err(format!(
+                "{name}: a mask must keep at least one key for every query, and keeps none \
+                 for query {query}"
+            ));
+        }
+        self.mask = Some(mask);
+        Ok(self)
+    }
+
+    /// Whether `query` takes `key`.
+    pub fn keeps(&self, query: usize, key: usize) -> bool {
+        self.mask
+            .as_ref()
+            .is_none_or(|mask| mask[query * self.keys + key] == 1)
+    }
+
+    /// Whether the score at `index` of the scores tensor is taken: its row is
+    /// a query of some group.
+    pub fn keeps_score(&self, index: usize) -> bool {
+        let (run, key) = (index / self.keys, index % self.keys);
+        self.keeps(run % self.queries, key)
     }
 
     /// Channels of one group.
@@ -2152,6 +2198,12 @@ impl Model {
                             }
                         }
                     }
+                    // A masked score is not read.
+                    Op::Softmax(op) if which == 0 => {
+                        for (at, count) in counts.iter_mut().enumerate() {
+                            *count += op.keeps_score(at) as u32;
+                        }
+                    }
                     Op::Add(_) | Op::Product(_) | Op::Dot(_) | Op::Softmax(_) | Op::Norm(_) => {
                         counts.iter_mut().for_each(|c| *c += 1)
                     }
@@ -2258,6 +2310,9 @@ enum OperationJson {
         output: String,
         weights: Vec<u8>,
         table: Vec<i64>,
+        /// Whether `weights.npz` holds a mask for it.
+        #[serde(default)]
+        mask: bool,
     },
     LayerNorm {
         name: String,
@@ -2399,9 +2454,14 @@ impl Model {
                 OperationJson::Add { .. }
                 | OperationJson::Product { .. }
                 | OperationJson::ChannelDot { .. }
-                | OperationJson::SoftmaxAverage { .. }
+                | OperationJson::SoftmaxAverage { mask: false, .. }
                 | OperationJson::Concat { .. }
                 | OperationJson::Take { .. } => continue,
+                // A mask is model data, as weights are.
+                OperationJson::SoftmaxAverage { mask: true, .. } => {
+                    weight_keys.push(format!("{name}.mask"));
+                    continue;
+                }
                 // A constant is its values.
                 OperationJson::Constant { .. } => {
                     weight_keys.push(format!("{name}.value"));
@@ -2698,8 +2758,9 @@ impl Model {
                     name,
                     inputs: [scores, values],
                     output,
-                    weights,
+                    weights: exponential,
                     table,
+                    mask,
                 } => {
                     let sides = [shape_of(scores)?, shape_of(values)?, shape_of(output)?];
                     let [&[groups, queries, keys], &[channels, h, w], &[_, oh, ow]] = sides else {
@@ -2723,19 +2784,27 @@ impl Model {
                              positions"
                         ));
                     }
-                    ops.push(
-                        SoftmaxOp::new(
-                            name,
-                            [scores, values],
-                            output,
-                            channels,
-                            groups,
-                            [queries, keys],
-                            weights.clone(),
-                            int8_table(table)?,
-                        )?
-                        .into(),
-                    );
+                    let mut softmax = SoftmaxOp::new(
+                        name,
+                        [scores, values],
+                        output,
+                        channels,
+                        groups,
+                        [queries, keys],
+                        exponential.clone(),
+                        int8_table(table)?,
+                    )?;
+                    if *mask {
+                        let mask = weights.array(&key("mask"), DType::U8)?;
+                        if mask.shape != [queries, keys] {
+                            return err(format!(
+                                "{name}: its mask must have shape ({queries}, {keys})"
+                            ));
+                        }
+                        softmax =
+                            softmax.with_mask(mask.data.iter().map(|&m| m as u8).collect())?;
+                    }
+                    ops.push(softmax.into());
                     output_shapes.push(vec![channels, oh, ow]);
                 }
                 OperationJson::LayerNorm {
@@ -3113,11 +3182,17 @@ impl LayerWitness {
                 }
             }
             Op::Softmax(softmax) => {
+                // Over the keys the mask keeps: the largest score, the first
+                // kept key that has it, and the weights. A key it drops has
+                // weight 0.
                 let (max, arg): (Vec<i64>, Vec<i64>) = inputs[0]
                     .chunks_exact(softmax.keys)
-                    .map(|row| {
-                        let max = *row.iter().max().expect("a row has a score");
-                        let arg = row.iter().position(|&s| s == max).unwrap();
+                    .enumerate()
+                    .map(|(run, row)| {
+                        let query = run % softmax.queries;
+                        let kept = || (0..softmax.keys).filter(move |&j| softmax.keeps(query, j));
+                        let max = kept().map(|j| row[j]).max().expect("a query keeps a key");
+                        let arg = kept().find(|&j| row[j] == max).unwrap();
                         (max as i64, arg as i64)
                     })
                     .unzip();
@@ -3125,6 +3200,9 @@ impl LayerWitness {
                     .iter()
                     .enumerate()
                     .map(|(at, &s)| {
+                        if !softmax.keeps_score(at) {
+                            return 0;
+                        }
                         let distance = max[at / softmax.keys] - s as i64;
                         softmax.weights[distance as usize] as i64
                     })

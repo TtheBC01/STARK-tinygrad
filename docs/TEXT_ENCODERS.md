@@ -314,6 +314,13 @@ accumulators taken by a rescale table, and the arithmetizer name moved to `m24`.
 two products is set up, proved and verified on the command line. The details are in
 [`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-3-the-product).
 
+## Step 4, built
+
+On 2026-12-18: the mask in the prover, with no new constraint. It turns off the flags the softmax and
+dot check tables already have, and the reads of the scores it drops. A masked attention block is set
+up, proved and verified on the command line. The details are in
+[`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-4-the-mask).
+
 ## Steps
 
 Each ends with its tests passing and a report. Steps 1 and 2 are Python only.

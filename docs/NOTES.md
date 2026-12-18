@@ -2154,6 +2154,51 @@ condition the verifier relies on.
 **Not done in this step.** A product is not measured in `measure.rs` yet, and the search for second
 answers is step 7's.
 
+## Milestone 24: text encoders, step 4, the mask
+
+On 2026-12-18. A softmax over the keys a mask keeps, in the prover: attention to tokens at most 64
+away, in Laya's local blocks.
+
+**What was built.**
+
+- `SoftmaxOp` gained `mask`, queries by keys, the same for every group, read from `weights.npz` when
+  the operation in `model.json` has `"mask": true`. `with_mask` refuses a mask of another size, an
+  entry other than 0 or 1, and a query that keeps no key; loading also refuses a mask of another
+  shape, so one stored keys by queries is not read as another mask.
+- **No new constraint**, as the plan expected. The softmax table already has a flag on each cell, and
+  a cell whose flag is off reads no score, looks up no weight, emits none, and is not counted or
+  totalled. The dot check table that proves the weighted sums already multiplies each cell by its
+  flag. The mask turns off the softmax table's flag where a key is dropped, the dot check's flag on
+  the same weight, and the read of that score in the scores' read counts.
+- The honest witness takes the largest score, its key and the weights over the kept keys, and gives
+  a dropped key a weight of 0. The prover's trace adds up the count and the total over the kept keys
+  only, as the constraints do, and the exponential table's uses leave dropped cells out.
+
+**What a dropped key's weight is.** A cell the mask drops is not read, so the weight `witness.npz`
+gives it is not part of what is proved, as a spare cell's is not. The Python test shows this: that
+weight altered alone is accepted, and a total that counts it is not.
+
+**Tests.** In the prover: honest masks with every number of scores to a table row, against the
+softmax by its definition, which now takes a mask; a mask that keeps one key for each query, whose
+output is that key's value; read counts and weights where the mask drops a key; the largest score
+claimed from a dropped key, with the dropped key or any kept one selected; a weight on a dropped key,
+with the average and output that follow; the softmax over every key claimed for the masked model,
+and the reverse; masks refused; and another mask, or none, with the same table list and another
+root, neither's proof verifying under the other's commitment. On the command line,
+`tests/test_mask_proof.py`: a masked attention block set up, proved and verified on each device but
+the emulator; what export and setup write; the commitment of another mask; and masks written by hand
+that setup refuses.
+
+**Removal checks.** 10 conditions removed or altered in turn, in a copy of the repository: each of
+the three places the mask turns a flag or a count off, and all three at once; the refusal of a query
+with no key, of other numbers, and of another shape; the honest witness's choice of the largest
+score and its zero weights; and the query a row of scores belongs to. 9 were caught on the first
+run. The shape check, replaced by a check of the length, was not: the test's mask of another shape
+also had another length. A mask stored keys by queries was added to the test, and the change was
+then caught.
+
+**Not done in this step.** Scores are still computed for every key, masked or not, as the plan says.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.
