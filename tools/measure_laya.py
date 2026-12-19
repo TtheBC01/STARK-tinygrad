@@ -4,7 +4,8 @@ Step 2 of milestone 24 (`docs/TEXT_ENCODERS.md`). For each kind of question,
 which is a model of its own: Laya in real numbers (`examples/laya.py`) is
 held to PyTorch's scores on the same questions, then quantized with
 `st.quantize` on one set of questions, with numbers for the channels of the
-residual stream up to 1, 4, 16 and 64, and measured on another set:
+residual stream up to 1, 4, 16 and 64, or with wide tensors of up to
+``--max-bits`` (spec v1, milestone 25), and measured on another set:
 
 - how often the int8 model picks the option the real one picks;
 - how often each is right;
@@ -12,6 +13,7 @@ residual stream up to 1, 4, 16 and 64, and measured on another set:
 - how close each block's output is, from the quantizer's report.
 
     python tools/measure_laya.py LAYA_DIR CALIBRATION.npz QUESTIONS.npz TORCH.npz OUT.json
+    python tools/measure_laya.py ... OUT.json --numbers "" --max-bits 16
 
 The questions are from `tools/laya_questions.py`, and `TORCH.npz` from
 `tools/laya_reference.py --laya` on `QUESTIONS.npz`.
@@ -67,6 +69,7 @@ def main() -> None:
     parser.add_argument("torch")
     parser.add_argument("out")
     parser.add_argument("--numbers", default="1,4,16,64")
+    parser.add_argument("--max-bits", default="", help="widths to try, as 16 or 12,16")
     parser.add_argument("--types", default="choice,score,noul")
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--calibration-count", type=int, default=32)
@@ -120,12 +123,12 @@ def main() -> None:
         }
         print(name, json.dumps(entry, indent=1), flush=True)
 
-        for numbers in [int(n) for n in args.numbers.split(",")]:
+        ways = [(f"numbers {n}", dict(channel_numbers=int(n))) for n in args.numbers.split(",") if n]
+        ways += [(f"bits {b}", dict(max_bits=int(b))) for b in args.max_bits.split(",") if b]
+        for numbers, way in ways:
             start = time.time()
             try:
-                quantized = st.quantize(
-                    model, samples, percentile="least error", channel_numbers=numbers, batch=args.batch
-                )
+                quantized = st.quantize(model, samples, percentile="least error", batch=args.batch, **way)
             except st.QuantError as error:
                 # Larger numbers can take a normalization past the spec's bounds.
                 entry["int8"][numbers] = {"refused": str(error)}
@@ -155,10 +158,12 @@ def main() -> None:
                 "output error": report.tensors[-1].error / report.tensors[-1].magnitude,
                 "stream errors": [round(r.error / r.magnitude, 4) for r in streams],
                 "stream saturated": [round(r.saturated, 5) for r in streams],
+                "widths": {str(b): sum(r.bits == b for r in report.tensors) for b in sorted({r.bits for r in report.tensors})},
                 "tensors": [
                     {
                         "tensor": r.tensor,
                         "kind": r.kind,
+                        "bits": r.bits,
                         "scale": r.scale,
                         "saturated": r.saturated,
                         "error": r.error / r.magnitude if r.magnitude else None,

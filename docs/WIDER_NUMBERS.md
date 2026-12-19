@@ -255,6 +255,64 @@ Weights, biases and the softmax's 8-bit weights. Rotary, the channel dot, the pr
 softmax and the embedding, which read and write int8. A model's public output, which stays int8.
 The quantization of every model in the repository.
 
+## Step 2: the measurement
+
+The integer model of step 1, on Laya's weights, with `st.quantize(..., percentile="least error",
+max_bits=16)` on 32 calibration questions of each type, measured on the same 460 questions as
+milestone 24 at 128 tokens (`tools/measure_laya.py --numbers "" --max-bits 16`; 24 minutes on one
+GPU, five of them quantizing each type).
+
+| Type | Questions | Int8 (milestone 24) | Simulated (this plan) | Wide, step 1 | Real right | Wide right |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Yes or no | 190 | 75% | 97% | **93.2%** (177) | 81.1% | 80.5% |
+| Choice | 130 | 62% | 96% | **93.8%** (122) | 90.0% | 90.0% |
+| Score | 140 | 36% | 89% | **83.6%** (117) | 58.6% | 57.1% |
+
+The "Int8", "Simulated" and "Wide" columns are how often the integer model picks the real model's
+option. "Right" is against the questions' answers.
+
+- **Two types pass the 85% the owner set, and score falls short by two questions** of 140: 119
+  would be 85%. One question is 0.7 points there, and with 140 questions the measurement's own
+  spread is about 3.
+- **It is about 3 to 5 points below the simulation on each type.** The simulation rounded each
+  tensor and nothing else. The integer model also has the integer layer normalization, the
+  softmax's table of weights, and the rescales' rounding.
+- **What the quantizer made wide**:
+  - each block's two adds and the two convolutions that write into them, at 16 bits (61 adds and
+    60 convolutions in all);
+  - the gated products at 13 to 15 bits, as each one's reader allows; 2 of them at 16.
+
+  Twelve attention scores (channel dots) got scales below zero. Every other tensor is int8, and
+  no tensor saturates on more than 0.15% of its values.
+- **Where the error is**: the stream's error, relative to its size, grows from 9% at the first
+  block to between 50% and 65% in the last blocks of the encoder. The head's adds, after the
+  encoder's final normalization, are at 10% to 35%. Every kind of tensor has errors of 20% to 50% of its size by the end. No single
+  kind stands out, as the int8 stream did in milestone 24.
+- **Probabilities**: the mean largest difference from the real model's is 0.06 for choice, 0.08
+  for yes or no and 0.15 for score.
+
+**Closing the gap on score, tried after the owner asked.** No cheap lever closes it, and the gap is
+smaller than the measurement can see.
+
+- **More calibration questions do not help**: with 32, 64 and 128 the wide model picks the real
+  model's option on 117, 116 and 114 of the 140 score questions.
+- **The softmax's 8-bit weights cost nothing.** Simulated with the spec's weights (keys below about
+  1/510 of the largest weighing 0), score is 87.1%; simulated without them, 85.7%
+  (`tools/simulate_widths.py --int-softmax`).
+- **The same simulated model gave 89.3% before and 85.7% now**, five questions apart, from nothing
+  but another run on the GPU: the order of float32 sums. The score questions' options are close
+  enough that rounding moves several of them. So 83.6% and 85% are a question or two apart, well
+  inside what moves between runs.
+- **What would close it with room**: the earlier simulations put score at 85% with every tensor at
+  16 bits except the outputs of the convolutions that read a normalization (the queries, keys,
+  values, and the feed-forward layer's two inputs), and at 93% with those at 12 bits beside the
+  wide stream. Their readers are the rotary, the channel dot, the softmax, an activation and the
+  product, which this plan keeps at int8. Widening them is the item "16 bits everywhere" of
+  [What was weighed](#what-was-weighed-and-not-proposed): a change to the spec beyond this plan,
+  and four more gadgets in the prover.
+
+The owner accepted these results, score's 83.6% included, and asked for the prover steps.
+
 ## The wide layer normalization's constraints
 
 Written in step 1, before any of it is built: the prover steps build it as it stands here, or

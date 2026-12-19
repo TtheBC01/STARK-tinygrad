@@ -118,8 +118,11 @@ def exponents(peaks: np.ndarray, bits: int) -> np.ndarray:
 class Runner:
     """The recorded model, run with given roundings."""
 
-    def __init__(self, ops, weight_bits: str | None):
+    def __init__(self, ops, weight_bits: str | None, int_softmax: bool = False):
         self.ops = ops
+        #: The softmax's weights as the spec has them: 8 bits, the largest
+        #: 255, so that a key below about 1/510 of the largest weighs 0.
+        self.int_softmax = int_softmax
         self.classes = classes_of(ops)
         self.last_use = {}
         for k, op in enumerate(ops):
@@ -169,6 +172,16 @@ class Runner:
             return centred / (variance + op.eps).sqrt() * float32(op.gain).reshape(1, -1, 1, 1)
         if op.kind == "channel_dot":
             return real.channel_dot(h, values[op.inputs[1]], groups=op.groups)
+        if op.kind == "softmax_average" and self.int_softmax:
+            scores, v = h / op.temperature, values[op.inputs[1]]
+            n, groups, queries, keys = scores.shape
+            if op.mask is not None:
+                scores = Tensor(op.mask.astype(bool), device=x.device).where(scores, float("-inf"))
+            weight = (255 * (scores - scores.max(axis=-1, keepdim=True)).exp() + 0.5).floor()
+            share = weight / weight.sum(axis=-1, keepdim=True)
+            channels = v.shape[1]
+            out = v.reshape(n, groups, channels // groups, keys) @ share.transpose(2, 3)
+            return out.reshape(n, channels, *op.shape[1:])
         if op.kind == "softmax_average":
             return real.softmax_average(
                 h, values[op.inputs[1]], temperature=op.temperature, shape=op.shape[1:], mask=op.mask
@@ -316,6 +329,7 @@ def main() -> None:
         help="configurations, separated by semicolons",
     )
     parser.add_argument("--limit", type=int, default=None, help="measure on the first questions only")
+    parser.add_argument("--int-softmax", action="store_true", help="the softmax's weights in 8 bits, as the spec has them")
     parser.add_argument("--types", default="choice,score,noul")
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--calibration-count", type=int, default=32)
@@ -346,7 +360,7 @@ def main() -> None:
         model = laya.Laya(laya.Config(tokens=args.tokens), name)
         laya.load_weights(model, weights)
         ops, _ = real.record_real(model, Tensor(samples[:2]))
-        runner = Runner(ops, args.weights)
+        runner = Runner(ops, args.weights, args.int_softmax)
         start = time.time()
         scales, peak, rms, channels = calibrate(runner, samples, args.batch, all_bits)
 
