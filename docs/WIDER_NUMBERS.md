@@ -1,0 +1,404 @@
+# Wider numbers: a plan
+
+A plan for milestone 25, drafted on 2026-12-19. Nothing here is built, but for a simulation,
+[`tools/simulate_widths.py`](../tools/simulate_widths.py), whose results are below. It changes the
+quantization spec, so it needs the owner's agreement before any of it starts:
+see [Decisions](#decisions-for-the-owner).
+
+## The short version
+
+Milestone 24 can prove Laya's encoder, and step 2 of it found that the int8 model is a poor copy of
+the real one: it picks the real model's option on 75%, 62% and 36% of yes-or-no, choice and score
+questions. A proof of it would be about the wrong model.
+
+A simulation on Laya's weights says what is wrong, and it is narrow:
+
+- **Three kinds of tensor need 16 bits**: the residual stream, what the attention and the
+  feed-forward layer write into it, and the gated product. With those at 16 bits and everything
+  else at 8, the simulated model picks the real model's option on 93%, 96% and 89% of the
+  questions, and on 97%, 96% and 89% with int8 weights as well. With everything at 16 bits it is
+  96%, 98% and 96%.
+- **Twelve bits is no better than eight.** The stream holds values up to 31,900 beside ordinary ones
+  of about 10. It takes 15 bits to hold both.
+- **Eight-bit weights are fine**, as are 8-bit attention scores, queries, keys and values.
+- **More than 16 bits buys nothing**, and a scale for each channel does no better than 16 bits at
+  one scale.
+
+So the proposal is small in what it adds to the spec: **a tensor may be up to 16 bits wide, and a
+scale may be below zero.** In the prover that is one new gadget, a layer normalization that reads a
+16-bit tensor, and changes of bounds and table sizes elsewhere. The estimate of the cost is 6 to 8%
+more cells for a block of ModernBERT.
+
+The order proposed is the one milestone 24 used: the spec and the Python first, then the measurement
+of the real integer model on Laya's weights, and the prover only if that passes.
+
+## What step 2 found
+
+From [`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-2-the-measurement). On 460 questions of
+128 tokens, held out from calibration:
+
+| Type | Real model right | Int8 picks the real model's option |
+| --- | ---: | ---: |
+| Yes or no (190) | 81% | 75% |
+| Choice of 4 (130) | 90% | 62% |
+| Score of 4 or 5 levels (140) | 59% | 36% |
+
+The residual stream's error passed 60% by the ninth layer of 28. The causes it named: very large
+values from the tenth layer on; a layer normalization whose bounds leave no room, at 1,024
+channels, for a larger number on a large channel; and values past 127, which the spec cannot hold,
+since a scale cannot be below zero.
+
+## What was measured for this plan
+
+**How.** `tools/simulate_widths.py` runs Laya in real numbers, as `examples/laya.py` has it, and
+rounds chosen tensors to the grid an integer of a given width would hold, saturating at its ends.
+Each tensor's scale is the power of two of least error on 32 calibration questions, as
+`st.quantize` chooses. The model so rounded is compared with the same model unrounded, on the 460
+questions of step 2.
+
+**What it is not.** It is not the integer model. Layer normalization, the softmax and the rescales
+are computed in floating point from the rounded values, and the weights are exact unless asked
+otherwise. It measures what the widths cost and leaves out what the integer gadgets cost on top.
+One check on it: with every tensor at 8 bits it gives 67%, 27% and 20%, where the real int8 model
+of step 2 gave 71%, 31% and 23% without numbers for the channels. So the widths account for the
+loss, and the gadgets added nothing that shows at that level.
+
+Each tensor is of one class, by what writes and reads it:
+
+| Class | What it is | Read by |
+| --- | --- | --- |
+| stream | The residual stream: the outputs of its adds | Adds, layer normalizations |
+| branch | What a convolution writes into the stream: an attention's or a feed-forward layer's output | Adds |
+| product | A gated feed-forward layer's product | The layer's output convolution |
+| scores | Attention scores | The softmax |
+| conv | Queries, keys, values, and the feed-forward layer's two halves | Rotary, the scores, the product |
+| norm, rotary, softmax | The other outputs of those layers | Convolutions, the scores |
+
+**Which classes need more than 8 bits.** The share of questions on which the rounded model picks
+the unrounded model's option. With 130 to 190 questions of a type, one question is 0.5 to 0.8
+points, and differences under about 4 points mean nothing.
+
+| Widths | Yes or no | Choice | Score |
+| --- | ---: | ---: | ---: |
+| Everything 8 | 67% | 27% | 20% |
+| Everything 12 | 33% | 27% | 21% |
+| Everything 16 | 96% | 98% | 96% |
+| 8, with the stream 16 | 55% | 78% | 39% |
+| 8, with the stream and branches 16 | 85% | 78% | 43% |
+| **8, with the stream, branches and product 16** | **93%** | **96%** | **89%** |
+| The same, and scores 16 | 96% | 96% | 89% |
+| 16, with the stream and branches 8 | 67% | 27% | 20% |
+| 16, with the product 8 | 86% | 76% | 44% |
+| 16, with the scores 8 | 97% | 99% | 95% |
+| 16, with conv 8 | 95% | 95% | 85% |
+| 16, with norm, rotary and softmax 8 | 97% | 95% | 97% |
+
+With the stream, branches and product at 16 bits, how often the rounded model is right is 78%, 92%
+and 59%, against the real model's 81%, 90% and 59%.
+
+**Whether more would help.** With the stream, the branches and the product widened and the rest at 8:
+
+| Widths | Yes or no | Choice | Score |
+| --- | ---: | ---: | ---: |
+| All three at 16 | 93% | 96% | 89% |
+| The product at 24 | 96% | 98% | 89% |
+| All three at 24 | 95% | 96% | 86% |
+| All three at 16, and conv at 12 | 97% | 95% | 93% |
+| All three at 24, and conv at 16 | 97% | 98% | 94% |
+| A scale for each channel, 8 bits | 87% | 92% | 63% |
+| A scale for each channel, 12 bits | 95% | 97% | 91% |
+| A scale for each channel, 16 bits | 95% | 97% | 91% |
+| Stream and branches 16, the product 8 with a scale for each channel | 94% | 95% | 90% |
+
+**Weights.** With every weight matrix rounded to int8 at one power-of-two scale, as the spec has
+it: 98%, 98% and 94% with every tensor at 16 bits, and 97%, 98% and 87% with the three classes at 16
+and the rest at 8. The same within the noise as exact weights. A scale for each row, and 12-bit
+weights, are no better.
+
+**The proposal as it would be built**, with int8 weights, the stream and branches at 16 bits, and
+the product as the integer model would hold it, the exact product of its two int8 inputs less some
+of its lowest bits:
+
+| The product | Yes or no | Choice | Score |
+| --- | ---: | ---: | ---: |
+| Exact, 15 bits | 98% | 95% | 87% |
+| **Less 2 bits, 13 bits** | **97%** | **96%** | **89%** |
+| Less 4 bits, 11 bits | 95% | 97% | 81% |
+
+**Where the large values are.** In a few channels, at many positions, as the paper on massive
+activations describes for language models:
+
+- **The stream.** Its largest value is about 70 after two blocks, 1,400 after six, 2,900 after
+  ten, 11,000 after sixteen and 31,900 from the twentieth on. Eight of its 1,024 channels carry
+  them: one reaches 31,900, the next 11,000, and the median channel's largest value is about 70,
+  with a root mean square of about 14. A third of the positions have them, at a few particular
+  tokens, the separator among them.
+- **The product.** In each block 2 to 6 of its 2,624 channels reach the hundreds or thousands,
+  where the others stay below about 25 and are typically a few tenths.
+- **The branches.** A feed-forward layer's output writes them: its row for the largest channel has
+  weights of up to 3.6, where a typical row's largest is 0.3, and it reads the product's large
+  channels.
+
+## What the measurements say
+
+1. **The stream, its branches and the product must hold about 15 bits.** Their values span from a
+   fraction to tens of thousands in one tensor. Nothing else needs to change for agreement near
+   90% or better.
+2. **Sixteen bits at one scale is enough, and simpler than a scale for each channel.** A scale for
+   each channel needs 12 bits to do as well, so it would need wide tensors too. It would also have
+   to be folded into weights, as the numbers for a stream's channels are now, and that fails here:
+   the row that writes the largest channel would be divided by about 500, and its weights, ten
+   times a typical row's, would round to nothing.
+3. **The stream has no room left at 16 bits.** Its largest value on the calibration questions is
+   31,903, and a 16-bit integer at scale 0 holds 32,767. A scale below zero must be allowed.
+4. **Weights stay int8.**
+5. **What is left after widening is a few points**, mostly on the score questions, from the other
+   8-bit tensors. It is not proposed to chase them now: see
+   [Not in this milestone](#not-in-this-milestone).
+
+## The proposal
+
+Two changes to the quantization spec, which would become `stark-tinygrad-quant-v1`. Every model of
+v0 is a model of v1 that computes what it did.
+
+### 1. A tensor has a width, from 8 to 16 bits
+
+A tensor of width b holds integers from −2^(b−1) to 2^(b−1) − 1. Int8 is b = 8, and is what every
+tensor is unless the model says otherwise. A tensor's width is part of the model, beside its scale.
+
+**What writes a wide tensor**: any operation that ends in a rescale. Its saturation is at the
+tensor's bounds in place of −128 and 127:
+
+```text
+y = table[min(max(q, −2^(b−1)), 2^(b−1) − 1)]
+```
+
+The table has 2^b entries. For a wide tensor it will nearly always be the identity.
+
+**What reads a wide tensor**:
+
+| Reader | What changes |
+| --- | --- |
+| Convolution, dense layer | Its accumulator bound takes each input at up to 2^(b−1) in place of 128. A layer whose bound then fails is refused, as now. |
+| Add | The same: its bound on the two shifted inputs. |
+| Layer normalization | A gadget of its own: [below](#3-layer-normalization-of-a-wide-tensor). |
+| Join, part | A copy: what it writes is as wide as what it reads. |
+| Everything else | Reads int8 alone, as now: a product, a rotary, a channel dot, a softmax, a pooling. |
+
+**As proved.** A rescale table already saturates and looks its result up in an activation table.
+The bounds of the saturation become a parameter of the table, and the activation table has 2^b
+rows in place of 256. That lookup is, as now, what says the value is in range. A table of 65,536
+rows is small beside a block's: about half a million cells, in a block of 240 million. Nothing
+changes in the matmul check: it proves a sum over the field, and a wider input is a larger number
+in a bound that is computed from the actual weights.
+
+**For Laya** the quantizer would make wide:
+
+- the outputs of the stream's adds, at 16 bits;
+- the outputs of the two convolutions that write into it in each block, at 16 bits;
+- the gated product, at 13 bits. Its reader is the feed-forward layer's output convolution, of
+  2,624 inputs. With Laya's int8 weights its accumulator stays below 2^27.2 for inputs of 13 bits,
+  inside the bound of 30. At the product's full 15 bits it could reach 2^29.2, a bit past it. The
+  product of two int8 values has 15 bits, so 13 keeps all but its lowest two, which the
+  simulation finds costs nothing.
+
+The first tensor of the stream, the embedding's normalization, stays int8: the first block's
+queries, keys and values read it. An add takes an int8 tensor and a wide one as it takes two
+scales.
+
+### 2. A scale may be below zero
+
+A tensor's scale f is its number of fractional bits, and v0 requires f ≥ 0, so no tensor holds a
+value past 127. In v1 f is any integer in a stated range, and a tensor at scale −3 holds multiples
+of 8. Laya needs it for attention scores, which reach the thousands in its head, and for a stream
+whose largest value passes 32,767.
+
+**As proved**, nothing: the prover sees shifts, which are differences of scales and stay at least
+1. The files hold a scale as a signed number.
+
+### 3. Layer normalization of a wide tensor
+
+The one new gadget. For the n channels of one position, x of 16 bits:
+
+```text
+m   = sum_k x[k]
+Q   = sum_k x[k]^2
+v   = n * Q − m^2
+s   = isqrt(v) + 1
+t   = max(0, bits(s) − 16)                 the position's shift
+s'  = floor(s / 2^t)
+N'  = round((n * x[k] − m) / 2^t)
+y[k] = table[saturate(round(g[k] * N' / (s' * 2^shift)))]
+```
+
+With t = 0 this is the layer normalization of the spec now, with every channel's scale 1. The
+shift t is what is new: it brings the divisor and the numerators down together where the
+variance is large, so that the division's two sides stay inside the field. It costs a relative
+error of about 2^−15 in the quotient.
+
+**Why it needs a gadget.** With n = 1,024 and 16-bit values, Q reaches 2^40 and v 2^50, where
+the field has 31 bits and the gadget of milestone 20 allows 30 and 36. That is also why step 2
+found no room for larger numbers on a stream's channels.
+
+**As proved**, in outline, to be worked out in step 1:
+
+- A row reads x with its two bytes, each range-checked, and keeps three running sums of the
+  bytes' products in place of one sum of squares. Each stays below the field.
+- The root table, which has a row for each position and not for each element, proves s from
+  those sums as integers wider than the field, with more limbs than now, and gives t and s'.
+- A row proves N' from the position's t, then the division as now. Since no channel is more than
+  √n standard deviations from the mean, N' is below 2^21 for 1,024 channels, which leaves gains
+  of 7 or 8 bits: more than the bounds leave at this width now.
+
+An int8 tensor keeps the gadget it has. The output is int8 in both.
+
+### What does not change
+
+Weights, biases and the softmax's 8-bit weights. Rotary, the channel dot, the product's inputs, the
+softmax and the embedding, which read and write int8. A model's public output, which stays int8.
+The quantization of every model in the repository.
+
+## What was weighed and not proposed
+
+| Way | Why not |
+| --- | --- |
+| A scale for each channel of the stream, in place of width | Needs 12 bits to match 16 at one scale, so it needs wide tensors as well. Folded into weights it destroys the rows that write the largest channels. The layer normalization would need the same new gadget, since a channel's number times its value is as wide. |
+| 24 bits | No better than 16 in the simulation, and a layer normalization of three bytes for each value. |
+| 16 bits everywhere | Rotary, the channel dot and the softmax would each need new bounds and tables, for 3 to 7 points on one type of question. The widths are per tensor, so this can come later without another change to the spec. |
+| A convolution that reads a wide tensor by its bytes, with accumulators in limbs | Not needed for Laya: the one convolution that reads a wide tensor fits its bound at 13 bits. It is item 3 of [`REAL_MODELS.md`](REAL_MODELS.md), and would be needed for wider inputs or weights. |
+| Wider weights | Int8 weights cost nothing measurable. Twelve-bit weights would fit the bound, if they are ever wanted: Laya's accumulators would stay below 2^27.4. |
+| Cutting the largest values off | They are how the model works: the paper on massive activations finds that setting four of them to zero collapses a language model. |
+
+## Formats
+
+**For the owner: these are format changes**, and the spec's name changes with them.
+
+- **`model.json`**: `quantization` is `stark-tinygrad-quant-v1`. A tensor may have `bits`, from 9
+  to 16, and is int8 without it. A tensor's `scale` may be negative.
+- **`weights.npz`**: a layer normalization of a wide tensor has its `gain` and no `scale`. Nothing
+  else changes.
+- **`witness.npz` and `io.npz`**: a wide tensor is an int16 array. A model's public input and
+  output are as now.
+- **`commitment.json`**: a rescale table has `bits`, the width of what it writes; an activation
+  table has `bits`; the table list gains the wide layer normalization's table. A chain's commitment
+  gives each boundary's width.
+- **`proof.bin`**: unchanged for one model. A chain's proof holds a boundary of a wide tensor as
+  16-bit values, which takes its format from version 1 to 2.
+- **The arithmetizer's name** moves, once, as in every milestone that touched the constraints.
+
+## What it costs
+
+An estimate, from where a block of ModernBERT-large's cells are at 128 tokens (240 million):
+rescales 55%, layer normalization 12%, the matmul checks 12%.
+
+- **Wide outputs and adds**: about nothing. The same columns and lookups, with a larger table to
+  look up in.
+- **The layer normalization**: its two tables in each block gain about half again of their columns:
+  the two bytes, two more running sums, and the shifted numerator with its remainder. About 6% of a
+  block.
+- **Boundaries**: twice the bytes for each, in a chain's proof: 0.25 MB a boundary at 128 tokens,
+  where a segment's proof is 1.4 MB.
+
+So 6 to 8% more cells, and about as much time and memory. ModernBERT-large's shape at 512 tokens
+peaked at 31.2 GB in milestone 24, so it should stay under 40.
+
+## Steps
+
+Each ends with its tests passing and a report. Steps 1 and 2 are Python only.
+
+**1. The spec and the Python.** Widths and scales below zero in `quant.py`: the int functions and
+their numpy references, the bounds by an input's width, and the wide layer normalization with its
+bounds worked out. `st.quantize` choosing which tensors are wide: a stream's adds, what writes into
+it, and a gated product, each as wide as its reader's bound allows. Export, `evaluate.py`, the
+independent reader. The design of the wide layer normalization's constraints, written down, with
+its search for second answers.
+Tests: each int function against its reference; a small Laya quantized with wide tensors; every
+stored model quantized to exactly what it is now.
+
+**2. The measurement, with Laya's weights.** `tools/measure_laya.py` as in milestone 24, on the
+same 460 questions, with the integer model of step 1. This is the real thing where the simulation
+was not: integer layer normalization, the softmax's table, the rescales.
+Then a report, and the owner's decision whether to go on. The simulation says to expect about 90%
+or better on each type. If the integer model falls well short, the report says where, tensor by
+tensor, as step 2 of milestone 24 did.
+
+**3. Wide tensors in the prover.** The width in the model and the commitment; rescale tables that
+saturate at a width; activation tables of 2^b rows; bounds by width in convolutions, dense layers
+and adds; int16 in the witness. Negative tests: a value past a wide tensor's bounds; a wide tensor
+saturated at int8's bounds, and the reverse; a reader's bound that fails for a wide input, refused
+at setup; a wide tensor given to an operation that reads int8 alone, refused at setup; a
+commitment with another width.
+
+**4. The wide layer normalization in the prover.** Negative tests: a false byte; a false sum, of
+any of the three; a false root; another shift than the position's; a false quotient, at the
+shift's edges and at saturation. The search for second answers, for each of its equations.
+
+**5. Chains with wide boundaries.** The link, the chain's proof format, `st.segment` and
+`st.run_chain`. Negative tests: a boundary given as int8 where it is wide; values past its width.
+
+**6. The exit test, measurements and documents.**
+
+Steps 3 to 5 change constraints, so each gets the full treatment, with every new condition removed
+in turn.
+
+## Exit test
+
+- **A small model with every kind of wide tensor**, random weights, goes from `st.quantize` through
+  `st.segment`, setup, proving and verification, and gives what `st.evaluate_batch` gives.
+- **Laya, with its own weights**: on the 460 questions the integer model picks the real model's
+  option at the rate step 2 reported and the owner accepted.
+- **One question through Laya's real weights, proved** as a chain at 128 tokens, with the option
+  the real model picks. This is the item milestone 24 could not do.
+- **ModernBERT-large's shape, measured again** at 128 and 512 tokens with the widths Laya uses,
+  with peak memory under 40 GB.
+
+## Risks and things not known
+
+- **The simulation is not the integer model.** Step 2 is there to find out before any constraint is
+  written.
+- **The wide layer normalization is the hard part.** Its outline above has not been written as
+  constraints, and the shift for each position is new. Step 1 writes it down and searches it for
+  second answers before step 4 builds it.
+- **Calibration.** The largest value seen on 32 questions sets a 16-bit scale with almost no room.
+  A text with a larger one would saturate. Massive activations are reported to be nearly constant,
+  and a scale one step coarser costs little at 16 bits, but this was not measured.
+- **One length.** Everything was measured at 128 tokens. Laya's window is 512.
+- **The questions are made up**, from pools of sentences, and the real model itself gets 59% to 90%
+  of them right. Agreement with the real model is what is measured, and it is the right measure for
+  a proof, but it is not Laya's accuracy on real use.
+- **Proofs of a model with wide tensors have more in the lookup bus**: a 65,536-row table for each
+  different activation of a wide tensor. Small, and counted in the bus's limit as every table is.
+
+## Not in this milestone
+
+- The last few points: 12 bits or more for queries, keys, values and the feed-forward layer's
+  halves. The widths are there for it once rotary and the channel dot take wide inputs.
+- Padding, and with it a second public value in a statement.
+- Laya's second head, which says whether to act.
+- Cheaper rescales, and scores computed only where a mask keeps them.
+- Accumulators in limbs, wider weights, and a scale for each group of weights.
+- Decoders.
+
+## Decisions for the owner
+
+1. **The spec.** Tensors of 9 to 16 bits and scales below zero, as `stark-tinygrad-quant-v1`. This
+   is the change the working rules say to ask about.
+2. **One scale for a tensor, at 16 bits**, and not a scale for each channel.
+3. **The format changes** listed above.
+4. **The order**: the Python and the measurement first, and the prover only after the owner has
+   seen step 2's report.
+5. **What step 2 must show to go on.** Proposed: the integer model picks the real model's option on
+   at least 85% of each type of question. The simulation's 97%, 96% and 89% is about the most that
+   can be expected with these widths.
+6. **Laya stays the target**, at 128 tokens, with the questions of milestone 24.
+
+## Sources
+
+- The measurements: `tools/simulate_widths.py`, on Laya's weights at revision `ed6524f5`, with the
+  questions and calibration questions of `tools/laya_questions.py`, seeds 24 and 25.
+- Massive activations: Sun, Chen, Kolter and Liu, [arXiv 2402.17762](https://arxiv.org/abs/2402.17762).
+- Quantizing transformers: Bondarenko and others,
+  [arXiv 2109.12948](https://arxiv.org/abs/2109.12948); FQ-ViT,
+  [arXiv 2111.13824](https://arxiv.org/abs/2111.13824); I-BERT,
+  [arXiv 2101.01321](https://arxiv.org/abs/2101.01321).
+- What other provers use: the notes on FlashProve in [`REAL_MODELS.md`](REAL_MODELS.md).
