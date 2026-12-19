@@ -86,7 +86,14 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
                 y = conv2d(h, layer.conv)
             elif isinstance(layer, AddLayer):
                 other = values[inputs[1]]
-                y = add(h, other, input_shifts=layer.input_shifts, shift=layer.shift)
+                y = add(
+                    h,
+                    other,
+                    input_shifts=layer.input_shifts,
+                    shift=layer.shift,
+                    input_bits=layer.input_bits,
+                    bits=layer.bits,
+                )
             elif isinstance(layer, DotLayer):
                 y = channel_dot(
                     h, values[inputs[1]], shift=layer.dot.shift, groups=layer.dot.groups
@@ -97,7 +104,9 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
                     h, values[inputs[1]], softmax.weights, shape=softmax.shape, mask=softmax.mask
                 )
             elif isinstance(layer, ProductLayer):
-                y = product(h, values[inputs[1]], shift=layer.product.shift)
+                y = product(
+                    h, values[inputs[1]], shift=layer.product.shift, bits=layer.product.bits
+                )
             elif isinstance(layer, RotaryLayer):
                 r = layer.rotary
                 y = rotary(h, r.cos, r.sin, shift=r.shift, half=r.half)
@@ -150,7 +159,7 @@ def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
         acc = (windows * weight).sum(axis=(3, 6, 7)).reshape(n, conv.c_out, oh, ow)
         return acc + int32(conv.bias).reshape(1, conv.c_out, 1, 1)
     if isinstance(layer, AddLayer):
-        return quant.add_sum(inputs[0], inputs[1], layer.input_shifts)
+        return quant.add_sum(inputs[0], inputs[1], layer.input_shifts, layer.input_bits)
     if isinstance(layer, DotLayer):
         # (n, groups, k, i, 1) * (n, groups, k, 1, j), summed over k.
         groups, pa, pb = layer.dot.output_shape(*(tuple(t.shape[1:]) for t in inputs))
@@ -210,6 +219,17 @@ def _shift(layer: Layer) -> int:
     return layer.shift if isinstance(layer, AddLayer) else 0
 
 
+def _bits(layer: Layer) -> int:
+    """The width of what a layer that computes writes."""
+    if isinstance(layer, DenseLayer):
+        return layer.linear.bits
+    if isinstance(layer, ConvLayer):
+        return layer.conv.bits
+    if isinstance(layer, ProductLayer):
+        return layer.product.bits
+    return layer.bits if isinstance(layer, AddLayer) else 8
+
+
 def _activate(pre: Tensor, table: np.ndarray | None) -> Tensor:
     if table is None or np.array_equal(table, quant.identity_table()):
         return pre
@@ -237,9 +257,12 @@ def evaluate_steps(steps: Sequence[Step], x: Tensor) -> list[tuple[Tensor, Tenso
         q = _accumulate(layer, [values[i] for i in inputs])
         shift = _shift(layer)
         q = (quant.rescale(q, shift) if shift else q).realize()
-        y = _activate(quant.saturate(q), layer.table).realize()
-        if y.dtype != dtypes.int8:
-            raise QuantError(f"a layer gave {y.dtype} where int8 was expected")
+        bits = _bits(layer)
+        # A wide tensor has no activation.
+        y = quant.saturate(q, bits) if bits > 8 else _activate(quant.saturate(q), layer.table)
+        y = y.realize()
+        if y.dtype != quant.tensor_dtype(bits):
+            raise QuantError(f"a layer gave {y.dtype} where {quant.tensor_dtype(bits)} was expected")
         out.append((q, y))
         values.append(y)
     return out
@@ -284,20 +307,24 @@ def evaluate_batch(
     batch: int = 100,
     device: str | None = None,
 ) -> np.ndarray:
-    """The int8 outputs of a model for a batch of int8 inputs, of shape
+    """The int8 outputs of a model for a batch of inputs, int8 or as wide as
+    the model's input, of shape
     (n, *input shape). ``batch`` is how many go through at once.
 
     This is for measuring a model. It proves nothing and keeps nothing: use
     `run` and `prove` for that. The outputs are the ones `run` gives.
     """
     ids = description.vocab is not None
+    held = quant.numpy_dtype(description.input_bits)
     if not isinstance(x, np.ndarray) or (
-        not np.issubdtype(x.dtype, np.integer) if ids else x.dtype != np.int8
+        not np.issubdtype(x.dtype, np.integer) if ids else x.dtype != held
     ):
         raise QuantError(
             "a batch of inputs must be an "
-            + ("integer numpy array of token ids" if ids else "int8 numpy array")
+            + ("integer numpy array of token ids" if ids else f"{np.dtype(held).name} numpy array")
         )
+    if not ids and description.input_bits > 8:
+        quant._check_int_array(x, description.input_bits, "a batch of inputs")
     if x.shape[1:] != description.input_shape or len(x) == 0:
         raise QuantError(
             f"a batch of inputs must have shape (n, {', '.join(map(str, description.input_shape))}), "

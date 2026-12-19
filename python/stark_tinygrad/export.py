@@ -210,6 +210,35 @@ class OpDescription:
         computes nothing has none, and this is not used."""
         return quant.identity_table() if self.layer.table is None else self.layer.table
 
+    def output_bits(self, input_bits: list[int]) -> int:
+        """The width of the output, given the widths of the inputs. Raises if
+        the operation does not read tensors of those widths: a dense layer, a
+        convolution, an add and a layer normalization read the widths their
+        parameters were bounded for, a join tensors of one width, and every
+        other operation int8."""
+        if self.kind == EMBEDDING:
+            return 8
+        declared = {
+            LINEAR: lambda: [self.layer.linear.input_bits],
+            CONV2D: lambda: [self.layer.conv.input_bits],
+            ADD: lambda: list(self.layer.input_bits),
+            LAYER_NORM: lambda: [self.layer.norm.input_bits],
+        }.get(self.kind)
+        if self.kind in (CONCAT, TAKE):
+            if len(set(input_bits)) != 1:
+                raise QuantError(f"{self.name}: a join reads tensors of one width")
+            return input_bits[0]
+        want = declared() if declared is not None else [8] * len(input_bits)
+        if list(input_bits) != want:
+            raise QuantError(
+                f"{self.name}: it reads tensors of {want} bits, and is given ones of "
+                f"{list(input_bits)}"
+            )
+        if self.kind == ADD:
+            return self.layer.bits
+        params = self.params
+        return getattr(params, "bits", 8) if params is not None else 8
+
     def output_shape(self, input_shapes: list[tuple[int, ...]]) -> tuple[int, ...]:
         """The shape of the output, given the shapes of the inputs. Raises if
         the operation cannot read tensors of those shapes."""
@@ -261,8 +290,13 @@ class ModelDescription:
     #: For a model whose input is token ids, the vocabulary's size: the ids
     #: are from 0 to one less. None for an int8 input.
     vocab: int | None = None
+    #: The width of the model's input: 8 for int8, more for a wide tensor,
+    #: as a segment of a chain may read. Token ids have none, and keep 8.
+    input_bits: int = 8
     #: The shape of every tensor, by name, in the order they are produced.
     shapes: dict[str, tuple[int, ...]] = field(init=False, compare=False)
+    #: The width of every tensor, by name.
+    bits: dict[str, int] = field(init=False, compare=False)
     #: The name of the model's input: the first tensor read that no operation
     #: before its reader has written.
     input_name: str = field(init=False, compare=False)
@@ -298,6 +332,15 @@ class ModelDescription:
                 raise QuantError(f"tensor {op.output!r} is produced twice")
             shapes[op.output] = op.output_shape([shapes[name] for name in op.inputs])
         object.__setattr__(self, "shapes", shapes)
+        object.__setattr__(self, "input_bits", quant.check_bits(self.input_bits, "the input's width"))
+        if self.vocab is not None and self.input_bits != 8:
+            raise QuantError("token ids have no width to give")
+        bits = {self.input_name: self.input_bits}
+        for op in self.ops:
+            bits[op.output] = op.output_bits([bits[name] for name in op.inputs])
+        # A segment of a chain may end at a wide tensor; a whole model's
+        # output is int8, which `export` checks.
+        object.__setattr__(self, "bits", bits)
         readers = [op for op in self.ops if self.input_name in op.inputs]
         if self.vocab is not None:
             if not isinstance(self.vocab, (int, np.integer)) or self.vocab < 1:
@@ -318,6 +361,12 @@ class ModelDescription:
     @property
     def output_name(self) -> str:
         return self.ops[-1].output
+
+    @property
+    def spec_id(self) -> str:
+        """The spec the model is of: v1 if it has a wide tensor, and v0, as
+        every model before v1, if it has none."""
+        return quant.SPEC_ID if max(self.bits.values()) > 8 else quant.SPEC_ID_V0
 
     @property
     def output_shape(self) -> tuple[int, ...]:
@@ -372,7 +421,9 @@ class ModelDescription:
                 entry["input"] = op.input
                 entry["output"] = op.output
                 entry["shift"] = int(op.params.shift)
-                weights[f"{op.name}.scale"] = op.params.scale
+                # A wide tensor's has every scale 1, and none is written.
+                if not op.params.wide:
+                    weights[f"{op.name}.scale"] = op.params.scale
                 weights[f"{op.name}.gain"] = op.params.gain
             elif op.kind == CONCAT:
                 # The output's height and width are in its tensor's shape.
@@ -412,7 +463,8 @@ class ModelDescription:
                 entry["shift"] = int(op.params.shift)
                 weights[f"{op.name}.weight"] = op.params.weight
                 weights[f"{op.name}.bias"] = op.params.bias
-            if op.kind not in MOVING_KINDS:
+            # A wide tensor has no activation, and no table.
+            if op.kind not in MOVING_KINDS and self.bits[op.output] == 8:
                 entry["table"] = [int(v) for v in op.table]
             if op.kind in (CONV2D, MAX_POOL2D):
                 entry["kernel"] = list(op.params.kernel)
@@ -425,10 +477,11 @@ class ModelDescription:
             "schema_version": SCHEMA_VERSION,
             "arithmetizer": ARITHMETIZER,
             "field": FIELD,
-            "quantization": quant.SPEC_ID,
+            "quantization": self.spec_id,
             "tensors": [
                 {"name": name, "shape": list(shape), "scale": 0}
                 | ({"vocab": self.vocab} if self.vocab is not None and k == 0 else {})
+                | ({"bits": self.bits[name]} if self.bits[name] > 8 else {})
                 for k, (name, shape) in enumerate(self.shapes.items())
             ],
             "operations": operations,
@@ -442,6 +495,7 @@ class ModelDescription:
         model_dir = Path(model_dir)
         input_shape, entries = read_layers(model_dir)
         vocab = read_vocab(model_dir)
+        input_bits = read_bits(model_dir)[0]
         with np.load(model_dir / "wiring.npz") as wiring:
             ops = tuple(
                 OpDescription(
@@ -453,7 +507,20 @@ class ModelDescription:
                 )
                 for entry in entries
             )
-        return cls(ops=ops, input_shape=input_shape, vocab=vocab)
+        return cls(ops=ops, input_shape=input_shape, vocab=vocab, input_bits=input_bits)
+
+
+def read_bits(model_dir: Path) -> list[int]:
+    """The width of each tensor of ``model.json``, in order: 8 where it has
+    no ``bits``, which only a wide tensor has."""
+    description = json.loads((Path(model_dir) / "model.json").read_text())
+    widths = []
+    for tensor in description["tensors"]:
+        bits = tensor.get("bits", 8)
+        if type(bits) is not int or ("bits" in tensor and bits <= 8):
+            raise QuantError("a tensor's width in model.json is an integer of 9 to 16 bits")
+        widths.append(quant.check_bits(bits))
+    return widths
 
 
 def _integers(values: list, dtype: type) -> np.ndarray:
@@ -482,12 +549,24 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
     spec."""
     model_dir = Path(model_dir)
     description = json.loads((model_dir / "model.json").read_text())
+    if description.get("quantization") not in (quant.SPEC_ID, quant.SPEC_ID_V0):
+        raise QuantError(f"model.json is of quantization {description.get('quantization')!r}")
     shapes = {tensor["name"]: tuple(tensor["shape"]) for tensor in description["tensors"]}
+    widths = dict(zip(shapes, read_bits(model_dir)))
+    if description["quantization"] == quant.SPEC_ID_V0 and max(widths.values()) > 8:
+        raise QuantError("a model of v0 has no wide tensor")
     entries = []
     with np.load(model_dir / "weights.npz") as weights:
         for op in description["operations"]:
             name, kind = op["name"], op["type"]
-            table = None if kind in MOVING_KINDS else _integers(op["table"], np.int8)
+            reads = [widths[t] for t in (op["inputs"] if "inputs" in op else [op["input"]] if "input" in op else [])]
+            first = reads[0] if reads else 8
+            bits = widths[op["output"]]
+            # A wide tensor has no activation, and no table.
+            has_table = kind not in MOVING_KINDS and bits == 8
+            if has_table != ("table" in op):
+                raise QuantError(f"{name}: an int8 output has a table, and a wide one none")
+            table = _integers(op["table"], np.int8) if has_table else None
             if kind in (CONCAT, TAKE):
                 # Along the channels the positions are the input's.
                 shape = shapes[op["output"]][1:] if op["axis"] == POSITIONS else None
@@ -499,7 +578,11 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 layer = ConstantLayer(weights[f"{name}.value"])
             elif kind == ADD:
                 layer = AddLayer(
-                    table=table, input_shifts=tuple(op["input_shifts"]), shift=op["shift"]
+                    table=table,
+                    input_shifts=tuple(op["input_shifts"]),
+                    shift=op["shift"],
+                    input_bits=tuple(reads),
+                    bits=bits,
                 )
             elif kind == CHANNEL_DOT:
                 channels = shapes[op["inputs"][0]][0]
@@ -511,7 +594,7 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 )
                 layer = SoftmaxLayer(softmax=params, table=table)
             elif kind == PRODUCT:
-                layer = ProductLayer(product=ProductParams(op["shift"]), table=table)
+                layer = ProductLayer(product=ProductParams(op["shift"], bits), table=table)
             elif kind == ROTARY:
                 params = RotaryParams(
                     weights[f"{name}.cos"], weights[f"{name}.sin"], op["shift"], op["half"]
@@ -520,9 +603,12 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
             elif kind == EMBEDDING:
                 layer = EmbeddingLayer(weights[f"{name}.rows"])
             elif kind == LAYER_NORM:
-                params = LayerNormParams(
-                    weights[f"{name}.scale"], weights[f"{name}.gain"], op["shift"]
-                )
+                if first > 8:
+                    params = LayerNormParams.wide_of(weights[f"{name}.gain"], op["shift"], first)
+                else:
+                    params = LayerNormParams(
+                        weights[f"{name}.scale"], weights[f"{name}.gain"], op["shift"]
+                    )
                 layer = LayerNormLayer(norm=params, table=table)
             elif kind == MAX_POOL2D:
                 layer = MaxPoolLayer(
@@ -542,6 +628,8 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                         stride=tuple(op["stride"]),
                         padding=tuple(op["padding"]),
                         groups=op["groups"],
+                        input_bits=first,
+                        bits=bits,
                     ),
                     table=table,
                 )
@@ -551,6 +639,8 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                         weight=weights[f"{name}.weight"],
                         bias=weights[f"{name}.bias"],
                         shift=op["shift"],
+                        input_bits=first,
+                        bits=bits,
                     ),
                     table=table,
                 )
@@ -785,16 +875,29 @@ def layer_values(op: OpDescription, x: np.ndarray, acc: np.ndarray, q: np.ndarra
     shift = op.params.shift
     x, acc, q = x.reshape(-1), acc.reshape(-1), q.reshape(-1)
     r = acc + (1 << (shift - 1)) - q * (1 << shift)
-    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q)
-    y = quant.activation_ref(pre, op.table)
+    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q, _bits(op))
+    y = _activated(op, pre)
     return LayerValues(x=x, pre=pre, y=y, acc=acc, q=q, r=r, b_lo=b_lo, b_hi=b_hi, d=d)
+
+
+def _bits(op: OpDescription) -> int:
+    """The width of what an operation that computes writes."""
+    if op.kind == ADD:
+        return op.layer.bits
+    return getattr(op.params, "bits", 8)
+
+
+def _activated(op: OpDescription, pre: np.ndarray) -> np.ndarray:
+    """The output: the activation of ``pre``, or for a wide tensor, which has
+    none, ``pre`` itself."""
+    return pre if _bits(op) > 8 else quant.activation_ref(pre, op.table)
 
 
 def add_values(op: OpDescription, a: np.ndarray, b: np.ndarray, q: np.ndarray) -> AddValues:
     """Fills in everything that follows from an add's sum."""
     a, b, q = a.reshape(-1), b.reshape(-1), q.reshape(-1)
-    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q)
-    y = quant.activation_ref(pre, op.table)
+    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q, _bits(op))
+    y = _activated(op, pre)
     return AddValues(a=a, b=b, pre=pre, y=y, q=q, b_lo=b_lo, b_hi=b_hi, d=d)
 
 
@@ -806,8 +909,8 @@ def scaled_add_values(
     shift = op.layer.shift
     a, b, acc, q = a.reshape(-1), b.reshape(-1), acc.reshape(-1), q.reshape(-1)
     r = acc + (1 << (shift - 1)) - q * (1 << shift)
-    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q)
-    y = quant.activation_ref(pre, op.table)
+    pre, b_lo, b_hi, d = quant.saturate_hints_ref(q, _bits(op))
+    y = _activated(op, pre)
     return ScaledAddValues(
         a=a, b=b, pre=pre, y=y, acc=acc, q=q, r=r, b_lo=b_lo, b_hi=b_hi, d=d
     )
@@ -905,8 +1008,10 @@ def evaluate_ref(
         # The embedding checks each id against its rows.
         if x.size != description.n_in:
             raise QuantError(f"x must be {description.n_in} token ids")
-    elif x.dtype != np.int8 or x.size != description.n_in:
-        raise QuantError(f"x must be an int8 array of {description.n_in} elements")
+    else:
+        quant._check_int_array(x, description.input_bits, "x")
+        if x.size != description.n_in:
+            raise QuantError(f"x must be an array of {description.n_in} elements")
     tensors = {description.input_name: x.reshape(-1)}
     values = []
     for op in description.ops:
@@ -914,7 +1019,7 @@ def evaluate_ref(
         if op.kind == ADD:
             a, b = inputs
             params = op.layer.params
-            total = quant.add_sum_ref(a, b, params.input_shifts)
+            total = quant.add_sum_ref(a, b, params.input_shifts, params.input_bits)
             if params.scaled:
                 layer = scaled_add_values(
                     op, a, b, total, quant.rescale_ref(total, params.shift)
@@ -975,7 +1080,9 @@ def evaluate_ref(
     return values
 
 
-def _probe_input(shape: tuple[int, ...], vocab: int | None = None) -> np.ndarray:
+def _probe_input(
+    shape: tuple[int, ...], vocab: int | None = None, input_bits: int = 8
+) -> np.ndarray:
     """A fixed input that exercises the extremes."""
     rng = np.random.default_rng(0x5EED)
     n_in = int(np.prod(shape))
@@ -984,10 +1091,11 @@ def _probe_input(shape: tuple[int, ...], vocab: int | None = None) -> np.ndarray
         ids[rng.random(n_in) < 0.1] = 0
         ids[rng.random(n_in) < 0.1] = vocab - 1
         return ids.astype(np.int32).reshape(shape)
-    x = rng.integers(-128, 128, size=n_in, dtype=np.int64)
-    x[rng.random(n_in) < 0.1] = -128
-    x[rng.random(n_in) < 0.1] = 127
-    return x.astype(np.int8).reshape(shape)
+    low, high = quant.int_range(input_bits)
+    x = rng.integers(low, high + 1, size=n_in, dtype=np.int64)
+    x[rng.random(n_in) < 0.1] = low
+    x[rng.random(n_in) < 0.1] = high
+    return x.astype(quant.numpy_dtype(input_bits)).reshape(shape)
 
 
 def export(
@@ -996,12 +1104,14 @@ def export(
     *,
     vocab: int | None = None,
     device: str | None = None,
+    input_bits: int = 8,
 ) -> ModelDescription:
     """Records ``model`` and returns its description.
 
     For a model of text, whose input is token ids read by an `embedding`,
     ``input_shape`` is the number of tokens and ``vocab`` the vocabulary's
-    size.
+    size. ``input_bits`` is the width of an input that is not int8, as a
+    segment of a chain may read.
 
     The model is called once on a probe input. The description is then
     evaluated in numpy from its own arrays, and every accumulator must equal
@@ -1014,8 +1124,8 @@ def export(
         )
     if vocab is not None and len(shape) != 1:
         raise QuantError("token ids have one dimension: the number of tokens")
-    probe = _probe_input(shape, vocab)
-    recorded = record(model, Tensor(probe, device=device))
+    probe = _probe_input(shape, vocab, input_bits)
+    recorded = record(model, Tensor(probe, device=device), input_bits)
 
     ops = []
     for k, op in enumerate(recorded.ops):
@@ -1043,11 +1153,17 @@ def export(
             layer, wiring = op.params, {}
         else:
             layer = AddLayer(
-                table=op.table, input_shifts=op.params.input_shifts, shift=op.params.shift
+                table=op.table,
+                input_shifts=op.params.input_shifts,
+                shift=op.params.shift,
+                input_bits=op.params.input_bits,
+                bits=op.params.bits,
             )
             wiring = {}
         ops.append(OpDescription(layer=layer, wiring=wiring, **common))
-    description = ModelDescription(ops=tuple(ops), input_shape=shape, vocab=vocab)
+    description = ModelDescription(
+        ops=tuple(ops), input_shape=shape, vocab=vocab, input_bits=input_bits
+    )
 
     for k, (got, want) in enumerate(zip(recorded.ops, evaluate_ref(description, probe))):
         checks = [("output", got.output.numpy(), want.y)]

@@ -225,7 +225,7 @@ m   = sum_k x[k]
 Q   = sum_k x[k]^2
 v   = n * Q − m^2
 s   = isqrt(v) + 1
-t   = max(0, bits(s) − 16)                 the position's shift
+t   = max(0, bits(s) − 12)                 the position's shift
 s'  = floor(s / 2^t)
 N'  = round((n * x[k] − m) / 2^t)
 y[k] = table[saturate(round(g[k] * N' / (s' * 2^shift)))]
@@ -234,21 +234,18 @@ y[k] = table[saturate(round(g[k] * N' / (s' * 2^shift)))]
 With t = 0 this is the layer normalization of the spec now, with every channel's scale 1. The
 shift t is what is new: it brings the divisor and the numerators down together where the
 variance is large, so that the division's two sides stay inside the field. It costs a relative
-error of about 2^−15 in the quotient.
+error of about 2^−11 in the quotient, where an int8 output is 2^−7 at best. Step 1 chose
+12 bits, not the 16 first written here: with 16 the division's bound left gains of 7 or 8 bits;
+with 12 it leaves 12.
 
 **Why it needs a gadget.** With n = 1,024 and 16-bit values, Q reaches 2^40 and v 2^50, where
 the field has 31 bits and the gadget of milestone 20 allows 30 and 36. That is also why step 2
 found no room for larger numbers on a stream's channels.
 
-**As proved**, in outline, to be worked out in step 1:
-
-- A row reads x with its two bytes, each range-checked, and keeps three running sums of the
-  bytes' products in place of one sum of squares. Each stays below the field.
-- The root table, which has a row for each position and not for each element, proves s from
-  those sums as integers wider than the field, with more limbs than now, and gives t and s'.
-- A row proves N' from the position's t, then the division as now. Since no channel is more than
-  √n standard deviations from the mean, N' is below 2^21 for 1,024 channels, which leaves gains
-  of 7 or 8 bits: more than the bounds leave at this width now.
+**As proved**: worked out in step 1, in [the design below](#the-wide-layer-normalizations-constraints).
+In short, a row reads x by its two bytes and keeps three running sums of their products; the
+root table proves s from those sums in bytes, as an integer wider than the field, and gives t
+and s'; a row proves N' from the position's t, then divides as now.
 
 An int8 tensor keeps the gadget it has. The output is int8 in both.
 
@@ -257,6 +254,103 @@ An int8 tensor keeps the gadget it has. The output is int8 in both.
 Weights, biases and the softmax's 8-bit weights. Rotary, the channel dot, the product's inputs, the
 softmax and the embedding, which read and write int8. A model's public output, which stays int8.
 The quantization of every model in the repository.
+
+## The wide layer normalization's constraints
+
+Written in step 1, before any of it is built: the prover steps build it as it stands here, or
+change this first. The searches for second answers in
+[`tests/test_second_answers.py`](../tests/test_second_answers.py) (the tests named `wide`) try
+each part against every other answer its equations allow. A part changed here must be changed
+there by hand.
+
+Every value below is an integer in a range that a lookup checks, and every equation is one whose
+two sides are far below p = 2^31 − 1 for values in those ranges, so that it holds over the
+integers. Where that takes more than one check, it says why.
+
+**Offset.** The rows work with z = x + 2^15, from 0 to 2^16 − 1, in place of x. The variance and
+the numerators do not change: n Σ z² − (Σ z)² = n Σ x² − (Σ x)², and n z\_k − Σ z = n x\_k − Σ x.
+Nothing is signed, which keeps every limb a byte. x's own range is its writer's: the rescale that
+wrote it saturated it to its width, and the lookup of its table holds it there.
+
+**A row for each element**, as now, with:
+
+- the two bytes of z: z = z\_lo + 256 · z\_hi, each looked up among the bytes;
+- four running sums over the position: m\_z of z, S0 of z\_lo², S1 of z\_lo · z\_hi and S2 of
+  z\_hi². With 2,047 channels each is below 2^27, so none wraps. Σ z² = S0 + 2^9 · S1 + 2^16 · S2,
+  and is never computed: it can reach 2^43;
+- the shifted numerator N' and its remainder r, below;
+- the division as now, with N' · g\_k in place of (n a\_k x\_k − m) · g\_k, and the
+  position's d = σ' · 2^s. It is the gadget of milestone 20, and its bound is the one
+  `wide_layer_norm_bound` computes. Its search is `test_layer_norm_quotient`'s, whose divisors
+  reach 2^21.9, past the 2^21 a wide one can have within that bound.
+
+The element rows read the position's values from the root table by the bus, as they do now: m\_z,
+d, and from t: 2^t, ⌊2^(t−1)⌋, 2^(15−t), B\_t and 2^18 / B\_t.
+
+**The root, a row for each position.** The row has the position's m\_z, S0, S1 and S2 at their
+last element, and ρ = ⌊√v⌋ with v = n (S0 + 2^9 S1 + 2^16 S2) − m\_z². v is up to 2^52, so the
+row proves, in bytes,
+
+```text
+n · S0 + 2^9 · n · S1 + 2^16 · n · S2 = m_z² + ρ² + a,        0 ≤ a ≤ 2ρ
+```
+
+- S0, S1, S2, m\_z, ρ and a are each four bytes, looked up, and each recomposes to the value the
+  rest of the row uses. The top byte of each is held to the bits it may have (three, for values
+  below 2^27; two for ρ, below 2^26), so that four bytes cannot stand for the value plus p.
+- 2ρ − a is four bytes as well, which is a ≤ 2ρ.
+- The equation is eight columns of bytes, one for each power of 2^8, each with a carry in and a
+  carry out: column k plus the carry in is 2^8 times the carry out, and the last carry out is 0.
+  n is a constant of the operation. 2^9 · S1 is 2 · S1 a byte up, and 2^16 · S2 two bytes up.
+- A column is below 2^21.4 in size with 2,047 channels (the test
+  `test_wide_layer_norm_columns_stay_inside_the_field` adds it up), so a carry is below 2^14,
+  and is looked up there. Each column's equation then holds over the integers, and so does the
+  sum of them.
+- With the field alone, without the bytes, a search of 65,536 candidates for ρ finds hundreds that
+  satisfy the equation modulo p. With them it finds the root alone.
+
+**The position's shift.** σ = ρ + 1. Selectors h\_0 to h\_15, each 0 or 1 and adding up to 1, say
+t = Σ i · h\_i. Then 2^t, ⌊2^(t−1)⌋, 2^(15−t), B\_t and 2^18 / B\_t are each a sum of constants times
+the selectors. The row proves
+
+```text
+σ = σ' · 2^t + r_σ,    r_σ < 2^15,    r_σ · 2^(15−t) < 2^15,    σ' < 2^12,
+σ' ≥ 2^11 where t > 0, and σ' ≥ 1 where t = 0
+```
+
+Together these are σ' = ⌊σ / 2^t⌋ with bits(σ) = 12 + t where t > 0, which is the spec's t. The
+first check of r\_σ makes it a small integer, so that the second, which multiplies it, cannot
+wrap: it says r\_σ < 2^t. Without the second, a remainder of 2^t or more lets another t in, and the
+search finds it.
+
+**The shifted numerator**, on each element row:
+
+```text
+n z_k − m_z + ⌊2^(t−1)⌋ = N' · 2^t + r,
+r < 2^15,    r · 2^(15−t) < 2^15,
+N' + 2^18 < 2^19,    (N' + B_t) · (2^18 / B_t) < 2^19,    with B_t = 2^min(18, 27−t)
+```
+
+- The checks of r are those of r\_σ: r < 2^t.
+- N' must be checked to a range that depends on t. The equation is modulo p, and 2^t · 2^(31−t)
+  is 1 there, so a second quotient 2^(31−t) from the right one satisfies it with another remainder.
+  At t = 13 to 15 that is 2^18 to 2^16 away, inside any one range wide enough for small t. The
+  first check makes N' an integer of up to 19 bits; the second, which cannot then wrap, says
+  −B\_t ≤ N' < B\_t. Every second quotient is then out of range. The search finds them where the
+  second check is left out.
+- The right N' is in range: n z\_k − m\_z is a sum of n − 1 differences of 16 bits, below 2^27 −
+  2^16, so N' is below 2^(27−t) in size; and it is below √(n − 1) times the divisor, which is
+  below 2^12 · 2^t, so N' is below 2^17.5 + 1 for every t.
+
+**What it costs**, beside the int8 gadget's: on each element row two bytes, three running sums,
+N' and r with four lookups; on each position's row about 30 bytes and carries, 16 selectors and
+the shift's checks. A position's row is one for every 1,024 elements, so the element rows are
+what matter, and they gain about half again: the estimate of 6% of a block, in
+[What it costs](#what-it-costs), stands.
+
+**The tables it needs**: the bytes; the int8 range; 2^14 signed for the carries; 2^15 for the
+remainders and their scaled copies; 2^19 for N' and its scaled copy; 2^12 for σ'. Which of these
+are existing tables, and which are shared, is for the prover steps to settle.
 
 ## What was weighed and not proposed
 

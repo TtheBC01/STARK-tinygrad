@@ -25,11 +25,14 @@ def evaluate(model_dir, x):
     """The output of the model in ``model_dir`` for the flat list ``x``."""
     model = json.loads((model_dir / "model.json").read_text())
     shapes = {t["name"]: t["shape"] for t in model["tensors"]}
+    # A tensor without bits is int8.
+    widths = {t["name"]: t.get("bits", 8) for t in model["tensors"]}
     weights = {k: v.tolist() for k, v in np.load(model_dir / "weights.npz").items()}
     values = {model["tensors"][0]["name"]: [int(v) for v in x]}
 
-    def cut(v):
-        return min(max(v, -128), 127)
+    def cut(v, bits=8):
+        top = (1 << (bits - 1)) - 1
+        return min(max(v, -top - 1), top)
 
     def rescale(v, shift):
         # Python's shift floors, so this rounds half up.
@@ -97,6 +100,23 @@ def evaluate(model_dir, x):
                     total = sum(share)
                     acc = sum(a * v for a, v in zip(share, read[1][c * keys :][:keys]))
                     out.append((2 * acc + total) // (2 * total))
+        elif kind == "layer_norm" and widths[names[0]] > 8:
+            # Of a wide tensor: no channel scales, and a shift t for each
+            # position that keeps the divisor to 12 bits.
+            assert f"{name}.scale" not in weights
+            n = sizes[0][0]
+            places = len(read[0]) // n
+            out = [0] * len(read[0])
+            gain = weights[f"{name}.gain"]
+            for p in range(places):
+                xs = [read[0][k * places + p] for k in range(n)]
+                m = sum(xs)
+                s = math.isqrt(n * sum(v * v for v in xs) - m * m) + 1
+                t = max(0, s.bit_length() - 12)
+                d = (s >> t) << op["shift"]
+                for k in range(n):
+                    num = ((n * xs[k] - m + (1 << t >> 1)) >> t) * gain[k]
+                    out[k * places + p] = (2 * num + d) // (2 * d)
         elif kind == "layer_norm":
             n = sizes[0][0]
             places = len(read[0]) // n
@@ -149,14 +169,22 @@ def evaluate(model_dir, x):
         else:
             raise AssertionError(kind)
         assert len(out) == math.prod(shape), name
+        bits = widths[op["output"]]
         if "table" in op:
+            assert bits == 8
             out = [op["table"][cut(v) + 128] for v in out]
+        elif kind not in ("concat", "take", "constant", "embedding"):
+            # A wide tensor has no table: it is cut to its width.
+            assert bits > 8
+            out = [cut(v, bits) for v in out]
         values[op["output"]] = out
     return values[model["tensors"][-1]["name"]]
 
 
-def random_model(rng):
-    """A random graph, as a function and its input's shape."""
+def random_model(rng, wide=False):
+    """A random graph, as a function and its input's shape. ``wide`` gives
+    some of its tensors 9 to 16 bits; it draws more from ``rng``, so a graph
+    without is the one it always was."""
 
     def weight(*shape):
         return rng.integers(-128, 128, size=shape).astype(np.int8)
@@ -165,25 +193,35 @@ def random_model(rng):
         return rng.integers(-5000, 5000, size=n).astype(np.int32)
 
     shape = (int(rng.integers(1, 5)), int(rng.integers(2, 6)), int(rng.integers(2, 6)))
-    shapes, plan, used = [shape], [], set()
+    shapes, plan, used, widths = [shape], [], set(), [8]
 
-    def pick(test):
-        fits = [t for t, s in enumerate(shapes) if len(s) == 3 and test(s)]
+    def pick(test, int8=False):
+        fits = [
+            t for t, s in enumerate(shapes) if len(s) == 3 and test(s) and not (int8 and widths[t] > 8)
+        ]
         # The newest twice as often, which makes the graph deep.
         return int(rng.choice(fits + fits[-1:])) if fits else None
 
-    def put(kind, inputs, out, **details):
+    def width():
+        """The width of what a layer that rescales writes."""
+        return int(rng.integers(9, 17)) if wide and rng.random() < 0.5 else 8
+
+    def put(kind, inputs, out, bits=8, **details):
         table = None
-        if kind not in ("concat", "take", "constant") and rng.random() < 0.4:
+        if kind not in ("concat", "take", "constant") and bits == 8 and rng.random() < 0.4:
             table = weight(256)
         plan.append((kind, inputs, table, details))
         used.update(inputs)
         shapes.append(tuple(out))
+        widths.append(bits)
 
     kinds = ["conv", "conv", "add", "pool", "attend", "norm", "join", "take", "constant"]
     for _ in range(int(rng.integers(2, 7))):
         kind = str(rng.choice(kinds))
-        t = pick(lambda s: True)
+        # What reads int8 alone is given int8.
+        t = pick(lambda s: True, int8=kind in ("pool", "attend"))
+        if t is None:
+            kind, t = "constant", 0
         c, h, w = shapes[t]
         if kind == "conv":
             groups = int(rng.choice([g for g in range(1, c + 1) if c % g == 0]))
@@ -191,28 +229,39 @@ def random_model(rng):
             pad = [int(rng.integers(0, 2)) for _ in range(2)]
             kernel = [int(rng.integers(1, min(3, n + 2 * p) + 1)) for n, p in zip((h, w), pad)]
             stride = [int(rng.integers(1, 3)) for _ in range(2)]
-            params = st.ConvParams(
-                weight(c_out, c // groups, *kernel), bias(c_out), int(rng.integers(5, 11)),
-                tuple(stride), tuple(pad), groups,
-            )  # fmt: skip
-            put("conv", (t,), params.output_shape(shapes[t]), params=params)
+            bits = width()
+            kernel_weight, b, shift = weight(c_out, c // groups, *kernel), bias(c_out), int(rng.integers(5, 11))
+            try:
+                params = st.ConvParams(
+                    kernel_weight, b, shift, tuple(stride), tuple(pad), groups,
+                    input_bits=widths[t], bits=bits,
+                )  # fmt: skip
+            except st.QuantError:
+                # A wide input past the bound: smaller weights.
+                params = st.ConvParams(
+                    kernel_weight // 16, b, shift, tuple(stride), tuple(pad), groups,
+                    input_bits=widths[t], bits=bits,
+                )  # fmt: skip
+            put("conv", (t,), params.output_shape(shapes[t]), bits, params=params)
         elif kind == "add":
             other = pick(lambda s: s == shapes[t])
             shifts = ((0, 0), 0)
             if rng.random() < 0.6:
                 shifts = tuple(int(v) for v in rng.integers(0, 6, size=2)), int(rng.integers(1, 7))
-            put("add", (t, other), shapes[t], shifts=shifts)
+            bits = width()
+            read = (widths[t], widths[other])
+            put("add", (t, other), shapes[t], bits, shifts=shifts, read=read, written=bits)
         elif kind == "pool":
             kernel = (int(rng.integers(1, min(h, 3) + 1)), int(rng.integers(1, min(w, 3) + 1)))
             pad = tuple(int(rng.integers(0, k)) for k in kernel)
             params = st.MaxPoolParams(kernel, tuple(int(v) for v in rng.integers(1, 3, size=2)), pad)
             put("pool", (t,), params.output_shape(shapes[t]), params=params)
         elif kind == "attend":
-            other = pick(lambda s: s[0] == c)
+            other = pick(lambda s: s[0] == c, int8=True)
             groups = int(rng.choice([g for g in range(1, c + 1) if c % g == 0]))
             places, keys = h * w, math.prod(shapes[other][1:])
             put("dot", (t, other), (groups, places, keys), shift=int(rng.integers(5, 12)), groups=groups)
-            values = pick(lambda s: s[0] % groups == 0 and s[1] * s[2] == keys)
+            values = pick(lambda s: s[0] % groups == 0 and s[1] * s[2] == keys, int8=True)
             table = np.sort(rng.integers(0, 256, size=256).astype(np.uint8))[::-1].copy()
             table[0] = max(table[0], 1)
             put("softmax", (len(shapes) - 1, values), (shapes[values][0], h, w), weights=table, shape=(h, w))
@@ -222,31 +271,39 @@ def random_model(rng):
                 rng.integers(-200, 200, size=c).astype(np.int32),
                 int(rng.integers(0, 5)),
             )
+            if widths[t] > 8:
+                params = st.LayerNormParams.wide_of(params.gain, params.shift, widths[t])
             put("norm", (t,), shapes[t], params=params)
         elif kind == "join":
             axis = str(rng.choice(["channels", "positions"]))
+            alike = [u for u in range(len(shapes)) if widths[u] == widths[t]]
             if axis == "channels":
                 other = pick(lambda s: s[1:] == (h, w))
-                put("concat", (t, other), (c + shapes[other][0], h, w), axis=axis, shape=None)
+                if wide and other not in alike:
+                    other = t
+                put("concat", (t, other), (c + shapes[other][0], h, w), widths[t], axis=axis, shape=None)
             else:
                 other = pick(lambda s: s[0] == c)
+                if wide and other not in alike:
+                    other = t
                 places = h * w + math.prod(shapes[other][1:])
                 column = None if rng.random() < 0.5 else (places, 1)
-                put("concat", (t, other), (c, *(column or (1, places))), axis=axis, shape=column)
+                put("concat", (t, other), (c, *(column or (1, places))), widths[t], axis=axis, shape=column)
         elif kind == "take":
             axis = str(rng.choice(["channels", "positions"]))
             whole = c if axis == "channels" else h * w
             start = int(rng.integers(0, whole))
             stop = int(rng.integers(start + 1, whole + 1))
             out = (stop - start, h, w) if axis == "channels" else (c, 1, stop - start)
-            put("take", (t,), out, axis=axis, start=start, stop=stop)
+            put("take", (t,), out, widths[t], axis=axis, start=start, stop=stop)
         else:
             put("constant", (), (c, h, w), value=weight(c, h, w))
     # Every tensor has to be read: join up the loose ends in a last layer.
     loose = [t for t in range(len(shapes)) if t not in used] or [len(shapes) - 1]
     for t in loose:
         c = shapes[t][0]
-        put("conv", (t,), (1, *shapes[t][1:]), params=st.ConvParams(weight(1, c, 1, 1), bias(1), 7))
+        params = st.ConvParams(weight(1, c, 1, 1), bias(1), 7, input_bits=widths[t])
+        put("conv", (t,), (1, *shapes[t][1:]), params=params)
     ends = list(range(len(shapes) - len(loose), len(shapes)))
     while len(ends) > 1:
         a, b = ends.pop(), ends.pop()
@@ -262,7 +319,10 @@ def random_model(rng):
             if kind == "conv":
                 y = st.conv2d(r[0], d["params"])
             elif kind == "add":
-                y = st.add(*r, input_shifts=d["shifts"][0], shift=d["shifts"][1])
+                y = st.add(
+                    *r, input_shifts=d["shifts"][0], shift=d["shifts"][1],
+                    input_bits=d["read"], bits=d["written"],
+                )  # fmt: skip
             elif kind == "pool":
                 y = st.max_pool2d(r[0], d["params"].kernel, d["params"].stride, d["params"].padding)
             elif kind == "dot":
@@ -289,6 +349,43 @@ KINDS = {
     "linear", "conv2d", "add", "max_pool2d", "channel_dot", "softmax_average", "layer_norm",
     "concat", "take", "constant",
 }  # fmt: skip
+
+
+def test_the_files_of_a_model_with_wide_tensors_say_what_it_computes(tmp_path):
+    rng, seed = np.random.default_rng(100), 100
+    seen = set()
+    for k in range(24):
+        model, shape = random_model(rng, wide=True)
+        description = st.export(model, shape)
+        seen |= {(op.kind, description.bits[op.output] > 8) for op in description.ops}
+        seen |= {
+            ("reads wide", op.kind)
+            for op in description.ops
+            if any(description.bits[name] > 8 for name in op.inputs)
+        }
+        directory = tmp_path / str(k)
+        description.write(directory)
+        x = rng.integers(-128, 128, size=shape).astype(np.int8)
+        want = evaluate(directory, x.reshape(-1).tolist())
+        read = st.ModelDescription.read(directory)
+        assert read.bits == description.bits
+        y, _ = st.run(model, Tensor(x), read if k % 2 else description)
+        assert y.numpy().tolist() == want, (seed, k)
+        assert st.evaluate_batch(description, x[None])[0].tolist() == want, (seed, k)
+    # Each that may write a wide tensor did, and each that may read one did.
+    assert {("conv2d", True), ("add", True), ("concat", True), ("take", True)} <= seen
+    assert {("reads wide", kind) for kind in ("conv2d", "add", "layer_norm", "concat", "take")} <= seen
+
+
+def test_the_prover_refuses_a_model_with_wide_tensors(prover_binary, tmp_path):
+    """Until it proves them: the prover knows spec v0 alone."""
+    conv = st.ConvParams(np.ones((2, 2, 1, 1), dtype=np.int8), np.zeros(2, dtype=np.int32), 1, bits=12)
+    back = st.ConvParams(np.ones((2, 2, 1, 1), dtype=np.int8), np.zeros(2, dtype=np.int32), 4, input_bits=12)
+    description = st.export(lambda x: st.conv2d(st.conv2d(x, conv), back), (2, 2, 2))
+    assert description.spec_id == "stark-tinygrad-quant-v1"
+    # It stops at the first thing it does not know: the widths, or the spec.
+    with pytest.raises(st.ProverError, match="unknown field `bits`|stark-tinygrad-quant-v0"):
+        st.setup(description, tmp_path / "model", parameters="insecure-test", prover=st.Prover(prover_binary))
 
 
 @pytest.mark.parametrize("seed", range(2))

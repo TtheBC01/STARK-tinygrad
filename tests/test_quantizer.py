@@ -14,7 +14,7 @@ import math
 import hand_conversion as hand
 import numpy as np
 import pytest
-from conftest import SLOW_DEVICES
+from conftest import REPO_ROOT, SLOW_DEVICES
 from tinygrad import Tensor, dtypes, nn
 from tinygrad.helpers import Context
 
@@ -820,7 +820,39 @@ def test_a_dense_network_is_quantized_and_proved(prover_binary, tmp_path, monkey
     assert st.verify(commitment, public_input=x, public_output=y.numpy(), proof=proof)
 
 
-def test_the_spec_is_untouched():
-    """The quantizer makes models of the spec there was."""
-    assert Q.SPEC_ID == "stark-tinygrad-quant-v0"
+def test_the_quantizer_makes_models_of_v0_unless_asked(small, tmp_path):
+    """Without max_bits the quantizer makes models of the spec there was,
+    and writes them as of v0: spec v1 is asked for."""
+    assert (Q.SPEC_ID_V0, Q.SPEC_ID) == ("stark-tinygrad-quant-v0", "stark-tinygrad-quant-v1")
     assert st.export.__module__ == "stark_tinygrad.export"
+    _, _, quantized = small
+    description = quantized.description
+    assert description.spec_id == Q.SPEC_ID_V0 and set(description.bits.values()) == {8}
+    assert min(quantized.scales.values()) >= 0
+    description.write_layers(tmp_path)
+    written = json.loads((tmp_path / "model.json").read_text())
+    assert written["quantization"] == Q.SPEC_ID_V0
+    assert not any("bits" in tensor for tensor in written["tensors"])
+    quantized.save(tmp_path / "saved")
+    report = json.loads((tmp_path / "saved" / "quantized.json").read_text())["report"]
+    assert not any("bits" in tensor for tensor in report["tensors"])
+
+
+@pytest.mark.parametrize(
+    "name", ["mobilenet_cifar10", "transformer_cifar10", "transformer_ln_cifar10", "deit_tiny"]
+)
+def test_a_stored_model_is_written_again_as_it_is(name, tmp_path):
+    """Spec v1 changes nothing in the files of a model of v0: each stored
+    model, read and written again, is the same bytes, and is of v0."""
+    from stark_tinygrad.export import OpDescription, read_bits, read_layers, read_vocab
+
+    directory = REPO_ROOT / "examples" / "models" / name
+    input_shape, entries = read_layers(directory)
+    ops = tuple(OpDescription(wiring={}, **entry) for entry in entries)
+    description = st.ModelDescription(
+        ops=ops, input_shape=input_shape, vocab=read_vocab(directory), input_bits=read_bits(directory)[0]
+    )
+    assert description.spec_id == Q.SPEC_ID_V0
+    description.write_layers(tmp_path)
+    for file in ("model.json", "weights.npz"):
+        assert (tmp_path / file).read_bytes() == (directory / file).read_bytes(), file

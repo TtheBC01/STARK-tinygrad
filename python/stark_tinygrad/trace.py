@@ -108,9 +108,12 @@ class RecordedOp:
 class Recorder:
     """Records the layers a model applies to one input."""
 
-    def __init__(self, x: Tensor) -> None:
+    def __init__(self, x: Tensor, input_bits: int = 8) -> None:
         self.input = x
         self.ops: list[RecordedOp] = []
+        #: The width of each tensor: 0 is the model's input, ``k + 1`` the
+        #: output of layer ``k``.
+        self.widths: list[int] = [quant.check_bits(input_bits, "the input's width")]
         # Which tensor a Tensor object is. Compared by identity: a tensor
         # that went through any tinygrad operation of the model's own is a
         # different object, and is refused. The objects are kept alive so
@@ -140,7 +143,9 @@ class Recorder:
         self._known[id(x)] = index
         self._alive.append(x)
 
-    def _require(self, x: Tensor, what: str) -> int:
+    def _require(self, x: Tensor, what: str, bits: int | None = 8) -> int:
+        """The tensor ``x`` is, which must be of ``bits`` bits; any width, for
+        a join or a part, with ``bits`` None."""
         index = self._known.get(id(x)) if isinstance(x, Tensor) else None
         if index is None:
             raise QuantError(
@@ -150,10 +155,15 @@ class Recorder:
             )
         if index == 0 and self.ids:
             raise QuantError(f"{what} cannot read token ids: an embedding reads them, and nothing else")
+        if bits is not None and self.widths[index] != bits:
+            raise QuantError(
+                f"{what} reads a tensor of {self.widths[index]} bits, and was made for one of "
+                f"{bits}"
+            )
         return index
 
-    def _append(self, kind, params, inputs, tensors, acc, q) -> Tensor:
-        pre = quant.saturate(q).realize()
+    def _append(self, kind, params, inputs, tensors, acc, q, bits: int = 8) -> Tensor:
+        pre = quant.saturate(q, bits).realize()
         self.ops.append(
             RecordedOp(
                 kind=kind,
@@ -169,10 +179,11 @@ class Recorder:
         )
         self._read.update(inputs)
         self._register(pre, len(self.ops))
+        self.widths.append(bits)
         return pre
 
     def linear(self, x: Tensor, params: LinearParams) -> Tensor:
-        index = self._require(x, "a linear layer")
+        index = self._require(x, "a linear layer", params.input_bits)
         if tuple(x.shape) != (params.n_in,):
             raise QuantError(
                 f"a linear layer with {params.n_in} inputs cannot read a tensor of shape "
@@ -180,22 +191,23 @@ class Recorder:
             )
         acc = quant.linear_accumulate(x, params).realize()
         q = quant.rescale(acc, params.shift).realize()
-        return self._append(LINEAR, params, (index,), (x,), acc, q)
+        return self._append(LINEAR, params, (index,), (x,), acc, q, params.bits)
 
     def conv2d(self, x: Tensor, params: ConvParams) -> Tensor:
-        index = self._require(x, "a convolution")
+        index = self._require(x, "a convolution", params.input_bits)
         acc = quant.conv_accumulate(x, params).realize()
         q = quant.rescale(acc, params.shift).realize()
-        return self._append(CONV2D, params, (index,), (x,), acc, q)
+        return self._append(CONV2D, params, (index,), (x,), acc, q, params.bits)
 
     def add(self, a: Tensor, b: Tensor, params: AddParams) -> Tensor:
-        ia, ib = self._require(a, "an add"), self._require(b, "an add")
-        total = quant.add_sum(a, b, params.input_shifts).realize()
+        ia = self._require(a, "an add", params.input_bits[0])
+        ib = self._require(b, "an add", params.input_bits[1])
+        total = quant.add_sum(a, b, params.input_shifts, params.input_bits).realize()
         if not params.scaled:
-            return self._append(ADD, params, (ia, ib), (a, b), None, total)
+            return self._append(ADD, params, (ia, ib), (a, b), None, total, params.bits)
         # The sum is an accumulator, rescaled as a layer's is.
         q = quant.rescale(total, params.shift).realize()
-        return self._append(ADD, params, (ia, ib), (a, b), total, q)
+        return self._append(ADD, params, (ia, ib), (a, b), total, q, params.bits)
 
     def channel_dot(self, a: Tensor, b: Tensor, params: DotParams) -> Tensor:
         ia, ib = self._require(a, "a channel dot"), self._require(b, "a channel dot")
@@ -214,7 +226,7 @@ class Recorder:
         ia, ib = self._require(a, "a product"), self._require(b, "a product")
         acc = quant.product_accumulate(a, b, params).realize()
         q = quant.rescale(acc, params.shift).realize()
-        return self._append(PRODUCT, params, (ia, ib), (a, b), acc, q)
+        return self._append(PRODUCT, params, (ia, ib), (a, b), acc, q, params.bits)
 
     def rotary(self, x: Tensor, params: RotaryParams) -> Tensor:
         index = self._require(x, "a rotary")
@@ -223,7 +235,7 @@ class Recorder:
         return self._append(ROTARY, params, (index,), (x,), acc, q)
 
     def layer_norm(self, x: Tensor, params: LayerNormParams) -> Tensor:
-        index = self._require(x, "a layer normalization")
+        index = self._require(x, "a layer normalization", params.input_bits)
         params.output_shape(tuple(x.shape))
         q = quant.layer_norm_quotient(x, params).realize()
         return self._append(LAYER_NORM, params, (index,), (x,), None, q)
@@ -250,14 +262,18 @@ class Recorder:
         )
         self._read.update(inputs)
         self._register(out, len(self.ops))
+        # What a join or a part copies keeps its width; the rest are int8.
+        self.widths.append(self.widths[inputs[0]] if kind in (CONCAT, TAKE) else 8)
         return out
 
     def concat(self, tensors: tuple[Tensor, ...], layer: ConcatLayer) -> Tensor:
-        inputs = tuple(self._require(x, "a join") for x in tensors)
+        inputs = tuple(self._require(x, "a join", None) for x in tensors)
+        if len({self.widths[t] for t in inputs}) != 1:
+            raise QuantError("a join reads tensors of one width")
         return self._append_moved(CONCAT, layer, inputs, tensors, quant.concat(tensors, layer))
 
     def take(self, x: Tensor, layer: TakeLayer) -> Tensor:
-        index = self._require(x, "taking a part")
+        index = self._require(x, "taking a part", None)
         return self._append_moved(TAKE, layer, (index,), (x,), quant.take(x, layer))
 
     def constant(self, layer: ConstantLayer) -> Tensor:
@@ -328,7 +344,13 @@ def conv2d(x: Tensor, params: ConvParams) -> Tensor:
 
 
 def add(
-    a: Tensor, b: Tensor, *, input_shifts: tuple[int, int] = (0, 0), shift: int = 0
+    a: Tensor,
+    b: Tensor,
+    *,
+    input_shifts: tuple[int, int] = (0, 0),
+    shift: int = 0,
+    input_bits: tuple[int, int] = (8, 8),
+    bits: int = 8,
 ) -> Tensor:
     """An elementwise add of two tensors of the same shape, saturated. This
     is what a residual connection is made of.
@@ -338,11 +360,15 @@ def add(
     shifted left by its own input shift and the sum is rescaled by ``shift``:
     see `quant.AddParams`, and `ptq.add_shifts` for the shifts that three
     scales call for.
+
+    ``input_bits`` are the widths of the two inputs and ``bits`` that of the
+    output: 8 for int8, up to 16 for a wide tensor, such as a residual
+    stream that holds very large values beside small ones.
     """
-    params = AddParams(input_shifts, shift)
+    params = AddParams(input_shifts, shift, input_bits, bits)
     recorder = _active.get()
     if recorder is None:
-        return quant.add(a, b, params.input_shifts, params.shift)
+        return quant.add(a, b, params.input_shifts, params.shift, params.input_bits, params.bits)
     return recorder.add(a, b, params)
 
 
@@ -395,11 +421,13 @@ def softmax_average(
     return recorder.softmax_average(scores, values, params)
 
 
-def product(a: Tensor, b: Tensor, *, shift: int) -> Tensor:
+def product(a: Tensor, b: Tensor, *, shift: int, bits: int = 8) -> Tensor:
     """The product of two int8 tensors of one shape, element by element,
     rescaled by ``shift`` and saturated: the gate of a gated feed-forward
-    layer, ``activation(up) * gate``. ``shift`` is ``f_a + f_b - f_y``."""
-    params = ProductParams(shift)
+    layer, ``activation(up) * gate``. ``shift`` is ``f_a + f_b - f_y``, and
+    ``bits`` the width of the output: a product of two int8 values has up to
+    15 bits, which an int8 output cuts to its largest 8."""
+    params = ProductParams(shift, bits)
     recorder = _active.get()
     if recorder is None:
         return quant.product(a, b, params)
@@ -549,18 +577,21 @@ def flatten(x: Tensor) -> Tensor:
     return recorder.flatten(x)
 
 
-def record(model: Callable[[Tensor], Tensor], x: Tensor) -> Recorder:
-    """Runs ``model`` on ``x`` and returns what it did."""
+def record(model: Callable[[Tensor], Tensor], x: Tensor, input_bits: int = 8) -> Recorder:
+    """Runs ``model`` on ``x`` and returns what it did. ``input_bits`` is the
+    width of ``x``, which is int16 where it is wide."""
+    input_bits = quant.check_bits(input_bits, "the input's width")
     ids = isinstance(x, Tensor) and x.dtype == dtypes.int32 and len(x.shape) == 1
-    int8 = isinstance(x, Tensor) and x.dtype == dtypes.int8 and len(x.shape) in (1, 3)
-    if not (ids or int8):
+    held = isinstance(x, Tensor) and x.dtype == quant.tensor_dtype(input_bits)
+    if not (ids and input_bits == 8 or held and len(x.shape) in (1, 3)):
         raise QuantError(
             "a model's input must be an int8 Tensor of one dimension, or of three: "
-            "(channels, height, width); or token ids, an int32 Tensor of one"
+            "(channels, height, width), or int16 for a wide one; or token ids, an int32 "
+            "Tensor of one"
         )
     if _active.get() is not None:
         raise QuantError("a model is already being recorded")
-    recorder = Recorder(x)
+    recorder = Recorder(x, input_bits)
     token = _active.set(recorder)
     try:
         result = model(x)

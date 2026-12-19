@@ -1,4 +1,4 @@
-"""Quantization spec v0.
+"""Quantization spec v1.
 
 This module defines the exact integer semantics that a proof certifies. It
 holds two implementations of the same operations:
@@ -12,10 +12,17 @@ holds two implementations of the same operations:
 
 Values
 ------
-* Weights and activations are int8 in [-128, 127]. Quantization is symmetric:
-  the zero point is always 0.
-* A tensor's scale is a non-negative integer ``f``, its number of fractional
-  bits: real value = integer * 2**-f.
+* Weights are int8 in [-128, 127]. Quantization is symmetric: the zero point
+  is always 0.
+* A tensor has a width ``b`` of 8 to 16 bits, and holds integers from
+  ``-2**(b-1)`` to ``2**(b-1) - 1``. Most are int8, ``b = 8``, which is every
+  tensor of spec v0. A wider one is written by a dense layer, a convolution,
+  an add, a product or a join or part of wide tensors, and read by a dense
+  layer, a convolution, an add, a layer normalization, or a join or part.
+  Every other operation reads int8 alone.
+* A tensor's scale is an integer ``f``, its number of fractional bits: real
+  value = integer * 2**-f. It may be below zero since v1, for a tensor whose
+  values pass what its width holds at scale 0.
 * A bias is int32, stored at scale ``f_w + f_x`` so that it adds directly to
   the accumulator.
 * An accumulator is an exact integer. The bound enforced by
@@ -28,8 +35,11 @@ Operations
 * Linear: ``acc = b + sum_i w_i * x_i`` for each output element.
 * Rescale by a shift ``s >= 1``: ``q = floor((acc + 2**(s-1)) / 2**s)``. The
   floor is toward negative infinity, so the effect is round-half-up.
-* Saturate: ``y = min(max(q, -128), 127)``.
-* Activation: ``y = T[x + 128]`` for a 256-entry int8 table ``T``.
+* Saturate to the width ``b`` of the tensor written:
+  ``y = min(max(q, -2**(b-1)), 2**(b-1) - 1)``, which for int8 is
+  ``min(max(q, -128), 127)``.
+* Activation: ``y = T[x + 128]`` for a 256-entry int8 table ``T``. A wide
+  tensor has no activation.
 * Elementwise add of two tensors at the same scale: ``q = a + b``, then
   saturate.
 * Elementwise add with shifts, for tensors at different scales or an output
@@ -54,6 +64,13 @@ Operations
   integers ``a_k``, with ``m`` their sum, ``v = n * sum_k (a_k * x_k)**2 -
   m**2`` and ``d = (isqrt(v) + 1) * 2**s``: the quotient of
   ``(n * a_k * x_k - m) * g_k`` by ``d``, rounded half up, then saturate.
+* Layer normalization of a wide tensor, since v1: as above with every
+  ``a_k`` 1, but that where ``sigma = isqrt(v) + 1`` has more than 12 bits,
+  it and the numerators are shifted right together by the position's
+  ``t = bits(sigma) - 12``: ``sigma' = floor(sigma / 2**t)`` and
+  ``N'_k = floor((n * x_k - m + 2**(t-1)) / 2**t)``, then the quotient of
+  ``N'_k * g_k`` by ``d = sigma' * 2**s``, rounded half up, saturated to
+  int8. See `wide_layer_norm_hints_ref`.
 
 Four more compute nothing: joining tensors, taking part of one, a
 constant, a tensor that is the same for every input, and an embedding, the
@@ -63,6 +80,9 @@ unchanged.
 
 Token ids are the one input that is not int8: integers from 0 to the
 vocabulary's size, read by an embedding and by nothing else.
+
+A model that uses nothing of v1, no wide tensor and no scale below zero, is
+a model of v0 and is described as one, so that its files are what they were.
 """
 
 from __future__ import annotations
@@ -75,7 +95,9 @@ from typing import ClassVar
 import numpy as np
 from tinygrad import Tensor, dtypes
 
-SPEC_ID = "stark-tinygrad-quant-v0"
+SPEC_ID = "stark-tinygrad-quant-v1"
+#: What a model that uses nothing of v1 is described as.
+SPEC_ID_V0 = "stark-tinygrad-quant-v0"
 
 INT8_MIN = -128
 INT8_MAX = 127
@@ -93,9 +115,48 @@ MAX_RESCALE_BITS = 30
 #: values shifted this far is at most 2**29 in size.
 MAX_INPUT_SHIFT = 21
 
+#: The widths a tensor may have, in bits: int8, which every tensor of v0 is,
+#: up to 16 since v1.
+MIN_BITS = 8
+MAX_BITS = 16
+
+#: The coarsest scale a tensor may have: since v1 a scale may be below zero.
+MIN_SCALE = -24
+
 
 class QuantError(ValueError):
-    """A model or an input is outside what quantization spec v0 allows."""
+    """A model or an input is outside what the quantization spec allows."""
+
+
+def check_bits(bits, what: str = "a tensor's width") -> int:
+    """``bits`` as an int, or an error if it is no width the spec allows."""
+    if not isinstance(bits, (int, np.integer)) or isinstance(bits, bool):
+        raise QuantError(f"{what} must be an integer, got {bits!r}")
+    if not MIN_BITS <= bits <= MAX_BITS:
+        raise QuantError(f"{what} is from {MIN_BITS} to {MAX_BITS} bits, got {bits}")
+    return int(bits)
+
+
+def abs_max(bits: int) -> int:
+    """The largest magnitude a value of ``bits`` bits can have: ``2**(b-1)``,
+    reached by its smallest, as 128 is int8's."""
+    return 1 << (check_bits(bits) - 1)
+
+
+def int_range(bits: int) -> tuple[int, int]:
+    """The smallest and the largest value of ``bits`` bits."""
+    top = abs_max(bits)
+    return -top, top - 1
+
+
+def numpy_dtype(bits: int):
+    """How a tensor of ``bits`` bits is held in numpy: int8, or int16."""
+    return np.int8 if check_bits(bits) == 8 else np.int16
+
+
+def tensor_dtype(bits: int):
+    """How a tensor of ``bits`` bits is held in tinygrad: int8, or int16."""
+    return dtypes.int8 if check_bits(bits) == 8 else dtypes.int16
 
 
 # --------------------------------------------------------------------------
@@ -109,7 +170,7 @@ def shift_from_scales(f_w: int, f_x: int, f_y: int) -> int:
         _check_scale(name, f)
     shift = f_w + f_x - f_y
     if shift < 1:
-        raise QuantError(f"shift f_w + f_x - f_y must be at least 1 in v0, got {shift}")
+        raise QuantError(f"shift f_w + f_x - f_y must be at least 1, got {shift}")
     return shift
 
 
@@ -128,11 +189,14 @@ class AccumulatorBound:
     shift: int
 
 
-def accumulator_bound(weight: np.ndarray, bias: np.ndarray, shift: int) -> AccumulatorBound:
+def accumulator_bound(
+    weight: np.ndarray, bias: np.ndarray, shift: int, input_bits: int = 8
+) -> AccumulatorBound:
     """Computes the layer's static bounds, or raises if it cannot be proved.
 
     For each output element: ``A = 128 * sum|w_i| + |b|`` bounds ``|acc|``,
-    because every ``|x_i| <= 128``. ``T = A + 2**(s-1)`` bounds the rescale's
+    because every ``|x_i| <= 128``; for an input of ``b`` bits, ``2**(b-1)``
+    in place of 128. ``T = A + 2**(s-1)`` bounds the rescale's
     dividend, ``Q = ceil(T / 2**s)`` bounds ``|q|``, and ``B_q`` is the
     smallest signed width holding both ``Q`` and ``-Q``. The layer is refused
     unless ``B_q + s <= 30``.
@@ -145,7 +209,8 @@ def accumulator_bound(weight: np.ndarray, bias: np.ndarray, shift: int) -> Accum
     abs_w = np.abs(weight.astype(np.int64)).sum(axis=1)
     abs_b = np.abs(bias.astype(np.int64))
     # Python ints from here on: the bound itself must not be able to wrap.
-    abs_acc = max(INT8_ABS_MAX * int(w) + int(b) for w, b in zip(abs_w, abs_b))
+    top = abs_max(input_bits)
+    abs_acc = max(top * int(w) + int(b) for w, b in zip(abs_w, abs_b))
     return rescale_bound(abs_acc, shift)
 
 
@@ -179,10 +244,16 @@ class LinearParams:
     bias: np.ndarray
     #: The rescale shift s = f_w + f_x - f_y, at least 1.
     shift: int
+    #: The widths of what it reads and of what it writes.
+    input_bits: int = 8
+    bits: int = 8
     bound: AccumulatorBound = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "bound", accumulator_bound(self.weight, self.bias, self.shift))
+        object.__setattr__(self, "input_bits", check_bits(self.input_bits, "an input's width"))
+        object.__setattr__(self, "bits", check_bits(self.bits, "an output's width"))
+        bound = accumulator_bound(self.weight, self.bias, self.shift, self.input_bits)
+        object.__setattr__(self, "bound", bound)
 
     @property
     def n_in(self) -> int:
@@ -234,6 +305,9 @@ class ConvParams:
     padding: tuple[int, int] = (0, 0)
     #: How many groups the channels are in. It divides the output channels.
     groups: int = 1
+    #: The widths of what it reads and of what it writes.
+    input_bits: int = 8
+    bits: int = 8
     bound: AccumulatorBound = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -252,7 +326,10 @@ class ConvParams:
         object.__setattr__(self, "groups", int(groups))
         object.__setattr__(self, "stride", _pair(self.stride, "stride", 1))
         object.__setattr__(self, "padding", _pair(self.padding, "padding", 0))
-        object.__setattr__(self, "bound", accumulator_bound(self.matrix, self.bias, self.shift))
+        object.__setattr__(self, "input_bits", check_bits(self.input_bits, "an input's width"))
+        object.__setattr__(self, "bits", check_bits(self.bits, "an output's width"))
+        bound = accumulator_bound(self.matrix, self.bias, self.shift, self.input_bits)
+        object.__setattr__(self, "bound", bound)
 
     @property
     def c_out(self) -> int:
@@ -308,6 +385,9 @@ class AddParams:
 
     input_shifts: tuple[int, int] = (0, 0)
     shift: int = 0
+    #: The widths of the two inputs and of the output.
+    input_bits: tuple[int, int] = (8, 8)
+    bits: int = 8
     #: The bounds of the rescale. None when there is none.
     bound: AccumulatorBound | None = field(init=False, compare=False)
 
@@ -328,6 +408,15 @@ class AddParams:
         shifts = (int(shifts[0]), int(shifts[1]))
         object.__setattr__(self, "input_shifts", shifts)
         object.__setattr__(self, "shift", int(self.shift))
+        try:
+            widths = tuple(self.input_bits)
+        except TypeError:
+            widths = ()
+        if len(widths) != 2:
+            raise QuantError(f"an add has two input widths, got {self.input_bits!r}")
+        widths = tuple(check_bits(b, "an input's width") for b in widths)
+        object.__setattr__(self, "input_bits", widths)
+        object.__setattr__(self, "bits", check_bits(self.bits, "an output's width"))
         if shifts == (0, 0) and self.shift == 0:
             object.__setattr__(self, "bound", None)
             return
@@ -337,8 +426,8 @@ class AddParams:
             raise QuantError(
                 "an add that shifts an input must rescale by a shift of at least 1"
             )
-        # Each input is an int8, at most 128 in size.
-        abs_acc = INT8_ABS_MAX * ((1 << shifts[0]) + (1 << shifts[1]))
+        # Each input is at most 2**(b-1) in size: 128 for an int8.
+        abs_acc = abs_max(widths[0]) * (1 << shifts[0]) + abs_max(widths[1]) * (1 << shifts[1])
         object.__setattr__(self, "bound", rescale_bound(abs_acc, self.shift, "add"))
 
     @property
@@ -545,10 +634,20 @@ NORM_VARIANCE_BITS = 36
 #: Both sides of a layer normalization's division are at most this.
 NORM_DIVISION_MAX = 2**30 - 2
 
+#: A layer normalization of a wide tensor brings each position's divisor
+#: below two to this, shifting it and the numerators right together where it
+#: is larger. Twelve bits leave the quotient a relative error below 2**-11 and
+#: the gains room for about ten bits.
+WIDE_NORM_DIVISOR_BITS = 12
+#: For a wide tensor, ``n * sum x**2 - m**2`` is below two to this. It is wider
+#: than the field: the prover holds it in limbs.
+WIDE_NORM_VARIANCE_BITS = 52
+
 
 @dataclass(frozen=True)
 class NormBound:
-    """What a layer normalization's values can reach, for any int8 input."""
+    """What a layer normalization's values can reach, for any input of its
+    width."""
 
     #: Bound on the root.
     root: int
@@ -556,13 +655,20 @@ class NormBound:
     numerator: int
     #: The width the prover range-checks the division to.
     bits: int
+    #: For a wide tensor, the most a position's divisor and numerators are
+    #: shifted right by. 0 for int8, which is never shifted.
+    position_shift: int = 0
+
+
+def _check_norm_shift(shift) -> None:
+    if not isinstance(shift, (int, np.integer)) or isinstance(shift, bool) or not 0 <= shift < 30:
+        raise QuantError(f"a layer normalization's shift is from 0 to 29, got {shift!r}")
 
 
 def layer_norm_bound(scale: np.ndarray, gain: np.ndarray, shift: int) -> NormBound:
-    """The static bounds of a layer normalization, or an error if it cannot
-    be proved. They use the actual scales and gains."""
-    if not isinstance(shift, (int, np.integer)) or isinstance(shift, bool) or not 0 <= shift < 30:
-        raise QuantError(f"a layer normalization's shift is from 0 to 29, got {shift!r}")
+    """The static bounds of a layer normalization of an int8 tensor, or an
+    error if it cannot be proved. They use the actual scales and gains."""
+    _check_norm_shift(shift)
     # Python ints: the bound itself must not be able to wrap.
     a, g, n = [int(v) for v in scale], [int(v) for v in gain], len(scale)
     total, squares = sum(a), sum(v * v for v in a)
@@ -585,6 +691,42 @@ def layer_norm_bound(scale: np.ndarray, gain: np.ndarray, shift: int) -> NormBou
     return NormBound(root=root, numerator=numerator, bits=reach.bit_length())
 
 
+def wide_layer_norm_bound(gain: np.ndarray, shift: int, input_bits: int) -> NormBound:
+    """The static bounds of a layer normalization of a tensor of
+    ``input_bits`` bits, or an error if it cannot be proved.
+
+    With ``n`` channels each at most ``2**(b-1)`` in size, ``n * sum x**2 -
+    m**2`` is at most ``n**2 * 2**(2b-2)``. A numerator is at most
+    ``sqrt((n-1) * v)``, since no channel is further from the mean than
+    ``sqrt(n-1)`` standard deviations, and the divisor is above ``sqrt(v)``:
+    so after the position's shift a numerator is below ``sqrt(n-1) *
+    2**12 + 1``, whatever the input. The gains and the shift must keep the
+    division's two sides below `NORM_DIVISION_MAX`.
+    """
+    _check_norm_shift(shift)
+    n, top = len(gain), abs_max(input_bits)
+    variance = n * n * top * top
+    if variance >= 1 << WIDE_NORM_VARIANCE_BITS:
+        raise QuantError(
+            f"a layer normalization of {n} channels of {input_bits} bits cannot be proved: its "
+            f"variance can need more than {WIDE_NORM_VARIANCE_BITS} bits"
+        )
+    root = math.isqrt(variance)
+    position_shift = max(0, (root + 1).bit_length() - WIDE_NORM_DIVISOR_BITS)
+    # Python ints: the bound itself must not be able to wrap.
+    per_gain = math.isqrt((n - 1) << (2 * WIDE_NORM_DIVISOR_BITS)) + 2
+    numerator = max(abs(int(g)) for g in gain) * per_gain
+    reach = 2 * numerator + 258 * ((1 << WIDE_NORM_DIVISOR_BITS) << int(shift))
+    if reach > NORM_DIVISION_MAX:
+        raise QuantError(
+            f"a layer normalization cannot be proved: its division can reach {reach}, more than "
+            f"{NORM_DIVISION_MAX}. Reduce the gains and the shift together"
+        )
+    return NormBound(
+        root=root, numerator=numerator, bits=reach.bit_length(), position_shift=position_shift
+    )
+
+
 @dataclass(frozen=True, eq=False)
 class LayerNormParams:
     """Layer normalization over the channels of each position of a
@@ -599,6 +741,10 @@ class LayerNormParams:
 
     `ptq.quantize_layer_norm` computes these. The scale of the input does not
     matter, because normalizing removes it.
+
+    With ``input_bits`` above 8 it normalizes a wide tensor: every scale is
+    1, and a position whose divisor is wide is shifted, as
+    `wide_layer_norm_hints_ref` says. Its output is int8 either way.
     """
 
     #: int32, shape (channels,), each at least 1.
@@ -606,6 +752,8 @@ class LayerNormParams:
     #: int32, shape (channels,).
     gain: np.ndarray
     shift: int
+    #: The width of what it reads.
+    input_bits: int = 8
     bound: NormBound = field(init=False)
 
     def __post_init__(self) -> None:
@@ -616,14 +764,32 @@ class LayerNormParams:
             raise QuantError("a layer normalization has a scale and a gain for each channel")
         if self.scale.min() < 1 or self.scale.max() >= 1 << 16:
             raise QuantError("a layer normalization's scales are between 1 and 65535")
-        object.__setattr__(self, "bound", layer_norm_bound(self.scale, self.gain, self.shift))
+        object.__setattr__(self, "input_bits", check_bits(self.input_bits, "an input's width"))
+        if self.wide:
+            if (self.scale != 1).any():
+                raise QuantError("a layer normalization of a wide tensor has every scale 1")
+            bound = wide_layer_norm_bound(self.gain, self.shift, self.input_bits)
+        else:
+            bound = layer_norm_bound(self.scale, self.gain, self.shift)
+        object.__setattr__(self, "bound", bound)
         object.__setattr__(self, "shift", int(self.shift))
+
+    @classmethod
+    def wide_of(cls, gain: np.ndarray, shift: int, input_bits: int) -> LayerNormParams:
+        """A layer normalization of a wide tensor: every scale 1."""
+        return cls(np.ones(np.shape(gain), dtype=np.int32), gain, shift, input_bits)
+
+    @property
+    def wide(self) -> bool:
+        """Whether it reads a wide tensor."""
+        return self.input_bits > 8
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, LayerNormParams):
             return NotImplemented
         return (
             self.shift == other.shift
+            and self.input_bits == other.input_bits
             and np.array_equal(self.scale, other.scale)
             and np.array_equal(self.gain, other.gain)
         )
@@ -831,11 +997,14 @@ class ProductParams:
 
     #: The rescale shift s = f_a + f_b - f_y, at least 1.
     shift: int
+    #: The width of what it writes. It reads int8.
+    bits: int = 8
     bound: AccumulatorBound = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
         _check_shift(self.shift)
         object.__setattr__(self, "shift", int(self.shift))
+        object.__setattr__(self, "bits", check_bits(self.bits, "an output's width"))
         abs_acc = INT8_ABS_MAX * INT8_ABS_MAX
         object.__setattr__(self, "bound", rescale_bound(abs_acc, self.shift, "product"))
 
@@ -1034,8 +1203,8 @@ def avg_pool_params(
 
 
 def _check_scale(name: str, f: int) -> None:
-    if not isinstance(f, int) or isinstance(f, bool) or f < 0:
-        raise QuantError(f"{name} must be a non-negative integer, got {f!r}")
+    if not isinstance(f, (int, np.integer)) or isinstance(f, bool) or f < MIN_SCALE:
+        raise QuantError(f"{name} must be an integer of at least {MIN_SCALE}, got {f!r}")
 
 
 def _check_shift(shift: int) -> None:
@@ -1057,6 +1226,31 @@ def _check_int8_array(x: np.ndarray, what: str) -> None:
     # is not int8 would slip into a statement about int8 values.
     if not isinstance(x, np.ndarray) or x.dtype != np.int8:
         raise QuantError(f"{what} must be an int8 numpy array")
+
+
+def _check_int_array(x: np.ndarray, bits: int, what: str) -> None:
+    """An array of ``bits`` bits: int8, or int16 with every value within the
+    width, which int16 alone does not say."""
+    if bits == 8:
+        _check_int8_array(x, what)
+        return
+    if not isinstance(x, np.ndarray) or x.dtype != np.int16:
+        raise QuantError(f"{what} must be an int16 numpy array, for a tensor of {bits} bits")
+    low, high = int_range(bits)
+    if x.size and (int(x.min()) < low or int(x.max()) > high):
+        raise QuantError(f"{what} has values outside {bits} bits")
+
+
+def bits_of(x: np.ndarray | Tensor) -> int:
+    """The width of the type an array or a tensor is held in: 8 for int8,
+    16 for int16. A tensor of 9 to 15 bits is held as int16 too."""
+    if isinstance(x, Tensor):
+        widths = {dtypes.int8: 8, dtypes.int16: 16}
+    else:
+        widths = {np.dtype(np.int8): 8, np.dtype(np.int16): 16}
+    if x.dtype not in widths:
+        raise QuantError(f"a tensor is int8, or int16 where it is wide, not {x.dtype}")
+    return widths[x.dtype]
 
 
 # --------------------------------------------------------------------------
@@ -1110,9 +1304,9 @@ def table_from_function(fn: Callable[[float], float], f_in: int, f_out: int) -> 
 
 
 def linear_accumulate_ref(x: np.ndarray, params: LinearParams) -> np.ndarray:
-    """acc = b + sum_i w_i * x_i. Input int8 of shape (..., n_in); output
-    int64 of shape (..., n_out)."""
-    _check_int8_array(x, "x")
+    """acc = b + sum_i w_i * x_i. Input int8 of shape (..., n_in), or of the
+    layer's input width; output int64 of shape (..., n_out)."""
+    _check_int_array(x, params.input_bits, "x")
     if x.shape[-1:] != (params.n_in,):
         raise QuantError(f"x has last dimension {x.shape[-1:]}, expected ({params.n_in},)")
     x64 = x.astype(np.int64)
@@ -1128,7 +1322,7 @@ def conv_accumulate_ref(x: np.ndarray, params: ConvParams) -> np.ndarray:
     window from the zero-padded input. It shares nothing with the unfold the
     tinygrad implementation and the exporter use.
     """
-    _check_int8_array(x, "x")
+    _check_int_array(x, params.input_bits, "x")
     c_out, oh, ow = params.output_shape(x.shape)
     (kh, kw), (sh, sw), (ph, pw) = params.kernel, params.stride, params.padding
     padded = np.zeros((x.shape[0], x.shape[1] + 2 * ph, x.shape[2] + 2 * pw), dtype=np.int64)
@@ -1149,7 +1343,8 @@ def conv_accumulate_ref(x: np.ndarray, params: ConvParams) -> np.ndarray:
 
 def conv2d_ref(x: np.ndarray, params: ConvParams) -> np.ndarray:
     """Convolution, rescale and saturate."""
-    return saturate_ref(rescale_ref(conv_accumulate_ref(x, params), params.shift))
+    q = rescale_ref(conv_accumulate_ref(x, params), params.shift)
+    return saturate_ref(q, params.bits)
 
 
 def avg_pool2d_ref(
@@ -1217,16 +1412,18 @@ def rescale_ref(acc: np.ndarray, shift: int) -> np.ndarray:
     return np.floor_divide(acc + (1 << (shift - 1)), 1 << shift)
 
 
-def saturate_ref(q: np.ndarray) -> np.ndarray:
-    """y = min(max(q, -128), 127), as int8."""
+def saturate_ref(q: np.ndarray, bits: int = 8) -> np.ndarray:
+    """y = min(max(q, -128), 127), as int8; or to ``bits`` bits, as int16."""
     if not isinstance(q, np.ndarray) or q.dtype != np.int64:
         raise QuantError("q must be an int64 numpy array")
-    return np.clip(q, INT8_MIN, INT8_MAX).astype(np.int8)
+    low, high = int_range(bits)
+    return np.clip(q, low, high).astype(numpy_dtype(bits))
 
 
 def linear_ref(x: np.ndarray, params: LinearParams) -> np.ndarray:
     """Linear, rescale and saturate."""
-    return saturate_ref(rescale_ref(linear_accumulate_ref(x, params), params.shift))
+    q = rescale_ref(linear_accumulate_ref(x, params), params.shift)
+    return saturate_ref(q, params.bits)
 
 
 def activation_ref(x: np.ndarray, table: np.ndarray) -> np.ndarray:
@@ -1237,12 +1434,15 @@ def activation_ref(x: np.ndarray, table: np.ndarray) -> np.ndarray:
 
 
 def add_sum_ref(
-    a: np.ndarray, b: np.ndarray, input_shifts: tuple[int, int] = (0, 0)
+    a: np.ndarray,
+    b: np.ndarray,
+    input_shifts: tuple[int, int] = (0, 0),
+    input_bits: tuple[int, int] = (8, 8),
 ) -> np.ndarray:
     """``a * 2**s_a + b * 2**s_b`` in int64: the value an add saturates, or
     with shifts the accumulator it rescales."""
-    _check_int8_array(a, "a")
-    _check_int8_array(b, "b")
+    _check_int_array(a, input_bits[0], "a")
+    _check_int_array(b, input_bits[1], "b")
     if a.shape != b.shape:
         raise QuantError(f"add needs equal shapes in v0, got {a.shape} and {b.shape}")
     s_a, s_b = input_shifts
@@ -1254,13 +1454,16 @@ def add_ref(
     b: np.ndarray,
     input_shifts: tuple[int, int] = (0, 0),
     shift: int = 0,
+    input_bits: tuple[int, int] = (8, 8),
+    bits: int = 8,
 ) -> np.ndarray:
     """Elementwise add, saturated. With no shifts the two tensors are at one
     scale and their sum is saturated as it is. With shifts each input is
     shifted left by its own, and the sum is rescaled by ``shift`` first."""
-    params = AddParams(input_shifts, shift)
-    total = add_sum_ref(a, b, params.input_shifts)
-    return saturate_ref(rescale_ref(total, params.shift) if params.scaled else total)
+    params = AddParams(input_shifts, shift, input_bits, bits)
+    total = add_sum_ref(a, b, params.input_shifts, params.input_bits)
+    q = rescale_ref(total, params.shift) if params.scaled else total
+    return saturate_ref(q, params.bits)
 
 
 def channel_dot_accumulate_ref(a: np.ndarray, b: np.ndarray, params: DotParams) -> np.ndarray:
@@ -1299,7 +1502,8 @@ def product_accumulate_ref(a: np.ndarray, b: np.ndarray, params: ProductParams) 
 
 def product_ref(a: np.ndarray, b: np.ndarray, params: ProductParams) -> np.ndarray:
     """Product, rescale and saturate."""
-    return saturate_ref(rescale_ref(product_accumulate_ref(a, b, params), params.shift))
+    q = rescale_ref(product_accumulate_ref(a, b, params), params.shift)
+    return saturate_ref(q, params.bits)
 
 
 def rotary_accumulate_ref(x: np.ndarray, params: RotaryParams) -> np.ndarray:
@@ -1440,6 +1644,8 @@ class LayerNormHints:
 def layer_norm_hints_ref(x: np.ndarray, params: LayerNormParams) -> LayerNormHints:
     """Layer normalization by its definition, a position at a time, with
     every value on the way. The root is Python's exact integer square root."""
+    if params.wide:
+        return wide_layer_norm_hints_ref(x, params)
     _check_int8_array(x, "x")
     n, _, _ = params.output_shape(x.shape)
     flat = x.astype(np.int64).reshape(n, -1)
@@ -1457,8 +1663,55 @@ def layer_norm_hints_ref(x: np.ndarray, params: LayerNormParams) -> LayerNormHin
     return LayerNormHints(total, squares, root, q.reshape(x.shape))
 
 
+def wide_position_shift(root: int) -> int:
+    """How far a position of a wide layer normalization is shifted right: by
+    as much as its divisor, ``root + 1``, has bits past twelve."""
+    return max(0, (int(root) + 1).bit_length() - WIDE_NORM_DIVISOR_BITS)
+
+
+def wide_layer_norm_hints_ref(x: np.ndarray, params: LayerNormParams) -> LayerNormHints:
+    """Layer normalization of a wide tensor by its definition, a position at
+    a time, in Python's integers, with every value on the way.
+
+    For the ``n`` channels ``x_k`` of a position, with ``m`` their sum and
+    ``Q`` the sum of their squares::
+
+        v      = n * Q - m**2
+        sigma  = isqrt(v) + 1
+        t      = max(0, bits(sigma) - 12)
+        sigma' = floor(sigma / 2**t)
+        N'_k   = floor((n * x_k - m + 2**(t-1)) / 2**t)     N'_k = n * x_k - m where t = 0
+        d      = sigma' * 2**s
+        q_k    = floor((2 * N'_k * g_k + d) / (2 * d))
+
+    With ``t = 0`` it is the layer normalization of an int8 tensor with every
+    scale 1. The shift brings a wide position's divisor below 2**12, and its
+    numerators with it, so that the division fits the field; the quotient is
+    then off by a relative 2**-11 at most.
+    """
+    _check_int_array(x, params.input_bits, "x")
+    n, _, _ = params.output_shape(x.shape)
+    flat = x.astype(np.int64).reshape(n, -1)
+    gain = [int(g) for g in params.gain]
+    positions = flat.shape[1]
+    total, squares, root = (np.empty(positions, dtype=np.int64) for _ in range(3))
+    q = np.empty_like(flat)
+    for p in range(positions):
+        column = [int(v) for v in flat[:, p]]
+        m, squared = sum(column), sum(v * v for v in column)
+        rho = math.isqrt(n * squared - m * m)
+        total[p], squares[p], root[p] = m, squared, rho
+        t = wide_position_shift(rho)
+        divisor = ((rho + 1) >> t) << params.shift
+        half = (1 << t) >> 1
+        for k, v in enumerate(column):
+            numerator = (n * v - m + half) >> t
+            q[k, p] = (2 * numerator * gain[k] + divisor) // (2 * divisor)
+    return LayerNormHints(total, squares, root, q.reshape(x.shape))
+
+
 def layer_norm_ref(x: np.ndarray, params: LayerNormParams) -> np.ndarray:
-    """Layer normalization, rounded and saturated."""
+    """Layer normalization, rounded and saturated to int8."""
     return saturate_ref(layer_norm_hints_ref(x, params).q)
 
 
@@ -1469,16 +1722,25 @@ def layer_norm_ref(x: np.ndarray, params: LayerNormParams) -> np.ndarray:
 
 def concat_ref(tensors: Sequence[np.ndarray], layer: ConcatLayer) -> np.ndarray:
     """The tensors' channels one after another, or for each channel its
-    positions from every tensor in turn."""
-    for x in tensors:
-        _check_int8_array(x, "a joined tensor")
+    positions from every tensor in turn. They are all int8, or all wide."""
+    _check_copied([x.dtype for x in tensors], "joined tensors")
     shape = layer.output_shape([x.shape for x in tensors])
     matrices = [x.reshape(x.shape[0], -1) for x in tensors]
     return np.concatenate(matrices, axis=0 if layer.axis == CHANNELS else 1).reshape(shape)
 
 
+def _check_copied(kinds: Sequence, what: str) -> None:
+    """What a join or a part copies is int8, or int16 for a wide tensor, and
+    one or the other for all it reads."""
+    allowed = {np.dtype(np.int8), np.dtype(np.int16), dtypes.int8, dtypes.int16}
+    if not kinds or any(k not in allowed for k in kinds) or len(set(kinds)) != 1:
+        raise QuantError(f"{what} must all be int8, or all int16 where they are wide")
+
+
 def take_ref(x: np.ndarray, layer: TakeLayer) -> np.ndarray:
-    _check_int8_array(x, "x")
+    if not isinstance(x, np.ndarray):
+        raise QuantError("x must be a numpy array")
+    _check_copied([x.dtype], "x")
     shape = layer.output_shape(x.shape)
     matrix = x.reshape(x.shape[0], -1)
     part = slice(layer.start, layer.stop)
@@ -1495,19 +1757,22 @@ def rescale_hints_ref(acc: np.ndarray, shift: int) -> tuple[np.ndarray, np.ndarr
     return q, r
 
 
-def saturate_hints_ref(q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def saturate_hints_ref(
+    q: np.ndarray, bits: int = 8
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The values the prover supplies for a saturate: ``(y, b_lo, b_hi, d)``.
 
     ``b_hi`` is 1 where q is above 127 and ``b_lo`` is 1 where q is below
-    -128. ``d`` is how far q is past the bound it crossed, and 0 otherwise.
-    All but ``y`` are int64.
+    -128, or above and below the bounds of ``bits`` bits. ``d`` is how far q
+    is past the bound it crossed, and 0 otherwise. All but ``y`` are int64.
     """
     if not isinstance(q, np.ndarray) or q.dtype != np.int64:
         raise QuantError("q must be an int64 numpy array")
-    b_hi = (q > INT8_MAX).astype(np.int64)
-    b_lo = (q < INT8_MIN).astype(np.int64)
-    d = b_hi * (q - (INT8_MAX + 1)) + b_lo * ((INT8_MIN - 1) - q)
-    return saturate_ref(q), b_lo, b_hi, d
+    low, high = int_range(bits)
+    b_hi = (q > high).astype(np.int64)
+    b_lo = (q < low).astype(np.int64)
+    d = b_hi * (q - (high + 1)) + b_lo * ((low - 1) - q)
+    return saturate_ref(q, bits), b_lo, b_hi, d
 
 
 # --------------------------------------------------------------------------
@@ -1544,7 +1809,7 @@ def dense_unfold(t: Tensor, n_out: int) -> Tensor:
 def linear_accumulate(x: Tensor, params: LinearParams) -> Tensor:
     """acc = b + sum_i w_i * x_i, as int32. ``LinearParams`` guarantees the
     result fits."""
-    _require_dtype(x, dtypes.int8, "x")
+    _require_dtype(x, tensor_dtype(params.input_bits), "x")
     if x.shape[-1:] != (params.n_in,):
         raise QuantError(f"x has last dimension {x.shape[-1:]}, expected ({params.n_in},)")
     weight = Tensor(params.weight, device=x.device).cast(dtypes.int32)
@@ -1583,7 +1848,7 @@ def conv_unfold(
 
 def conv_accumulate(x: Tensor, params: ConvParams) -> Tensor:
     """acc = b + sum w * window, as int32 of shape (c_out, oh, ow)."""
-    _require_dtype(x, dtypes.int8, "x")
+    _require_dtype(x, tensor_dtype(params.input_bits), "x")
     c_out, oh, ow = params.output_shape(tuple(x.shape))
     grid = conv_unfold(x.cast(dtypes.int32), params.kernel, params.stride, params.padding, 0)
     # A group at a time: the rows of the grid are the channels' windows in
@@ -1599,7 +1864,7 @@ def conv_accumulate(x: Tensor, params: ConvParams) -> Tensor:
 
 def conv2d(x: Tensor, params: ConvParams) -> Tensor:
     """Convolution, rescale and saturate."""
-    return saturate(rescale(conv_accumulate(x, params), params.shift))
+    return saturate(rescale(conv_accumulate(x, params), params.shift), params.bits)
 
 
 def max_pool_max(x: Tensor, params: MaxPoolParams) -> Tensor:
@@ -1629,15 +1894,16 @@ def rescale(acc: Tensor, shift: int) -> Tensor:
     return (acc + (1 << (shift - 1))) >> shift
 
 
-def saturate(q: Tensor) -> Tensor:
-    """y = min(max(q, -128), 127), as int8."""
+def saturate(q: Tensor, bits: int = 8) -> Tensor:
+    """y = min(max(q, -128), 127), as int8; or to ``bits`` bits, as int16."""
     _require_dtype(q, dtypes.int32, "q")
-    return q.clip(INT8_MIN, INT8_MAX).cast(dtypes.int8)
+    low, high = int_range(bits)
+    return q.clip(low, high).cast(tensor_dtype(bits))
 
 
 def linear(x: Tensor, params: LinearParams) -> Tensor:
     """Linear, rescale and saturate."""
-    return saturate(rescale(linear_accumulate(x, params), params.shift))
+    return saturate(rescale(linear_accumulate(x, params), params.shift), params.bits)
 
 
 def activation(x: Tensor, table: np.ndarray) -> Tensor:
@@ -1647,11 +1913,16 @@ def activation(x: Tensor, table: np.ndarray) -> Tensor:
     return Tensor(table, device=x.device)[x.cast(dtypes.int32) + INT8_ABS_MAX]
 
 
-def add_sum(a: Tensor, b: Tensor, input_shifts: tuple[int, int] = (0, 0)) -> Tensor:
+def add_sum(
+    a: Tensor,
+    b: Tensor,
+    input_shifts: tuple[int, int] = (0, 0),
+    input_bits: tuple[int, int] = (8, 8),
+) -> Tensor:
     """``a * 2**s_a + b * 2**s_b`` as int32, before any rescale or
     saturation. `AddParams` guarantees the result fits."""
-    _require_dtype(a, dtypes.int8, "a")
-    _require_dtype(b, dtypes.int8, "b")
+    _require_dtype(a, tensor_dtype(input_bits[0]), "a")
+    _require_dtype(b, tensor_dtype(input_bits[1]), "b")
     if a.shape != b.shape:
         raise QuantError(f"add needs equal shapes in v0, got {a.shape} and {b.shape}")
     s_a, s_b = input_shifts
@@ -1659,13 +1930,18 @@ def add_sum(a: Tensor, b: Tensor, input_shifts: tuple[int, int] = (0, 0)) -> Ten
 
 
 def add(
-    a: Tensor, b: Tensor, input_shifts: tuple[int, int] = (0, 0), shift: int = 0
+    a: Tensor,
+    b: Tensor,
+    input_shifts: tuple[int, int] = (0, 0),
+    shift: int = 0,
+    input_bits: tuple[int, int] = (8, 8),
+    bits: int = 8,
 ) -> Tensor:
     """Elementwise add, saturated: of two tensors at one scale, or with
     shifts, of each input shifted left and the sum rescaled."""
-    params = AddParams(input_shifts, shift)
-    total = add_sum(a, b, params.input_shifts)
-    return saturate(rescale(total, params.shift) if params.scaled else total)
+    params = AddParams(input_shifts, shift, input_bits, bits)
+    total = add_sum(a, b, params.input_shifts, params.input_bits)
+    return saturate(rescale(total, params.shift) if params.scaled else total, params.bits)
 
 
 def channel_dot_accumulate(a: Tensor, b: Tensor, params: DotParams) -> Tensor:
@@ -1741,7 +2017,7 @@ def product_accumulate(a: Tensor, b: Tensor, params: ProductParams) -> Tensor:
 
 def product(a: Tensor, b: Tensor, params: ProductParams) -> Tensor:
     """Product, rescale and saturate."""
-    return saturate(rescale(product_accumulate(a, b, params), params.shift))
+    return saturate(rescale(product_accumulate(a, b, params), params.shift), params.bits)
 
 
 def rotary_partner(x: Tensor, half: int) -> Tensor:
@@ -1788,8 +2064,9 @@ def embedding(ids: Tensor, layer: EmbeddingLayer) -> Tensor:
 
 def concat(tensors: Sequence[Tensor], layer: ConcatLayer) -> Tensor:
     """Joins (channels, height, width) tensors, or batches of them."""
-    for x in tensors:
-        _require_dtype(x, dtypes.int8, "a joined tensor")
+    if not all(isinstance(x, Tensor) for x in tensors):
+        raise QuantError("joined tensors must be Tensors")
+    _check_copied([x.dtype for x in tensors], "joined tensors")
     shape = layer.output_shape([tuple(x.shape[-3:]) for x in tensors])
     batch = tuple(tensors[0].shape[:-3])
     matrices = [x.reshape(*batch, x.shape[-3], -1) for x in tensors]
@@ -1799,7 +2076,9 @@ def concat(tensors: Sequence[Tensor], layer: ConcatLayer) -> Tensor:
 
 def take(x: Tensor, layer: TakeLayer) -> Tensor:
     """Takes part of a (channels, height, width) tensor, or of a batch."""
-    _require_dtype(x, dtypes.int8, "x")
+    if not isinstance(x, Tensor):
+        raise QuantError("x must be a Tensor")
+    _check_copied([x.dtype], "x")
     shape = layer.output_shape(tuple(x.shape[-3:]))
     batch = tuple(x.shape[:-3])
     matrix = x.reshape(*batch, x.shape[-3], -1)
@@ -1821,6 +2100,24 @@ def integer_root(v: Tensor) -> Tensor:
     return root + ((root + 1) * (root + 1) <= v).cast(dtypes.int64)
 
 
+def wide_integer_root(v: Tensor) -> Tensor:
+    """The square root of every element, rounded down, as int64, for numbers
+    from 0 to below 2**52: a wide layer normalization's variance.
+
+    A float32's root of such a number can be off by a few. One step of
+    Newton's method in integers brings it within one, which two corrections
+    each way then remove. No float64 is needed, which not every backend has.
+    """
+    _require_dtype(v, dtypes.int64, "v")
+    guess = v.cast(dtypes.float32).sqrt().cast(dtypes.int64).maximum(1)
+    root = (guess + v // guess) // 2
+    for _ in range(2):
+        root = root - (root * root > v).cast(dtypes.int64)
+    for _ in range(2):
+        root = root + ((root + 1) * (root + 1) <= v).cast(dtypes.int64)
+    return root
+
+
 def layer_norm_quotient(x: Tensor, params: LayerNormParams, axis: int = 0) -> Tensor:
     """The rounded quotient of every element, as int32, before saturation.
     ``axis`` is the channels': 0 for a tensor, 1 for a batch of them.
@@ -1828,6 +2125,8 @@ def layer_norm_quotient(x: Tensor, params: LayerNormParams, axis: int = 0) -> Te
     The variance can need 36 bits, so it and the root are found in int64.
     What follows is within int32 by `LayerNormParams`' bound.
     """
+    if params.wide:
+        return wide_layer_norm_quotient(x, params, axis)
     _require_dtype(x, dtypes.int8, "x")
     n = params.channels
     shape = [1] * len(x.shape)
@@ -1846,8 +2145,36 @@ def layer_norm_quotient(x: Tensor, params: LayerNormParams, axis: int = 0) -> Te
     return (numerator * 2 + divisor) // (divisor * 2)
 
 
+def wide_layer_norm_quotient(x: Tensor, params: LayerNormParams, axis: int = 0) -> Tensor:
+    """`layer_norm_quotient` for a wide tensor, as `wide_layer_norm_hints_ref`
+    defines it.
+
+    The sums and the variance, of up to 52 bits, are in int64. A position's
+    shift is found from the bits of its divisor, and its power of two from
+    the shift, by comparisons. The shifted divisor and numerators are within
+    int32 by `wide_layer_norm_bound`, and so is the division.
+    """
+    _require_dtype(x, tensor_dtype(params.input_bits), "x")
+    n = params.channels
+    shape = [1] * len(x.shape)
+    shape[axis] = n
+    wide = x.cast(dtypes.int64)
+    total = wide.sum(axis=axis, keepdim=True)
+    squares = (wide * wide).sum(axis=axis, keepdim=True)
+    sigma = wide_integer_root(squares * n - total * total) + 1
+    # The bits of sigma, which is below 2**27, and from them the shift.
+    bits = sum((sigma >= (1 << i)).cast(dtypes.int64) for i in range(27))
+    t = (bits - WIDE_NORM_DIVISOR_BITS).maximum(0)
+    power = sum((t == i).cast(dtypes.int64) * (1 << i) for i in range(28 - WIDE_NORM_DIVISOR_BITS))
+    divisor = ((sigma // power) * (1 << params.shift)).cast(dtypes.int32)
+    numerator = ((wide * n - total + power // 2) // power).cast(dtypes.int32)
+    gain = Tensor(params.gain, device=x.device).reshape(*shape)
+    return (numerator * gain * 2 + divisor) // (divisor * 2)
+
+
 def layer_norm(x: Tensor, params: LayerNormParams) -> Tensor:
-    """Layer normalization, rounded and saturated. int8 in, int8 out."""
+    """Layer normalization, rounded and saturated. int8 in, or of the
+    layer's input width; int8 out."""
     params.output_shape(tuple(x.shape))
     return saturate(layer_norm_quotient(x, params))
 
@@ -1855,6 +2182,16 @@ def layer_norm(x: Tensor, params: LayerNormParams) -> Tensor:
 # --------------------------------------------------------------------------
 # A small MLP, both ways
 # --------------------------------------------------------------------------
+
+
+def _check_layer_table(table: np.ndarray | None, bits: int) -> None:
+    """A layer's activation table: one of 256 entries, or none. A layer that
+    writes a wide tensor has none."""
+    if table is None:
+        return
+    if bits > 8:
+        raise QuantError("a layer that writes a wide tensor has no activation")
+    validate_table(table)
 
 
 @dataclass(frozen=True)
@@ -1866,8 +2203,7 @@ class DenseLayer:
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        if self.table is not None:
-            validate_table(self.table)
+        _check_layer_table(self.table, self.linear.bits)
 
 
 @dataclass(frozen=True)
@@ -1878,8 +2214,7 @@ class ConvLayer:
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        if self.table is not None:
-            validate_table(self.table)
+        _check_layer_table(self.table, self.conv.bits)
 
 
 @dataclass(frozen=True)
@@ -1890,16 +2225,20 @@ class AddLayer:
     table: np.ndarray | None = None
     input_shifts: tuple[int, int] = (0, 0)
     shift: int = 0
+    #: The widths of the two inputs and of the output.
+    input_bits: tuple[int, int] = (8, 8)
+    bits: int = 8
 
     def __post_init__(self) -> None:
-        if self.table is not None:
-            validate_table(self.table)
-        params = AddParams(self.input_shifts, self.shift)
+        params = AddParams(self.input_shifts, self.shift, self.input_bits, self.bits)
+        _check_layer_table(self.table, params.bits)
         object.__setattr__(self, "input_shifts", params.input_shifts)
+        object.__setattr__(self, "input_bits", params.input_bits)
+        object.__setattr__(self, "bits", params.bits)
 
     @property
     def params(self) -> AddParams:
-        return AddParams(self.input_shifts, self.shift)
+        return AddParams(self.input_shifts, self.shift, self.input_bits, self.bits)
 
 
 @dataclass(frozen=True)
@@ -1946,8 +2285,7 @@ class ProductLayer:
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        if self.table is not None:
-            validate_table(self.table)
+        _check_layer_table(self.table, self.product.bits)
 
 
 @dataclass(frozen=True)

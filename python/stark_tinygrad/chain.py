@@ -163,6 +163,8 @@ def segment(
             ops=tuple(ops),
             input_shape=description.shapes[input_name],
             vocab=description.vocab if start == 0 else None,
+            # A segment may begin at a wide tensor, and end at one.
+            input_bits=description.bits[input_name],
         )
         if part.input_name != input_name:
             raise AssertionError(f"segment {index} reads {part.input_name}, not {input_name}")

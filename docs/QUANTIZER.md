@@ -178,3 +178,15 @@ The model is the same one afterwards, which is checked on the samples before any
 | Least error | 71.13% | 81.7% |
 | Least error, and numbers of up to 4 | 73.02% | 87.6% |
 | The same from the script, with other calibration photographs | 73.48% | 87.8% |
+
+## Wide tensors, since milestone 25
+
+**`max_bits=16`** is the other way to hold a residual stream, of quantization spec v1: in wider integers, so that its few very large values and its many small ones both fit. It cannot be given with `channel_numbers`. It makes wide, up to that many bits:
+
+- every add's output;
+- what a convolution or dense layer writes into an add;
+- a gated product;
+
+where none has an activation, and each only as wide as every layer that reads it allows. An add or a layer normalization reads 16 bits. A convolution or dense layer reads a wide tensor while its accumulator, from its int8 weights alone, stays below 2^28. Anything else reads int8. A join and what it joins have one width. The weights, every other tensor, and the model's input and output stay int8. Scales may then be below zero, for tensors whose values pass 127 or 32,767.
+
+The model is then of spec v1, which the prover does not prove yet: see [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md), where milestone 25 measures it on Laya first. Without `max_bits` the quantizer makes what it made, and the model is written as v0.

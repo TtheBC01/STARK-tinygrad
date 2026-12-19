@@ -137,12 +137,15 @@ class TensorReport:
     scale: int
     #: How large the value before the activation was taken to get.
     size: float
-    #: The share of values, over all samples, past the int8 range and cut to it.
+    #: The share of values, over all samples, past the output's range and cut
+    #: to it.
     saturated: float
     #: The root mean square of the difference from the real model's output,
     #: and of that output itself.
     error: float
     magnitude: float
+    #: The output's width: 8 for int8, more for a wide tensor.
+    bits: int = 8
 
 
 def _method(percentile: float | str) -> str:
@@ -165,11 +168,16 @@ class Report:
         for percentile, score in self.scores.items():
             chosen = "  (chosen)" if percentile == self.percentile else ""
             lines.append(f"  {_method(percentile)}: score {score:.4f}{chosen}")
-        lines.append(f"{'tensor':<8}{'layer':<12}{'scale':>6}{'shift':>6}{'saturated':>11}{'error':>8}")
+        wide = any(t.bits > 8 for t in self.tensors)
+        lines.append(
+            f"{'tensor':<8}{'layer':<12}" + (f"{'bits':>5}" if wide else "")
+            + f"{'scale':>6}{'shift':>6}{'saturated':>11}{'error':>8}"
+        )
         for t in self.tensors:
             error = f"{t.error / t.magnitude:.1%}" if t.magnitude else "-"
             lines.append(
-                f"{t.tensor:<8}{t.kind:<12}{t.scale:>6}{t.shift:>6}{t.saturated:>11.3%}{error:>8}"
+                f"{t.tensor:<8}{t.kind:<12}" + (f"{t.bits:>5}" if wide else "")
+                + f"{t.scale:>6}{t.shift:>6}{t.saturated:>11.3%}{error:>8}"
             )
         return "\n".join(lines)
 
@@ -193,9 +201,12 @@ class Quantized:
     def __post_init__(self) -> None:
         if list(self.scales) != list(self.description.shapes):
             raise QuantError("there must be one scale for each tensor of the model, in order")
+        # A scale below 0 is of spec v1, as a wide tensor is.
+        lowest = quant.MIN_SCALE if self.description.spec_id == quant.SPEC_ID else 0
         for name, f in self.scales.items():
-            if not isinstance(f, int) or isinstance(f, bool) or f < 0:
-                raise QuantError(f"the scale of {name} must be a non-negative integer, got {f!r}")
+            if not isinstance(f, int) or isinstance(f, bool) or f < lowest:
+                what = "a non-negative integer" if lowest == 0 else f"an integer of at least {lowest}"
+                raise QuantError(f"the scale of {name} must be {what}, got {f!r}")
         steps = steps_of(self.description.ops, self.description.input_name)
         object.__setattr__(self, "model", model_from_steps(steps))
 
@@ -243,6 +254,11 @@ class Quantized:
         report = asdict(self.report)
         # JSON has no keys but strings.
         report["scores"] = [[p, s] for p, s in self.report.scores.items()]
+        # A width is written only where it is not int8, so that the file of a
+        # model of v0 is what it was.
+        report["tensors"] = [
+            {k: v for k, v in t.items() if (k, v) != ("bits", 8)} for t in report["tensors"]
+        ]
         contents = {
             "schema_version": QUANTIZED_SCHEMA_VERSION,
             "scales": self.scales,
@@ -334,11 +350,11 @@ def _measure(
     return {p: [(a.percentile(p), b.percentile(p)) for a, b in trackers] for p in percentiles}
 
 
-def _errors(value: Tensor, scales: Tensor) -> Tensor:
-    """The squared error of ``value`` in int8 at each scale, added up.
-    ``scales`` are the powers of two themselves."""
+def _errors(value: Tensor, scales: Tensor, bits: int = 8) -> Tensor:
+    """The squared error of ``value`` in ``bits`` bits at each scale, added
+    up. ``scales`` are the powers of two themselves."""
     value, scales = value.reshape(1, -1), scales.reshape(-1, 1)
-    held = (value * scales).round().clip(INT8_MIN, INT8_MAX) / scales
+    held = (value * scales).round().clip(*quant.int_range(bits)) / scales
     return (held - value).square().sum(axis=1)
 
 
@@ -349,10 +365,17 @@ def _least_error_sizes(
     batch: int,
     device,
     before: Callable | None = None,
+    widths: Sequence[int] | None = None,
+    lowest: int = 0,
 ) -> list[tuple[float, float]]:
     """For each layer's value before its activation and after, the size that
-    stands for the scale of least error: the largest value it holds."""
-    first = [tuple(ptq.scale_for(size) for size in pair) for pair in largest]
+    stands for the scale of least error: the largest value it holds, in the
+    layer's width. ``widths`` has one for each tensor, the input first."""
+    widths = [8] * (len(ops) + 1) if widths is None else widths
+    first = [
+        tuple(ptq.scale_for(size, bits, lowest) for size in pair)
+        for pair, bits in zip(largest, widths[1:])
+    ]
     tried = [
         tuple(
             Tensor([2.0 ** min(f + k, ptq.MAX_SCALE) for k in range(ERROR_SCALES)], device=device).realize()
@@ -363,8 +386,8 @@ def _least_error_sizes(
 
     def errors(x: Tensor) -> Tensor:
         rows = [
-            _errors(value, scales)
-            for pair, powers in zip(real.run_ops(ops, x), tried)
+            _errors(value, scales, bits)
+            for pair, powers, bits in zip(real.run_ops(ops, x), tried, widths[1:])
             for value, scales in zip(pair, powers)
         ]
         return Tensor.stack(*rows).realize()
@@ -376,8 +399,8 @@ def _least_error_sizes(
     # The first of the least, which is the coarsest: it holds more.
     chosen = total.argmin(axis=1).reshape(-1, 2)
     return [
-        tuple(INT8_MAX * 2.0 ** -min(f + int(k), ptq.MAX_SCALE) for f, k in zip(pair, steps))
-        for pair, steps in zip(first, chosen)
+        tuple(ptq.largest_held(min(f + int(k), ptq.MAX_SCALE), bits) for f, k in zip(pair, steps))
+        for pair, steps, bits in zip(first, chosen, widths[1:])
     ]
 
 
@@ -429,7 +452,9 @@ def _input_scale(samples: np.ndarray) -> int:
     return f
 
 
-def _table(op: RealOp, f_in: int, size_out: float) -> tuple[np.ndarray | None, int]:
+def _table(
+    op: RealOp, f_in: int, size_out: float, lowest: int = 0
+) -> tuple[np.ndarray | None, int]:
     """The activation table of a layer whose value is at scale ``f_in``, and
     the scale of what it gives."""
     if op.activation is None:
@@ -455,9 +480,84 @@ def _table(op: RealOp, f_in: int, size_out: float) -> tuple[np.ndarray | None, i
         raise QuantError("its activation is not finite everywhere on the int8 range")
     if not np.allclose(given, again, rtol=1e-4, atol=1e-6):
         raise QuantError("its activation is not a function of one value at a time")
-    f_out = ptq.scale_for(size_out)
+    f_out = ptq.scale_for(size_out, 8, lowest)
     by_point = dict(zip(points.tolist(), given.tolist()))
     return quant.table_from_function(lambda v: by_point[v], f_in, f_out), f_out
+
+
+#: A layer reading a wide tensor is given it only where its accumulator,
+#: from its int8 weights alone, stays below two to this. The bound of the
+#: spec, with the bias and the rescale's rounding, allows about one more bit.
+WIDE_READER_BITS = 28
+
+
+def _reader_bits(op: RealOp, max_bits: int) -> int:
+    """The widest tensor of at most ``max_bits`` bits that ``op`` can read."""
+    if op.kind == ADD:
+        return max_bits
+    if op.kind == LAYER_NORM:
+        if op.scale is not None:
+            return 8
+        n = op.gain.size
+        for bits in range(max_bits, 8, -1):
+            try:
+                quant.wide_layer_norm_bound(np.zeros(n, dtype=np.int32), 0, bits)
+                return bits
+            except QuantError:
+                continue
+        return 8
+    if op.kind in (CONV2D, LINEAR):
+        weight = np.asarray(op.weight, dtype=np.float64)
+        integers = ptq.quantize_values(weight, ptq.scale_for(np.abs(weight).max()))
+        rows = int(np.abs(integers.astype(np.int64)).reshape(len(integers), -1).sum(axis=1).max())
+        for bits in range(max_bits, 8, -1):
+            if quant.abs_max(bits) * rows < 1 << WIDE_READER_BITS:
+                return bits
+        return 8
+    # A join or a part copies; anything else reads int8 alone.
+    return max_bits if op.kind in (CONCAT, TAKE) else 8
+
+
+def _widths(ops: list[RealOp], max_bits: int) -> list[int]:
+    """The width of each tensor of the real model, the input first.
+
+    A tensor is wide where it has no activation and is written by an add, by
+    a convolution or dense layer that an add reads (what writes into a
+    residual stream), or by a product (the gate of a feed-forward layer); and
+    then as wide, up to ``max_bits``, as every layer that reads it allows. A
+    join and the tensors it joins have one width, and a part has its input's.
+    The model's input and output are int8.
+    """
+    n = len(ops)
+    widths = [8] * (n + 1)
+    if max_bits == 8:
+        return widths
+    added = {t for op in ops if op.kind == ADD for t in op.inputs}
+    for k, op in enumerate(ops):
+        if op.activation is not None or k + 1 == n:
+            continue
+        if op.kind in (ADD, PRODUCT) or (op.kind in (CONV2D, LINEAR) and k + 1 in added):
+            widths[k + 1] = max_bits
+    # Copies: a join or part and what it reads, which must be alike.
+    tied = [[t, k + 1] for k, op in enumerate(ops) if op.kind in (CONCAT, TAKE) for t in op.inputs]
+    for k, op in enumerate(ops):
+        if op.kind in (CONCAT, TAKE) and k + 1 != n:
+            widths[k + 1] = max_bits
+    readers: list[list[RealOp]] = [[] for _ in range(n + 1)]
+    for op in ops:
+        for t in op.inputs:
+            readers[t].append(op)
+    changed = True
+    while changed:
+        changed = False
+        for t in range(n + 1):
+            allowed = min([widths[t]] + [_reader_bits(op, max_bits) for op in readers[t]])
+            for a, b in tied:
+                if t in (a, b):
+                    allowed = min(allowed, widths[a], widths[b])
+            if allowed != widths[t]:
+                widths[t], changed = allowed, True
+    return widths
 
 
 @dataclass(frozen=True)
@@ -474,17 +574,30 @@ class _Choice:
     #: An embedding whose rows each fill the int8 range, which has no one
     #: scale; see `_convert`.
     rows: bool = False
+    bits: int = 8
 
 
 class _Conversion:
     """The int8 model, built a layer at a time."""
 
-    def __init__(self, ops: list[RealOp], input_shape: tuple[int, ...], input_scale: int) -> None:
+    def __init__(
+        self,
+        ops: list[RealOp],
+        input_shape: tuple[int, ...],
+        input_scale: int,
+        widths: Sequence[int] | None = None,
+        lowest: int = 0,
+    ) -> None:
         self.ops = ops
         self.shapes = [tuple(input_shape)] + [op.shape for op in ops]
+        #: The width each tensor of the real model is to have, and the lowest
+        #: scale any may.
+        self.widths = [8] * (len(ops) + 1) if widths is None else list(widths)
+        self.lowest = lowest
         self.steps: list[Step] = []
-        #: The scale of each tensor of the int8 model.
+        #: The scale and width of each tensor of the int8 model.
         self.scales = [input_scale]
+        self.bits = [8]
         self.choices: list[_Choice] = []
         #: For each tensor of the real model, its number in the int8 one.
         self.place = [0]
@@ -497,9 +610,14 @@ class _Conversion:
         """The scale of tensor ``t`` of the real model."""
         return self.scales[self.place[t]]
 
-    def step(self, layer, inputs: tuple[int, ...], scale: int) -> int:
+    def width(self, t: int) -> int:
+        """The width of tensor ``t`` of the real model, as held."""
+        return self.bits[self.place[t]]
+
+    def step(self, layer, inputs: tuple[int, ...], scale: int, bits: int = 8) -> int:
         self.steps.append((layer, inputs))
         self.scales.append(int(scale))
+        self.bits.append(int(bits))
         return len(self.steps)
 
     def at_scale(self, t: int, scale: int) -> int:
@@ -518,14 +636,16 @@ class _Conversion:
             self.choices[at] = replace(self.choices[at], pre_scale=scale, scale=scale)
             return held
         # A rescale: a convolution that does nothing else.
-        channels = self.shapes[t][0]
+        channels, bits = self.shapes[t][0], self.bits[held]
         params = ConvParams(
             np.ones((channels, 1, 1, 1), dtype=np.int8),
             np.zeros(channels, dtype=np.int32),
             finer,
             groups=channels,
+            input_bits=bits,
+            bits=bits,
         )
-        return self.step(ConvLayer(params), (held,), scale)
+        return self.step(ConvLayer(params), (held,), scale, bits)
 
 
 def _choose(
@@ -533,8 +653,10 @@ def _choose(
     sizes: list[tuple[float, float]],
     input_shape: tuple[int, ...],
     input_scale: int,
+    widths: Sequence[int] | None = None,
+    lowest: int = 0,
 ) -> _Conversion:
-    c = _Conversion(ops, input_shape, input_scale)
+    c = _Conversion(ops, input_shape, input_scale, widths, lowest)
     for k, (op, (size, size_out)) in enumerate(zip(ops, sizes)):
         try:
             _convert(c, op, size, size_out)
@@ -548,53 +670,59 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
     its value gets before its activation, and ``size_out`` after."""
     inputs = tuple(c.place[t] for t in op.inputs)
     given = [c.scale(t) for t in op.inputs]
+    read = [c.width(t) for t in op.inputs]
+    # The width of what it writes, and the lowest scale it may have.
+    bits, lowest = c.widths[len(c.place)], c.lowest
     f_x = given[0] if given else 0
     f_w, shift, table = None, 0, None
     if op.kind in (CONV2D, LINEAR):
-        q = ptq.quantize_layer(op.weight, op.bias, f_x, size)
+        q = ptq.quantize_layer(op.weight, op.bias, f_x, size, bits, lowest)
         f_w, shift, f_pre = q.f_w, q.shift, q.f_y
-        table, f_y = _table(op, f_pre, size_out)
+        table, f_y = _table(op, f_pre, size_out, lowest)
+        widths = dict(input_bits=read[0], bits=bits)
         if op.kind == LINEAR:
-            layer = DenseLayer(LinearParams(q.weight, q.bias, q.shift), table)
+            layer = DenseLayer(LinearParams(q.weight, q.bias, q.shift, **widths), table)
         else:
-            params = ConvParams(q.weight, q.bias, q.shift, op.stride, op.padding, op.groups)
+            params = ConvParams(
+                q.weight, q.bias, q.shift, op.stride, op.padding, op.groups, **widths
+            )
             layer = ConvLayer(params, table)
     elif op.kind == ADD:
-        f_pre = ptq.scale_for(size)
-        input_shifts, shift = ptq.add_shifts(*given, f_pre)
-        table, f_y = _table(op, f_pre, size_out)
-        layer = AddLayer(table, input_shifts, shift)
+        f_pre = ptq.scale_for(size, bits, lowest)
+        input_shifts, shift = ptq.add_shifts(*given, f_pre, lowest)
+        table, f_y = _table(op, f_pre, size_out, lowest)
+        layer = AddLayer(table, input_shifts, shift, tuple(read), bits)
     elif op.kind == CHANNEL_DOT:
         # A product of two values has both their scales, and a rescale shifts
         # by at least one bit.
-        f_pre = min(ptq.scale_for(size), sum(given) - 1)
-        if f_pre < 0:
-            raise QuantError("both of its inputs are at scale 0, which leaves no shift")
+        f_pre = min(ptq.scale_for(size, 8, lowest), sum(given) - 1)
+        if f_pre < lowest:
+            raise QuantError(f"its inputs are at scales {given}, which leaves no shift")
         shift = sum(given) - f_pre
         table, f_y = _table(op, f_pre, size_out)
         layer = DotLayer(DotParams(op.channels, shift, op.groups), table)
     elif op.kind == SOFTMAX_AVERAGE:
         # An average of the values has the values' scale.
         f_pre = given[1]
-        table, f_y = _table(op, f_pre, size_out)
+        table, f_y = _table(op, f_pre, size_out, lowest)
         weights = quant.softmax_weights(f_x, op.temperature)
         mask = None if op.mask is None else op.mask.astype(np.uint8)
         layer = SoftmaxLayer(SoftmaxParams(weights, op.shape[1:], mask), table)
     elif op.kind == PRODUCT:
         # As a channel dot's: a product has both scales.
-        f_pre = min(ptq.scale_for(size), sum(given) - 1)
-        if f_pre < 0:
-            raise QuantError("both of its inputs are at scale 0, which leaves no shift")
+        f_pre = min(ptq.scale_for(size, bits, lowest), sum(given) - 1)
+        if f_pre < lowest:
+            raise QuantError(f"its inputs are at scales {given}, which leaves no shift")
         shift = sum(given) - f_pre
-        table, f_y = _table(op, f_pre, size_out)
-        layer = ProductLayer(ProductParams(shift), table)
+        table, f_y = _table(op, f_pre, size_out, lowest)
+        layer = ProductLayer(ProductParams(shift, bits), table)
     elif op.kind == ROTARY:
         cos, sin = (
             np.rint(a * 2.0**ROTARY_SCALE).astype(np.int32) for a in (op.cos, op.sin)
         )
-        f_pre = min(ptq.scale_for(size), f_x + ROTARY_SCALE - 1)
+        f_pre = min(ptq.scale_for(size, 8, lowest), f_x + ROTARY_SCALE - 1)
         shift = f_x + ROTARY_SCALE - f_pre
-        table, f_y = _table(op, f_pre, size_out)
+        table, f_y = _table(op, f_pre, size_out, lowest)
         layer = RotaryLayer(RotaryParams(cos, sin, shift, op.half), table)
     elif op.kind == EMBEDDING:
         # The largest entry of the whole table, and not only of the rows the
@@ -617,11 +745,12 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
         layer = EmbeddingLayer(ptq.quantize_values(op.value, f_pre))
     elif op.kind == LAYER_NORM:
         f_pre = ptq.scale_for(size)
-        table, f_y = _table(op, f_pre, size_out)
+        table, f_y = _table(op, f_pre, size_out, lowest)
         scale = None if op.scale is None else op.scale.astype(np.int32)
-        layer = LayerNormLayer(ptq.quantize_layer_norm(op.gain, f_pre, scale), table)
+        params = ptq.quantize_layer_norm(op.gain, f_pre, scale, read[0])
+        layer = LayerNormLayer(params, table)
     elif op.kind == CONSTANT:
-        f_pre = f_y = ptq.scale_for(size)
+        f_pre = f_y = ptq.scale_for(size, 8, lowest)
         layer = ConstantLayer(ptq.quantize_values(op.value, f_pre))
     elif op.kind == CONCAT:
         # The coarsest of what is joined holds them all.
@@ -634,15 +763,18 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
     else:
         # A pooling leaves the scale as it is.
         f_pre = f_x
-        table, f_y = _table(op, f_pre, size_out)
+        table, f_y = _table(op, f_pre, size_out, lowest)
         if op.kind == MAX_POOL2D:
             layer = MaxPoolLayer(MaxPoolParams(op.kernel, op.stride, op.padding), table)
         else:
             assert op.kind == AVG_POOL2D
             params = quant.avg_pool_params(op.channels, op.kernel, op.stride, op.padding)
             layer, shift = ConvLayer(params, table), params.shift
-    c.place.append(c.step(layer, inputs, f_y))
-    c.choices.append(_Choice(c.place[-1], f_w, shift, f_pre, f_y))
+    if op.kind in (CONCAT, TAKE):
+        # A copy is as wide as what it copies.
+        bits = c.bits[inputs[0]]
+    c.place.append(c.step(layer, inputs, f_y, bits))
+    c.choices.append(_Choice(c.place[-1], f_w, shift, f_pre, f_y, bits=bits))
 
 
 # --------------------------------------------------------------------------
@@ -671,8 +803,9 @@ def _compare(ops, run, converted, sizes, samples, device) -> tuple[TensorReport,
             q = q.numpy()
             want = want.numpy().astype(np.float64)
             got = ptq.dequantize(got.numpy(), choice.scale).reshape(want.shape)
+            low, high = quant.int_range(choice.bits)
             counts[k] += q.size
-            saturated[k] += np.count_nonzero((q < INT8_MIN) | (q > INT8_MAX))
+            saturated[k] += np.count_nonzero((q < low) | (q > high))
             squares[k] += np.square(got - want).sum()
             magnitudes[k] += np.square(want).sum()
     for k, choice in enumerate(choices):
@@ -692,6 +825,7 @@ def _compare(ops, run, converted, sizes, samples, device) -> tuple[TensorReport,
             saturated=float(saturated[k] / counts[k]),
             error=float(np.sqrt(squares[k] / counts[k])),
             magnitude=float(np.sqrt(magnitudes[k] / counts[k])),
+            bits=choice.bits,
         )
         for k, (op, choice, (size, _)) in enumerate(zip(ops, choices, sizes))
     )
@@ -767,6 +901,7 @@ def quantize(
     score: Callable[[Quantized], float] | None = None,
     input_scale: int | None = None,
     channel_numbers: int = 1,
+    max_bits: int = 8,
     batch: int = 100,
     device: str | None = None,
 ) -> Quantized:
@@ -794,6 +929,15 @@ def quantize(
     is held divided by a whole number of up to that, the larger the channel
     the larger the number, so that the few do not cost the others their
     precision. Nothing is approximated by it, and the proof costs the same.
+
+    ``max_bits`` above 8 is the other way, of quantization spec v1: the
+    residual stream is held in wider integers, of up to that many bits, so
+    that its few large values and its many small ones both fit. What is made
+    wide is every add's output, what a convolution or dense layer writes into
+    an add, and a gated product, where none has an activation, each as wide
+    as the layers that read it allow: see `_widths`. A scale may then be
+    below 0. The weights stay int8, and so do every other tensor and the
+    model's input and output. It cannot be given with ``channel_numbers``.
 
     ``input_scale`` is the input's number of fractional bits: an int8 ``v``
     stands for ``v * 2**-input_scale``. By default it is the largest that
@@ -824,6 +968,12 @@ def quantize(
 
     if not isinstance(channel_numbers, int) or isinstance(channel_numbers, bool) or channel_numbers < 1:
         raise QuantError(f"channel_numbers must be a positive integer, got {channel_numbers!r}")
+    max_bits = quant.check_bits(max_bits, "max_bits")
+    if max_bits > 8 and channel_numbers > 1:
+        raise QuantError(
+            "channel_numbers and max_bits are two ways of holding a residual stream; give one"
+        )
+    lowest = quant.MIN_SCALE if max_bits > 8 else 0
 
     batch = min(batch, len(samples))
     ops, output = real.record_real(model, Tensor(samples[:batch], device=device))
@@ -859,18 +1009,19 @@ def quantize(
         # It must still be the same model.
         _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
 
+    widths = _widths(ops, max_bits)
     numbers = [p for p in percentiles if p != LEAST_ERROR]
     if LEAST_ERROR in percentiles and 100.0 not in numbers:
         numbers.append(100.0)
     sizes = _measure(ops, run, samples, numbers, device)
     if LEAST_ERROR in percentiles:
         sizes[LEAST_ERROR] = _least_error_sizes(
-            ops, samples, sizes[100.0], batch, device, before
+            ops, samples, sizes[100.0], batch, device, before, widths, lowest
         )
     shape = tuple(samples.shape[1:])
     best, best_score, scores = None, None, {}
     for p in percentiles:
-        converted = _choose(ops, sizes[p], shape, input_scale)
+        converted = _choose(ops, sizes[p], shape, input_scale, widths, lowest)
         description = export(model_from_steps(converted.steps), shape, vocab=vocab, device=device)
         scales = dict(zip(description.shapes, converted.scales, strict=True))
         candidate = Quantized(description, scales, Report(len(samples), p, {}, ()))

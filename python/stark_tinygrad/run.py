@@ -80,14 +80,18 @@ class Witness:
         run_dir.mkdir(parents=True, exist_ok=True)
         x = self.x.reshape(-1)
         arrays = {description.input_name: x}
+        # A tensor's elements are int8, or int16 where it is wide; so is the
+        # saturated value of the operation that writes it.
+        held = {name: quant.numpy_dtype(bits) for name, bits in description.bits.items()}
         for op, layer in zip(description.ops, self.layers):
             arrays[op.output] = layer.y
             if op.kind not in MOVING_KINDS:
                 arrays[f"{op.name}.pre"] = layer.pre
+                held[f"{op.name}.pre"] = held[op.output]
             for part in hint_parts(op):
                 arrays[f"{op.name}.{part}"] = getattr(layer, part)
         for key, array in arrays.items():
-            expected = np.int64 if key.rsplit(".", 1)[-1] in ALL_HINT_PARTS else np.int8
+            expected = np.int64 if key.rsplit(".", 1)[-1] in ALL_HINT_PARTS else held[key]
             if key == description.input_name and description.vocab is not None:
                 # Token ids.
                 expected = np.int32
@@ -110,6 +114,7 @@ def _same_params(a, b, kind: str) -> bool:
     if kind == MAX_POOL2D:
         return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
     same = a.shift == b.shift and np.array_equal(a.weight, b.weight) and np.array_equal(a.bias, b.bias)
+    same = same and (a.input_bits, a.bits) == (b.input_bits, b.bits)
     if kind == CONV2D:
         same = same and (a.stride, a.padding, a.groups) == (b.stride, b.padding, b.groups)
     return same
@@ -155,7 +160,7 @@ def run(
             f"the model was exported for an input of shape {description.input_shape}, "
             f"not {tuple(x.shape)}"
         )
-    recorded = record(model, x)
+    recorded = record(model, x, description.input_bits)
     if len(recorded.ops) != len(description.ops):
         raise QuantError("the model applied a different number of layers than its description has")
     tensor_index = {name: i for i, name in enumerate(description.shapes)}

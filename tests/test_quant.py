@@ -382,7 +382,11 @@ def test_malformed_layers_are_rejected(weight, bias, shift):
 
 def test_shift_from_scales():
     assert Q.shift_from_scales(7, 4, 5) == 6
-    for bad in [(3, 2, 5), (3, 2, 6), (-1, 4, 1), (3, 2.0, 1)]:
+    # In spec v1 a scale may be below 0, down to MIN_SCALE.
+    assert Q.shift_from_scales(-1, 4, 1) == 2
+    assert Q.shift_from_scales(Q.MIN_SCALE, 30, -3) == 9
+    low = Q.MIN_SCALE - 1
+    for bad in [(3, 2, 5), (3, 2, 6), (low, 30, 1), (3, low, -30), (3, 2, low), (3, 2.0, 1)]:
         with pytest.raises(QuantError):
             Q.shift_from_scales(*bad)
 

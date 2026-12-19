@@ -130,6 +130,37 @@ def test_a_small_laya_is_quantized_and_runs_as_int8(reference, tmp_path):
     assert np.array_equal(out.numpy().reshape(-1), ints[1].reshape(-1))
 
 
+def test_a_small_laya_is_quantized_with_a_wide_stream(reference):
+    """Spec v1: the stream, what writes into it and the gates at 16 bits."""
+    model = small(reference)
+    rng = np.random.default_rng(8)
+    samples = rng.integers(3, 50, (48, 12))
+    quantized = st.quantize(model, samples[:24], percentile=100.0, max_bits=16, batch=24)
+    description = quantized.description
+    assert description.spec_id == "stark-tinygrad-quant-v1"
+    wide = [(op.kind, description.bits[op.output]) for op in description.ops if description.bits[op.output] > 8]
+    # Four layers of the encoder and two of the head: an add after attention
+    # and one after the feed-forward layer in each, and what writes into them.
+    kinds = [kind for kind, _ in wide]
+    assert kinds.count("add") == 13 and kinds.count("product") == 4 and kinds.count("conv2d") == 12
+    read_wide = {op.kind for op in description.ops if any(description.bits[t] > 8 for t in op.inputs)}
+    assert read_wide == {"add", "conv2d", "layer_norm"}
+    assert all(t.bits == description.bits[t.tensor] for t in quantized.report.tensors)
+
+    ids = quantized.to_input(samples[:16])
+    ints = quantized.evaluate(ids)
+    reals = model(Tensor(samples[:16].astype(np.int32))).numpy().reshape(16, -1)
+    got = quantized.to_real(ints).reshape(16, -1)
+    # 13 of 16 agreed when this was written.
+    assert np.corrcoef(got.ravel(), reals.ravel())[0, 1] > 0.99
+    assert (got.argmax(axis=1) == reals.argmax(axis=1)).mean() >= 0.75
+
+    # The run a proof would take. Saving, loading and chains of wide
+    # tensors are in test_wide_tensors.py, on smaller models.
+    y, _ = st.run(quantized.model, Tensor(ids[0]), description)
+    assert np.array_equal(y.numpy().reshape(-1), ints[0].reshape(-1))
+
+
 def test_the_encoders_stream_begins_at_a_layer_normalization(reference):
     """The embedding is normalized, and that is the first tensor of the
     residual stream. A layer normalization writing into a stream has its gains

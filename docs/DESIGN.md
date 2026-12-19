@@ -671,16 +671,19 @@ Measured on the development machine with the draft parameters, milestone 8 again
 - **Columns still grow with depth, at about a quarter of the rate.** They would stop growing only with no limit on table height. That was measured too: the ResNet-20 shape then has 680 columns and an 807 kB proof, and takes 659 ms and 1,072 MB where the limit gives 394 ms and 718 MB.
 - **With no table taller than an operation's own**, the prover is as fast as with a table for every operation, and the ResNet-20 shape's proof is 1,326 kB.
 
-## Quantization spec v0
+## Quantization spec v1
 
 This is the exact integer semantics that both the tinygrad run and the constraints implement. The pure-numpy reference in `quant.py` is normative: where prose and reference disagree, fix the prose.
+
+**v1 and v0.** Spec v1 came with milestone 25, under the owner's approval of the plan in [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md). It adds two things to v0: a tensor may be 9 to 16 bits wide, and a scale may be below zero. Every model of v0 is a model of v1 that computes the same. A model that uses neither is still written as `stark-tinygrad-quant-v0`, so its files are as they were. The prover proves v0 alone until milestone 25's prover steps; it refuses a model of v1.
 
 ### Values
 
 | Quantity | Type | Meaning |
 | --- | --- | --- |
 | Weights and activations | Signed 8-bit integer in \[−128, 127\] | Symmetric quantization: the zero point is always 0 |
-| Scale of a tensor | A non-negative integer f, its number of fractional bits | Real value = integer × 2^(−f) |
+| A wide tensor (v1) | Signed integer of b bits, 9 ≤ b ≤ 16, in \[−2^(b−1), 2^(b−1) − 1\]; held as int16 | What writes it saturates at its bounds, and has no activation. Weights stay int8. |
+| Scale of a tensor | An integer f, its number of fractional bits: at least 0 in v0, at least −24 in v1 | Real value = integer × 2^(−f) |
 | Bias | Signed 32-bit integer | Stored at scale f\_w + f\_x, so it adds directly to the accumulator. Its magnitude counts against the accumulator bound. |
 | Accumulator | Signed 32-bit integer | Must satisfy the bound below, which keeps it well inside int32 |
 
@@ -699,6 +702,8 @@ q = \left\lfloor \frac{acc + 2^{s-1}}{2^{s}} \right\rfloor, \qquad y = \min(\max
 ```
 
 The floor is toward negative infinity, which is Python's `//` and an arithmetic right shift, not C's truncating division. The effect is round-half-up.
+
+**Widths (v1).** What ends in a rescale may write a wide tensor of b bits: a dense layer, a convolution, an add and a product. It saturates at −2^(b−1) and 2^(b−1) − 1 in place of −128 and 127, and has no activation table. A join and a part copy: what they write is as wide as what they read, and what a join reads is of one width. A dense layer, a convolution, an add and a layer normalization may read a wide tensor; each is told the widths it reads, and its bounds use them. Everything else reads int8 alone: a product, a rotary, a channel dot, a softmax, a pooling and an activation. A model's input is int8 or token ids, and its output int8; a segment of a chain may begin or end at a wide tensor.
 
 **Activation.** y = T\[x + 128\], where T is a 256-entry int8 table stored in the model description, so entry 0 is the value for x = −128. For ReLU the entry for x is max(x, 0). For any other function g, with input scale f\_in and output scale f\_out, the entry for x is saturate(⌊g(x · 2^(−f\_in)) · 2^(f\_out) + 0.5⌋), computed once at export in float64. That is round-half-up, the same rule as the rescale. The stored table values are normative, not the formula, so floating-point differences between machines cannot affect a proof.
 
@@ -781,6 +786,19 @@ q_k = \left\lfloor \frac{2 (n a_k x_k - m) \, g_k + d}{2 d} \right\rfloor, \qqua
 - **The scales let a tensor hold its channels at different scales.** Channel k stands for a\_k · x\_k. Where a residual stream keeps the same a\_k throughout, its adds are as they were, the layers that write to it have their rows of weights divided by a\_k, and only the normalizations that read it need to know. All 1, they change nothing. `ptq.channel_scales` chooses them. DeiT-Tiny needs them for a few channels that are far larger than the rest.
 - **The bounds are in** [the section below](#accumulator-bound). `ptq.quantize_layer_norm` chooses the largest shift up to 6 that they allow.
 
+**Layer normalization of a wide tensor (v1).** Every channel's scale is 1, and none is stored. For each position, with x of b bits:
+
+```latex
+m = \sum_k x_k, \quad Q = \sum_k x_k^2, \quad \sigma = \left\lfloor \sqrt{n Q - m^2} \right\rfloor + 1, \quad t = \max(0, \mathrm{bits}(\sigma) - 12)
+```
+
+```latex
+\sigma' = \lfloor \sigma / 2^t \rfloor, \quad N_k = \left\lfloor \frac{n x_k - m + \lfloor 2^{t-1} \rfloor}{2^t} \right\rfloor, \quad d = \sigma' \, 2^{s}, \quad y_k = T\left[\min\left(\max\left(\left\lfloor \frac{2 N_k g_k + d}{2 d} \right\rfloor, -128\right), 127\right)\right]
+```
+
+- **bits(σ) is its bit length**, and ⌊2^(t−1)⌋ is 0 where t is 0. The position's shift t brings the divisor down to 12 bits and the numerators with it, rounded to nearest, halves up, so that the division fits the field however large the variance. With t = 0 this is the operation above with every scale 1. The output is int8, and is looked up in its activation table as above.
+- **Its bounds**: n Q − m² below 2^52, which with 16 bits is up to 2,047 channels; and 2 · max|g| · (⌊√((n − 1) · 2^24)⌋ + 2) + 258 · 2^(12 + s) at most 2^30 − 2, for the division. No channel is more than √(n − 1) standard deviations from the mean, which is what bounds the numerators.
+
 **Joins, parts and constants**, added to the spec at milestone 21 under the approval of the plan in [`TRANSFORMERS.md`](TRANSFORMERS.md). None of them computes anything, and none has an activation or a scale to choose. A (channels, height, width) tensor is a matrix of channels by positions here, and each works along one of the two:
 
 - **A join** takes two tensors or more. By channels, they have one height and width, and the output has the channels of each in turn. By positions, they have as many channels, and each channel of the output has its positions from each tensor in turn, in row-major order.
@@ -806,7 +824,7 @@ Each of these was confirmed by running the pinned release at milestone 1, on the
 
 Weights are public and fixed, so the bound uses them instead of a worst case. For every output element the exporter computes:
 
-- A = 128 · Σ|w\_i| + |b|, which bounds |acc| because every |x\_i| ≤ 128.
+- A = 128 · Σ|w\_i| + |b|, which bounds |acc| because every |x\_i| ≤ 128. For an input of b bits (v1), 2^(b−1) in place of 128; for an add, 2^(b−1) shifted by each input's shift.
 - T = A + 2^(s−1), which bounds |acc + 2^(s−1)|.
 - Q = ⌈T / 2^s⌉, which bounds |q|, and B\_q, the smallest signed bit width that holds ±Q: one more than the bit length of Q.
 
