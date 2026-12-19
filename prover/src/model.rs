@@ -1755,6 +1755,10 @@ pub struct NormOp {
     pub bound: NormBound,
     /// The activation table: entry `x + 128` is the output for input `x`.
     pub table: Vec<i8>,
+    /// The width of the tensor read: 8 for int8. A layer normalization of a
+    /// wide tensor has every scale 1, and shifts each position's divisor and
+    /// numerators right to bring the divisor below 2^12.
+    pub input_bits: u32,
 }
 
 /// What a layer normalization's values can reach, for any int8 input.
@@ -1779,6 +1783,71 @@ pub const NORM_SQUARES_BITS: u32 = 30;
 pub const NORM_SUM_BYTES: u32 = 3;
 /// `n * q` is below two to this.
 const NORM_VARIANCE_BITS: u32 = 2 * NORM_ROOT_BITS;
+
+/// A layer normalization of a wide tensor brings each position's divisor
+/// below two to this, shifting the numerators right with it (spec v1).
+pub const WIDE_NORM_DIVISOR_BITS: u32 = 12;
+/// For a wide tensor, `n * q - m^2` is below two to this. It is wider than
+/// the field: the prover holds it in bytes.
+pub const WIDE_NORM_VARIANCE_BITS: u32 = 52;
+/// The largest the division's two sides may be, for any layer normalization.
+const NORM_DIVISION_MAX: u64 = (1 << 30) - 2;
+
+/// The bounds of a layer normalization of a tensor of `input_bits` bits, or
+/// an error if it cannot be proved: `quant.wide_layer_norm_bound`.
+///
+/// With `n` channels each at most `2^(b-1)` in size, `n * q - m^2` is at most
+/// `n^2 * 2^(2b-2)`. A channel is no further from the mean than `sqrt(n - 1)`
+/// standard deviations, so after the position's shift a numerator is below
+/// `sqrt(n - 1) * 2^12 + 1`, whatever the input.
+pub fn wide_norm_bound(gain: &[i32], shift: u32, input_bits: u32) -> Result<NormBound, ModelError> {
+    check_bits("a layer normalization", input_bits)?;
+    let n = gain.len() as u64;
+    if n == 0 {
+        return err("a layer normalization has a gain for each of its channels");
+    }
+    if shift >= MAX_RESCALE_BITS {
+        return err(format!(
+            "a layer normalization's shift is below {MAX_RESCALE_BITS}, not {shift}"
+        ));
+    }
+    let top = 1u128 << (input_bits - 1);
+    let variance = (n as u128) * (n as u128) * top * top;
+    if variance >= 1 << WIDE_NORM_VARIANCE_BITS {
+        return err(format!(
+            "a layer normalization of {n} channels of {input_bits} bits cannot be proved: its \
+             variance can need more than {WIDE_NORM_VARIANCE_BITS} bits"
+        ));
+    }
+    let root = (variance as u64).isqrt();
+    let per_gain = ((n - 1) << (2 * WIDE_NORM_DIVISOR_BITS)).isqrt() + 2;
+    let largest = gain
+        .iter()
+        .map(|g| g.unsigned_abs() as u64)
+        .max()
+        .unwrap_or(0);
+    let numerator = largest.saturating_mul(per_gain);
+    let reach = numerator
+        .saturating_mul(2)
+        .saturating_add(258 * ((1u64 << WIDE_NORM_DIVISOR_BITS) << shift));
+    if reach > NORM_DIVISION_MAX {
+        return err(format!(
+            "a layer normalization cannot be proved: its division can reach {reach}, more than \
+             {NORM_DIVISION_MAX}. Reduce the gains and the shift together"
+        ));
+    }
+    Ok(NormBound {
+        root,
+        numerator,
+        bits: u64::BITS - reach.leading_zeros(),
+    })
+}
+
+/// How far a position of a wide layer normalization is shifted right: by as
+/// many bits as its divisor, `root + 1`, has past twelve.
+pub fn wide_position_shift(root: i64) -> u32 {
+    (u64::BITS - ((root + 1) as u64).leading_zeros()).saturating_sub(WIDE_NORM_DIVISOR_BITS)
+}
 
 /// The bounds of a layer normalization, or an error if it cannot be proved.
 ///
@@ -1865,11 +1934,35 @@ impl NormOp {
         shift: u32,
         table: Vec<i8>,
     ) -> Result<Self, ModelError> {
+        let bound =
+            norm_bound(&scale, &gain, shift).map_err(|e| ModelError(format!("{name}: {e}")))?;
+        Self::with_bound(
+            name,
+            [input, output],
+            positions,
+            scale,
+            gain,
+            shift,
+            bound,
+            table,
+        )
+    }
+
+    /// The operation with its bound, which is checked to hold.
+    #[allow(clippy::too_many_arguments)]
+    fn with_bound(
+        name: &str,
+        [input, output]: [&str; 2],
+        positions: usize,
+        scale: Vec<i32>,
+        gain: Vec<i32>,
+        shift: u32,
+        bound: NormBound,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
         for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
             check_name(what, text)?;
         }
-        let bound =
-            norm_bound(&scale, &gain, shift).map_err(|e| ModelError(format!("{name}: {e}")))?;
         let channels = scale.len();
         if positions == 0
             || channels
@@ -1892,7 +1985,48 @@ impl NormOp {
             shift,
             bound,
             table,
+            input_bits: INT8_BITS,
         })
+    }
+
+    /// A layer normalization of a tensor of `input_bits` bits, 9 to 16: every
+    /// scale 1, and its bound the one for that width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wide(
+        name: &str,
+        input: &str,
+        output: &str,
+        positions: usize,
+        gain: Vec<i32>,
+        shift: u32,
+        input_bits: u32,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
+        if input_bits <= INT8_BITS {
+            return err(format!(
+                "{name}: a layer normalization of a wide tensor reads 9 to 16 bits, not {input_bits}"
+            ));
+        }
+        let bound = wide_norm_bound(&gain, shift, input_bits)
+            .map_err(|e| ModelError(format!("{name}: {e}")))?;
+        let scale = vec![1; gain.len()];
+        let mut op = Self::with_bound(
+            name,
+            [input, output],
+            positions,
+            scale,
+            gain,
+            shift,
+            bound,
+            table,
+        )?;
+        op.input_bits = input_bits;
+        Ok(op)
+    }
+
+    /// Whether it reads a wide tensor.
+    pub fn is_wide(&self) -> bool {
+        self.input_bits > INT8_BITS
     }
 
     /// Elements of the tensor read, and of the tensor written.
@@ -1901,11 +2035,11 @@ impl NormOp {
     }
 
     /// The sums of one position.
-    pub fn sums(&self, x: &[i8], position: usize) -> NormSums {
+    pub fn sums<T: Copy + Into<i64>>(&self, x: &[T], position: usize) -> NormSums {
         let scaled = (0..self.channels)
-            .map(|k| self.scale[k] as i64 * x[k * self.positions + position] as i64);
+            .map(|k| self.scale[k] as i64 * x[k * self.positions + position].into());
         let (sum, squares) = scaled.fold((0, 0), |(m, q), v| (m + v, q + v * v));
-        let variance = (self.channels as i64 * squares - sum * sum) as u64;
+        let variance = (self.channels as i128 * squares as i128 - (sum as i128).pow(2)) as u64;
         NormSums {
             sum,
             squares,
@@ -1913,15 +2047,33 @@ impl NormOp {
         }
     }
 
+    /// How far a position whose root is `root` is shifted right: 0 for
+    /// int8, and for a wide tensor as far as its divisor has bits past 12.
+    pub fn position_shift(&self, root: i64) -> u32 {
+        match self.is_wide() {
+            true => wide_position_shift(root),
+            false => 0,
+        }
+    }
+
+    /// The deviation channel `k` holding `x` has in a position of sum `sum`
+    /// and root `root`: `n * a_k * x - m`, shifted right by the position's
+    /// shift and rounded to nearest, halves up, for a wide tensor.
+    pub fn deviation(&self, k: usize, x: i64, sum: i64, root: i64) -> i64 {
+        let whole = self.channels as i64 * self.scale[k] as i64 * x - sum;
+        let t = self.position_shift(root);
+        (whole + ((1i64 << t) >> 1)) >> t
+    }
+
     /// The numerator for channel `k` holding `x`, where the position's sum
-    /// is `sum`.
+    /// is `sum`, for an int8 tensor. See [`Self::deviation`] for either.
     pub fn numerator(&self, k: usize, x: i64, sum: i64) -> i64 {
         (self.channels as i64 * self.scale[k] as i64 * x - sum) * self.gain[k] as i64
     }
 
-    /// The divisor for a position whose root is `root`.
+    /// The divisor for a position whose root is `root`, after its shift.
     pub fn divisor(&self, root: i64) -> i64 {
-        (root + 1) << self.shift
+        ((root + 1) >> self.position_shift(root)) << self.shift
     }
 }
 
@@ -2323,6 +2475,7 @@ impl Op {
         match self {
             Op::Linear(op) => vec![Some(op.input_bits)],
             Op::Add(op) => op.input_bits.map(Some).to_vec(),
+            Op::Norm(op) => vec![Some(op.input_bits)],
             Op::Copy(op) => vec![None; op.inputs.len()],
             _ => vec![Some(INT8_BITS); self.input_names().len()],
         }
@@ -2598,7 +2751,9 @@ impl Model {
                             "operation {:?} reads {name:?}, a tensor of {bits} bits, and is \
                              made for one of {want}{}",
                             op.name(),
-                            match bits > INT8_BITS && !matches!(op, Op::Linear(_) | Op::Add(_)) {
+                            match bits > INT8_BITS
+                                && !matches!(op, Op::Linear(_) | Op::Add(_) | Op::Norm(_))
+                            {
                                 true => ": it reads int8 alone",
                                 false => "",
                             }
@@ -3126,16 +3281,6 @@ impl Model {
                 .and_then(|t| t.bits)
                 .unwrap_or(INT8_BITS)
         };
-        for op in &json.operations {
-            if let OperationJson::LayerNorm { name, input, .. } = op {
-                if bits_of(input) > INT8_BITS {
-                    return err(format!(
-                        "{name}: this prover does not yet prove a layer normalization of a wide \
-                         tensor"
-                    ));
-                }
-            }
-        }
 
         // Each archive holds exactly the arrays of every operation.
         let mut weight_keys = Vec::new();
@@ -3173,9 +3318,14 @@ impl Model {
                     weight_keys.extend(["cos", "sin"].map(|part| format!("{name}.{part}")));
                     continue;
                 }
-                // No wiring either, but two integers for each channel.
-                OperationJson::LayerNorm { .. } => {
-                    weight_keys.extend(["scale", "gain"].map(|part| format!("{name}.{part}")));
+                // No wiring either, but two integers for each channel. A
+                // wide tensor's has every scale 1, and none is written.
+                OperationJson::LayerNorm { input, .. } => {
+                    let parts: &[&str] = match bits_of(input) {
+                        INT8_BITS => &["scale", "gain"],
+                        _ => &["gain"],
+                    };
+                    weight_keys.extend(parts.iter().map(|part| format!("{name}.{part}")));
                     continue;
                 }
                 // A max pooling has wiring and no weights.
@@ -3606,12 +3756,18 @@ impl Model {
                         }
                         Ok(array.data.iter().map(|&v| v as i32).collect())
                     };
-                    let (scale, gain) = (read("scale")?, read("gain")?);
                     let table = int8_table(table)?;
-                    ops.push(
-                        NormOp::new(name, input, output, positions, scale, gain, *shift, table)?
-                            .into(),
-                    );
+                    let norm = match bits_of(input) {
+                        INT8_BITS => {
+                            let (scale, gain) = (read("scale")?, read("gain")?);
+                            NormOp::new(name, input, output, positions, scale, gain, *shift, table)?
+                        }
+                        bits => {
+                            let gain = read("gain")?;
+                            NormOp::wide(name, input, output, positions, gain, *shift, bits, table)?
+                        }
+                    };
+                    ops.push(norm.into());
                     output_shapes.push(vec![channels, h, w]);
                 }
                 OperationJson::Concat {
@@ -3953,7 +4109,7 @@ impl LayerWitness {
     /// Everything that follows from the sums and roots of a layer
     /// normalization's positions: the division, the saturation and the
     /// activation.
-    pub fn from_norm_sums(op: &NormOp, x: &[i8], sums: Vec<NormSums>) -> Self {
+    pub fn from_norm_sums(op: &NormOp, x: &[i64], sums: Vec<NormSums>) -> Self {
         assert_eq!((x.len(), sums.len()), (op.n(), op.positions));
         let pre: Vec<i64> = x
             .iter()
@@ -3962,7 +4118,7 @@ impl LayerWitness {
                 let (k, position) = (at / op.positions, at % op.positions);
                 let NormSums { sum, root, .. } = sums[position];
                 let divisor = op.divisor(root);
-                let numerator = op.numerator(k, x as i64, sum);
+                let numerator = op.deviation(k, x, sum, root) * op.gain[k] as i64;
                 (2 * numerator + divisor)
                     .div_euclid(2 * divisor)
                     .clamp(-128, 127)
@@ -4057,9 +4213,9 @@ impl LayerWitness {
             }
             Op::Norm(norm) => {
                 let sums = (0..norm.positions)
-                    .map(|position| norm.sums(&inputs[0], position))
+                    .map(|position| norm.sums(&wide[0], position))
                     .collect();
-                Self::from_norm_sums(norm, &inputs[0], sums)
+                Self::from_norm_sums(norm, &wide[0], sums)
             }
             // A join or a part copies values of any width.
             Op::Copy(copy) => Self {

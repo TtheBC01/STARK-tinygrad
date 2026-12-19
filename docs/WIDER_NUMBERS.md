@@ -339,6 +339,51 @@ are refused with a message that says so.
   Each operation in `model.json` takes its widths from the tensors it reads and writes, so a
   width changed there alone is another model, not a broken one.
 
+## Step 4: as built
+
+The layer normalization of a wide tensor is proved as the section below designs it, in the layer
+norm and root tables, each with `wide: true`: a model's wide layer normalizations share tables of
+their own, and an operation's two tables must be of one kind, which the verifier checks.
+
+- **A position's values reach its elements in two tuples of the bus**, from the root table to the
+  element rows: the offset sum and the three sums of the bytes' products, and the divisor with 2^t,
+  2^max(0, t − 9) and ⌊2^(t−1)⌋. A tuple holds five values. Each element row holds 2^(15−t) too,
+  and proves it from 2^t: their product is 2^15, which has one answer where 2^t is a power of two
+  up to 2^15, as the root table sees to. 2^18 / B_t is 2^max(0, t − 9), and the bound's check is
+  N' · 2^max(0, t − 9) + 2^18 below 2^19, the design's (N' + B_t) · (2^18 / B_t) multiplied out.
+- **A carry of the root's equation is held with an offset of 2^14, in 15 bits**: what the design's
+  bound of 2^14 in size takes. A column with 2,047 channels reaches about 2^21.4, and its carry
+  about 2^13.4.
+- **A padding row** of the layer norm table is a position of one zero divided by one, and of the
+  root table the root of zero shifted by nothing: every equation holds there with real lookups.
+- **The witness is as step 1 wrote it**: each position's sum, sum of squares and root. The prover
+  works from the bytes of the elements, and does not use the sum of squares.
+- **The tests** forge each value in turn with everything else following it, laid out as the field
+  holds it, so that only the check meant to see the forgery can: a false byte, a false sum of any
+  of the three, a false root, another shift than the position's at each edge, the second quotient
+  2^(31−t) away at t = 14 in a position of 1,500 channels, and a false quotient where it saturates
+  and where it does not. Then, for each equation, a forgery that breaks it alone, with the value it
+  ties given as an adversary would: an element that is not its bytes, a running sum off inside a
+  position, a row holding another divisor or shift than its position, a sum off with its root
+  following, a remainder of 2^t or more, a bound that is not the numerator's, distances given as
+  zero, a false root with its distances in range, selectors that are not bits (−2, 7, −7 and 2 on
+  shifts 1 to 4 give every value a shift gives), a divisor or shifted divisor not from the root,
+  and a shifted divisor below its least.
+- **The searches for second answers**, at t = 14 with 1,500 channels: a numerator 512 · 2^17 more
+  with a remainder 512 less has its bound by the shift one more than the honest one's modulo p,
+  and with gains that are multiples of 16 a quotient whose division holds; the numerator's range
+  refuses it. A remainder `s · 2^30` modulo p, whose scaled copy `s` is below 2^15, never comes with
+  a numerator and a bound in range but the honest one's: the search finds none, so at that shift
+  the remainder's own range check is not what refuses one. It stays, as the design has it.
+- **Each condition removed in turn.** Of the 21 equations and 20 sets of range lookups, all but
+  seven are each the only thing that refuses one of the tests' forgeries. The seven are range
+  checks on values that other checks tie down as well: the element's shift remainder (the search
+  above finds no forgery without it), the root's remainder (the same argument), and the four bytes
+  of the three sums, of the offset sum and of the root. Without one of those five the limbs could
+  be field elements that still recompose to the value the bus carries; whether some choice of them
+  satisfies all eight columns of the equation in bytes with carries in range has not been searched,
+  and no test refuses such a forgery. They stay, as the design has them.
+
 ## The wide layer normalization's constraints
 
 Written in step 1, before any of it is built: the prover steps build it as it stands here, or
@@ -387,8 +432,8 @@ n · S0 + 2^9 · n · S1 + 2^16 · n · S2 = m_z² + ρ² + a,        0 ≤ a �
   carry out: column k plus the carry in is 2^8 times the carry out, and the last carry out is 0.
   n is a constant of the operation. 2^9 · S1 is 2 · S1 a byte up, and 2^16 · S2 two bytes up.
 - A column is below 2^21.4 in size with 2,047 channels (the test
-  `test_wide_layer_norm_columns_stay_inside_the_field` adds it up), so a carry is below 2^14,
-  and is looked up there. Each column's equation then holds over the integers, and so does the
+  `test_wide_layer_norm_columns_stay_inside_the_field` adds it up), so a carry is below 2^14
+  in size, about 2^13.4, and is checked as that: 15 bits with an offset of 2^14. Each column's equation then holds over the integers, and so does the
   sum of them.
 - With the field alone, without the bytes, a search of 65,536 candidates for ρ finds hundreds that
   satisfy the equation modulo p. With them it finds the root alone.
@@ -434,7 +479,9 @@ what matter, and they gain about half again: the estimate of 6% of a block, in
 
 **The tables it needs**: the bytes; the int8 range; 2^14 signed for the carries; 2^15 for the
 remainders and their scaled copies; 2^19 for N' and its scaled copy; 2^12 for σ'. Which of these
-are existing tables, and which are shared, is for the prover steps to settle.
+are existing tables, and which are shared, is for the prover steps to settle. Step 4 settled it:
+each is byte limbs in the one Range table of 256 rows, with the top limb scaled where it has fewer
+than 8 bits, as every other range check of the prover is.
 
 ## What was weighed and not proposed
 
@@ -458,7 +505,8 @@ are existing tables, and which are shared, is for the prover steps to settle.
 - **`witness.npz` and `io.npz`**: a wide tensor is an int16 array. A model's public input and
   output are as now.
 - **`commitment.json`**: a rescale table has `bits`, the width of what it writes; an activation
-  table has `bits`; the table list gains the wide layer normalization's table. A chain's commitment
+  table has `bits`; the table list gains the wide layer normalization's table. As built, that is
+  the `layer_norm` and `root` tables with `wide: true`. A chain's commitment
   gives each boundary's width.
 - **`proof.bin`**: unchanged for one model. A chain's proof holds a boundary of a wide tensor as
   16-bit values, which takes its format from version 1 to 2.

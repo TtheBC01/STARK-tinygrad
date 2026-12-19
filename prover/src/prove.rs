@@ -352,8 +352,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut checks: Vec<Group<CheckShape>> = Vec::new();
     let mut dots: Vec<Group<CheckShape>> = Vec::new();
     let mut softmaxes: Vec<Group<u32>> = Vec::new();
-    let mut norms: Vec<Group<u32>> = Vec::new();
-    let mut roots: Vec<Group<()>> = Vec::new();
+    let mut norms: Vec<Group<(u32, bool)>> = Vec::new();
+    let mut roots: Vec<Group<bool>> = Vec::new();
     let mut divisions: Vec<Group<u32>> = Vec::new();
     let mut rescales: Vec<Group<(Matmul, u32, u32, u32)>> = Vec::new();
     let mut adds: Vec<Group<[u32; 2]>> = Vec::new();
@@ -431,8 +431,9 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                 join(&mut divisions, limbs, op_id, rescale_rows, cap);
             }
             Op::Norm(norm) => {
-                join(&mut norms, norm.bound.bits, op_id, main_rows, cap);
-                join(&mut roots, (), op_id, helper_rows(op), cap);
+                let wide = norm.is_wide();
+                join(&mut norms, (norm.bound.bits, wide), op_id, main_rows, cap);
+                join(&mut roots, wide, op_id, helper_rows(op), cap);
             }
             Op::Copy(_) => join(&mut copies, (), op_id, main_rows, cap),
             Op::Constant(_) => join(&mut constants, (), op_id, main_rows, cap),
@@ -499,11 +500,13 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     tables.extend(norms.into_iter().map(|group| TableSpec::LayerNorm {
         ops: group.ops,
         log_size: log_table_size(group.rows),
-        bits: group.key,
+        bits: group.key.0,
+        wide: group.key.1,
     }));
     tables.extend(roots.into_iter().map(|group| TableSpec::Root {
         ops: group.ops,
         log_size: log_table_size(group.rows),
+        wide: group.key,
     }));
     tables.extend(adds.into_iter().map(|group| TableSpec::Add {
         ops: group.ops,
@@ -1266,6 +1269,17 @@ impl Preprocessed {
                         unreachable!("a layer norm or root table holds layer normalizations")
                     };
                     let mut columns = match spec {
+                        TableSpec::Root { wide: true, .. } => wide_norm::root_columns(norm, len),
+                        TableSpec::LayerNorm { wide: true, .. } => {
+                            let mut columns =
+                                wide_norm::columns(norm, len, &model.read_counts(k + 1));
+                            columns.extend([
+                                named("src", constant_column(tensor_id(inputs[0]), len)),
+                                named("tensor", constant_column(output, len)),
+                                named("act", constant_column(act, len)),
+                            ]);
+                            columns
+                        }
                         TableSpec::Root { .. } => root_columns(norm, len),
                         _ => {
                             let mut columns =
@@ -1280,6 +1294,10 @@ impl Preprocessed {
                     };
                     let root_bus = bus::root(k as u32);
                     columns.push(named("root_bus", constant_column(root_bus, len)));
+                    if norm.is_wide() {
+                        let shift_bus = bus::position_shift(k as u32);
+                        columns.push(named("shift_bus", constant_column(shift_bus, len)));
+                    }
                     columns
                 }
                 (TableSpec::Softmax { .. } | TableSpec::Division { .. }, _) => {
@@ -1649,6 +1667,11 @@ pub struct LayerTrace {
     pub division: DivisionTrace,
     pub norm: NormTrace,
     pub root: RootTrace,
+    /// A layer normalization of a wide tensor's: its layer norm table's
+    /// columns and its root table's, in the order their constraints read
+    /// them. See [`wide_norm`] for where each is.
+    pub wide_norm: Vec<Vec<M31>>,
+    pub wide_root: Vec<Vec<M31>>,
     pub copy: Vec<M31>,
     pub activation_mult: Vec<M31>,
     pub embedding: EmbeddingTrace,
@@ -1870,6 +1893,13 @@ impl Traces {
                     layer.exponential_mult = uses.into_iter().map(m31).collect();
                     let division = &layer.division;
                     (division.range_lookups(), &division.y_sat, &division.y)
+                }
+                (Op::Norm(norm), None) if norm.is_wide() => {
+                    let mut lookups = wide_norm::range_lookups(&layer.wide_norm, norm.bound.bits);
+                    lookups.extend(wide_norm::root_range_lookups(&layer.wide_root));
+                    let columns = &layer.wide_norm;
+                    let n = columns.len();
+                    (lookups, &columns[n - 2], &columns[n - 1])
                 }
                 (Op::Norm(norm), None) => {
                     let mut lookups = layer.norm.range_lookups(norm.bound.bits);
@@ -2592,6 +2622,13 @@ fn build_traces_on(
                     layout.main(k).len,
                     layout.rescale(k).len,
                 ),
+                Op::Norm(op) if op.is_wide() => wide_norm::trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    hints,
+                    layout.main(k).len,
+                    layout.helper(k).len,
+                ),
                 Op::Norm(op) => norm_trace(
                     op,
                     witness.tensor(inputs[0]),
@@ -3094,6 +3131,14 @@ fn main_columns<'a>(
             columns.push(across(blocks, |op| &layer(op).softmax.total));
             columns
         }
+        TableSpec::LayerNorm {
+            wide: true, bits, ..
+        } => (0..wide_norm::norm_width(bits))
+            .map(|i| across(blocks, move |op| &layer(op).wide_norm[i]))
+            .collect(),
+        TableSpec::Root { wide: true, .. } => (0..wide_norm::ROOT_WIDTH)
+            .map(|i| across(blocks, move |op| &layer(op).wide_root[i]))
+            .collect(),
         TableSpec::LayerNorm { bits, .. } => {
             let limbs = LimbPlan::new(bits).n_limbs;
             let mut columns = vec![
@@ -3579,6 +3624,10 @@ fn bus_entries(
             ));
             entries
         }
+        TableSpec::LayerNorm {
+            wide: true, bits, ..
+        } => wide_norm::entries(main, pre, bits),
+        TableSpec::Root { wide: true, .. } => wide_norm::root_entries(main, pre),
         TableSpec::LayerNorm { bits, .. } => {
             let plan = LimbPlan::new(bits);
             let n = plan.n_limbs;
@@ -4133,6 +4182,572 @@ impl<'a> ModelProver<'a> {
             claimed_sums,
             stark_proof,
         })
+    }
+}
+
+/// The layer normalization of a wide tensor (spec v1): the columns of its
+/// layer norm table and its root table, in the order their constraints read
+/// them, how they are filled, and their bus entries. See "The wide layer
+/// normalization's constraints" in docs/WIDER_NUMBERS.md.
+pub mod wide_norm {
+    use super::*;
+    use crate::air::{
+        wide_shift_values, WIDE_CARRY_OFFSET, WIDE_CARRY_PLAN, WIDE_COLUMNS, WIDE_DIVISOR_PLAN,
+        WIDE_NUMERATOR_OFFSET, WIDE_NUMERATOR_PLAN, WIDE_OFFSET, WIDE_REMAINDER_PLAN,
+        WIDE_ROOT_PLAN, WIDE_SHIFTS, WIDE_SUM_PLAN,
+    };
+
+    // The layer norm table's columns, one for each element.
+    pub const X: usize = 0;
+    pub const Z_LO: usize = 1;
+    pub const Z_HI: usize = 2;
+    pub const SUM_SO_FAR: usize = 3;
+    pub const S0: usize = 4;
+    pub const S1: usize = 5;
+    pub const S2: usize = 6;
+    /// The position's values, on every row of it.
+    pub const SUM: usize = 7;
+    pub const DIVISOR: usize = 8;
+    pub const POWER: usize = 9;
+    pub const SCALED: usize = 10;
+    pub const HALF: usize = 11;
+    pub const COMPLEMENT: usize = 12;
+    /// The shifted numerator's limbs, then the limbs of its bound by the
+    /// shift, of the remainder and of the remainder times `2^(15 - t)`.
+    pub const NUMERATOR: usize = 13;
+    pub const BOUNDED: usize = NUMERATOR + WIDE_NUMERATOR_PLAN.n_limbs;
+    pub const REMAINDER: usize = BOUNDED + WIDE_NUMERATOR_PLAN.n_limbs;
+    pub const SCALED_REMAINDER: usize = REMAINDER + WIDE_REMAINDER_PLAN.n_limbs;
+    /// The division's two distances, each of the table's width.
+    pub const ABOVE: usize = SCALED_REMAINDER + WIDE_REMAINDER_PLAN.n_limbs;
+
+    /// How many columns a layer norm table of wide tensors has, with
+    /// divisions checked to `bits`; the last two are the saturated quotient
+    /// and the output.
+    pub const fn norm_width(bits: u32) -> usize {
+        ABOVE + 2 * LimbPlan::new(bits).n_limbs + 2
+    }
+
+    // The root table's columns, one for each position: four bytes of each
+    // sum, of the offset sum, the root and the distances a and 2 rho - a;
+    // the carries; the shift's selectors; the shifted divisor, its
+    // remainder, that scaled, the shifted divisor's distance from its
+    // least; the divisor.
+    pub const ROOT_S0: usize = 0;
+    pub const ROOT_S1: usize = 4;
+    pub const ROOT_S2: usize = 8;
+    pub const ROOT_SUM: usize = 12;
+    pub const ROOT_ROOT: usize = 16;
+    pub const ROOT_ABOVE: usize = 20;
+    pub const ROOT_BELOW: usize = 24;
+    pub const ROOT_CARRIES: usize = 28;
+    pub const ROOT_SELECTORS: usize = ROOT_CARRIES + (WIDE_COLUMNS - 1) * WIDE_CARRY_PLAN.n_limbs;
+    pub const ROOT_SHIFTED: usize = ROOT_SELECTORS + WIDE_SHIFTS;
+    pub const ROOT_REMAINDER: usize = ROOT_SHIFTED + WIDE_DIVISOR_PLAN.n_limbs;
+    pub const ROOT_SCALED_REMAINDER: usize = ROOT_REMAINDER + WIDE_REMAINDER_PLAN.n_limbs;
+    pub const ROOT_LEAST: usize = ROOT_SCALED_REMAINDER + WIDE_REMAINDER_PLAN.n_limbs;
+    pub const ROOT_DIVISOR: usize = ROOT_LEAST + WIDE_DIVISOR_PLAN.n_limbs;
+    pub const ROOT_WIDTH: usize = ROOT_DIVISOR + 1;
+
+    /// Every set of limbs of the layer norm table, with its plan, in the
+    /// order of the constraints' lookups. The two bytes of the element come
+    /// first.
+    fn limb_sets(bits: u32) -> Vec<(usize, LimbPlan)> {
+        let plan = LimbPlan::new(bits);
+        vec![
+            (Z_LO, LimbPlan::new(8)),
+            (Z_HI, LimbPlan::new(8)),
+            (NUMERATOR, WIDE_NUMERATOR_PLAN),
+            (BOUNDED, WIDE_NUMERATOR_PLAN),
+            (REMAINDER, WIDE_REMAINDER_PLAN),
+            (SCALED_REMAINDER, WIDE_REMAINDER_PLAN),
+            (ABOVE, plan),
+            (ABOVE + plan.n_limbs, plan),
+        ]
+    }
+
+    /// The same for the root table.
+    fn root_limb_sets() -> Vec<(usize, LimbPlan)> {
+        let mut sets = vec![
+            (ROOT_S0, WIDE_SUM_PLAN),
+            (ROOT_S1, WIDE_SUM_PLAN),
+            (ROOT_S2, WIDE_SUM_PLAN),
+            (ROOT_SUM, WIDE_SUM_PLAN),
+            (ROOT_ROOT, WIDE_ROOT_PLAN),
+            (ROOT_ABOVE, WIDE_SUM_PLAN),
+            (ROOT_BELOW, WIDE_SUM_PLAN),
+        ];
+        sets.extend(
+            (0..WIDE_COLUMNS - 1)
+                .map(|c| (ROOT_CARRIES + c * WIDE_CARRY_PLAN.n_limbs, WIDE_CARRY_PLAN)),
+        );
+        sets.extend([
+            (ROOT_SHIFTED, WIDE_DIVISOR_PLAN),
+            (ROOT_REMAINDER, WIDE_REMAINDER_PLAN),
+            (ROOT_SCALED_REMAINDER, WIDE_REMAINDER_PLAN),
+            (ROOT_LEAST, WIDE_DIVISOR_PLAN),
+        ]);
+        sets
+    }
+
+    pub(super) fn range_lookups(columns: &[Vec<M31>], bits: u32) -> Vec<Vec<M31>> {
+        limb_sets(bits)
+            .into_iter()
+            .flat_map(|(at, plan)| limb_lookups(&columns[at..at + plan.n_limbs], plan))
+            .collect()
+    }
+
+    pub(super) fn root_range_lookups(columns: &[Vec<M31>]) -> Vec<Vec<M31>> {
+        root_limb_sets()
+            .into_iter()
+            .flat_map(|(at, plan)| limb_lookups(&columns[at..at + plan.n_limbs], plan))
+            .collect()
+    }
+
+    /// A value's limbs as integers, as [`decompose`] lays them: a value the
+    /// plan cannot hold goes whole into the lowest.
+    fn int_limbs(value: i64, plan: LimbPlan) -> Vec<i64> {
+        let mut limbs = vec![0; plan.n_limbs];
+        if (0..1i64 << (8 * plan.n_limbs)).contains(&value) {
+            for (i, limb) in limbs.iter_mut().enumerate() {
+                *limb = (value >> (8 * i)) & 0xff;
+            }
+        } else {
+            limbs[0] = value;
+        }
+        limbs
+    }
+
+    /// The layer norm table's preprocessed columns for one operation, but
+    /// for the bus ids.
+    pub(super) fn columns(op: &NormOp, len: usize, counts: &[u32]) -> Vec<(String, Vec<M31>)> {
+        let n = op.channels;
+        let each = |of: &dyn Fn(usize, usize) -> i64| -> Vec<M31> {
+            padded((0..op.n()).map(|row| felt(of(row / n, row % n))), len)
+        };
+        let element = |position: usize, k: usize| k * op.positions + position;
+        vec![
+            named("idx", each(&|p, k| element(p, k) as i64)),
+            named("is_real", each(&|_, _| 1)),
+            named("read_count", each(&|p, k| counts[element(p, k)] as i64)),
+            named("keep", each(&|_, k| (k > 0) as i64)),
+            named("last", each(&|_, k| (k + 1 == n) as i64)),
+            named("run", each(&|p, _| p as i64)),
+            named("channels", each(&|_, _| n as i64)),
+            named("gain", each(&|_, k| op.gain[k] as i64)),
+        ]
+    }
+
+    /// The root table's preprocessed columns for one operation, but for the
+    /// bus ids.
+    pub(super) fn root_columns(op: &NormOp, len: usize) -> Vec<(String, Vec<M31>)> {
+        let each = |of: &dyn Fn(usize) -> usize| -> Vec<M31> {
+            padded((0..op.positions).map(|p| M31::from(of(p))), len)
+        };
+        vec![
+            named("run", each(&|p| p)),
+            named("is_real", each(&|_| 1)),
+            named("channels", each(&|_| op.channels)),
+            named("power", each(&|_| 1 << op.shift)),
+        ]
+    }
+
+    /// What one element's row holds that is not computed from others.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Element {
+        pub x: i64,
+        pub z_lo: i64,
+        pub z_hi: i64,
+        /// The shifted numerator `N'` and the shift's remainder.
+        pub numerator: i64,
+        pub remainder: i64,
+        pub y_sat: i64,
+        pub y: i64,
+        /// The position's values this row holds, where they are not its
+        /// position's. Tests set it.
+        pub own: Option<Position>,
+    }
+
+    /// What one position holds that is not computed from its elements.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Position {
+        /// The sum of the offset elements.
+        pub sum: i64,
+        pub root: i64,
+        pub shift: u32,
+        /// The sums of the bytes' products that the root table holds, where
+        /// they are not what the elements' bytes add up to. Tests set it.
+        pub sums: Option<[i64; 3]>,
+        /// The distance of the variance from the root's square, where it is
+        /// not that. Tests set it.
+        pub distance: Option<i64>,
+        /// The shifted divisor, and the divisor, where they are not what the
+        /// root and the shift give. Tests set them.
+        pub shifted: Option<i64>,
+        pub divisor: Option<i64>,
+    }
+
+    /// The shifted divisor of a position: `(root + 1) >> t`, or as set.
+    pub fn shifted_of(p: &Position) -> i64 {
+        let power = wide_shift_values(p.shift.min(WIDE_SHIFTS as u32 - 1))[0];
+        p.shifted.unwrap_or((p.root + 1).div_euclid(power))
+    }
+
+    /// The divisor of a position: its shifted divisor times `2^s`, or as set.
+    pub fn divisor_of(op: &NormOp, p: &Position) -> i64 {
+        p.divisor.unwrap_or(shifted_of(p) << op.shift)
+    }
+
+    /// The values both tables are laid out from, for the real rows.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Values {
+        /// Position by position, a row for each channel.
+        pub elements: Vec<Element>,
+        pub positions: Vec<Position>,
+    }
+
+    /// The values for one operation, from its input and its hints as given:
+    /// the sum and the root of each position, and each element's saturated
+    /// quotient and output. The sum of squares is not used: the root table
+    /// works from the bytes of the elements.
+    pub fn values(op: &NormOp, x: &[i64], hints: &crate::model::LayerWitness) -> Values {
+        let n = op.channels;
+        let mut elements = Vec::with_capacity(op.n());
+        let mut positions = Vec::with_capacity(op.positions);
+        for position in 0..op.positions {
+            let root = hints.root[position];
+            let shift = op.position_shift(root);
+            let [power, _, half, _] = wide_shift_values(shift.min(WIDE_SHIFTS as u32 - 1));
+            let sum = hints.sum[position] + n as i64 * WIDE_OFFSET;
+            for k in 0..n {
+                let at = k * op.positions + position;
+                let z = x[at] + WIDE_OFFSET;
+                let whole = n as i64 * z - sum + half;
+                elements.push(Element {
+                    x: x[at],
+                    z_lo: z.rem_euclid(256),
+                    z_hi: z.div_euclid(256),
+                    numerator: whole.div_euclid(power),
+                    remainder: whole.rem_euclid(power),
+                    y_sat: hints.pre[at],
+                    y: hints.y[at],
+                    own: None,
+                });
+            }
+            positions.push(Position {
+                sum,
+                root,
+                shift,
+                sums: None,
+                distance: None,
+                shifted: None,
+                divisor: None,
+            });
+        }
+        Values {
+            elements,
+            positions,
+        }
+    }
+
+    /// Both tables' witness columns for one operation, from its input and its
+    /// hints as given.
+    pub(super) fn trace(
+        op: &NormOp,
+        x: &[i64],
+        hints: &crate::model::LayerWitness,
+        norm_len: usize,
+        root_len: usize,
+    ) -> LayerTrace {
+        lay_out(op, &values(op, x, hints), norm_len, root_len)
+    }
+
+    /// A value as the field holds it, by its least representative in size:
+    /// what an honest value already is, and what a prover who breaks a
+    /// relation decomposes, to pass every check but the ones that see it.
+    fn field(value: i64) -> i64 {
+        let p = P as i64;
+        match value.rem_euclid(p) {
+            v if v > p / 2 => v - p,
+            v => v,
+        }
+    }
+
+    /// Both tables' witness columns from the values: the running sums, the
+    /// position's values on each of its rows, every limb, the root table's
+    /// carries and its shifted divisor are computed from them, each as the
+    /// field holds it.
+    pub fn lay_out(op: &NormOp, values: &Values, norm_len: usize, root_len: usize) -> LayerTrace {
+        let n = op.channels;
+        let plan = LimbPlan::new(op.bound.bits);
+        let divisor_of = |p: &Position| -> i64 { divisor_of(op, p) };
+        // A padding row is a position of one zero, shifted by nothing,
+        // divided by one: every equation holds with real lookups.
+        let padding = [
+            0,
+            0,
+            128,
+            WIDE_OFFSET,
+            0,
+            0,
+            128 * 128,
+            0,
+            1,
+            1,
+            1,
+            0,
+            1 << 15,
+        ];
+        let mut rows: Vec<[i64; 13]> = vec![padding; norm_len];
+        let mut limbs: Vec<[i64; 6]> =
+            vec![[WIDE_NUMERATOR_OFFSET, WIDE_NUMERATOR_OFFSET, 0, 0, 1, 0]; norm_len];
+        let mut outputs = vec![(0i64, op.table[128] as i64); norm_len];
+        let mut byte_sums: Vec<[i64; 3]> = vec![[0; 3]; root_len];
+        for (position, p) in values.positions.iter().enumerate() {
+            let mut running = [0i64; 4];
+            for k in 0..n {
+                let row = position * n + k;
+                let e = values.elements[row];
+                let own = e.own.unwrap_or(*p);
+                let [power, scaled, half, complement] =
+                    wide_shift_values(own.shift.min(WIDE_SHIFTS as u32 - 1));
+                let divisor = divisor_of(&own);
+                // Modulo p: a high byte that is not a byte may be any field
+                // element.
+                let add = |sum: i64, a: i64, b: i64| -> i64 {
+                    field(((sum as i128 + a as i128 * b as i128).rem_euclid(P as i128)) as i64)
+                };
+                running[0] = add(running[0], e.z_hi, 256) + e.z_lo;
+                running[1] = add(running[1], e.z_lo, e.z_lo);
+                running[2] = add(running[2], e.z_lo, e.z_hi);
+                running[3] = add(running[3], e.z_hi, e.z_hi);
+                rows[row] = [
+                    e.x, e.z_lo, e.z_hi, running[0], running[1], running[2], running[3], own.sum,
+                    divisor, power, scaled, half, complement,
+                ];
+                let rest = 2 * e.numerator * op.gain[k] as i64 + divisor - 2 * e.y_sat * divisor;
+                // At a bound of int8 the distance on its far side may be
+                // anything, and is not constrained: zero will do.
+                let free = |distance: i64, at_bound: bool| match at_bound {
+                    true => distance.max(0),
+                    false => distance,
+                };
+                let rest = field(rest);
+                limbs[row] = [
+                    field(e.numerator + WIDE_NUMERATOR_OFFSET),
+                    field(e.numerator * scaled + WIDE_NUMERATOR_OFFSET),
+                    field(e.remainder),
+                    field(e.remainder * complement),
+                    free(rest, e.y_sat == -128),
+                    free(field(2 * divisor - 1 - rest), e.y_sat == 127),
+                ];
+                outputs[row] = (e.y_sat, e.y);
+            }
+            byte_sums[position] = p.sums.unwrap_or([running[1], running[2], running[3]]);
+        }
+
+        let mut norm: Vec<Vec<M31>> = (0..13)
+            .map(|c| rows.iter().map(|row| felt(row[c])).collect())
+            .collect();
+        for (i, plan) in [
+            WIDE_NUMERATOR_PLAN,
+            WIDE_NUMERATOR_PLAN,
+            WIDE_REMAINDER_PLAN,
+            WIDE_REMAINDER_PLAN,
+            plan,
+            plan,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            norm.extend(limb_columns(plan, norm_len, &|row| limbs[row][i]));
+        }
+        norm.push(outputs.iter().map(|&(y_sat, _)| felt(y_sat)).collect());
+        norm.push(outputs.iter().map(|&(_, y)| felt(y)).collect());
+        assert_eq!(norm.len(), norm_width(op.bound.bits));
+
+        // The root table: a row for each position. A padding row is the
+        // root of zero, shifted by nothing.
+        let padding = Position {
+            sum: 0,
+            root: 0,
+            shift: 0,
+            sums: None,
+            distance: None,
+            shifted: None,
+            divisor: None,
+        };
+        let mut root_rows: Vec<Vec<i64>> = Vec::with_capacity(root_len);
+        for (position, &[s0, s1, s2]) in byte_sums.iter().enumerate() {
+            let real = position < values.positions.len();
+            let p = values.positions.get(position).copied().unwrap_or(padding);
+            let (rho, sum) = (p.root, p.sum);
+            let channels = if real { n as i64 } else { 0 };
+            let variance = channels as i128 * (s0 as i128 + 512 * s1 as i128 + 65536 * s2 as i128)
+                - (sum as i128).pow(2);
+            let above = p.distance.unwrap_or(field(
+                (variance - (rho as i128).pow(2)).rem_euclid(P as i128) as i64,
+            ));
+            let mut row = Vec::with_capacity(ROOT_WIDTH);
+            let mut bytes = Vec::new();
+            for (value, plan) in [
+                (s0, WIDE_SUM_PLAN),
+                (s1, WIDE_SUM_PLAN),
+                (s2, WIDE_SUM_PLAN),
+                (sum, WIDE_SUM_PLAN),
+                (rho, WIDE_ROOT_PLAN),
+                (above, WIDE_SUM_PLAN),
+                (field(2 * rho - above), WIDE_SUM_PLAN),
+            ] {
+                let limbs = int_limbs(value, plan);
+                row.extend(&limbs);
+                bytes.push(limbs);
+            }
+            // The carries that make each column of bytes hold, as far as
+            // the bytes allow.
+            let byte = |set: usize, i: isize| -> i64 {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| bytes[set].get(i).copied())
+                    .unwrap_or(0)
+            };
+            let mut carry = 0i64;
+            for k in 0..WIDE_COLUMNS - 1 {
+                let at = k as isize;
+                let mut column =
+                    channels * (byte(0, at) + 2 * byte(1, at - 1) + byte(2, at - 2)) - byte(5, at);
+                for i in 0..=at {
+                    column -= byte(3, i) * byte(3, at - i) + byte(4, i) * byte(4, at - i);
+                }
+                // Modulo p, as the field divides: the integer carry where
+                // the column is a multiple of 256.
+                let inverse = 1i128 << 23;
+                let total = (column as i128 + carry as i128).rem_euclid(P as i128);
+                carry = field(((total * inverse).rem_euclid(P as i128)) as i64);
+                row.extend(int_limbs(carry + WIDE_CARRY_OFFSET, WIDE_CARRY_PLAN));
+            }
+            let t = p.shift.min(WIDE_SHIFTS as u32 - 1);
+            row.extend((0..WIDE_SHIFTS as u32).map(|i| (i == t) as i64));
+            let [power, _, _, complement] = wide_shift_values(t);
+            let shifted = shifted_of(&p);
+            let remainder = rho + 1 - shifted * power;
+            let least = shifted - 1 - if t > 0 { (1 << 11) - 1 } else { 0 };
+            for (value, plan) in [
+                (shifted, WIDE_DIVISOR_PLAN),
+                (remainder, WIDE_REMAINDER_PLAN),
+                (field(remainder * complement), WIDE_REMAINDER_PLAN),
+                (least, WIDE_DIVISOR_PLAN),
+            ] {
+                row.extend(int_limbs(value, plan));
+            }
+            row.push(if real { divisor_of(&p) } else { 0 });
+            assert_eq!(row.len(), ROOT_WIDTH);
+            root_rows.push(row);
+        }
+        let root = (0..ROOT_WIDTH)
+            .map(|c| root_rows.iter().map(|row| felt(row[c])).collect())
+            .collect();
+        LayerTrace {
+            wide_norm: norm,
+            wide_root: root,
+            activation_mult: zeros(BYTE_TABLE_ROWS),
+            ..LayerTrace::default()
+        }
+    }
+
+    fn limb_entry_sets(main: &[Cow<[M31]>], sets: Vec<(usize, LimbPlan)>) -> Vec<Entry> {
+        sets.into_iter()
+            .flat_map(|(at, plan)| limb_entries(&main[at..at + plan.n_limbs], plan))
+            .collect()
+    }
+
+    /// The layer norm table's bus entries, in the order of its constraints.
+    pub(super) fn entries(main: &[Cow<[M31]>], pre: &TablePre, bits: u32) -> Vec<Entry> {
+        let width = main.len();
+        let (y_sat, y) = (&main[width - 2], &main[width - 1]);
+        let mut entries = vec![
+            Entry::new(
+                read(pre.col("is_real")),
+                col(pre.col("src")),
+                pre.col("idx"),
+                &main[X],
+            ),
+            Entry {
+                num: emit(pre.col("last")),
+                values: [pre.col("root_bus").as_slice(), pre.col("run")]
+                    .into_iter()
+                    .chain([SUM, S0, S1, S2].map(|c| &*main[c]))
+                    .map(col)
+                    .collect(),
+            },
+            Entry {
+                num: emit(pre.col("last")),
+                values: [pre.col("shift_bus").as_slice(), pre.col("run")]
+                    .into_iter()
+                    .chain([DIVISOR, POWER, SCALED, HALF].map(|c| &*main[c]))
+                    .map(col)
+                    .collect(),
+            },
+        ];
+        entries.extend(limb_entry_sets(main, limb_sets(bits)));
+        entries.push(Entry::new(Num::One, col(pre.col("act")), y_sat, y));
+        entries.push(Entry::new(
+            emit(pre.col("read_count")),
+            col(pre.col("tensor")),
+            pre.col("idx"),
+            y,
+        ));
+        entries
+    }
+
+    /// The root table's bus entries, in the order of its constraints.
+    pub(super) fn root_entries(main: &[Cow<[M31]>], pre: &TablePre) -> Vec<Entry> {
+        let rows = main[0].len();
+        let whole = |at: usize, plan: LimbPlan| -> Vec<M31> {
+            (0..rows)
+                .map(|row| {
+                    (0..plan.n_limbs).fold(M31::zero(), |sum, i| {
+                        sum + main[at + i][row] * m31(1 << (8 * i))
+                    })
+                })
+                .collect()
+        };
+        let of_shift = |which: usize| -> Vec<M31> {
+            (0..rows)
+                .map(|row| {
+                    (0..WIDE_SHIFTS).fold(M31::zero(), |sum, t| {
+                        let value = wide_shift_values(t as u32)[which];
+                        sum + main[ROOT_SELECTORS + t][row] * felt(value)
+                    })
+                })
+                .collect()
+        };
+        let sums = [ROOT_SUM, ROOT_S0, ROOT_S1, ROOT_S2].map(|at| whole(at, WIDE_SUM_PLAN));
+        let shift = [0, 1, 2].map(of_shift);
+        let mut entries = vec![
+            Entry {
+                num: read(pre.col("is_real")),
+                values: [pre.col("root_bus").as_slice(), pre.col("run")]
+                    .into_iter()
+                    .chain(sums.iter().map(Vec::as_slice))
+                    .map(col)
+                    .collect(),
+            },
+            Entry {
+                num: read(pre.col("is_real")),
+                values: [
+                    pre.col("shift_bus").as_slice(),
+                    pre.col("run"),
+                    &main[ROOT_DIVISOR],
+                ]
+                .into_iter()
+                .chain(shift.iter().map(Vec::as_slice))
+                .map(col)
+                .collect(),
+            },
+        ];
+        entries.extend(limb_entry_sets(main, root_limb_sets()));
+        entries
     }
 }
 
@@ -12899,7 +13514,8 @@ mod tests {
         let mut sums: Vec<NormSums> = (0..op.positions).map(|p| op.sums(&f.x, p)).collect();
         edit(&mut sums);
         let mut witness = f.witness.clone();
-        witness.layers[0] = LayerWitness::from_norm_sums(op, &f.x, sums);
+        let x: Vec<i64> = f.x.iter().map(|&v| v as i64).collect();
+        witness.layers[0] = LayerWitness::from_norm_sums(op, &x, sums);
         witness
     }
 
@@ -13512,6 +14128,7 @@ mod tests {
         let x = int8s(&forged[1].y);
         let mut sums: Vec<NormSums> = (0..3).map(|p| second.sums(&x, p)).collect();
         sums[1].root += 40;
+        let x: Vec<i64> = x.iter().map(|&v| v as i64).collect();
         forged[2] = LayerWitness::from_norm_sums(second, &x, sums);
         let witness = ModelWitness::honest_from(&f.model, &f.x, 3, &forged);
         let outcome = attempt_witness(&f, &witness);
@@ -14371,5 +14988,995 @@ mod tests {
         commitment.quantization = "stark-tinygrad-quant-v0".into();
         let refused = verify(&commitment, &f.io, proof).unwrap_err();
         assert!(matches!(refused, VerifyError::Commitment(_)), "{refused}");
+    }
+
+    // ---- layer normalization of a wide tensor -----------------------------
+
+    /// A dense layer of one input that writes a wide tensor of `channels` by
+    /// the positions, each element chosen through its bias, and a layer
+    /// normalization of it, through ReLU, which is the model's output. The
+    /// elements of position `p` are below `magnitudes[p]` in size.
+    fn wide_ln_fixture(channels: usize, magnitudes: &[i64], gain: Vec<i32>, shift: u32) -> Fixture {
+        let positions = magnitudes.len();
+        let n = channels * positions;
+        let mut rng = Lcg(7);
+        let value = |at: usize, rng: &mut Lcg| -> i64 {
+            let top = magnitudes[at % positions];
+            match rng.next() % 5 {
+                0 => top,
+                1 => -top,
+                _ => (rng.next() as i64).rem_euclid(2 * top + 1) - top,
+            }
+        };
+        let bias: Vec<i32> = (0..n).map(|at| 2 * value(at, &mut rng) as i32).collect();
+        let dense = LinearOp::dense("fc", 1, n, 1, vec![0; n], bias, identity_table())
+            .unwrap()
+            .with_widths(8, 16)
+            .unwrap();
+        let norm = NormOp::wide("ln", "y", "z", positions, gain, shift, 16, relu_table()).unwrap();
+        fixture_of(
+            Model::new(vec![Op::from(dense), Op::from(norm)]).unwrap(),
+            vec![3],
+        )
+    }
+
+    /// Eight channels at four positions, of sizes that shift them by
+    /// nothing, nothing, two and six; gains that saturate some
+    /// quotients and leave others in range.
+    fn wide_ln() -> Fixture {
+        let gain = vec![40, -40, 300, 2000, -2000, 7, 1000, -300];
+        wide_ln_fixture(8, &[3, 200, 3000, 30000], gain, 2)
+    }
+
+    /// 1,500 channels at two positions, the second shifted by 14.
+    fn wide_ln_deep() -> Fixture {
+        // Gains that are multiples of 16, for which 2^27 times the gain is
+        // small modulo p: see the second answers of a shifted numerator.
+        let gain = (0..1500)
+            .map(|k| if k % 2 == 0 { 96 } else { -80 })
+            .collect();
+        wide_ln_fixture(1500, &[3, 32000], gain, 0)
+    }
+
+    fn wide_ln_op(f: &Fixture) -> &NormOp {
+        let Op::Norm(norm) = &f.model.ops[1] else {
+            unreachable!("the fixture's second operation is its layer normalization")
+        };
+        norm
+    }
+
+    /// Lays out the layer normalization's tables from `values`, edited, and
+    /// attempts a proof of the output the values give.
+    fn attempt_wide_norm(f: &Fixture, edit: impl FnOnce(&mut wide_norm::Values)) -> Outcome {
+        attempt_wide(f, edit, |_| {})
+    }
+
+    /// The same, with the laid out columns edited too.
+    fn attempt_wide(
+        f: &Fixture,
+        edit: impl FnOnce(&mut wide_norm::Values),
+        columns: impl FnOnce(&mut LayerTrace),
+    ) -> Outcome {
+        let op = wide_ln_op(f);
+        let mut values = wide_norm::values(op, f.witness.tensor(1), &f.witness.layers[1]);
+        edit(&mut values);
+        let mut traces = f.traces.clone();
+        let lens = (
+            traces.layers[1].wide_norm[0].len(),
+            traces.layers[1].wide_root[0].len(),
+        );
+        traces.layers[1] = wide_norm::lay_out(op, &values, lens.0, lens.1);
+        columns(&mut traces.layers[1]);
+        traces.recount_multiplicities(&f.model);
+        let mut io = f.io.clone();
+        for (row, e) in values.elements.iter().enumerate() {
+            let (position, k) = (row / op.channels, row % op.channels);
+            io.output[k * op.positions + position] = e.y as i8;
+        }
+        f.attempt(&io, &traces)
+    }
+
+    /// An element's numerator, remainder and quotient for its position's
+    /// shift, as the spec computes them: what an honest prover would put
+    /// there were that shift the position's.
+    fn requotient(op: &NormOp, values: &mut wide_norm::Values, position: usize) {
+        let p = values.positions[position];
+        let t = p.shift.min(15);
+        let [power, _, half, _] = crate::air::wide_shift_values(t);
+        let divisor = wide_norm::divisor_of(op, &p);
+        for k in 0..op.channels {
+            let e = &mut values.elements[position * op.channels + k];
+            let z = (e.z_lo + 256 * e.z_hi).rem_euclid(P as i64);
+            let whole = op.channels as i64 * z - p.sum + half;
+            (e.numerator, e.remainder) = (whole.div_euclid(power), whole.rem_euclid(power));
+            quotient(op, e, k, divisor);
+        }
+    }
+
+    /// An element's saturated quotient and output from its numerator.
+    fn quotient(op: &NormOp, e: &mut wide_norm::Element, k: usize, divisor: i64) {
+        let q = (2 * e.numerator * op.gain[k] as i64 + divisor).div_euclid(2 * divisor);
+        e.y_sat = q.clamp(-128, 127);
+        e.y = op.table[(e.y_sat + 128) as usize] as i64;
+    }
+
+    #[test]
+    fn honest_wide_layer_normalizations_verify() {
+        for (f, shifts) in [(wide_ln(), vec![0, 0, 2, 6]), (wide_ln_deep(), vec![0, 14])] {
+            let op = wide_ln_op(&f);
+            let values = wide_norm::values(op, f.witness.tensor(1), &f.witness.layers[1]);
+            let found: Vec<u32> = values.positions.iter().map(|p| p.shift).collect();
+            assert_eq!(found, shifts);
+            let pre = &f.witness.layers[1].pre;
+            // The small fixture saturates on both sides.
+            assert!(shifts.len() == 2 || (pre.contains(&127) && pre.contains(&-128)));
+            assert!(pre.iter().any(|&q| (-100..100).contains(&q) && q != 0));
+            assert_eq!(f.commitment.quantization, "stark-tinygrad-quant-v1");
+            assert!(f
+                .commitment
+                .tables
+                .iter()
+                .any(|t| matches!(t, TableSpec::LayerNorm { wide: true, .. })));
+            assert!(f
+                .commitment
+                .tables
+                .iter()
+                .any(|t| matches!(t, TableSpec::Root { wide: true, .. })));
+            assert!(matches!(f.attempt(&f.io, &f.traces), Accepted));
+            // The tables laid out from the values are the ones built.
+            let laid = attempt_wide_norm(&f, |_| {});
+            assert!(matches!(laid, Accepted), "{laid:?}");
+        }
+    }
+
+    /// A false byte: the element is still what its two bytes add up to, and
+    /// every sum follows them, but a byte is not a byte.
+    #[test]
+    fn a_false_byte_is_rejected() {
+        let f = wide_ln();
+        for row in [3, 17, 30] {
+            let outcome = attempt_wide_norm(&f, |v| {
+                let e = &mut v.elements[row];
+                assert!(e.z_hi > 0);
+                (e.z_lo, e.z_hi) = (e.z_lo + 256, e.z_hi - 1);
+            });
+            assert!(sum_check_rejects(&outcome), "row {row}: {outcome:?}");
+        }
+    }
+
+    /// The root table given other sums than the elements' bytes add up to,
+    /// any of the three, or the elements another sum than theirs.
+    #[test]
+    fn a_false_wide_sum_is_rejected() {
+        let f = wide_ln();
+        for position in 0..4 {
+            for i in 0..3 {
+                let outcome = attempt_wide_norm(&f, |v| {
+                    let mut sums = [0; 3];
+                    let n = 8;
+                    for e in &v.elements[position * n..(position + 1) * n] {
+                        sums[0] += e.z_lo * e.z_lo;
+                        sums[1] += e.z_lo * e.z_hi;
+                        sums[2] += e.z_hi * e.z_hi;
+                    }
+                    sums[i] += 1;
+                    v.positions[position].sums = Some(sums);
+                });
+                assert!(sum_check_rejects(&outcome), "{position} {i}: {outcome:?}");
+            }
+            let outcome = attempt_wide_norm(&f, |v| v.positions[position].sum += 1);
+            assert!(!matches!(outcome, Accepted), "{position}: {outcome:?}");
+        }
+    }
+
+    /// A false root, with every quotient of its position as that root would
+    /// give it: the root's equation in bytes does not hold within its
+    /// bounds.
+    #[test]
+    fn a_false_wide_root_is_rejected() {
+        for f in [wide_ln(), wide_ln_deep()] {
+            let op = wide_ln_op(&f);
+            for position in 0..op.positions {
+                for step in [-1, 1] {
+                    let outcome = attempt_wide_norm(&f, |v| {
+                        let p = &mut v.positions[position];
+                        p.root += step;
+                        p.shift = op.position_shift(p.root);
+                        requotient(op, v, position);
+                    });
+                    assert!(
+                        sum_check_rejects(&outcome),
+                        "{position} {step}: {outcome:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Another shift than the position's, at each edge, with every quotient
+    /// of the position as that shift would give it: the shifted divisor is
+    /// then not of 12 bits with its top bit set, or not below 2^12.
+    #[test]
+    fn another_shift_than_the_positions_is_rejected() {
+        for f in [wide_ln(), wide_ln_deep()] {
+            let op = wide_ln_op(&f);
+            for position in 0..op.positions {
+                let t = wide_norm::values(op, f.witness.tensor(1), &f.witness.layers[1]).positions
+                    [position]
+                    .shift;
+                for other in [t.wrapping_sub(1), t + 1] {
+                    if other > 15 {
+                        continue;
+                    }
+                    let outcome = attempt_wide_norm(&f, |v| {
+                        v.positions[position].shift = other;
+                        requotient(op, v, position);
+                    });
+                    assert!(
+                        sum_check_rejects(&outcome),
+                        "{position}: {t} as {other}: {outcome:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The second answer the field allows a shifted numerator: 2^t times
+    /// 2^(31 - t) is 1 modulo p, so N' + 2^(31 - t), with a remainder one
+    /// less, satisfies the numerator's equation. At t = 14 it is within N''s
+    /// 19 bits; the bound by the shift is what refuses it.
+    #[test]
+    fn a_second_quotient_two_to_the_thirty_one_less_t_away_is_rejected() {
+        let f = wide_ln_deep();
+        let op = wide_ln_op(&f);
+        let values = wide_norm::values(op, f.witness.tensor(1), &f.witness.layers[1]);
+        let position = 1;
+        assert_eq!(values.positions[position].shift, 14);
+        let p = values.positions[position];
+        let divisor = ((p.root + 1) >> p.shift) << op.shift;
+        let rows = position * op.channels..(position + 1) * op.channels;
+        let row = rows
+            .clone()
+            .find(|&row| values.elements[row].remainder > 0)
+            .expect("an element with a remainder");
+        let k = row - rows.start;
+        let outcome = attempt_wide_norm(&f, |v| {
+            let e = &mut v.elements[row];
+            e.numerator += 1 << (31 - 14);
+            e.remainder -= 1;
+            assert!(e.numerator + (1 << 18) < 1 << 19);
+            quotient(op, e, k, divisor);
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// A false quotient, one off either way, where it saturates and where it
+    /// does not, at a position shifted by nothing and at one shifted.
+    #[test]
+    fn a_false_wide_quotient_is_rejected() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        let values = wide_norm::values(op, f.witness.tensor(1), &f.witness.layers[1]);
+        let mut tried = 0;
+        for (row, e) in values.elements.iter().enumerate() {
+            let shifted = values.positions[row / op.channels].shift > 0;
+            let saturated = e.y_sat.abs() >= 127;
+            if !(row % 3 == 0 || saturated) {
+                continue;
+            }
+            for step in [-1, 1] {
+                let y_sat = e.y_sat + step;
+                if !(-128..=127).contains(&y_sat) {
+                    continue;
+                }
+                let outcome = attempt_wide_norm(&f, |v| {
+                    let e = &mut v.elements[row];
+                    e.y_sat = y_sat;
+                    e.y = op.table[(y_sat + 128) as usize] as i64;
+                });
+                assert!(
+                    !matches!(outcome, Accepted),
+                    "{row} ({shifted}): {outcome:?}"
+                );
+                tried += 1;
+            }
+        }
+        assert!(tried > 20);
+    }
+
+    #[test]
+    fn a_wide_layer_normalization_beyond_its_bounds_is_refused_at_setup() {
+        let ok = |n: usize, gain: i32, shift: u32, bits: u32| {
+            NormOp::wide(
+                "ln",
+                "x",
+                "y",
+                1,
+                vec![gain; n],
+                shift,
+                bits,
+                identity_table(),
+            )
+        };
+        // 2,047 channels of 16 bits, not 2,048.
+        assert!(ok(2047, 1, 0, 16).is_ok());
+        assert!(ok(2048, 1, 0, 16).unwrap_err().0.contains("52 bits"));
+        assert!(ok(4095, 1, 0, 15).is_ok());
+        // Gains up to about 4,093 at 1,024 channels, as the spec has it.
+        assert!(ok(1024, 4000, 0, 16).is_ok());
+        assert!(ok(1024, 4200, 0, 16).is_err());
+        // Not a wide tensor.
+        assert!(ok(8, 1, 0, 8).is_err());
+        assert!(ok(8, 1, 0, 17).is_err());
+        // An int8 layer normalization does not read a wide tensor.
+        let dense = LinearOp::dense("fc", 1, 8, 1, vec![0; 8], vec![0; 8], identity_table())
+            .unwrap()
+            .with_widths(8, 12)
+            .unwrap();
+        let norm = NormOp::new(
+            "ln",
+            "y",
+            "z",
+            1,
+            vec![1; 8],
+            vec![1; 8],
+            0,
+            identity_table(),
+        )
+        .unwrap();
+        let refused = Model::new(vec![Op::from(dense), Op::from(norm)]).unwrap_err();
+        assert!(refused.0.contains("made for one of 8"), "{refused}");
+    }
+
+    #[test]
+    fn a_wide_layer_normalizations_tables_must_be_of_one_kind() {
+        let f = wide_ln();
+        let proof = f.prove_honest();
+        for flip in [true, false] {
+            let mut commitment = f.commitment.clone();
+            for t in &mut commitment.tables {
+                match t {
+                    TableSpec::Root { wide, .. } if flip => *wide = false,
+                    TableSpec::LayerNorm { wide, .. } if !flip => *wide = false,
+                    _ => {}
+                }
+            }
+            let refused = verify(&commitment, &f.io, proof.clone()).unwrap_err();
+            assert!(matches!(refused, VerifyError::Commitment(_)), "{refused}");
+        }
+    }
+
+    use crate::air::{
+        WIDE_DIVISOR_PLAN, WIDE_NUMERATOR_OFFSET, WIDE_NUMERATOR_PLAN, WIDE_REMAINDER_PLAN,
+        WIDE_SUM_PLAN,
+    };
+
+    /// Writes `value`'s limbs into a set of limb columns at a row.
+    fn set_wide_limbs(columns: &mut [Vec<M31>], at: usize, plan: LimbPlan, row: usize, value: i64) {
+        for (i, limb) in decompose(value, plan).into_iter().enumerate() {
+            columns[at + i][row] = limb;
+        }
+    }
+
+    fn wide_values(f: &Fixture) -> wide_norm::Values {
+        wide_norm::values(wide_ln_op(f), f.witness.tensor(1), &f.witness.layers[1])
+    }
+
+    /// A position made again from its elements' bytes: its sum, its root and
+    /// shift, and every quotient, as the spec gives them for those bytes.
+    fn refit(op: &NormOp, values: &mut wide_norm::Values, position: usize) {
+        let n = op.channels;
+        let z: Vec<i64> = values.elements[position * n..(position + 1) * n]
+            .iter()
+            .map(|e| e.z_lo + 256 * e.z_hi)
+            .collect();
+        let sum: i64 = z.iter().sum();
+        let squares: i128 = z.iter().map(|&z| (z as i128).pow(2)).sum();
+        let root = ((n as i128 * squares - (sum as i128).pow(2)) as u64).isqrt() as i64;
+        let p = &mut values.positions[position];
+        (p.sum, p.root, p.shift) = (sum, root, op.position_shift(root));
+        requotient(op, values, position);
+    }
+
+    /// An element's quotient again, for its own position's divisor.
+    fn requotient_one(op: &NormOp, values: &mut wide_norm::Values, row: usize) {
+        let p = values.elements[row]
+            .own
+            .unwrap_or(values.positions[row / op.channels]);
+        let divisor = wide_norm::divisor_of(op, &p);
+        quotient(op, &mut values.elements[row], row % op.channels, divisor);
+    }
+
+    /// The element is not the value its two bytes make: one more, with its
+    /// position made again from the bytes.
+    #[test]
+    fn an_element_must_be_its_two_bytes() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        for row in [2, 13, 27] {
+            let outcome = attempt_wide_norm(&f, |v| {
+                let e = &mut v.elements[row];
+                assert!(e.z_lo < 255);
+                e.z_lo += 1;
+                refit(op, v, row / op.channels);
+            });
+            assert!(matches!(outcome, Refused), "row {row}: {outcome:?}");
+        }
+    }
+
+    /// A running sum changed on a row inside a position, where only its own
+    /// equation sees it.
+    #[test]
+    fn a_positions_running_sums_must_follow_its_bytes() {
+        let f = wide_ln();
+        for column in [
+            wide_norm::SUM_SO_FAR,
+            wide_norm::S0,
+            wide_norm::S1,
+            wide_norm::S2,
+        ] {
+            let outcome = attempt_wide(&f, |_| {}, |t| t.wide_norm[column][3] += m31(1));
+            assert!(matches!(outcome, Refused), "{column}: {outcome:?}");
+        }
+    }
+
+    /// One row of a position holding another divisor, or another shift,
+    /// than its position, with its quotient as those would give it.
+    #[test]
+    fn a_positions_values_are_the_same_on_each_of_its_rows() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        let row = 2 * op.channels + 3;
+        type Edit = fn(&NormOp, &mut wide_norm::Position);
+        let edits: [Edit; 2] = [
+            |op, p| p.divisor = Some(wide_norm::divisor_of(op, p) + 4),
+            |_, p| p.shift += 1,
+        ];
+        for edit in edits {
+            let outcome = attempt_wide_norm(&f, |v| {
+                let mut own = v.positions[2];
+                edit(op, &mut own);
+                let e = &mut v.elements[row];
+                let z = e.z_lo + 256 * e.z_hi;
+                let [power, _, half, _] = crate::air::wide_shift_values(own.shift);
+                let whole = op.channels as i64 * z - own.sum + half;
+                (e.numerator, e.remainder) = (whole.div_euclid(power), whole.rem_euclid(power));
+                e.own = Some(own);
+                requotient_one(op, v, row);
+            });
+            assert!(matches!(outcome, Refused), "{outcome:?}");
+        }
+    }
+
+    /// A position's sum one more than its elements', with its root and every
+    /// quotient as that sum would give them.
+    #[test]
+    fn a_positions_sum_must_be_its_elements() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        let n = op.channels;
+        for position in 0..op.positions {
+            let outcome = attempt_wide_norm(&f, |v| {
+                let z: Vec<i64> = v.elements[position * n..(position + 1) * n]
+                    .iter()
+                    .map(|e| e.z_lo + 256 * e.z_hi)
+                    .collect();
+                let squares: i128 = z.iter().map(|&z| (z as i128).pow(2)).sum();
+                let p = &mut v.positions[position];
+                p.sum += 1;
+                p.root = ((n as i128 * squares - (p.sum as i128).pow(2)) as u64).isqrt() as i64;
+                p.shift = op.position_shift(p.root);
+                requotient(op, v, position);
+            });
+            assert!(matches!(outcome, Refused), "{position}: {outcome:?}");
+        }
+    }
+
+    /// The numerator one less and the remainder 2^t more, at a position
+    /// shifted by two: the remainder is then not below 2^t, which only its
+    /// check scaled by 2^(15 - t) sees. With 2^(15 - t) other than the one
+    /// 2^t gives, or the scaled copy other than the remainder's, a
+    /// constraint refuses it.
+    #[test]
+    fn a_shifts_remainder_of_two_to_the_t_or_more_is_rejected() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        assert_eq!(wide_values(&f).positions[2].shift, 2);
+        let row = 2 * op.channels + 1;
+        let forge = |v: &mut wide_norm::Values| {
+            let e = &mut v.elements[row];
+            (e.numerator, e.remainder) = (e.numerator - 1, e.remainder + 4);
+            requotient_one(op, v, row);
+        };
+        let remainder = wide_values(&f).elements[row].remainder + 4;
+        let outcome = attempt_wide_norm(&f, forge);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        let scaled = wide_norm::SCALED_REMAINDER;
+        let outcome = attempt_wide(&f, forge, |t| {
+            t.wide_norm[wide_norm::COMPLEMENT][row] = m31(1);
+            set_wide_limbs(
+                &mut t.wide_norm,
+                scaled,
+                WIDE_REMAINDER_PLAN,
+                row,
+                remainder,
+            );
+        });
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        let outcome = attempt_wide(&f, forge, |t| {
+            set_wide_limbs(&mut t.wide_norm, scaled, WIDE_REMAINDER_PLAN, row, 0);
+        });
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// The second quotient 2^(31 - t) away, with the bound's limbs those of
+    /// the honest numerator: the bound's equation refuses it.
+    #[test]
+    fn a_shifted_numerators_bound_must_be_its_own() {
+        let f = wide_ln_deep();
+        let op = wide_ln_op(&f);
+        let values = wide_values(&f);
+        let row = (op.channels..2 * op.channels)
+            .find(|&row| values.elements[row].remainder > 0)
+            .unwrap();
+        let honest = values.elements[row].numerator * 32 + WIDE_NUMERATOR_OFFSET;
+        let outcome = attempt_wide(
+            &f,
+            |v| {
+                let e = &mut v.elements[row];
+                (e.numerator, e.remainder) = (e.numerator + (1 << 17), e.remainder - 1);
+                requotient_one(op, v, row);
+            },
+            |t| {
+                set_wide_limbs(
+                    &mut t.wide_norm,
+                    wide_norm::BOUNDED,
+                    WIDE_NUMERATOR_PLAN,
+                    row,
+                    honest,
+                )
+            },
+        );
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// A numerator one more, with its remainder as it was and its quotient
+    /// as that numerator gives it.
+    #[test]
+    fn a_shifted_numerator_must_satisfy_its_equation() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        for row in [1, 12, 21, 30] {
+            let outcome = attempt_wide_norm(&f, |v| {
+                v.elements[row].numerator += 1;
+                requotient_one(op, v, row);
+            });
+            assert!(matches!(outcome, Refused), "{row}: {outcome:?}");
+        }
+    }
+
+    /// A quotient one off, with the distance it then has outside its range
+    /// given as zero: the division's equation for it refuses it.
+    #[test]
+    fn a_quotients_distances_must_be_its_own() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        let plan = LimbPlan::new(op.bound.bits);
+        let values = wide_values(&f);
+        let row = values
+            .elements
+            .iter()
+            .position(|e| (-100..100).contains(&e.y_sat) && e.y_sat != 0)
+            .unwrap();
+        for (step, at) in [(1, wide_norm::ABOVE), (-1, wide_norm::ABOVE + plan.n_limbs)] {
+            let outcome = attempt_wide(
+                &f,
+                |v| {
+                    let e = &mut v.elements[row];
+                    e.y_sat += step;
+                    e.y = op.table[(e.y_sat + 128) as usize] as i64;
+                },
+                |t| set_wide_limbs(&mut t.wide_norm, at, plan, row, 0),
+            );
+            assert!(matches!(outcome, Refused), "{step}: {outcome:?}");
+        }
+    }
+
+    /// A false root with its distance a given in range, and one with the
+    /// distance on the other side given as zero: the equation in bytes, and
+    /// the one that ties the two distances to the root, refuse them.
+    #[test]
+    fn a_false_root_with_its_distances_in_range_is_refused() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        for position in 0..op.positions {
+            let false_root = |v: &mut wide_norm::Values, step: i64| {
+                let p = &mut v.positions[position];
+                p.root += step;
+                p.shift = op.position_shift(p.root);
+                requotient(op, v, position);
+            };
+            let outcome = attempt_wide_norm(&f, |v| {
+                false_root(v, 1);
+                v.positions[position].distance = Some(0);
+            });
+            assert!(matches!(outcome, Refused), "{position} +1: {outcome:?}");
+            let below = wide_norm::ROOT_BELOW;
+            let outcome = attempt_wide(
+                &f,
+                |v| false_root(v, -1),
+                |t| set_wide_limbs(&mut t.wide_root, below, WIDE_SUM_PLAN, position, 0),
+            );
+            assert!(matches!(outcome, Refused), "{position} -1: {outcome:?}");
+        }
+    }
+
+    /// Selectors that are not bits but give every value one shift gives:
+    /// -2, 7, -7 and 2 on shifts 1 to 4 add up to nothing in each, and to
+    /// nothing in all.
+    #[test]
+    fn selectors_that_are_not_bits_are_refused() {
+        let f = wide_ln();
+        for position in 0..4 {
+            let outcome = attempt_wide(
+                &f,
+                |_| {},
+                |t| {
+                    for (i, h) in [-2i64, 7, -7, 2].into_iter().enumerate() {
+                        let cell = &mut t.wide_root[wide_norm::ROOT_SELECTORS + 1 + i][position];
+                        *cell += felt(h);
+                    }
+                },
+            );
+            assert!(matches!(outcome, Refused), "{position}: {outcome:?}");
+        }
+    }
+
+    /// A divisor that is not the root's: a shifted divisor one more, with
+    /// its remainder given as zero, and a divisor one more than the shifted
+    /// divisor gives. Every quotient of the position is as it would give.
+    #[test]
+    fn a_divisor_not_from_its_root_is_refused() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        for position in 0..op.positions {
+            let outcome = attempt_wide(
+                &f,
+                |v| {
+                    let p = &mut v.positions[position];
+                    p.shifted = Some(wide_norm::shifted_of(p) + 1);
+                    requotient(op, v, position);
+                },
+                |t| {
+                    for at in [wide_norm::ROOT_REMAINDER, wide_norm::ROOT_SCALED_REMAINDER] {
+                        set_wide_limbs(&mut t.wide_root, at, WIDE_REMAINDER_PLAN, position, 0);
+                    }
+                },
+            );
+            assert!(
+                matches!(outcome, Refused),
+                "{position} shifted: {outcome:?}"
+            );
+            let outcome = attempt_wide_norm(&f, |v| {
+                let p = &mut v.positions[position];
+                p.divisor = Some(wide_norm::divisor_of(op, p) + 1);
+                requotient(op, v, position);
+            });
+            assert!(
+                matches!(outcome, Refused),
+                "{position} divisor: {outcome:?}"
+            );
+        }
+    }
+
+    /// The shifted divisor one less and its remainder 2^t more, where that
+    /// is still at least 2^11: only the remainder's scaled check sees it,
+    /// and with the scaled copy other than the remainder's, its equation.
+    #[test]
+    fn a_roots_remainder_of_two_to_the_t_or_more_is_rejected() {
+        let mut tried = 0;
+        for f in [wide_ln(), wide_ln_deep()] {
+            let op = wide_ln_op(&f);
+            let values = wide_values(&f);
+            for (position, p) in values.positions.iter().enumerate() {
+                let shifted = wide_norm::shifted_of(p);
+                if p.shift == 0 || shifted < (1 << 11) + 1 {
+                    continue;
+                }
+                let forge = |v: &mut wide_norm::Values| {
+                    v.positions[position].shifted = Some(shifted - 1);
+                    requotient(op, v, position);
+                };
+                let outcome = attempt_wide_norm(&f, forge);
+                assert!(sum_check_rejects(&outcome), "{position}: {outcome:?}");
+                let scaled = wide_norm::ROOT_SCALED_REMAINDER;
+                let outcome = attempt_wide(&f, forge, |t| {
+                    set_wide_limbs(&mut t.wide_root, scaled, WIDE_REMAINDER_PLAN, position, 0);
+                });
+                assert!(matches!(outcome, Refused), "{position}: {outcome:?}");
+                tried += 1;
+            }
+        }
+        assert!(tried > 0);
+    }
+
+    /// Another shift, one more than the position's, with its shifted
+    /// divisor's distance from its least given as zero: the equation that
+    /// defines that distance refuses it.
+    #[test]
+    fn a_shifted_divisor_below_its_least_is_refused() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        let least = wide_norm::ROOT_LEAST;
+        for position in 0..op.positions {
+            let outcome = attempt_wide(
+                &f,
+                |v| {
+                    v.positions[position].shift += 1;
+                    requotient(op, v, position);
+                },
+                |t| set_wide_limbs(&mut t.wide_root, least, WIDE_DIVISOR_PLAN, position, 0),
+            );
+            assert!(matches!(outcome, Refused), "{position}: {outcome:?}");
+        }
+    }
+
+    /// The field's second answers to a shifted numerator's equation, found
+    /// by search, at the position of 1,500 channels shifted by 14.
+    ///
+    /// By remainder: every remainder `s * 2^(t + 16)` modulo p, whose scaled
+    /// copy is `s`, below 2^15, with the numerator that then satisfies the
+    /// equation. None but the honest one has that numerator and its bound in
+    /// range, so the remainder's own range check is not what refuses one;
+    /// the search shows it, and the check stays, as the design has it.
+    ///
+    /// By numerator: one 512 * 2^(31 - t) more, with a remainder 512 less,
+    /// whose bound by the shift is then one more than the honest one's
+    /// modulo p. With a quotient whose division holds modulo p it passes
+    /// every check but the numerator's range, which refuses it.
+    #[test]
+    fn the_second_answers_of_a_shifted_numerator_are_rejected() {
+        let f = wide_ln_deep();
+        let op = wide_ln_op(&f);
+        let values = wide_values(&f);
+        let p = values.positions[1];
+        assert_eq!(p.shift, 14);
+        let field = |v: i128| -> i64 {
+            let v = v.rem_euclid(P as i128) as i64;
+            if v > P as i64 / 2 {
+                v - P as i64
+            } else {
+                v
+            }
+        };
+        let divisor = wide_norm::divisor_of(op, &p);
+        let bits = op.bound.bits;
+        // A quotient whose division holds modulo p, if there is one.
+        let quotient_of = |numerator: i64, k: usize| -> Option<i64> {
+            (-128..=127).find(|&y| {
+                let rest = field(
+                    2 * numerator as i128 * op.gain[k] as i128 + divisor as i128
+                        - 2 * y as i128 * divisor as i128,
+                );
+                let below = field(2 * divisor as i128 - 1 - rest as i128);
+                (y == -128 || (0..1 << bits).contains(&rest))
+                    && (y == 127 || (0..1 << bits).contains(&below))
+            })
+        };
+        let small = |v: i64| (-(1 << 18)..1 << 18).contains(&v);
+        let mut found = None;
+        'search: for row in op.channels..2 * op.channels {
+            let e = values.elements[row];
+            let whole = e.numerator as i128 * (1 << 14) + e.remainder as i128;
+            for scaled in 0..1i64 << 15 {
+                let remainder = field(scaled as i128 * (1 << 30));
+                if remainder == e.remainder {
+                    continue;
+                }
+                let numerator = field((whole - remainder as i128) * (1 << 17));
+                if small(numerator) && small(numerator * 32) {
+                    if let Some(y) = quotient_of(numerator, row - op.channels) {
+                        found = Some((row, numerator, remainder, y));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        assert_eq!(found, None);
+        let row = (op.channels..2 * op.channels)
+            .find(|&row| {
+                let e = values.elements[row];
+                e.remainder >= 512
+                    && quotient_of(e.numerator + (1 << 26), row - op.channels).is_some()
+            })
+            .expect("a second answer by numerator");
+        let outcome = attempt_wide_norm(&f, |v| {
+            let e = &mut v.elements[row];
+            (e.numerator, e.remainder) = (e.numerator + (1 << 26), e.remainder - 512);
+            e.y_sat = quotient_of(e.numerator, row - op.channels).unwrap();
+            e.y = op.table[(e.y_sat + 128) as usize] as i64;
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// Two selectors set, 2^0 and 2^1, where their sum is not held to 1:
+    /// the position's values are then 2^t = 3, 2^max(0, t-9) = 2 and
+    /// floor(2^(t-1)) = 1, and the shifted divisor a third of the root's
+    /// next. Nine channels of 0 but one of 1 have the root 2, and every
+    /// shifted numerator `9x / 3` with no remainder, so the forgery holds
+    /// everywhere but there, and its quotients are not the honest ones.
+    #[test]
+    fn selectors_that_are_not_one_are_refused() {
+        let x = [0i64, 0, 0, 0, 0, 0, 0, 0, 1];
+        let bias: Vec<i32> = x.iter().map(|&v| 2 * v as i32).collect();
+        let dense = LinearOp::dense("fc", 1, 9, 1, vec![0; 9], bias, identity_table())
+            .unwrap()
+            .with_widths(8, 16)
+            .unwrap();
+        let norm = NormOp::wide("ln", "y", "z", 1, vec![300; 9], 0, 16, identity_table()).unwrap();
+        let f = fixture_of(
+            Model::new(vec![Op::from(dense), Op::from(norm)]).unwrap(),
+            vec![3],
+        );
+        assert_eq!(f.witness.layers[1].root, [2]);
+        let op = wide_ln_op(&f);
+        let plan = LimbPlan::new(op.bound.bits);
+        let complement = m31(1 << 15) * m31(3).inverse();
+        let mut elements = wide_values(&f).elements;
+        for (k, e) in elements.iter_mut().enumerate() {
+            (e.numerator, e.remainder) = (3 * x[k], 0);
+            quotient(op, e, k, 1);
+        }
+        let forged: Vec<i64> = elements.iter().map(|e| e.y_sat).collect();
+        let outcome = attempt_wide(
+            &f,
+            |v| v.elements = elements.clone(),
+            |t| {
+                for k in 0..9 {
+                    let n = &mut t.wide_norm;
+                    for (column, value) in [
+                        (wide_norm::POWER, 3),
+                        (wide_norm::SCALED, 2),
+                        (wide_norm::HALF, 1),
+                        (wide_norm::DIVISOR, 1),
+                    ] {
+                        n[column][k] = m31(value);
+                    }
+                    n[wide_norm::COMPLEMENT][k] = complement;
+                    let numerator = 3 * x[k];
+                    set_wide_limbs(
+                        n,
+                        wide_norm::BOUNDED,
+                        WIDE_NUMERATOR_PLAN,
+                        k,
+                        2 * numerator + WIDE_NUMERATOR_OFFSET,
+                    );
+                    let y = forged[k];
+                    let rest = 2 * numerator * 300 + 1 - 2 * y;
+                    set_wide_limbs(
+                        n,
+                        wide_norm::ABOVE,
+                        plan,
+                        k,
+                        if y == -128 { rest.max(0) } else { rest },
+                    );
+                    let below = 1 - rest;
+                    set_wide_limbs(
+                        n,
+                        wide_norm::ABOVE + plan.n_limbs,
+                        plan,
+                        k,
+                        if y == 127 { below.max(0) } else { below },
+                    );
+                }
+                let r = &mut t.wide_root;
+                for i in 0..2 {
+                    r[wide_norm::ROOT_SELECTORS + i][0] = m31(1);
+                }
+                set_wide_limbs(r, wide_norm::ROOT_SHIFTED, WIDE_DIVISOR_PLAN, 0, 1);
+                set_wide_limbs(r, wide_norm::ROOT_LEAST, WIDE_DIVISOR_PLAN, 0, 0);
+                r[wide_norm::ROOT_DIVISOR][0] = m31(1);
+            },
+        );
+        assert_ne!(
+            forged, f.witness.layers[1].pre,
+            "the forgery says something else"
+        );
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    /// A low byte one more, and the high byte whatever the field then makes
+    /// it, searched for one whose position's sums of the bytes' products
+    /// stay below 2^27: with them the variance is not the elements', and a
+    /// root of it, with every quotient that root gives, passes every check
+    /// but the high byte's range.
+    #[test]
+    fn a_high_byte_that_is_not_a_byte_is_rejected() {
+        let f = wide_ln();
+        let op = wide_ln_op(&f);
+        let n = op.channels;
+        let values = wide_values(&f);
+        let p = P as i64;
+        let field = |v: i128| -> i64 { v.rem_euclid(p as i128) as i64 };
+        let inverse = 1i128 << 23;
+        let mut found = None;
+        'search: for row in 0..values.elements.len() {
+            let position = row / n;
+            let e = values.elements[row];
+            let z = e.z_lo + 256 * e.z_hi;
+            for z_lo in 0..256 {
+                if z_lo == e.z_lo {
+                    continue;
+                }
+                let z_hi = field((z - z_lo) as i128 * inverse);
+                let mut sums = [0i64; 3];
+                for (k, other) in values.elements[position * n..(position + 1) * n]
+                    .iter()
+                    .enumerate()
+                {
+                    let (lo, hi) = match position * n + k == row {
+                        true => (z_lo, z_hi),
+                        false => (other.z_lo, other.z_hi),
+                    };
+                    for (sum, (a, b)) in sums.iter_mut().zip([(lo, lo), (lo, hi), (hi, hi)]) {
+                        *sum = field(*sum as i128 + a as i128 * b as i128);
+                    }
+                }
+                if sums.iter().all(|&s| s < 1 << 27) {
+                    found = Some((row, z_lo, z_hi, sums));
+                    break 'search;
+                }
+            }
+        }
+        let (row, z_lo, z_hi, [s0, s1, s2]) = found.expect("a high byte whose sums stay small");
+        let position = row / n;
+        let outcome = attempt_wide_norm(&f, |v| {
+            (v.elements[row].z_lo, v.elements[row].z_hi) = (z_lo, z_hi);
+            let p = &mut v.positions[position];
+            let variance = n as i128 * (s0 as i128 + 512 * s1 as i128 + 65536 * s2 as i128)
+                - (p.sum as i128).pow(2);
+            assert!(variance >= 0);
+            p.root = (variance as u64).isqrt() as i64;
+            p.shift = op.position_shift(p.root);
+            requotient(op, v, position);
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// The roots the field alone allows: a root whose square is the
+    /// variance less a distance from 0 to twice it, modulo p and not over
+    /// the integers, found by search near the honest one. Each column of the
+    /// equation in bytes then holds modulo p with carries the field gives,
+    /// which are not below 2^14: their range refuses it.
+    #[test]
+    fn a_root_the_field_alone_allows_is_rejected() {
+        let f = wide_ln_deep();
+        let op = wide_ln_op(&f);
+        let values = wide_values(&f);
+        let position = 1;
+        let p = values.positions[position];
+        let n = op.channels as i128;
+        let (mut s0, mut s1, mut s2) = (0i128, 0i128, 0i128);
+        for e in &values.elements[position * op.channels..(position + 1) * op.channels] {
+            s0 += (e.z_lo * e.z_lo) as i128;
+            s1 += (e.z_lo * e.z_hi) as i128;
+            s2 += (e.z_hi * e.z_hi) as i128;
+        }
+        let variance = n * (s0 + 512 * s1 + 65536 * s2) - (p.sum as i128).pow(2);
+        assert_eq!((variance as u64).isqrt() as i64, p.root);
+        let alias = (1..1 << 16)
+            .flat_map(|step| [p.root - step, p.root + step])
+            .find_map(|root| {
+                let distance = (variance - (root as i128).pow(2)).rem_euclid(P as i128) as i64;
+                (distance <= 2 * root && root < 1 << 26).then_some((root, distance))
+            });
+        let (root, distance) = alias.expect("a root the field alone allows");
+        let outcome = attempt_wide_norm(&f, |v| {
+            let q = &mut v.positions[position];
+            (q.root, q.distance) = (root, Some(distance));
+            q.shift = op.position_shift(root);
+            requotient(op, v, position);
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
     }
 }

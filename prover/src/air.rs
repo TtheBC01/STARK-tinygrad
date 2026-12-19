@@ -150,6 +150,7 @@ use stwo_constraint_framework::{
 
 use crate::model::{
     bits_range, Matmul, INT8_BITS, NORM_ROOT_BITS, NORM_SQUARES_BITS, NORM_SUM_BYTES,
+    WIDE_NORM_DIVISOR_BITS,
 };
 use crate::util::{felt, m31, pp_id};
 
@@ -272,6 +273,19 @@ pub mod bus {
     pub const fn entry(op: u32) -> u32 {
         numbered(7, op)
     }
+
+    /// `(position_shift(op), position, divisor, 2^t, 2^max(0, t - 9),
+    /// floor(2^(t-1)))`: a position of a layer normalization of a wide
+    /// tensor, its divisor and what its shift `t` gives, on their way from
+    /// the root table to the layer norm table. Of the root's kind, after
+    /// every operation's number: an operation's number is below
+    /// `crate::model::MAX_OPS`.
+    pub const fn position_shift(op: u32) -> u32 {
+        numbered(6, op + SHIFT_NUMBERS)
+    }
+
+    const SHIFT_NUMBERS: u32 = 1024;
+    const _: () = assert!(SHIFT_NUMBERS as usize >= crate::model::MAX_OPS);
 }
 
 /// log2 of the height of the Range and Activation tables.
@@ -292,6 +306,10 @@ const fn int8_bits() -> u32 {
 
 fn is_int8_bits(bits: &u32) -> bool {
     *bits == INT8_BITS
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,12 +374,19 @@ pub enum TableSpec {
         ops: Vec<u32>,
         log_size: u32,
         bits: u32,
+        /// Whether its layer normalizations read wide tensors (spec v1),
+        /// which have their own constraints. Left out where not.
+        #[serde(default, skip_serializing_if = "is_false")]
+        wide: bool,
     },
     /// The divisors of layer normalizations: a square root for each
     /// position.
     Root {
         ops: Vec<u32>,
         log_size: u32,
+        /// Whether its layer normalizations read wide tensors.
+        #[serde(default, skip_serializing_if = "is_false")]
+        wide: bool,
     },
     /// The rescale of every operation with one shift and quotient width,
     /// proved one way.
@@ -545,6 +570,33 @@ pub const LAYER_NORM_PREPROCESSED: [&str; 14] = [
     "act",
     "root_bus",
 ];
+/// The layer norm table of wide tensors: `channels` is how many channels a
+/// position has, and `shift_bus` the bus id of the positions' shifts. The
+/// others are as in the int8 table.
+pub const WIDE_LAYER_NORM_PREPROCESSED: [&str; 13] = [
+    "idx",
+    "is_real",
+    "read_count",
+    "keep",
+    "last",
+    "run",
+    "channels",
+    "gain",
+    "src",
+    "tensor",
+    "act",
+    "root_bus",
+    "shift_bus",
+];
+/// The root table of wide tensors.
+pub const WIDE_ROOT_PREPROCESSED: [&str; 6] = [
+    "run",
+    "is_real",
+    "channels",
+    "power",
+    "root_bus",
+    "shift_bus",
+];
 /// `channels` is how many channels the position has, `channels_low` that
 /// modulo 256, and `power` is two to the operation's shift.
 pub const ROOT_PREPROCESSED: [&str; 6] = [
@@ -723,6 +775,15 @@ impl TableSpec {
         }
     }
 
+    /// Whether the table is of a layer normalization of wide tensors, whose
+    /// width it does not need to know.
+    pub const fn reads_wide(&self) -> bool {
+        match *self {
+            TableSpec::LayerNorm { wide, .. } | TableSpec::Root { wide, .. } => wide,
+            _ => false,
+        }
+    }
+
     /// The operations whose rows this table holds, in row order. Empty for a
     /// table that belongs to no operation.
     pub fn ops(&self) -> &[u32] {
@@ -795,8 +856,10 @@ impl TableSpec {
             TableSpec::MatmulCheck { .. } | TableSpec::DotCheck { .. } => &[],
             TableSpec::Softmax { .. } => &SOFTMAX_PREPROCESSED,
             TableSpec::Division { .. } => &DIVISION_PREPROCESSED,
-            TableSpec::LayerNorm { .. } => &LAYER_NORM_PREPROCESSED,
-            TableSpec::Root { .. } => &ROOT_PREPROCESSED,
+            TableSpec::LayerNorm { wide: false, .. } => &LAYER_NORM_PREPROCESSED,
+            TableSpec::LayerNorm { wide: true, .. } => &WIDE_LAYER_NORM_PREPROCESSED,
+            TableSpec::Root { wide: false, .. } => &ROOT_PREPROCESSED,
+            TableSpec::Root { wide: true, .. } => &WIDE_ROOT_PREPROCESSED,
             TableSpec::Exponential { .. } => &EXPONENTIAL_PREPROCESSED,
             TableSpec::Rescale { matmul, .. } => match matmul {
                 Matmul::Rows => &RESCALE_PREPROCESSED,
@@ -1031,6 +1094,12 @@ impl<E: EvalAtRow> Entries<'_, E> {
 }
 
 impl<E: EvalAtRow> Entries<'_, E> {
+    /// A tuple of any length the relation holds.
+    fn tuple(&mut self, multiplicity: E::EF, values: &[E::F]) {
+        self.eval
+            .add_to_relation(RelationEntry::new(self.relation, multiplicity, values));
+    }
+
     /// A position's sums and divisor: see [`bus::root`].
     fn root(&mut self, multiplicity: E::EF, id: E::F, run: E::F, values: [E::F; 3]) {
         let [sum, squares, divisor] = values;
@@ -1733,9 +1802,12 @@ impl FrameworkEval for LayerNormEval {
     }
 
     fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
-        let TableSpec::LayerNorm { bits, .. } = self.spec else {
+        let TableSpec::LayerNorm { bits, wide, .. } = self.spec else {
             unreachable!("a LayerNormEval is built from a LayerNorm spec")
         };
+        if wide {
+            return self.evaluate_wide(eval, bits);
+        }
         let plan = LimbPlan::new(bits);
         let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
         let idx = pre(&mut eval, "idx");
@@ -1855,7 +1927,12 @@ impl FrameworkEval for RootEval {
     }
 
     fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
-        assert!(matches!(self.spec, TableSpec::Root { .. }));
+        let TableSpec::Root { wide, .. } = self.spec else {
+            unreachable!("a RootEval is built from a Root spec")
+        };
+        if wide {
+            return self.evaluate_wide(eval);
+        }
         let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
         let run = pre(&mut eval, "run");
         let is_real = pre(&mut eval, "is_real");
@@ -1915,6 +1992,324 @@ impl FrameworkEval for RootEval {
             (&carry_limbs, ROOT_CARRY_PLAN),
         ] {
             entries.range_limbs(limbs, plan);
+        }
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer normalization of a wide tensor (spec v1)
+// ---------------------------------------------------------------------------
+
+/// An element of a wide tensor is offset by this, so that it is from 0 to
+/// 2^16 - 1, two bytes.
+pub const WIDE_OFFSET: i64 = 1 << 15;
+/// The shifted numerator `N'` is held as `N' + 2^18`, of 19 bits, and so is
+/// `N' * 2^max(0, t - 9) + 2^18`, which bounds it by the shift.
+pub const WIDE_NUMERATOR_OFFSET: i64 = 1 << 18;
+pub const WIDE_NUMERATOR_PLAN: LimbPlan = LimbPlan::new(19);
+/// A remainder of a shift by `t`, and it times `2^(15 - t)`, are below 2^15.
+pub const WIDE_REMAINDER_PLAN: LimbPlan = LimbPlan::new(15);
+/// A position's sums, of the offset elements and of their bytes' products,
+/// and the distance of the variance from the root's square, and from the
+/// next one's, are below 2^27 with up to 2,047 channels.
+pub const WIDE_SUM_PLAN: LimbPlan = LimbPlan::new(27);
+/// The root of a variance below 2^52.
+pub const WIDE_ROOT_PLAN: LimbPlan = LimbPlan::new(26);
+/// A column of the variance's equation, in bytes, carries out less than
+/// 2^14 in size, held with this offset.
+pub const WIDE_CARRY_PLAN: LimbPlan = LimbPlan::new(15);
+pub const WIDE_CARRY_OFFSET: i64 = 1 << 14;
+/// The equation has eight columns of bytes, and so seven carries.
+pub const WIDE_COLUMNS: usize = 8;
+/// A position's shift is one of these.
+pub const WIDE_SHIFTS: usize = 16;
+/// The shifted divisor is below 2^12, and at least 2^11 where it is
+/// shifted; so is its distance from its least.
+pub const WIDE_DIVISOR_PLAN: LimbPlan = LimbPlan::new(WIDE_NORM_DIVISOR_BITS);
+
+/// What a position's shift `t` gives the layer norm table: `2^t`,
+/// `2^max(0, t - 9)`, `floor(2^(t-1))`. And `2^(15 - t)`.
+pub const fn wide_shift_values(t: u32) -> [i64; 4] {
+    let half = (1i64 << t) >> 1;
+    let scaled = 1i64 << t.saturating_sub(9);
+    [1 << t, scaled, half, 1 << (15 - t)]
+}
+
+impl LayerNormEval {
+    /// The layer norm table of wide tensors: see "The wide layer
+    /// normalization's constraints" in docs/WIDER_NUMBERS.md.
+    fn evaluate_wide<E: EvalAtRow>(&self, mut eval: E, bits: u32) -> E {
+        let plan = LimbPlan::new(bits);
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let idx = pre(&mut eval, "idx");
+        let is_real = pre(&mut eval, "is_real");
+        let read_count = pre(&mut eval, "read_count");
+        let keep = pre(&mut eval, "keep");
+        let last = pre(&mut eval, "last");
+        let run = pre(&mut eval, "run");
+        let channels = pre(&mut eval, "channels");
+        let gain = pre(&mut eval, "gain");
+        let src = pre(&mut eval, "src");
+        let tensor = pre(&mut eval, "tensor");
+        let act = pre(&mut eval, "act");
+        let root_bus = pre(&mut eval, "root_bus");
+        let shift_bus = pre(&mut eval, "shift_bus");
+
+        let x = eval.next_trace_mask();
+        let z_lo = eval.next_trace_mask();
+        let z_hi = eval.next_trace_mask();
+        let mut running = || eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
+        // The position's sums so far: of the offset elements, and of the
+        // products of their bytes, low by low, low by high, high by high.
+        let [m_so_far_prev, m_so_far] = running();
+        let [s0_prev, s0] = running();
+        let [s1_prev, s1] = running();
+        let [s2_prev, s2] = running();
+        // The position's own values, on each of its rows.
+        let [sum_prev, sum] = running();
+        let [divisor_prev, divisor] = running();
+        let [power_prev, power] = running();
+        let [scaled_prev, scaled] = running();
+        let [half_prev, half] = running();
+        let complement = eval.next_trace_mask();
+        let mut limbs = |plan: LimbPlan| -> Vec<E::F> {
+            (0..plan.n_limbs).map(|_| eval.next_trace_mask()).collect()
+        };
+        let numerator_limbs = limbs(WIDE_NUMERATOR_PLAN);
+        let bounded_limbs = limbs(WIDE_NUMERATOR_PLAN);
+        let remainder_limbs = limbs(WIDE_REMAINDER_PLAN);
+        let scaled_remainder_limbs = limbs(WIDE_REMAINDER_PLAN);
+        let above_limbs = limbs(plan);
+        let below_limbs = limbs(plan);
+        let y_sat = eval.next_trace_mask();
+        let y = eval.next_trace_mask();
+
+        // The element in two bytes.
+        eval.add_constraint(
+            x.clone() + constant::<E>(WIDE_OFFSET) - z_lo.clone() - z_hi.clone() * m31(256),
+        );
+        let z = z_lo.clone() + z_hi.clone() * m31(256);
+        // The sums, restarted on a position's first row.
+        eval.add_constraint(m_so_far.clone() - keep.clone() * m_so_far_prev - z.clone());
+        eval.add_constraint(s0.clone() - keep.clone() * s0_prev - z_lo.clone() * z_lo.clone());
+        eval.add_constraint(s1.clone() - keep.clone() * s1_prev - z_lo.clone() * z_hi.clone());
+        eval.add_constraint(s2.clone() - keep.clone() * s2_prev - z_hi.clone() * z_hi.clone());
+        // The position's values are the same on all its rows, and its sum is
+        // what its rows add up to.
+        for (now, before) in [
+            (&sum, sum_prev),
+            (&divisor, divisor_prev),
+            (&power, power_prev),
+            (&scaled, scaled_prev),
+            (&half, half_prev),
+        ] {
+            eval.add_constraint(keep.clone() * (now.clone() - before));
+        }
+        eval.add_constraint(last.clone() * (m_so_far - sum.clone()));
+        // 2^(15 - t), from 2^t: with 2^t a power of two up to 2^15, which
+        // the root table sees to, this is the one value.
+        eval.add_constraint(complement.clone() * power.clone() - constant::<E>(1 << 15));
+
+        // The shifted numerator: n z - m + floor(2^(t-1)) = N' 2^t + r, with
+        // r below 2^15 and r 2^(15 - t) below 2^15, which is r below 2^t;
+        // N' of 19 bits, and N' 2^max(0, t-9) too, which is N' below
+        // 2^min(18, 27 - t) in size.
+        let numerator = recompose::<E>(&numerator_limbs) - constant::<E>(WIDE_NUMERATOR_OFFSET);
+        let remainder = recompose::<E>(&remainder_limbs);
+        eval.add_constraint(
+            recompose::<E>(&bounded_limbs)
+                - numerator.clone() * scaled.clone()
+                - constant::<E>(WIDE_NUMERATOR_OFFSET),
+        );
+        eval.add_constraint(
+            recompose::<E>(&scaled_remainder_limbs) - remainder.clone() * complement,
+        );
+        eval.add_constraint(
+            channels * z - sum.clone() + half.clone()
+                - numerator.clone() * power.clone()
+                - remainder,
+        );
+
+        // The division, as for int8, of N' g by the shifted divisor.
+        let two = m31(2);
+        let rest = numerator * gain * two + divisor.clone() - y_sat.clone() * divisor.clone() * two;
+        let above = recompose::<E>(&above_limbs);
+        let below = recompose::<E>(&below_limbs);
+        eval.add_constraint((y_sat.clone() + constant::<E>(128)) * (rest.clone() - above));
+        eval.add_constraint(
+            (y_sat.clone() - constant::<E>(127))
+                * (divisor.clone() * two - constant::<E>(1) - rest - below),
+        );
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(E::EF::from(is_real), src, idx.clone(), x);
+        entries.tuple(
+            -E::EF::from(last.clone()),
+            &[root_bus, run.clone(), sum, s0, s1, s2],
+        );
+        entries.tuple(
+            -E::EF::from(last),
+            &[shift_bus, run, divisor, power, scaled, half],
+        );
+        entries.range(z_lo);
+        entries.range(z_hi);
+        entries.range_limbs(&numerator_limbs, WIDE_NUMERATOR_PLAN);
+        entries.range_limbs(&bounded_limbs, WIDE_NUMERATOR_PLAN);
+        entries.range_limbs(&remainder_limbs, WIDE_REMAINDER_PLAN);
+        entries.range_limbs(&scaled_remainder_limbs, WIDE_REMAINDER_PLAN);
+        entries.range_limbs(&above_limbs, plan);
+        entries.range_limbs(&below_limbs, plan);
+        // The activation, which is also the quotient's range check.
+        entries.read(act, y_sat, y.clone());
+        entries.add(-E::EF::from(read_count), tensor, idx, y);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+impl RootEval {
+    /// The root table of wide tensors: see "The wide layer normalization's
+    /// constraints" in docs/WIDER_NUMBERS.md.
+    fn evaluate_wide<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let run = pre(&mut eval, "run");
+        let is_real = pre(&mut eval, "is_real");
+        let channels = pre(&mut eval, "channels");
+        let power = pre(&mut eval, "power");
+        let root_bus = pre(&mut eval, "root_bus");
+        let shift_bus = pre(&mut eval, "shift_bus");
+
+        let mut limbs = |plan: LimbPlan| -> Vec<E::F> {
+            (0..plan.n_limbs).map(|_| eval.next_trace_mask()).collect()
+        };
+        let s0 = limbs(WIDE_SUM_PLAN);
+        let s1 = limbs(WIDE_SUM_PLAN);
+        let s2 = limbs(WIDE_SUM_PLAN);
+        let sum = limbs(WIDE_SUM_PLAN);
+        let root = limbs(WIDE_ROOT_PLAN);
+        let above = limbs(WIDE_SUM_PLAN);
+        let below = limbs(WIDE_SUM_PLAN);
+        let carries: Vec<Vec<E::F>> = (1..WIDE_COLUMNS).map(|_| limbs(WIDE_CARRY_PLAN)).collect();
+        let selectors: Vec<E::F> = (0..WIDE_SHIFTS).map(|_| eval.next_trace_mask()).collect();
+        let mut limbs = |plan: LimbPlan| -> Vec<E::F> {
+            (0..plan.n_limbs).map(|_| eval.next_trace_mask()).collect()
+        };
+        let shifted = limbs(WIDE_DIVISOR_PLAN);
+        let remainder = limbs(WIDE_REMAINDER_PLAN);
+        let scaled_remainder = limbs(WIDE_REMAINDER_PLAN);
+        let least = limbs(WIDE_DIVISOR_PLAN);
+        let divisor = eval.next_trace_mask();
+
+        // n (S0 + 2^9 S1 + 2^16 S2) = m^2 + rho^2 + a, column by column of
+        // bytes: the coefficient of 2^(8k), plus the carry into column k, is
+        // 256 times the carry out of it. Each column is below 2^22 in size
+        // and each carry below 2^14, so each equation holds over the
+        // integers, and so does their sum.
+        let byte = |limbs: &[E::F], i: isize| -> E::F {
+            match usize::try_from(i).ok().and_then(|i| limbs.get(i)) {
+                Some(limb) => limb.clone(),
+                None => E::F::zero(),
+            }
+        };
+        let carry = |k: usize| -> E::F {
+            match k {
+                0 | WIDE_COLUMNS => E::F::zero(),
+                k => recompose::<E>(&carries[k - 1]) - constant::<E>(WIDE_CARRY_OFFSET),
+            }
+        };
+        for k in 0..WIDE_COLUMNS {
+            let at = k as isize;
+            let mut column = channels.clone()
+                * (byte(&s0, at) + byte(&s1, at - 1) * m31(2) + byte(&s2, at - 2))
+                - byte(&above, at);
+            for i in 0..=at {
+                column = column
+                    - byte(&sum, i) * byte(&sum, at - i)
+                    - byte(&root, i) * byte(&root, at - i);
+            }
+            eval.add_constraint(column + carry(k) - carry(k + 1) * m31(256));
+        }
+        // 0 <= a <= 2 rho.
+        let rho = recompose::<E>(&root);
+        eval.add_constraint(recompose::<E>(&above) + recompose::<E>(&below) - rho.clone() * m31(2));
+
+        // The shift t: one selector, each 0 or 1. A padding row selects 0.
+        let mut one = E::F::zero();
+        for h in &selectors {
+            eval.add_constraint(h.clone() * (h.clone() - constant::<E>(1)));
+            one += h.clone();
+        }
+        eval.add_constraint(one - constant::<E>(1));
+        let of_shift = |which: usize| -> E::F {
+            let mut value = E::F::zero();
+            for (t, h) in selectors.iter().enumerate() {
+                value += h.clone() * constant::<E>(wide_shift_values(t as u32)[which]);
+            }
+            value
+        };
+        let [shift_power, scaled, half, complement] = [0, 1, 2, 3].map(of_shift);
+        // rho + 1 = sigma' 2^t + r, with r below 2^t, sigma' below 2^12, and
+        // at least 2^11 where t > 0 and 1 where t = 0: sigma' is the divisor
+        // shifted right by t, and t what brings it to 12 bits.
+        let sigma = recompose::<E>(&shifted);
+        let r = recompose::<E>(&remainder);
+        eval.add_constraint(
+            rho + constant::<E>(1) - sigma.clone() * shift_power.clone() - r.clone(),
+        );
+        eval.add_constraint(recompose::<E>(&scaled_remainder) - r * complement);
+        let unshifted = selectors[0].clone();
+        eval.add_constraint(
+            recompose::<E>(&least) - sigma.clone()
+                + constant::<E>(1)
+                + (constant::<E>(1) - unshifted) * constant::<E>((1 << 11) - 1),
+        );
+        eval.add_constraint(divisor.clone() - sigma * power);
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.tuple(
+            E::EF::from(is_real.clone()),
+            &[
+                root_bus,
+                run.clone(),
+                recompose::<E>(&sum),
+                recompose::<E>(&s0),
+                recompose::<E>(&s1),
+                recompose::<E>(&s2),
+            ],
+        );
+        entries.tuple(
+            E::EF::from(is_real),
+            &[shift_bus, run, divisor, shift_power, scaled, half],
+        );
+        for (set, plan) in [
+            (&s0, WIDE_SUM_PLAN),
+            (&s1, WIDE_SUM_PLAN),
+            (&s2, WIDE_SUM_PLAN),
+            (&sum, WIDE_SUM_PLAN),
+            (&root, WIDE_ROOT_PLAN),
+            (&above, WIDE_SUM_PLAN),
+            (&below, WIDE_SUM_PLAN),
+        ] {
+            entries.range_limbs(set, plan);
+        }
+        for set in &carries {
+            entries.range_limbs(set, WIDE_CARRY_PLAN);
+        }
+        for (set, plan) in [
+            (&shifted, WIDE_DIVISOR_PLAN),
+            (&remainder, WIDE_REMAINDER_PLAN),
+            (&scaled_remainder, WIDE_REMAINDER_PLAN),
+            (&least, WIDE_DIVISOR_PLAN),
+        ] {
+            entries.range_limbs(set, plan);
         }
         eval.finalize_logup_in_pairs();
         eval
@@ -3391,6 +3786,7 @@ mod tests {
                 ops: vec![3],
                 log_size: 6,
                 bits,
+                wide: false,
             };
             // The value, two running sums, the sum and the divisor; two sets
             // of limbs; the quotient and the output. Lookups: the read, the
@@ -3404,6 +3800,7 @@ mod tests {
         let table = TableSpec::Root {
             ops: vec![3, 4],
             log_size: 6,
+            wide: false,
         };
         // Limbs of the sum, the squares, the root, the two distances and the
         // carry, and the divisor. Two widths have a scaled lookup.
@@ -3416,6 +3813,7 @@ mod tests {
                     ops: vec![3],
                     log_size: 6,
                     bits: 29,
+                    wide: false,
                 },
                 r#"{"kind":"layer_norm","ops":[3],"log_size":6,"bits":29}"#,
             ),

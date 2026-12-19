@@ -353,7 +353,7 @@ KINDS = {
 
 def test_the_files_of_a_model_with_wide_tensors_say_what_it_computes(prover_binary, tmp_path):
     rng, seed = np.random.default_rng(100), 100
-    seen, proved, prover = set(), 0, st.Prover(prover_binary)
+    seen, proved, norms_proved, prover = set(), 0, 0, st.Prover(prover_binary)
     for k in range(24):
         model, shape = random_model(rng, wide=True)
         description = st.export(model, shape)
@@ -372,12 +372,11 @@ def test_the_files_of_a_model_with_wide_tensors_say_what_it_computes(prover_bina
         y, witness = st.run(model, Tensor(x), read if k % 2 else description)
         assert y.numpy().tolist() == want, (seed, k)
         assert st.evaluate_batch(description, x[None])[0].tolist() == want, (seed, k)
-        # The prover proves what this reader makes of the files, but for a
-        # layer normalization of a wide tensor, which it does not prove yet.
+        # The prover proves what this reader makes of the files.
         wide_norm = any(
             op.kind == "layer_norm" and description.bits[op.inputs[0]] > 8 for op in description.ops
         )
-        if wide_norm or proved == 4 or max(description.bits.values()) == 8:
+        if proved == 6 or max(description.bits.values()) == 8:
             continue
         commitment = st.setup(description, directory, parameters="insecure-test", prover=prover)
         proof = st.prove(description, witness, directory, tmp_path / "run", prover=prover)
@@ -386,7 +385,8 @@ def test_the_files_of_a_model_with_wide_tensors_say_what_it_computes(prover_bina
             verdict = st.verify(commitment, public_input=x, public_output=output, proof=proof, prover=prover)
             assert verdict is accepted, (seed, k)
         proved += 1
-    assert proved == 4
+        norms_proved += wide_norm
+    assert proved == 6 and norms_proved > 0
     # Each that may write a wide tensor did, and each that may read one did.
     assert {("conv2d", True), ("add", True), ("concat", True), ("take", True)} <= seen
     assert {("reads wide", kind) for kind in ("conv2d", "add", "layer_norm", "concat", "take")} <= seen
@@ -415,12 +415,27 @@ def test_the_prover_proves_a_model_with_wide_tensors(prover_binary, tmp_path):
         assert verdict is accepted
 
 
-def test_the_prover_does_not_yet_prove_a_layer_normalization_of_a_wide_tensor(prover_binary, tmp_path):
-    conv = st.ConvParams(np.ones((2, 2, 1, 1), dtype=np.int8), np.zeros(2, dtype=np.int32), 1, bits=12)
-    norm = st.LayerNormParams.wide_of(np.array([40, -40], np.int32), 2, 12)
-    description = st.export(lambda x: st.layer_norm(st.conv2d(x, conv), norm), (2, 2, 2))
-    with pytest.raises(st.ProverError, match="layer normalization of a wide tensor"):
-        st.setup(description, tmp_path, parameters="insecure-test", prover=st.Prover(prover_binary))
+def test_the_prover_proves_a_layer_normalization_of_a_wide_tensor(prover_binary, tmp_path):
+    rng = np.random.default_rng(4)
+    weight = rng.integers(-128, 128, size=(6, 6, 1, 1)).astype(np.int8)
+    conv = st.ConvParams(weight, rng.integers(-5000, 5000, size=6).astype(np.int32), 1, bits=16)
+    norm = st.LayerNormParams.wide_of(np.array([40, -40, 300, 900, -7, 120], np.int32), 2, 16)
+
+    def model(x):
+        return st.layer_norm(st.conv2d(x, conv), norm)
+
+    description = st.export(model, (6, 3, 3))
+    prover = st.Prover(prover_binary)
+    commitment = st.setup(description, tmp_path / "model", parameters="insecure-test", prover=prover)
+    x = rng.integers(-128, 128, size=(6, 3, 3)).astype(np.int8)
+    x[0] = 127
+    y, witness = st.run(model, Tensor(x), description)
+    want = y.numpy().reshape(-1)
+    assert len(set(want.tolist())) > 5
+    proof = st.prove(description, witness, tmp_path / "model", tmp_path / "run", prover=prover)
+    for output, accepted in [(want, True), (want ^ 1, False)]:
+        verdict = st.verify(commitment, public_input=x, public_output=output, proof=proof, prover=prover)
+        assert verdict is accepted
 
 
 @pytest.mark.parametrize(

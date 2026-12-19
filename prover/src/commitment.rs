@@ -166,7 +166,7 @@ impl Commitment {
 pub fn quantization_of(tables: &[TableSpec]) -> &'static str {
     let wide = tables
         .iter()
-        .any(|table| table.widths().iter().any(|&bits| bits > INT8_BITS));
+        .any(|table| table.reads_wide() || table.widths().iter().any(|&bits| bits > INT8_BITS));
     match wide {
         true => QUANTIZATION_V1,
         false => QUANTIZATION,
@@ -482,7 +482,13 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
             (OpKind::Add | OpKind::MaxPool | OpKind::Copy | OpKind::Constant, None, None, None) => {
                 (kind, None)
             }
-            (OpKind::LayerNorm, None, None, Some(_)) => (kind, None),
+            // Both of a layer normalization's tables are of one kind: of
+            // int8 tensors, or of wide ones.
+            (OpKind::LayerNorm, None, None, Some((root, _)))
+                if middle[root - 1].reads_wide() == middle[table - 1].reads_wide() =>
+            {
+                (kind, None)
+            }
             (OpKind::Embedding, None, None, None) => (kind, None),
             _ => return malformed("an operation's tables do not match each other"),
         };
@@ -2221,10 +2227,12 @@ mod tests {
             ops: ops.to_vec(),
             log_size: 5,
             bits,
+            wide: false,
         };
         let root = |ops: &[u32]| TableSpec::Root {
             ops: ops.to_vec(),
             log_size: 4,
+            wide: false,
         };
         // The graph's three operations, then two normalizations.
         let mut tables = graph_tables();
