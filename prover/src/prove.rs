@@ -25,9 +25,9 @@ use stwo::prover::{
 use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 use crate::air::{
-    bus, components, division_limb_plan, index_column_name, real_column_name, rescale_limb_plans,
-    weight_column_name, Bus, Challenges, CheckPowers, CheckShape, LimbPlan, Side, TableSpec,
-    ADD_DISTANCE_PLAN, ENTRIES_LOG_PART, LOG_BYTE_TABLE, ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN,
+    add_distance_plan, bus, components, division_limb_plan, index_column_name, real_column_name,
+    rescale_limb_plans, weight_column_name, Bus, Challenges, CheckPowers, CheckShape, LimbPlan,
+    Side, TableSpec, ENTRIES_LOG_PART, LOG_BYTE_TABLE, ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN,
     ROOT_DISTANCE_PLAN, ROOT_PLAN, ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET, ROOT_SUM_PLAN,
 };
 use crate::commitment::{
@@ -37,7 +37,7 @@ use crate::commitment::{
 use crate::model::{
     softmax_limbs, AddOp, CopyKind, DotOp, EmbeddingOp, LinearOp, Matmul, MaxPoolOp, Model,
     ModelError, ModelWitness, NormOp, NormSums, Op, ProductOp, PublicIo, RotaryOp, SoftmaxOp,
-    ARITHMETIZER, FIELD, MAX_LOG_TABLE_SIZE, QUANTIZATION, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
+    ARITHMETIZER, FIELD, INT8_BITS, MAX_LOG_TABLE_SIZE, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
@@ -153,8 +153,9 @@ impl DotChecked for SoftmaxOp {
 
 /// Which activation table each operation uses, and for each activation
 /// table the first operation that uses it. Two operations with the same 256
-/// entries use the same table; tables are numbered in the order they first
-/// appear. None for an operation with no activation.
+/// entries use the same table, and so do two wide outputs of one width;
+/// tables are numbered in the order they first appear. None for an
+/// operation with no activation.
 fn activation_tables(model: &Model) -> (Vec<Option<u32>>, Vec<usize>) {
     let mut first: Vec<usize> = Vec::new();
     let of_op = model
@@ -162,10 +163,10 @@ fn activation_tables(model: &Model) -> (Vec<Option<u32>>, Vec<usize>) {
         .iter()
         .enumerate()
         .map(|(k, op)| {
-            let own = op.table()?;
+            let own = op.activation()?;
             let known = first
                 .iter()
-                .position(|&other| model.ops[other].table() == Some(own));
+                .position(|&other| model.ops[other].activation() == Some(own));
             Some(known.unwrap_or_else(|| {
                 first.push(k);
                 first.len() - 1
@@ -354,9 +355,9 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut norms: Vec<Group<u32>> = Vec::new();
     let mut roots: Vec<Group<()>> = Vec::new();
     let mut divisions: Vec<Group<u32>> = Vec::new();
-    let mut rescales: Vec<Group<(Matmul, u32, u32)>> = Vec::new();
-    let mut adds: Vec<Group<()>> = Vec::new();
-    let mut scaled_adds: Vec<Group<[u32; 2]>> = Vec::new();
+    let mut rescales: Vec<Group<(Matmul, u32, u32, u32)>> = Vec::new();
+    let mut adds: Vec<Group<[u32; 2]>> = Vec::new();
+    let mut scaled_adds: Vec<Group<[u32; 4]>> = Vec::new();
     let mut products: Vec<Group<()>> = Vec::new();
     let mut rotaries: Vec<Group<()>> = Vec::new();
     let mut embeddings: Vec<Group<()>> = Vec::new();
@@ -377,23 +378,29 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
                     }),
                     Matmul::Check => join(&mut checks, check_shape(op), op_id, main_rows, cap),
                 }
-                let key = (op.matmul, op.shift, op.bound.q_bits);
+                let key = (op.matmul, op.shift, op.bound.q_bits, op.bits);
                 join(&mut rescales, key, op_id, rescale_rows, cap);
             }
             Op::Add(op) => match op.bound {
                 // Its sums go to a rescale table over the bus, as a
                 // multiply table's accumulators do.
                 Some(bound) => {
-                    join(&mut scaled_adds, op.input_shifts, op_id, main_rows, cap);
-                    let key = (Matmul::Rows, op.shift, bound.q_bits);
+                    let [shift_a, shift_b] = op.input_shifts;
+                    let [bits_a, bits_b] = op.input_bits;
+                    let key = [shift_a, shift_b, bits_a, bits_b];
+                    join(&mut scaled_adds, key, op_id, main_rows, cap);
+                    let key = (Matmul::Rows, op.shift, bound.q_bits, op.bits);
                     join(&mut rescales, key, op_id, rescale_rows, cap);
                 }
-                None => join(&mut adds, (), op_id, main_rows, cap),
+                None => {
+                    let key = [op.bits, op.distance_bits()];
+                    join(&mut adds, key, op_id, main_rows, cap)
+                }
             },
             // Its products go to a rescale table as a scaled add's sums do.
             Op::Product(op) => {
                 join(&mut products, (), op_id, main_rows, cap);
-                let key = (Matmul::Rows, op.shift, op.bound.q_bits);
+                let key = (Matmul::Rows, op.shift, op.bound.q_bits, op.bits);
                 join(&mut rescales, key, op_id, rescale_rows, cap);
             }
             Op::Embedding(_) => {
@@ -407,13 +414,13 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
             }
             Op::Rotary(op) => {
                 join(&mut rotaries, (), op_id, main_rows, cap);
-                let key = (Matmul::Rows, op.shift, op.bound.q_bits);
+                let key = (Matmul::Rows, op.shift, op.bound.q_bits, INT8_BITS);
                 join(&mut rescales, key, op_id, rescale_rows, cap);
             }
             Op::MaxPool(op) => join(&mut pools, op.window as u32, op_id, main_rows, cap),
             Op::Dot(op) => {
                 join(&mut dots, dot_shape(op), op_id, main_rows, cap);
-                let key = (Matmul::Check, op.shift, op.bound.q_bits);
+                let key = (Matmul::Check, op.shift, op.bound.q_bits, INT8_BITS);
                 join(&mut rescales, key, op_id, rescale_rows, cap);
             }
             Op::Softmax(op) => {
@@ -457,6 +464,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         log_size: log_table_size(group.rows),
         shift_a: group.key[0],
         shift_b: group.key[1],
+        bits_a: group.key[2],
+        bits_b: group.key[3],
     }));
     tables.extend(products.into_iter().map(|group| TableSpec::Product {
         ops: group.ops,
@@ -472,13 +481,14 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         cols: group.key,
     }));
     tables.extend(rescales.into_iter().map(|group| {
-        let (matmul, shift, q_bits) = group.key;
+        let (matmul, shift, q_bits, bits) = group.key;
         TableSpec::Rescale {
             ops: group.ops,
             log_size: log_table_size(group.rows),
             shift,
             q_bits,
             matmul,
+            bits,
         }
     }));
     tables.extend(divisions.into_iter().map(|group| TableSpec::Division {
@@ -498,6 +508,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     tables.extend(adds.into_iter().map(|group| TableSpec::Add {
         ops: group.ops,
         log_size: log_table_size(group.rows),
+        bits: group.key[0],
+        distance_bits: group.key[1],
     }));
     tables.extend(pools.into_iter().map(|group| TableSpec::MaxPool {
         ops: group.ops,
@@ -517,7 +529,13 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         log_size: log_table_size(group.rows),
     }));
     let (_, activation_first) = activation_tables(model);
-    tables.extend((0..activation_first.len() as u32).map(|id| TableSpec::Activation { id }));
+    tables.extend(activation_first.iter().enumerate().map(|(id, &op)| {
+        let activation = model.ops[op].activation();
+        TableSpec::Activation {
+            id: id as u32,
+            bits: activation.expect("an operation with an activation").bits(),
+        }
+    }));
     let (_, exponential_first) = exponential_tables(model);
     tables.extend((0..exponential_first.len() as u32).map(|id| TableSpec::Exponential { id }));
     tables.extend(entries);
@@ -1150,13 +1168,15 @@ impl Preprocessed {
                     TableSpec::Input { log_size } => {
                         element_columns(model.n_in(), 1 << log_size, &model.read_counts(0))
                     }
-                    TableSpec::Activation { id } => {
+                    TableSpec::Activation { id, .. } => {
                         let first = &model.ops[layout.activation_first[id as usize]];
-                        let table = first.table().expect("an operation with an activation");
-                        vec![
-                            named("x", (-128i64..128).map(felt).collect()),
-                            named("y", table.iter().map(|&y| felt(y as i64)).collect()),
-                        ]
+                        let activation =
+                            first.activation().expect("an operation with an activation");
+                        let (x, y) = activation
+                            .entries()
+                            .map(|(x, y)| (felt(x), felt(y)))
+                            .unzip();
+                        vec![named("x", x), named("y", y)]
                     }
                     TableSpec::Exponential { id } => {
                         let first = &model.ops[layout.exponential_first[id as usize]];
@@ -1521,7 +1541,9 @@ pub struct AddTrace {
     pub b: Vec<M31>,
     pub b_lo: Vec<M31>,
     pub b_hi: Vec<M31>,
-    pub d: Vec<M31>,
+    /// Limbs of the saturation distance: one byte for an add of two int8
+    /// tensors.
+    pub d_limbs: Vec<Vec<M31>>,
     pub y_sat: Vec<M31>,
     pub y: Vec<M31>,
 }
@@ -1663,11 +1685,13 @@ fn decompose(value: i64, plan: LimbPlan) -> Vec<M31> {
     limbs
 }
 
-/// The int8 value a field element stands for, if it stands for one.
-fn as_int8(value: M31) -> Option<i8> {
+/// The value of `bits` bits a field element stands for, if it stands for
+/// one.
+fn as_int(value: M31, bits: u32) -> Option<i64> {
+    let half = 1u32 << (bits - 1);
     match value.0 {
-        v @ 0..=127 => Some(v as i8),
-        v if v >= P - 128 => Some((v as i64 - P as i64) as i8),
+        v if v < half => Some(v as i64),
+        v if v >= P - half => Some(v as i64 - P as i64),
         _ => None,
     }
 }
@@ -1701,8 +1725,8 @@ impl RescaleTrace {
 }
 
 impl AddTrace {
-    fn range_lookups(&self) -> Vec<Vec<M31>> {
-        limb_lookups(std::slice::from_ref(&self.d), ADD_DISTANCE_PLAN)
+    fn range_lookups(&self, d_plan: LimbPlan) -> Vec<Vec<M31>> {
+        limb_lookups(&self.d_limbs, d_plan)
     }
 }
 
@@ -1825,7 +1849,7 @@ impl Traces {
                 layer.count_entries(embedding);
                 continue;
             }
-            if op.table().is_none() {
+            if op.activation().is_none() {
                 // It looks nothing up.
                 continue;
             }
@@ -1852,7 +1876,15 @@ impl Traces {
                     lookups.extend(layer.root.range_lookups());
                     (lookups, &layer.norm.y_sat, &layer.norm.y)
                 }
-                (_, None) => (layer.add.range_lookups(), &layer.add.y_sat, &layer.add.y),
+                (Op::Add(add), None) => {
+                    let d_plan = add_distance_plan(add.distance_bits());
+                    (
+                        layer.add.range_lookups(d_plan),
+                        &layer.add.y_sat,
+                        &layer.add.y,
+                    )
+                }
+                _ => unreachable!("every other operation with an activation rescales"),
             };
             for col in lookups {
                 for value in col {
@@ -1861,11 +1893,15 @@ impl Traces {
                     }
                 }
             }
-            let mut activation = vec![0u32; BYTE_TABLE_ROWS];
+            let bits = op
+                .activation()
+                .expect("an operation with an activation")
+                .bits();
+            let mut activation = vec![0u32; 1 << bits];
             for (&x, &y) in y_sat.iter().zip(y) {
-                if let Some(x) = as_int8(x) {
-                    if felt(op.activate(x) as i64) == y {
-                        activation[(x as i16 + 128) as usize] += 1;
+                if let Some(x) = as_int(x, bits) {
+                    if felt(op.activate(x)) == y {
+                        activation[(x + (1 << (bits - 1))) as usize] += 1;
                     }
                 }
             }
@@ -1945,7 +1981,7 @@ fn linear_trace(
     let rescale = rescale_trace(
         (op.shift, op.bound.q_bits),
         hints,
-        op.activate(0),
+        op.activation().apply(0),
         rescale_len,
     );
     LayerTrace {
@@ -1974,7 +2010,7 @@ fn dot_trace(
         rescale: rescale_trace(
             (op.shift, op.bound.q_bits),
             hints,
-            op.activate(0),
+            op.activate(0) as i64,
             rescale_len,
         ),
         activation_mult: zeros(BYTE_TABLE_ROWS),
@@ -1991,7 +2027,7 @@ fn dot_trace(
 fn rescale_trace(
     (shift, q_bits): (u32, u32),
     hints: &crate::model::LayerWitness,
-    at_zero: i8,
+    at_zero: i64,
     len: usize,
 ) -> RescaleTrace {
     let (r_plan, q_plan) = rescale_limb_plans(shift, q_bits);
@@ -2006,7 +2042,7 @@ fn rescale_trace(
         b_hi: scalar_column(&hints.b_hi, 0, len),
         d_limbs: limb_columns(q_plan, len, &|j| row(j, &hints.d, 0)),
         y_sat: scalar_column(&hints.pre, 0, len),
-        y: scalar_column(&hints.y, at_zero as i64, len),
+        y: scalar_column(&hints.y, at_zero, len),
     }
 }
 
@@ -2024,7 +2060,12 @@ fn scaled_add_trace(
 ) -> LayerTrace {
     let bound = op.bound.expect("an add that shifts has a rescale");
     LayerTrace {
-        rescale: rescale_trace((op.shift, bound.q_bits), hints, op.activate(0), rescale_len),
+        rescale: rescale_trace(
+            (op.shift, bound.q_bits),
+            hints,
+            op.activation().apply(0),
+            rescale_len,
+        ),
         add: AddTrace {
             a: scalar_column(a, 0, main_len),
             b: scalar_column(b, 0, main_len),
@@ -2051,7 +2092,7 @@ fn product_trace(
         rescale: rescale_trace(
             (op.shift, op.bound.q_bits),
             hints,
-            op.activate(0),
+            op.activation().apply(0),
             rescale_len,
         ),
         add: AddTrace {
@@ -2080,7 +2121,7 @@ fn rotary_trace(
         rescale: rescale_trace(
             (op.shift, op.bound.q_bits),
             hints,
-            op.activate(0),
+            op.activate(0) as i64,
             rescale_len,
         ),
         add: AddTrace {
@@ -2126,18 +2167,20 @@ fn add_trace(
     hints: &crate::model::LayerWitness,
     len: usize,
 ) -> LayerTrace {
-    // A padding row is an honest add of two zeros, with real lookups. The
-    // distance is one column: a hint that is not a byte goes in as it is,
-    // and its range lookup is what fails.
+    // A padding row is an honest add of two zeros, with real lookups. A
+    // distance its limbs cannot hold goes in whole, and its range lookup is
+    // what fails.
+    let d_plan = add_distance_plan(op.distance_bits());
+    let d = |j: usize| hints.d.get(j).copied().unwrap_or(0);
     LayerTrace {
         add: AddTrace {
             a: scalar_column(a, 0, len),
             b: scalar_column(b, 0, len),
             b_lo: scalar_column(&hints.b_lo, 0, len),
             b_hi: scalar_column(&hints.b_hi, 0, len),
-            d: scalar_column(&hints.d, 0, len),
+            d_limbs: limb_columns(d_plan, len, &d),
             y_sat: scalar_column(&hints.pre, 0, len),
-            y: scalar_column(&hints.y, op.activate(0) as i64, len),
+            y: scalar_column(&hints.y, op.activation().apply(0), len),
             ..AddTrace::default()
         },
         activation_mult: zeros(BYTE_TABLE_ROWS),
@@ -2426,7 +2469,7 @@ fn build_traces_on(
             Op::MaxPool(_) => (0, 0, n),
             Op::Copy(_) | Op::Constant(_) => (0, 0, 0),
         };
-        let activated = if op.table().is_some() { n } else { 0 };
+        let activated = if op.activation().is_some() { n } else { 0 };
         for (what, values, want) in [
             ("acc", &layer.acc, rescale),
             ("q", &layer.q, if runs > 0 { 0 } else { rescale }),
@@ -3002,9 +3045,9 @@ fn across<'a>(blocks: &[Block], of_op: impl Fn(usize) -> &'a Vec<M31>) -> Cow<'a
     }
 }
 
-/// How often each entry of a table of 256 is used, over its operations.
-fn total_uses<'a>(uses: impl Iterator<Item = &'a Vec<M31>>) -> Vec<M31> {
-    let mut total = zeros(BYTE_TABLE_ROWS);
+/// How often each entry of a table of `rows` is used, over its operations.
+fn total_uses<'a>(rows: usize, uses: impl Iterator<Item = &'a Vec<M31>>) -> Vec<M31> {
+    let mut total = zeros(rows);
     for of_op in uses {
         for (sum, &count) in total.iter_mut().zip(of_op) {
             *sum += count;
@@ -3118,15 +3161,21 @@ fn main_columns<'a>(
             columns.push(across(blocks, |op| &layer(op).rescale.y));
             columns
         }
-        TableSpec::Add { .. } => vec![
-            across(blocks, |op| &layer(op).add.a),
-            across(blocks, |op| &layer(op).add.b),
-            across(blocks, |op| &layer(op).add.b_lo),
-            across(blocks, |op| &layer(op).add.b_hi),
-            across(blocks, |op| &layer(op).add.d),
-            across(blocks, |op| &layer(op).add.y_sat),
-            across(blocks, |op| &layer(op).add.y),
-        ],
+        TableSpec::Add { distance_bits, .. } => {
+            let mut columns = vec![
+                across(blocks, |op| &layer(op).add.a),
+                across(blocks, |op| &layer(op).add.b),
+                across(blocks, |op| &layer(op).add.b_lo),
+                across(blocks, |op| &layer(op).add.b_hi),
+            ];
+            columns.extend(
+                (0..add_distance_plan(distance_bits).n_limbs)
+                    .map(|i| across(blocks, move |op| &layer(op).add.d_limbs[i])),
+            );
+            columns.push(across(blocks, |op| &layer(op).add.y_sat));
+            columns.push(across(blocks, |op| &layer(op).add.y));
+            columns
+        }
         TableSpec::ScaledAdd { .. } => vec![
             across(blocks, |op| &layer(op).add.a),
             across(blocks, |op| &layer(op).add.b),
@@ -3159,7 +3208,8 @@ fn main_columns<'a>(
         })],
         // How often each entry is used, over every operation that uses the
         // table.
-        TableSpec::Activation { id } => vec![Cow::Owned(total_uses(
+        TableSpec::Activation { id, bits } => vec![Cow::Owned(total_uses(
+            1 << bits,
             traces
                 .layers
                 .iter()
@@ -3168,6 +3218,7 @@ fn main_columns<'a>(
                 .map(|(layer, _)| &layer.activation_mult),
         ))],
         TableSpec::Exponential { id } => vec![Cow::Owned(total_uses(
+            BYTE_TABLE_ROWS,
             traces
                 .layers
                 .iter()
@@ -3317,10 +3368,15 @@ fn bus_entries(
             }
             entries
         }
-        TableSpec::Add { .. } => {
-            let [a, b, _, _, d, y_sat, y] = main else {
-                unreachable!("an add table has seven columns")
+        TableSpec::Add { distance_bits, .. } => {
+            let d_plan = add_distance_plan(distance_bits);
+            let [a, b, _, _, rest @ ..] = main else {
+                unreachable!("an add table has its two values and two bits first")
             };
+            let [d_limbs @ .., y_sat, y] = rest else {
+                unreachable!("an add table ends with its saturated value and its output")
+            };
+            assert_eq!(d_limbs.len(), d_plan.n_limbs);
             let mut entries = vec![
                 Entry::new(
                     read(pre.col("is_real")),
@@ -3335,7 +3391,7 @@ fn bus_entries(
                     b,
                 ),
             ];
-            entries.extend(limb_entries(std::slice::from_ref(d), ADD_DISTANCE_PLAN));
+            entries.extend(limb_entries(d_limbs, d_plan));
             entries.push(Entry::new(Num::One, col(pre.col("act")), y_sat, y));
             entries.push(Entry::new(
                 emit(pre.col("read_count")),
@@ -3618,7 +3674,7 @@ fn bus_entries(
             pre.col("distance"),
             pre.col("weight"),
         )],
-        TableSpec::Activation { id } => vec![Entry::new(
+        TableSpec::Activation { id, .. } => vec![Entry::new(
             emit(&main[0]),
             konst(bus::activation(id)),
             pre.col("x"),
@@ -3811,7 +3867,7 @@ impl<'a> ModelProver<'a> {
             arithmetizer: ARITHMETIZER.into(),
             field: FIELD.into(),
             hash: HASH.into(),
-            quantization: QUANTIZATION.into(),
+            quantization: self.model.quantization().into(),
             statement: STATEMENT.into(),
             parameters: parameters.into(),
             config: self.config,
@@ -4892,9 +4948,9 @@ mod tests {
             for d in 1..limit {
                 y_sat += step;
                 let b = felt(d) * u.inverse();
-                let Some(t) = as_int8(y_sat) else { continue };
-                if t as i64 != f.witness.layers[0].pre[j] && b != M31::zero() && b != m31(1) {
-                    return (j, b, d, t);
+                let Some(t) = as_int(y_sat, 8) else { continue };
+                if t != f.witness.layers[0].pre[j] && b != M31::zero() && b != m31(1) {
+                    return (j, b, d, t as i8);
                 }
             }
         }
@@ -6848,9 +6904,11 @@ mod tests {
                 TableSpec::Input { log_size: 4 },
                 TableSpec::Add {
                     ops: vec![0],
-                    log_size: 4
+                    log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         );
@@ -7018,7 +7076,7 @@ mod tests {
         let mut witness = f.witness.clone();
         witness.layers[0].d[0] = 52;
         let traces = build_traces(&f.model, &witness).unwrap();
-        assert_eq!(traces.layers[0].add.d[0], m31(52));
+        assert_eq!(traces.layers[0].add.d_limbs[0][0], m31(52));
         assert!(traces.range_mult[52] != m31(0));
     }
 
@@ -7154,6 +7212,8 @@ mod tests {
                     log_size: 4,
                     shift_a: 1,
                     shift_b: 3,
+                    bits_a: 8,
+                    bits_b: 8,
                 },
                 TableSpec::Rescale {
                     ops: vec![0],
@@ -7161,8 +7221,9 @@ mod tests {
                     shift: 2,
                     q_bits: 10,
                     matmul: Matmul::Rows,
+                    bits: 8,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         );
@@ -7402,12 +7463,16 @@ mod tests {
                     log_size: 5,
                     shift_a: 1,
                     shift_b: 3,
+                    bits_a: 8,
+                    bits_b: 8,
                 },
                 TableSpec::ScaledAdd {
                     ops: vec![1],
                     log_size: 4,
                     shift_a: 3,
                     shift_b: 1,
+                    bits_a: 8,
+                    bits_b: 8,
                 },
                 TableSpec::Rescale {
                     ops: vec![0, 1],
@@ -7415,6 +7480,7 @@ mod tests {
                     shift: 2,
                     q_bits: 10,
                     matmul: Matmul::Rows,
+                    bits: 8,
                 },
                 TableSpec::Rescale {
                     ops: vec![2],
@@ -7422,6 +7488,7 @@ mod tests {
                     shift: 2,
                     q_bits: 10,
                     matmul: Matmul::Rows,
+                    bits: 8,
                 },
             ]
         );
@@ -7437,7 +7504,7 @@ mod tests {
         second.y = second
             .pre
             .iter()
-            .map(|&v| f.model.ops[1].activate(v as i8) as i64)
+            .map(|&v| f.model.ops[1].activate(v))
             .collect();
         let forged = ModelWitness::honest_from(&f.model, &f.x, 2, &[honest[0].clone(), second]);
         assert_ne!(forged.public_io().output, f.io.output);
@@ -7457,6 +7524,8 @@ mod tests {
                     log_size: 4,
                     shift_a: 3,
                     shift_b: 1,
+                    bits_a: 8,
+                    bits_b: 8,
                 }
             }),
             ("another input shift", |t| {
@@ -7465,6 +7534,8 @@ mod tests {
                     log_size: 4,
                     shift_a: 1,
                     shift_b: 2,
+                    bits_a: 8,
+                    bits_b: 8,
                 }
             }),
             ("another rescale shift", |t| {
@@ -7474,6 +7545,7 @@ mod tests {
                     shift: 3,
                     q_bits: 10,
                     matmul: Matmul::Rows,
+                    bits: 8,
                 }
             }),
             ("a rescale that waits for a matmul sum", |t| {
@@ -7483,6 +7555,7 @@ mod tests {
                     shift: 2,
                     q_bits: 10,
                     matmul: Matmul::Check,
+                    bits: 8,
                 }
             }),
             ("no rescale", |t| {
@@ -7494,6 +7567,8 @@ mod tests {
                     log_size: 4,
                     shift_a: 1,
                     shift_b: 22,
+                    bits_a: 8,
+                    bits_b: 8,
                 }
             }),
         ];
@@ -7581,8 +7656,9 @@ mod tests {
                     shift: 7,
                     q_bits: 9,
                     matmul: Matmul::Rows,
+                    bits: 8,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         );
@@ -7729,6 +7805,7 @@ mod tests {
             shift,
             q_bits,
             matmul,
+            bits: 8,
         };
         type Edit = Box<dyn Fn(&mut Vec<TableSpec>)>;
         let edits: [(&str, Edit); 6] = [
@@ -7754,6 +7831,8 @@ mod tests {
                         log_size: 4,
                         shift_a: 0,
                         shift_b: 0,
+                        bits_a: 8,
+                        bits_b: 8,
                     }
                 }),
             ),
@@ -7856,8 +7935,9 @@ mod tests {
                     shift: 14,
                     q_bits: 9,
                     matmul: Matmul::Rows,
+                    bits: 8,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         );
@@ -8050,6 +8130,7 @@ mod tests {
             shift,
             q_bits,
             matmul,
+            bits: 8,
         };
         type Edit = Box<dyn Fn(&mut Vec<TableSpec>)>;
         let edits: [(&str, Edit); 5] = [
@@ -8917,7 +8998,7 @@ mod tests {
                     log_size: 5,
                     window: 6
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         );
@@ -8938,7 +9019,7 @@ mod tests {
             let w = &f.witness.layers[0];
             let activated: Vec<i64> = by_hand
                 .iter()
-                .map(|&v| f.model.ops[0].activate(v as i8) as i64)
+                .map(|&v| f.model.ops[0].activate(v))
                 .collect();
             assert_eq!((&w.pre, &w.y), (&by_hand, &activated));
             let outcome = f.attempt(&f.io, &f.traces);
@@ -10125,7 +10206,7 @@ mod tests {
                     _ => 0,
                 })
                 .collect(),
-            y: pre.iter().map(|&v| op.activate(v as i8) as i64).collect(),
+            y: pre.iter().map(|&v| op.activate(v)).collect(),
             pre,
             q,
             acc,
@@ -10383,11 +10464,7 @@ mod tests {
             for (op, other) in [(0, 2), (2, 0), (1, 3), (3, 1)] {
                 let mut layers = honest[..=op].to_vec();
                 let table = &f.model.ops[other];
-                layers[op].y = layers[op]
-                    .pre
-                    .iter()
-                    .map(|&v| table.activate(v as i8) as i64)
-                    .collect();
+                layers[op].y = layers[op].pre.iter().map(|&v| table.activate(v)).collect();
                 assert_ne!(layers[op].y, honest[op].y, "operation {op}");
                 // The model's output may happen to come out the same, where
                 // what follows hides the difference. The operation's own
@@ -10408,7 +10485,7 @@ mod tests {
                 // does not help: the rows name the operation's own.
                 let mut counts = vec![0u32; 256];
                 for (&x, &y) in layers[op].pre.iter().zip(&layers[op].y) {
-                    assert_eq!(table.activate(x as i8) as i64, y);
+                    assert_eq!(table.activate(x), y);
                     counts[(x + 128) as usize] += 1;
                 }
                 for (count, extra) in traces.layers[other].activation_mult.iter_mut().zip(counts) {
@@ -11102,7 +11179,7 @@ mod tests {
     }
 
     #[test]
-    fn decompose_and_as_int8() {
+    fn decompose_and_as_int() {
         let plan = LimbPlan::new(12);
         assert_eq!(decompose(0x0abc, plan), vec![m31(0xbc), m31(0x0a)]);
         assert_eq!(decompose(0, plan), vec![m31(0), m31(0)]);
@@ -11113,12 +11190,15 @@ mod tests {
         assert_eq!(decompose(1 << 16, plan), vec![m31(1 << 16), m31(0)]);
         assert_eq!(decompose(-1, plan), vec![felt(-1), m31(0)]);
 
-        assert_eq!(as_int8(felt(-128)), Some(-128));
-        assert_eq!(as_int8(felt(-1)), Some(-1));
-        assert_eq!(as_int8(felt(0)), Some(0));
-        assert_eq!(as_int8(felt(127)), Some(127));
-        assert_eq!(as_int8(felt(128)), None);
-        assert_eq!(as_int8(felt(-129)), None);
+        assert_eq!(as_int(felt(-128), 8), Some(-128));
+        assert_eq!(as_int(felt(-1), 8), Some(-1));
+        assert_eq!(as_int(felt(0), 8), Some(0));
+        assert_eq!(as_int(felt(127), 8), Some(127));
+        assert_eq!(as_int(felt(128), 8), None);
+        assert_eq!(as_int(felt(-129), 8), None);
+        assert_eq!(as_int(felt(-32768), 16), Some(-32768));
+        assert_eq!(as_int(felt(32767), 16), Some(32767));
+        assert_eq!(as_int(felt(32768), 16), None);
     }
 
     // ---- channel dot ----------------------------------------------------------
@@ -13826,5 +13906,470 @@ mod tests {
             let result = verify(&commitment, &f.io, f.prove_honest());
             assert!(result.is_err(), "{what} was accepted");
         }
+    }
+
+    // ---- wide tensors ------------------------------------------------------
+
+    /// A model with every kind of wide tensor (quantization spec v1). Two
+    /// dense layers read the int8 input and write 12 bits; an add of the two
+    /// writes 12; a product of the input with itself writes 13; an add that
+    /// shifts reads those two and writes 16; a join copies it twice; and a
+    /// dense layer reads the join and writes int8, through ReLU. The seed is
+    /// one whose values saturate at 12 and 13 bits on both sides, and stay
+    /// within them too.
+    fn wide_stream(matmul: Matmul) -> Fixture {
+        let n = 8;
+        let dense = |rng: &mut Lcg, name: &str, io: [&str; 2], n_in: usize, n_out: usize| {
+            let weight: Vec<i8> = (0..n_in * n_out).map(|_| rng.int8()).collect();
+            let bias: Vec<i32> = (0..n_out)
+                .map(|_| (rng.next() % 2001) as i32 - 1000)
+                .collect();
+            let wiring = crate::model::MacWiring::dense(n_in, n_out);
+            let (shift, table) = match n_out {
+                4 => (14, relu_table()),
+                _ => (3, identity_table()),
+            };
+            let mut op = LinearOp::new(
+                name, io[0], io[1], n_in, n_out, shift, weight, bias, wiring, table,
+            )
+            .unwrap();
+            op.matmul = matmul;
+            op
+        };
+        let model = |seed: u64| {
+            let mut rng = Lcg(seed);
+            let ops: Vec<Op> = vec![
+                dense(&mut rng, "fc0", ["t0", "t1"], n, n)
+                    .with_widths(8, 12)
+                    .unwrap()
+                    .into(),
+                dense(&mut rng, "fc1", ["t0", "t2"], n, n)
+                    .with_widths(8, 12)
+                    .unwrap()
+                    .into(),
+                AddOp::new("add", "t1", "t2", "t3", n, identity_table())
+                    .unwrap()
+                    .with_widths([12, 12], 12)
+                    .unwrap()
+                    .into(),
+                ProductOp::new("prod", "t0", "t0", "t4", n, 1, identity_table())
+                    .unwrap()
+                    .with_bits(13)
+                    .unwrap()
+                    .into(),
+                AddOp::scaled("sadd", "t3", "t4", "t5", n, [1, 0], 1, identity_table())
+                    .unwrap()
+                    .with_widths([12, 13], 16)
+                    .unwrap()
+                    .into(),
+                CopyOp::concat("cat", &[("t5", n, 1), ("t5", n, 1)], "t6", Axis::Channels)
+                    .unwrap()
+                    .into(),
+                dense(&mut rng, "fc2", ["t6", "t7"], 2 * n, 4)
+                    .with_widths(16, 8)
+                    .unwrap()
+                    .into(),
+            ];
+            let x: Vec<i8> = (0..n).map(|_| rng.int8()).collect();
+            (Model::new(ops).unwrap(), x)
+        };
+        (1..400)
+            .map(|seed| {
+                let (model, x) = model(seed);
+                fixture_of(model, x)
+            })
+            .find(|f| {
+                let q = |k: usize| &f.witness.layers[k].q;
+                let sums: Vec<i64> = (0..n)
+                    .map(|j| f.witness.tensor(1)[j] + f.witness.tensor(2)[j])
+                    .collect();
+                let covers = |values: &[i64], bits: u32| {
+                    let (low, high) = crate::model::bits_range(bits);
+                    values.iter().any(|&v| v > high)
+                        && values.iter().any(|&v| v < low)
+                        && values.iter().any(|&v| (128..high).contains(&v.abs()))
+                };
+                covers(q(0), 12)
+                    && covers(&sums, 12)
+                    && q(3).iter().any(|&v| v > 4095)
+                    && q(3).iter().any(|&v| (128..4095).contains(&v))
+                    && q(6).iter().any(|&v| v > 127)
+                    && q(6).iter().any(|&v| (1..128).contains(&v))
+            })
+            .expect("some seed covers every branch")
+    }
+
+    /// The same fixture with layer `k`'s witness edited and every later
+    /// layer computed honestly from what that one says it wrote.
+    fn wide_edit(f: &Fixture, k: usize, edit: impl FnOnce(&mut LayerWitness)) -> Outcome {
+        let mut layers = f.witness.layers[..=k].to_vec();
+        edit(&mut layers[k]);
+        let input: Vec<i64> = f.x.iter().map(|&v| v as i64).collect();
+        let witness = ModelWitness::honest_from_input(&f.model, input, k + 1, &layers);
+        let io = witness.public_io();
+        let traces = build_traces(&f.model, &witness).unwrap();
+        f.attempt(&io, &traces)
+    }
+
+    #[test]
+    fn honest_proofs_of_wide_tensors_verify() {
+        for matmul in Matmul::ALL {
+            let f = wide_stream(matmul);
+            let widths: Vec<u32> = (0..=f.model.ops.len())
+                .map(|t| f.model.tensor_bits(t))
+                .collect();
+            assert_eq!(widths, [8, 12, 12, 12, 13, 16, 16, 8]);
+            assert_eq!(f.commitment.quantization, "stark-tinygrad-quant-v1");
+            let tables = &f.commitment.tables;
+            let rescale_bits: Vec<u32> = tables
+                .iter()
+                .filter_map(|t| match t {
+                    TableSpec::Rescale { bits, .. } => Some(*bits),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rescale_bits, [12, 13, 16, 8], "{matmul:?}");
+            assert!(tables.iter().any(|t| matches!(
+                t,
+                TableSpec::Add {
+                    bits: 12,
+                    distance_bits: 12,
+                    ..
+                }
+            )));
+            assert!(tables.iter().any(|t| matches!(
+                t,
+                TableSpec::ScaledAdd {
+                    bits_a: 12,
+                    bits_b: 13,
+                    ..
+                }
+            )));
+            let activations: Vec<u32> = tables
+                .iter()
+                .filter_map(|t| match t {
+                    TableSpec::Activation { bits, .. } => Some(*bits),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(activations, [12, 13, 16, 8]);
+            // A wide output's activation table is the identity on its width.
+            assert_eq!(f.traces.layers[0].activation_mult.len(), 1 << 12);
+            assert!(
+                matches!(f.attempt(&f.io, &f.traces), Accepted),
+                "{matmul:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_of_int8_tensors_is_of_v0_and_its_tables_say_no_width() {
+        let f = residual(Matmul::Rows);
+        assert_eq!(f.commitment.quantization, "stark-tinygrad-quant-v0");
+        let json = serde_json::to_string(&f.commitment.tables).unwrap();
+        for key in ["bits", "distance_bits", "bits_a", "bits_b"] {
+            assert!(!json.contains(&format!("\"{key}\"")), "{json}");
+        }
+    }
+
+    /// A wide value past its width, claimed as it is: the identity table of
+    /// the width has no row for it. Every later layer is computed from it
+    /// honestly.
+    #[test]
+    fn a_wide_value_past_its_width_is_rejected() {
+        let f = wide_stream(Matmul::Rows);
+        type Past = fn(i64) -> bool;
+        let cases: [(usize, Past); 2] = [(0, |q| !(-2048..2048).contains(&q)), (3, |q| q > 4095)];
+        for (k, past) in cases {
+            let j = f.witness.layers[k].q.iter().position(|&q| past(q)).unwrap();
+            let outcome = wide_edit(&f, k, |w| {
+                (w.b_lo[j], w.b_hi[j], w.d[j]) = (0, 0, 0);
+                w.pre[j] = w.q[j];
+                w.y[j] = w.q[j];
+            });
+            assert!(sum_check_rejects(&outcome), "layer {k}: {outcome:?}");
+        }
+    }
+
+    /// A wide value saturated at int8's bounds, as an int8 output would be.
+    /// With a selector set, the gadget says the saturated value is the
+    /// width's bound, not int8's, and its distance is measured from the
+    /// width's: from int8's it does not meet the equation, and from the
+    /// width's it would be negative.
+    #[test]
+    fn a_wide_value_saturated_at_int8s_bounds_is_rejected() {
+        let f = wide_stream(Matmul::Check);
+        let q = &f.witness.layers[0].q;
+        let high = q.iter().position(|&q| (128..2048).contains(&q)).unwrap();
+        let low = q.iter().position(|&q| (-2048..-128).contains(&q)).unwrap();
+        for (j, side) in [(high, 1), (low, -1)] {
+            let (bound, from_int8, from_width) = match side {
+                1 => (127, q[j] - 128, q[j] - 2048),
+                _ => (-128, -129 - q[j], -2049 - q[j]),
+            };
+            for d in [from_int8, from_width] {
+                let outcome = wide_edit(&f, 0, |w| {
+                    (w.b_lo[j], w.b_hi[j]) = ((side < 0) as i64, (side > 0) as i64);
+                    w.d[j] = d;
+                    w.pre[j] = bound;
+                    w.y[j] = bound;
+                });
+                assert!(matches!(outcome, Refused), "{j} with d {d}: {outcome:?}");
+            }
+        }
+    }
+
+    /// The reverse: an int8 output given a wide one's bounds, its quotient
+    /// claimed whole, with the output its activation gives at int8's bound.
+    /// Its activation table has no row for the quotient.
+    #[test]
+    fn an_int8_value_saturated_at_a_wide_width_is_rejected() {
+        let f = wide_stream(Matmul::Rows);
+        let last = f.model.ops.len() - 1;
+        let q = &f.witness.layers[last].q;
+        let j = q.iter().position(|&q| (128..2048).contains(&q)).unwrap();
+        let outcome = wide_edit(&f, last, |w| {
+            (w.b_lo[j], w.b_hi[j], w.d[j]) = (0, 0, 0);
+            w.pre[j] = w.q[j];
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    /// An add of two wide tensors saturates at its own width, with a distance
+    /// of two bytes: a sum past 12 bits claimed as it is has no row in the
+    /// width's table, and one claimed at int8's bound fails the gadget.
+    #[test]
+    fn a_wide_add_must_saturate_at_its_width() {
+        let f = wide_stream(Matmul::Rows);
+        let (a, b) = (f.witness.tensor(1), f.witness.tensor(2));
+        let sums: Vec<i64> = a.iter().zip(b).map(|(a, b)| a + b).collect();
+        let past = sums.iter().position(|&s| s > 2047).unwrap();
+        let outcome = wide_edit(&f, 2, |w| {
+            (w.b_hi[past], w.d[past]) = (0, 0);
+            (w.pre[past], w.y[past]) = (sums[past], sums[past]);
+        });
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        let within = sums
+            .iter()
+            .position(|&s| (128..2048).contains(&s.abs()))
+            .unwrap();
+        let sum = sums[within];
+        let outcome = wide_edit(&f, 2, |w| {
+            (w.b_lo[within], w.b_hi[within]) = ((sum < 0) as i64, (sum > 0) as i64);
+            w.d[within] = if sum > 0 { sum - 128 } else { -129 - sum };
+            w.pre[within] = if sum > 0 { 127 } else { -128 };
+            w.y[within] = w.pre[within];
+        });
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // The honest distance of a sum past the bound needs both bytes.
+        let d = &f.witness.layers[2].d;
+        assert!(d.iter().any(|&d| d > 0));
+        let traces = &f.traces.layers[2].add.d_limbs;
+        assert_eq!(traces.len(), 2);
+    }
+
+    #[test]
+    fn a_reader_whose_bound_fails_for_a_wide_input_is_refused_at_setup() {
+        // 258 weights of 127 by one shift: an int8 input's accumulator fits,
+        // and a 16-bit input's is 256 times larger.
+        let op = LinearOp::dense("fc", 258, 1, 1, vec![127; 258], vec![0], identity_table());
+        let op = op.unwrap();
+        assert!(op.clone().with_widths(8, 8).is_ok());
+        let refused = op.with_widths(16, 8).unwrap_err();
+        assert!(refused.0.contains("30"), "{refused}");
+        // An add that shifts a 16-bit input by more than 13 bits.
+        let add = AddOp::scaled("add", "a", "b", "y", 4, [14, 0], 1, identity_table()).unwrap();
+        assert!(add.clone().with_widths([15, 8], 16).is_ok());
+        let refused = add.with_widths([16, 8], 16).unwrap_err();
+        assert!(refused.0.contains("at most 13"), "{refused}");
+        for bits in [7, 17] {
+            let op = ProductOp::new("p", "a", "b", "y", 4, 1, identity_table()).unwrap();
+            assert!(op.with_bits(bits).is_err(), "{bits}");
+        }
+    }
+
+    /// Each operation is made for the widths it reads, and only a dense
+    /// layer, a convolution, an add, a join and a part may read a wide
+    /// tensor. A model's output is int8, and a join's tensors are of one
+    /// width.
+    #[test]
+    fn a_wide_tensor_given_where_it_cannot_be_read_is_refused_at_setup() {
+        let n = 4;
+        let wide = || {
+            LinearOp::new(
+                "w",
+                "x",
+                "h",
+                n,
+                n,
+                4,
+                vec![1; n * n],
+                vec![0; n],
+                crate::model::MacWiring::dense(n, n),
+                identity_table(),
+            )
+            .unwrap()
+            .with_widths(8, 12)
+            .unwrap()
+        };
+        let narrow = |name: &str, input: &str, output: &str, input_bits: u32| -> Op {
+            LinearOp::new(
+                name,
+                input,
+                output,
+                n,
+                n,
+                4,
+                vec![1; n * n],
+                vec![0; n],
+                crate::model::MacWiring::dense(n, n),
+                identity_table(),
+            )
+            .unwrap()
+            .with_widths(input_bits, 8)
+            .unwrap()
+            .into()
+        };
+        let cases: Vec<(&str, Vec<Op>, &str)> = vec![
+            (
+                "a dense layer made for int8",
+                vec![wide().into(), narrow("r", "h", "y", 8)],
+                "made for one of 8",
+            ),
+            (
+                "a dense layer made for another width",
+                vec![wide().into(), narrow("r", "h", "y", 13)],
+                "made for one of 13",
+            ),
+            (
+                "a product",
+                vec![
+                    wide().into(),
+                    ProductOp::new("p", "h", "h", "y", n, 4, identity_table())
+                        .unwrap()
+                        .into(),
+                ],
+                "reads int8 alone",
+            ),
+            (
+                "an add made for int8",
+                vec![
+                    wide().into(),
+                    AddOp::new("a", "h", "h", "y", n, identity_table())
+                        .unwrap()
+                        .into(),
+                ],
+                "made for one of 8",
+            ),
+            (
+                "a max pooling",
+                vec![
+                    wide().into(),
+                    MaxPoolOp::new(
+                        "m",
+                        "h",
+                        "y",
+                        conv_shape(n, [1, 1], n, [1, 1], [1, 1], [0, 0]),
+                        identity_table(),
+                    )
+                    .unwrap()
+                    .into(),
+                ],
+                "reads int8 alone",
+            ),
+            (
+                "a join of two widths",
+                vec![
+                    wide().into(),
+                    CopyOp::concat("c", &[("x", n, 1), ("h", n, 1)], "j", Axis::Channels)
+                        .unwrap()
+                        .into(),
+                    narrow("r", "j", "y", 8),
+                ],
+                "of one width",
+            ),
+            ("a wide output", vec![wide().into()], "output is int8"),
+        ];
+        for (what, ops, message) in cases {
+            let refused = Model::new(ops).unwrap_err();
+            assert!(refused.0.contains(message), "{what}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_commitment_with_other_widths_is_refused() {
+        let f = wide_stream(Matmul::Rows);
+        let proof = f.prove_honest();
+        type Edit = fn(&mut TableSpec) -> bool;
+        let edits: [(&str, Edit); 7] = [
+            ("a rescale's width", |t| match t {
+                TableSpec::Rescale { bits: b @ 12, .. } => {
+                    *b = 13;
+                    true
+                }
+                _ => false,
+            }),
+            ("a rescale at int8", |t| match t {
+                TableSpec::Rescale { bits: b @ 12, .. } => {
+                    *b = 8;
+                    true
+                }
+                _ => false,
+            }),
+            ("an add's width", |t| match t {
+                TableSpec::Add { bits, .. } => {
+                    *bits = 13;
+                    true
+                }
+                _ => false,
+            }),
+            ("an add's distance", |t| match t {
+                TableSpec::Add { distance_bits, .. } => {
+                    *distance_bits = 8;
+                    true
+                }
+                _ => false,
+            }),
+            ("a scaled add's input", |t| match t {
+                TableSpec::ScaledAdd { bits_b, .. } => {
+                    *bits_b = 12;
+                    true
+                }
+                _ => false,
+            }),
+            ("an activation table's width", |t| match t {
+                TableSpec::Activation { bits: b @ 13, .. } => {
+                    *b = 14;
+                    true
+                }
+                _ => false,
+            }),
+            ("a wide activation table at int8", |t| match t {
+                TableSpec::Activation { bits: b @ 12, .. } => {
+                    *b = 8;
+                    true
+                }
+                _ => false,
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            let edited = commitment
+                .tables
+                .iter_mut()
+                .map(edit)
+                .filter(|&e| e)
+                .count();
+            assert_eq!(edited, 1, "{what}");
+            assert!(
+                verify(&commitment, &f.io, proof.clone()).is_err(),
+                "{what} was accepted"
+            );
+        }
+        // And the spec it names must be the tables'.
+        let mut commitment = f.commitment.clone();
+        commitment.quantization = "stark-tinygrad-quant-v0".into();
+        let refused = verify(&commitment, &f.io, proof).unwrap_err();
+        assert!(matches!(refused, VerifyError::Commitment(_)), "{refused}");
     }
 }

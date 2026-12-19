@@ -313,6 +313,32 @@ smaller than the measurement can see.
 
 The owner accepted these results, score's 83.6% included, and asked for the prover steps.
 
+## Step 3: as built
+
+The prover reads `stark-tinygrad-quant-v1` and proves a model with wide tensors, but for a layer
+normalization of one, which is step 4, and a chain whose boundary is wide, which is step 5. Both
+are refused with a message that says so.
+
+- **The width is a table parameter.** A rescale table and an add table saturate at the width
+  they hold, so operations of different widths go to different tables. The saturate gadget is the
+  one of milestone 3 with −2^(b−1) and 2^(b−1) − 1 in place of −128 and 127.
+- **A wide output is looked up in the identity on its width**, a table of 2^b rows, which is its
+  range check, as an int8 output's activation table is. A model has one for each width its wide
+  outputs have: Laya's are 13, 14, 15 and 16 bits, the largest of 65,536 rows.
+- **An add's saturation distance is checked to the width of its wider input**: one byte for two
+  int8 tensors, as before, and two for wide ones. A sum is past a bound of 8 bits or more by less
+  than that.
+- **The tables a verifier cannot check against the model say their widths.** A scaled add table
+  has the widths of the two tensors it reads, so that the verifier can bound its shifts: an input
+  of b bits by at most 29 − b, which is 21 for int8. A commitment names the spec its tables are
+  of, and the verifier refuses one that names the other; the transcript binds that name.
+- **What is new in the files is left out where it is int8**, so a model of v0 has the commitment
+  it had, but for the arithmetizer's name.
+- **Setup refuses** a tensor wider than its reader was made for, a wide tensor given to an
+  operation that reads int8 alone, a join of two widths, and a wide output of a whole model.
+  Each operation in `model.json` takes its widths from the tensors it reads and writes, so a
+  width changed there alone is another model, not a broken one.
+
 ## The wide layer normalization's constraints
 
 Written in step 1, before any of it is built: the prover steps build it as it stands here, or

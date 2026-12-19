@@ -148,7 +148,9 @@ use stwo_constraint_framework::{
     INTERACTION_TRACE_IDX, ORIGINAL_TRACE_IDX,
 };
 
-use crate::model::{Matmul, NORM_ROOT_BITS, NORM_SQUARES_BITS, NORM_SUM_BYTES};
+use crate::model::{
+    bits_range, Matmul, INT8_BITS, NORM_ROOT_BITS, NORM_SQUARES_BITS, NORM_SUM_BYTES,
+};
 use crate::util::{felt, m31, pp_id};
 
 // Six elements: an ordinary tuple uses the first three, and a matmul sum on
@@ -282,6 +284,16 @@ pub const LOG_BYTE_TABLE: u32 = 8;
 /// A table that holds several operations lists them in `ops`, in the order
 /// their rows come. Which tensors an operation reads and writes is not here:
 /// it is in the table's preprocessed columns, under the root.
+/// The width of an int8 tensor: what a table's width is when the
+/// commitment does not say.
+const fn int8_bits() -> u32 {
+    INT8_BITS
+}
+
+fn is_int8_bits(bits: &u32) -> bool {
+    *bits == INT8_BITS
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TableSpec {
@@ -363,11 +375,23 @@ pub enum TableSpec {
         /// Where the accumulators come from: the multiply tables' rows, over
         /// the bus, or the matmul check's sums.
         matmul: Matmul,
+        /// The width of what the table writes, which it saturates at: 8 for
+        /// int8, which the commitment leaves unsaid.
+        #[serde(default = "int8_bits", skip_serializing_if = "is_int8_bits")]
+        bits: u32,
     },
-    /// Every elementwise add of two tensors, saturated, with its activation.
+    /// Every elementwise add of two tensors of one width of output and of
+    /// saturation distance, saturated, with its activation.
     Add {
         ops: Vec<u32>,
         log_size: u32,
+        /// The width of what the table writes, which it saturates at.
+        #[serde(default = "int8_bits", skip_serializing_if = "is_int8_bits")]
+        bits: u32,
+        /// The width the saturation distance is checked to: that of the
+        /// wider input, which a sum is past a bound by less than.
+        #[serde(default = "int8_bits", skip_serializing_if = "is_int8_bits")]
+        distance_bits: u32,
     },
     /// The adds that shift their inputs by one pair of shifts. A row emits
     /// `a * 2^shift_a + b * 2^shift_b` as an accumulator, and the add's
@@ -377,6 +401,12 @@ pub enum TableSpec {
         log_size: u32,
         shift_a: u32,
         shift_b: u32,
+        /// The widths of the two tensors read. With its shift, each bounds
+        /// the size of a shifted value.
+        #[serde(default = "int8_bits", skip_serializing_if = "is_int8_bits")]
+        bits_a: u32,
+        #[serde(default = "int8_bits", skip_serializing_if = "is_int8_bits")]
+        bits_b: u32,
     },
     /// Every product of two tensors, element by element. A row commits to
     /// `a * b` and emits it as an accumulator, and the product's rescale
@@ -426,10 +456,15 @@ pub enum TableSpec {
         ops: Vec<u32>,
         log_size: u32,
     },
-    /// Activation table `id`. Which operations use it is in their own
-    /// tables' preprocessed columns.
+    /// Activation table `id`, with a row for each input of `bits` bits. An
+    /// int8 table is the activation; a wide one is the identity on its
+    /// width, which a wide output, having no activation, is looked up in for
+    /// its range check. Which operations use it is in their own tables'
+    /// preprocessed columns.
     Activation {
         id: u32,
+        #[serde(default = "int8_bits", skip_serializing_if = "is_int8_bits")]
+        bits: u32,
     },
     /// Exponential table `id`: the weights of a softmax's scores by their
     /// distance from the largest.
@@ -667,9 +702,24 @@ impl TableSpec {
             | TableSpec::MaxPool { log_size, .. }
             | TableSpec::Copy { log_size, .. }
             | TableSpec::Constant { log_size, .. } => log_size,
-            TableSpec::Activation { .. } | TableSpec::Exponential { .. } | TableSpec::Range {} => {
-                LOG_BYTE_TABLE
-            }
+            TableSpec::Activation { bits, .. } => bits,
+            TableSpec::Exponential { .. } | TableSpec::Range {} => LOG_BYTE_TABLE,
+        }
+    }
+
+    /// The widths of tensors the table's parameters name: what a rescale,
+    /// an add or an activation table saturates at or holds, an add's
+    /// distance, and the two inputs of a scaled add. Empty for any other.
+    pub fn widths(&self) -> Vec<u32> {
+        match *self {
+            TableSpec::Rescale { bits, .. } | TableSpec::Activation { bits, .. } => vec![bits],
+            TableSpec::Add {
+                bits,
+                distance_bits,
+                ..
+            } => vec![bits, distance_bits],
+            TableSpec::ScaledAdd { bits_a, bits_b, .. } => vec![bits_a, bits_b],
+            _ => vec![],
         }
     }
 
@@ -816,7 +866,7 @@ impl TableSpec {
             TableSpec::MaxPool { .. } => format!("op{}/max_pool", first()),
             TableSpec::Copy { .. } => format!("op{}/copy", first()),
             TableSpec::Constant { .. } => format!("op{}/constant", first()),
-            TableSpec::Activation { id } => format!("activation{id}"),
+            TableSpec::Activation { id, .. } => format!("activation{id}"),
             TableSpec::Range {} => "range".into(),
         }
     }
@@ -1894,46 +1944,57 @@ impl RescaleEval {
         }
     }
 
-    fn params(&self) -> (u32, u32, Matmul) {
+    fn params(&self) -> (u32, u32, Matmul, u32) {
         let TableSpec::Rescale {
             shift,
             q_bits,
             matmul,
+            bits,
             ..
         } = self.spec
         else {
             unreachable!("a RescaleEval is built from a Rescale spec")
         };
-        (shift, q_bits, matmul)
+        (shift, q_bits, matmul, bits)
     }
 }
 
-/// The saturate gadget: `y_sat` is `q` clamped to [-128, 127].
+/// The saturate gadget: `y_sat` is `q` clamped to the bounds of `bits` bits,
+/// [-128, 127] for int8.
 ///
-/// `b_hi` says q is above 127, `b_lo` that it is below -128, and `d` is how
-/// far past the bound it is. The caller range-checks `d` and looks
-/// `(y_sat, y)` up in an activation table; the gadget is sound only with
-/// both.
-fn saturate<E: EvalAtRow>(eval: &mut E, q: E::F, b_lo: E::F, b_hi: E::F, d: E::F, y_sat: E::F) {
+/// `b_hi` says q is above the upper bound, `b_lo` that it is below the lower
+/// one, and `d` is how far past the bound it is. The caller range-checks `d`
+/// and looks `(y_sat, y)` up in an activation table of the width; the gadget
+/// is sound only with both.
+fn saturate<E: EvalAtRow>(
+    eval: &mut E,
+    q: E::F,
+    [b_lo, b_hi]: [E::F; 2],
+    d: E::F,
+    y_sat: E::F,
+    bits: u32,
+) {
+    let (low, high) = bits_range(bits);
     // Each selector must be a bit. Left free, the two equations below could
     // be solved for field-valued "bits" that make y_sat anything at all.
     //
     // There is no constraint that they are not both 1: in that case the
-    // equation for d gives -257 whatever q is, and d's range check rejects
-    // it.
+    // equation for d gives low - high - 2, -257 for int8, whatever q is, and
+    // d's range check rejects it.
     eval.add_constraint(b_lo.clone() * (b_lo.clone() - constant::<E>(1)));
     eval.add_constraint(b_hi.clone() * (b_hi.clone() - constant::<E>(1)));
-    // y_sat = q when neither bit is set, 127 when b_hi, -128 when b_lo.
+    // y_sat = q when neither bit is set, high when b_hi, low when b_lo.
     eval.add_constraint(
-        y_sat - q.clone() + (b_lo.clone() + b_hi.clone()) * q.clone() - b_hi.clone() * m31(127)
-            + b_lo.clone() * m31(128),
+        y_sat - q.clone() + (b_lo.clone() + b_hi.clone()) * q.clone()
+            - b_hi.clone() * constant::<E>(high)
+            - b_lo.clone() * constant::<E>(low),
     );
-    // d = q - 128 when b_hi, -129 - q when b_lo, 0 otherwise. Its range
-    // check is what forces a set bit to be justified. With both bits clear,
-    // y_sat = q, and the activation lookup forces q into int8, because an
-    // activation table has entries for int8 inputs only.
+    // d = q - high - 1 when b_hi, low - 1 - q when b_lo, 0 otherwise. Its
+    // range check is what forces a set bit to be justified. With both bits
+    // clear, y_sat = q, and the activation lookup forces q into the width,
+    // because an activation table has entries for inputs of its width only.
     eval.add_constraint(
-        d - b_hi * (q.clone() - constant::<E>(128)) - b_lo * (constant::<E>(-129) - q),
+        d - b_hi * (q.clone() - constant::<E>(high + 1)) - b_lo * (constant::<E>(low - 1) - q),
     );
 }
 
@@ -1953,7 +2014,7 @@ impl FrameworkEval for RescaleEval {
     }
 
     fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
-        let (shift, q_bits, matmul) = self.params();
+        let (shift, q_bits, matmul, bits) = self.params();
         let (r_plan, q_plan) = rescale_limb_plans(shift, q_bits);
 
         let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
@@ -1987,7 +2048,7 @@ impl FrameworkEval for RescaleEval {
             acc.clone() + constant::<E>(1 << (shift - 1)) - q.clone() * m31(1 << shift) - r,
         );
 
-        saturate(&mut eval, q, b_lo, b_hi, d, y_sat.clone());
+        saturate(&mut eval, q, [b_lo, b_hi], d, y_sat.clone(), bits);
 
         // Which tensor a row writes and which activation table it uses
         // differ from one layer of the table to the next.
@@ -2028,7 +2089,8 @@ impl FrameworkEval for RescaleEval {
         entries.range_limbs(&q_limbs, q_plan);
         entries.range_limbs(&d_limbs, q_plan);
         // The activation: (y_sat, y) must be a row of the layer's table. This
-        // is also y_sat's range check: no row has an input outside int8.
+        // is also y_sat's range check: no row has an input outside the
+        // table's width, which is the table's.
         entries.read(act, y_sat, y.clone());
         // Emit the output element, as often as it is read.
         entries.add(-E::EF::from(read_count), tensor.clone(), out_idx, y);
@@ -2046,10 +2108,13 @@ impl FrameworkEval for RescaleEval {
 // Add
 // ---------------------------------------------------------------------------
 
-/// The saturation distance of an add fits one byte: the sum of two int8
-/// values is at most 254 and at least -256, so it is past a bound by at
-/// most 127.
-pub const ADD_DISTANCE_PLAN: LimbPlan = LimbPlan::new(8);
+/// The limbs of an add's saturation distance. Two int8 values add up to at
+/// most 254 and at least -256, which is past a bound by at most 127, one
+/// byte. Two values of at most b bits are past a bound of 8 bits or more by
+/// less than 2^b.
+pub const fn add_distance_plan(distance_bits: u32) -> LimbPlan {
+    LimbPlan::new(distance_bits)
+}
 
 #[derive(Clone)]
 pub struct AddEval {
@@ -2067,7 +2132,15 @@ impl FrameworkEval for AddEval {
     }
 
     fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
-        assert!(matches!(self.spec, TableSpec::Add { .. }));
+        let TableSpec::Add {
+            bits,
+            distance_bits,
+            ..
+        } = self.spec
+        else {
+            unreachable!("an AddEval is built from an Add spec")
+        };
+        let d_plan = add_distance_plan(distance_bits);
         let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
         let idx = pre(&mut eval, "idx");
         let is_real = pre(&mut eval, "is_real");
@@ -2083,20 +2156,22 @@ impl FrameworkEval for AddEval {
         let b = eval.next_trace_mask();
         let b_lo = eval.next_trace_mask();
         let b_hi = eval.next_trace_mask();
-        let d = eval.next_trace_mask();
+        let d_limbs: Vec<E::F> = (0..d_plan.n_limbs)
+            .map(|_| eval.next_trace_mask())
+            .collect();
         let y_sat = eval.next_trace_mask();
         let y = eval.next_trace_mask();
 
         // What is saturated is the sum itself. It is not a column: both
-        // terms are int8, because they are read from tensors, so the sum is
-        // the integer sum.
+        // terms are of at most 16 bits, because they are read from tensors,
+        // so the sum is the integer sum.
         saturate(
             &mut eval,
             a.clone() + b.clone(),
-            b_lo,
-            b_hi,
-            d.clone(),
+            [b_lo, b_hi],
+            recompose::<E>(&d_limbs),
             y_sat.clone(),
+            bits,
         );
 
         let mut entries = Entries {
@@ -2106,7 +2181,7 @@ impl FrameworkEval for AddEval {
         // Element i of the output reads element i of each input.
         entries.add(E::EF::from(is_real.clone()), tensor_a, idx.clone(), a);
         entries.add(E::EF::from(is_real), tensor_b, idx.clone(), b);
-        entries.range_limbs(&[d], ADD_DISTANCE_PLAN);
+        entries.range_limbs(&d_limbs, d_plan);
         // The activation, which is also y_sat's range check.
         entries.read(act, y_sat, y.clone());
         // Emit the output element, as often as it is read.
@@ -2127,9 +2202,9 @@ impl FrameworkEval for AddEval {
 /// does for a dense layer proved with a row per multiply.
 ///
 /// There is no constraint besides the lookups: the sum is not a column but
-/// an expression over the two values read. Both are int8, because they are
-/// read from tensors, and the shifts are small enough that the sum is the
-/// integer sum (see `MAX_INPUT_SHIFT`).
+/// an expression over the two values read. Each is of its tensor's width,
+/// because it is read from it, and the shifts are small enough for those
+/// widths that the sum is the integer sum (see `MAX_SHIFTED_BITS`).
 #[derive(Clone)]
 pub struct ScaledAddEval {
     pub spec: TableSpec,
@@ -2599,7 +2674,7 @@ impl FrameworkEval for ActivationEval {
     }
 
     fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
-        let TableSpec::Activation { id } = self.spec else {
+        let TableSpec::Activation { id, .. } = self.spec else {
             unreachable!("an ActivationEval is built from an Activation spec")
         };
         let x = eval.get_preprocessed_column(self.spec.column_id("x"));
@@ -3014,8 +3089,9 @@ mod tests {
                     shift: 7,
                     q_bits: 12,
                     matmul,
+                    bits: 8,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         };
@@ -3073,12 +3149,15 @@ mod tests {
                     shift: 7,
                     q_bits: 12,
                     matmul: Matmul::Check,
+                    bits: 8,
                 },
                 TableSpec::Add {
                     ops: ops.iter().map(|op| op + 10).collect(),
                     log_size,
+                    bits: 8,
+                    distance_bits: 8,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         };
@@ -3116,14 +3195,16 @@ mod tests {
                     log_size: 6,
                     shift_a: shifts[0],
                     shift_b: shifts[1],
+                    bits_a: 8,
+                    bits_b: 8,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         };
         let without = size(&[
             TableSpec::Input { log_size: 4 },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Range {},
         ]);
         let list = tables(vec![3], [1, 3]);
@@ -3171,13 +3252,13 @@ mod tests {
                     a_cols,
                     b_cols,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         };
         let without = size(&[
             TableSpec::Input { log_size: 4 },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Range {},
         ]);
         for (a, b) in [(1usize, 1usize), (3, 2), (7, 5)] {
@@ -3220,7 +3301,7 @@ mod tests {
     fn a_softmaxs_tables_have_the_columns_they_need() {
         let base = [
             TableSpec::Input { log_size: 4 },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Range {},
         ];
         // What one more table adds: its columns by tree, and its constraints.
@@ -3294,7 +3375,7 @@ mod tests {
     fn a_layer_normalizations_tables_have_the_columns_they_need() {
         let base = [
             TableSpec::Input { log_size: 4 },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Range {},
         ];
         let own = |table: &TableSpec| {
@@ -3357,13 +3438,13 @@ mod tests {
                     log_size: 6,
                     window,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         };
         let without = size(&[
             TableSpec::Input { log_size: 4 },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Range {},
         ]);
         for window in [1usize, 2, 4, 6, 9] {
@@ -3410,7 +3491,7 @@ mod tests {
     fn a_copy_table_has_one_witness_column_and_a_constant_table_none() {
         let without = [
             TableSpec::Input { log_size: 4 },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Range {},
         ];
         let (ops, log_size) = (vec![3, 5], 6);
@@ -3511,6 +3592,7 @@ mod tests {
                 shift: 4,
                 q_bits: 12,
                 matmul: Matmul::Rows,
+                bits: 8,
             },
             TableSpec::Rescale {
                 ops: vec![1, 3],
@@ -3518,17 +3600,20 @@ mod tests {
                 shift: 4,
                 q_bits: 12,
                 matmul: Matmul::Check,
+                bits: 8,
             },
             TableSpec::Add {
                 ops: vec![2],
                 log_size: 4,
+                bits: 8,
+                distance_bits: 8,
             },
             TableSpec::MaxPool {
                 ops: vec![4, 5],
                 log_size: 5,
                 window: 6,
             },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Range {},
         ];
         let json = serde_json::to_string(&tables).unwrap();

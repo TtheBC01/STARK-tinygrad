@@ -374,7 +374,7 @@ def test_the_proved_tensors_are_the_grouped_convolutions(grouped):
 def test_what_setup_writes_for_grouped_convolutions(grouped):
     g = grouped
     commitment = json.loads(g.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m24"
+    assert commitment["arithmetizer"] == "stark-tinygrad-air/m25"
     assert [info["kind"] for info in commitment["info"]] == ["conv2d"] * 5 + ["linear"]
     checks = {
         tuple(table["ops"]): (table["c_out"], table["positions"])
@@ -389,7 +389,7 @@ def test_what_setup_writes_for_grouped_convolutions(grouped):
     assert of_op[4] == (1, 1)
     assert of_op[0] == (4, 64) and of_op[2] == (6, 16)
     model = json.loads((g.model_dir / "model.json").read_text())
-    assert model["arithmetizer"] == "stark-tinygrad-air/m24"
+    assert model["arithmetizer"] == "stark-tinygrad-air/m25"
     assert [op.get("groups") for op in model["operations"]] == [1, 4, 1, 2, 6, None]
     weights = load_npz(g.model_dir / "weights.npz")
     assert weights["op1.weight"].shape == (4, 1, 3, 3)

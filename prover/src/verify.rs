@@ -16,8 +16,8 @@ use stwo::core::verifier::{verify as stwo_verify, VerificationError};
 use stwo_constraint_framework::Relation;
 
 use crate::air::{bus, column_log_sizes, components, Bus, Challenges, TableSpec};
-use crate::commitment::{n_ops, Commitment, STATEMENT};
-use crate::model::{PublicIo, ARITHMETIZER, QUANTIZATION};
+use crate::commitment::{n_ops, quantization_of, Commitment, STATEMENT};
+use crate::model::{PublicIo, ARITHMETIZER};
 use crate::util::{checked_inverse, felt, m31};
 
 /// Number of Merkle roots in a proof: preprocessed, main trace, interaction
@@ -284,7 +284,7 @@ pub fn mix_statement(
     vocab: Option<usize>,
 ) {
     mix_text(channel, ARITHMETIZER);
-    mix_text(channel, QUANTIZATION);
+    mix_text(channel, quantization_of(tables));
     mix_text(channel, STATEMENT);
     mix_text(
         channel,

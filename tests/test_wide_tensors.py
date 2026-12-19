@@ -2,8 +2,9 @@
 
 Each int function against its numpy reference at every width, the bounds a
 wide input changes, what is refused, the files, and the quantizer's choice of
-which tensors are wide. The prover does not prove v1 yet: see
-`test_independent_reader.py` for its refusal, and docs/WIDER_NUMBERS.md.
+which tensors are wide. The prover's proofs of them are in
+`test_independent_reader.py` and the prover's own tests; see
+docs/WIDER_NUMBERS.md.
 """
 
 import json

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use stwo::core::pcs::PcsConfig;
 
 use crate::commitment::{named_parameters, Commitment, PublicTensor, HASH};
-use crate::model::{PublicIo, FIELD, QUANTIZATION};
+use crate::model::{PublicIo, FIELD, QUANTIZATION, QUANTIZATION_V1};
 use crate::verify::{verify, Proof};
 
 /// The `schema_version` of a chain's `commitment.json`. A single model's is 1.
@@ -41,6 +41,15 @@ pub const CHAIN_PROOF_FORMAT_VERSION: u8 = 1;
 const CHAIN_PROOF_HEADER_LEN: usize = CHAIN_PROOF_MAGIC.len() + 1;
 /// The largest chain proof the decoder will look at.
 pub const MAX_CHAIN_PROOF_BYTES: usize = 1 << 32;
+
+/// The quantization spec of a chain: v1 where a segment is of v1, and v0
+/// where every segment is.
+fn chain_quantization(segments: &[Commitment]) -> &'static str {
+    match segments.iter().any(|s| s.quantization == QUANTIZATION_V1) {
+        true => QUANTIZATION_V1,
+        false => QUANTIZATION,
+    }
+}
 
 /// What a verifier holds about a chain: the segments' commitments in order,
 /// and what they must all share.
@@ -65,7 +74,7 @@ impl ChainCommitment {
             schema_version: CHAIN_SCHEMA_VERSION,
             field: FIELD.into(),
             hash: HASH.into(),
-            quantization: QUANTIZATION.into(),
+            quantization: chain_quantization(&segments).into(),
             statement: CHAIN_STATEMENT.into(),
             parameters: first.parameters.clone(),
             config: first.config,
@@ -87,7 +96,11 @@ impl ChainCommitment {
         for (what, got, want) in [
             ("field", &self.field, FIELD),
             ("hash", &self.hash, HASH),
-            ("quantization", &self.quantization, QUANTIZATION),
+            (
+                "quantization",
+                &self.quantization,
+                chain_quantization(&self.segments),
+            ),
             ("statement", &self.statement, CHAIN_STATEMENT),
         ] {
             if got != want {
@@ -407,7 +420,11 @@ mod tests {
     /// The five layers cut into segments of 1, 2 and 2 layers, proved on
     /// `x`, under `parameters`.
     fn parts_on(x: &[i8], parameters: &str) -> Vec<Part> {
-        let mut ops = layers(3);
+        parts_of(layers(3), x, parameters)
+    }
+
+    /// The same for any five layers.
+    fn parts_of(mut ops: Vec<LinearOp>, x: &[i8], parameters: &str) -> Vec<Part> {
         let rest = ops.split_off(1);
         let (middle, last) = {
             let mut middle = rest;
@@ -844,5 +861,29 @@ mod tests {
             matches!(&err, ChainVerifyError::Segment { index: 1, why } if why.starts_with("unreadable proof")),
             "{err}"
         );
+    }
+
+    /// A chain whose middle segment has a wide tensor inside it, between its
+    /// two layers: that segment is of spec v1, and so is the chain.
+    #[test]
+    fn a_chain_with_a_wide_tensor_inside_a_segment_is_of_v1() {
+        let mut ops = layers(3);
+        ops[1] = ops[1].clone().with_widths(8, 12).unwrap();
+        ops[2] = ops[2].clone().with_widths(12, 8).unwrap();
+        let c = chain_of(parts_of(ops, &input(1), PARAMETERS_INSECURE_TEST));
+        let specs: Vec<&str> = c
+            .parts
+            .iter()
+            .map(|p| p.commitment.quantization.as_str())
+            .collect();
+        assert_eq!(specs, [QUANTIZATION, QUANTIZATION_V1, QUANTIZATION]);
+        assert_eq!(c.commitment.quantization, QUANTIZATION_V1);
+        verify_chain(&c.commitment, &c.io, &c.proof).unwrap();
+        let mut commitment = c.commitment.clone();
+        commitment.quantization = QUANTIZATION.into();
+        assert!(commitment.validate().unwrap_err().contains("quantization"));
+        assert!(verify_chain(&commitment, &c.io, &c.proof).is_err());
+        // A chain of int8 segments alone is of v0.
+        assert_eq!(chain().commitment.quantization, QUANTIZATION);
     }
 }

@@ -351,9 +351,9 @@ KINDS = {
 }  # fmt: skip
 
 
-def test_the_files_of_a_model_with_wide_tensors_say_what_it_computes(tmp_path):
+def test_the_files_of_a_model_with_wide_tensors_say_what_it_computes(prover_binary, tmp_path):
     rng, seed = np.random.default_rng(100), 100
-    seen = set()
+    seen, proved, prover = set(), 0, st.Prover(prover_binary)
     for k in range(24):
         model, shape = random_model(rng, wide=True)
         description = st.export(model, shape)
@@ -369,23 +369,103 @@ def test_the_files_of_a_model_with_wide_tensors_say_what_it_computes(tmp_path):
         want = evaluate(directory, x.reshape(-1).tolist())
         read = st.ModelDescription.read(directory)
         assert read.bits == description.bits
-        y, _ = st.run(model, Tensor(x), read if k % 2 else description)
+        y, witness = st.run(model, Tensor(x), read if k % 2 else description)
         assert y.numpy().tolist() == want, (seed, k)
         assert st.evaluate_batch(description, x[None])[0].tolist() == want, (seed, k)
+        # The prover proves what this reader makes of the files, but for a
+        # layer normalization of a wide tensor, which it does not prove yet.
+        wide_norm = any(
+            op.kind == "layer_norm" and description.bits[op.inputs[0]] > 8 for op in description.ops
+        )
+        if wide_norm or proved == 4 or max(description.bits.values()) == 8:
+            continue
+        commitment = st.setup(description, directory, parameters="insecure-test", prover=prover)
+        proof = st.prove(description, witness, directory, tmp_path / "run", prover=prover)
+        for output, accepted in [(want, True), ([want[0] ^ 1, *want[1:]], False)]:
+            output = np.array(output, dtype=np.int8)
+            verdict = st.verify(commitment, public_input=x, public_output=output, proof=proof, prover=prover)
+            assert verdict is accepted, (seed, k)
+        proved += 1
+    assert proved == 4
     # Each that may write a wide tensor did, and each that may read one did.
     assert {("conv2d", True), ("add", True), ("concat", True), ("take", True)} <= seen
     assert {("reads wide", kind) for kind in ("conv2d", "add", "layer_norm", "concat", "take")} <= seen
 
 
-def test_the_prover_refuses_a_model_with_wide_tensors(prover_binary, tmp_path):
-    """Until it proves them: the prover knows spec v0 alone."""
+def wide_pair():
+    """A convolution that writes 12 bits, and one that reads them back to int8."""
     conv = st.ConvParams(np.ones((2, 2, 1, 1), dtype=np.int8), np.zeros(2, dtype=np.int32), 1, bits=12)
     back = st.ConvParams(np.ones((2, 2, 1, 1), dtype=np.int8), np.zeros(2, dtype=np.int32), 4, input_bits=12)
-    description = st.export(lambda x: st.conv2d(st.conv2d(x, conv), back), (2, 2, 2))
+    return lambda x: st.conv2d(st.conv2d(x, conv), back)
+
+
+def test_the_prover_proves_a_model_with_wide_tensors(prover_binary, tmp_path):
+    model = wide_pair()
+    description = st.export(model, (2, 2, 2))
     assert description.spec_id == "stark-tinygrad-quant-v1"
-    # It stops at the first thing it does not know: the widths, or the spec.
-    with pytest.raises(st.ProverError, match="unknown field `bits`|stark-tinygrad-quant-v0"):
-        st.setup(description, tmp_path / "model", parameters="insecure-test", prover=st.Prover(prover_binary))
+    prover = st.Prover(prover_binary)
+    commitment = st.setup(description, tmp_path / "model", parameters="insecure-test", prover=prover)
+    assert json.loads(commitment.read_text())["quantization"] == "stark-tinygrad-quant-v1"
+    x = np.array([[[127, -128], [100, -3]], [[90, 127], [-128, 5]]], dtype=np.int8)
+    y, witness = st.run(model, Tensor(x), description)
+    proof = st.prove(description, witness, tmp_path / "model", tmp_path / "run", prover=prover)
+    want = y.numpy().reshape(-1)
+    for output, accepted in [(want, True), (want ^ 1, False)]:
+        verdict = st.verify(commitment, public_input=x, public_output=output, proof=proof, prover=prover)
+        assert verdict is accepted
+
+
+def test_the_prover_does_not_yet_prove_a_layer_normalization_of_a_wide_tensor(prover_binary, tmp_path):
+    conv = st.ConvParams(np.ones((2, 2, 1, 1), dtype=np.int8), np.zeros(2, dtype=np.int32), 1, bits=12)
+    norm = st.LayerNormParams.wide_of(np.array([40, -40], np.int32), 2, 12)
+    description = st.export(lambda x: st.layer_norm(st.conv2d(x, conv), norm), (2, 2, 2))
+    with pytest.raises(st.ProverError, match="layer normalization of a wide tensor"):
+        st.setup(description, tmp_path, parameters="insecure-test", prover=st.Prover(prover_binary))
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        # The first convolution writes 12 bits, the second reads them. A
+        # width changed alone is another model: each operation takes the
+        # widths of the tensors it reads and writes.
+        (lambda c: (c["tensors"][2].update(bits=12), c["operations"][1].pop("table")), "output is int8"),
+        (lambda c: c["tensors"][1].update(bits=8), "a wide tensor is 9 to 16 bits"),
+        (lambda c: c["tensors"][1].update(bits=17), "a wide tensor is 9 to 16 bits"),
+        (lambda c: c["tensors"][1].pop("bits"), "has an activation table"),
+        (lambda c: c["tensors"][2].update(bits=12), "no activation, and no table"),
+        (lambda c: c["operations"][0].update(table=list(range(-128, 128))), "no activation, and no table"),
+        (lambda c: c["operations"][1].pop("table"), "has an activation table"),
+        (lambda c: c.update(quantization="stark-tinygrad-quant-v0"), "a model of \"stark-tinygrad-quant-v0\" has none"),
+        (lambda c: c.update(quantization="stark-tinygrad-quant-v2"), "this prover reads"),
+        (lambda c: c["tensors"][1].update(scale=-25), "below the spec's -24"),
+    ],
+)
+def test_the_prover_refuses_model_files_whose_widths_are_wrong(change, message, prover_binary, tmp_path):
+    st.export(wide_pair(), (2, 2, 2)).write(tmp_path)
+    path = tmp_path / "model.json"
+    contents = json.loads(path.read_text())
+    change(contents)
+    path.write_text(json.dumps(contents))
+    result = st.Prover(prover_binary).setup(tmp_path)
+    assert result.returncode != 0 and message in result.stderr, result.stderr
+
+
+def test_the_prover_holds_a_model_of_int8_tensors_to_v0(prover_binary, tmp_path):
+    conv = st.ConvParams(np.ones((2, 2, 1, 1), dtype=np.int8), np.zeros(2, dtype=np.int32), 1)
+    st.export(lambda x: st.conv2d(x, conv), (2, 2, 2)).write(tmp_path)
+    path = tmp_path / "model.json"
+    for change, message in [
+        (lambda c: c.update(quantization="stark-tinygrad-quant-v1"), "without wide tensors"),
+        (lambda c: c["tensors"][1].update(scale=-1), "below the spec's 0"),
+    ]:
+        contents = json.loads(path.read_text())
+        original = json.dumps(contents)
+        change(contents)
+        path.write_text(json.dumps(contents))
+        result = st.Prover(prover_binary).setup(tmp_path)
+        assert result.returncode != 0 and message in result.stderr, result.stderr
+        path.write_text(original)
 
 
 @pytest.mark.parametrize("seed", range(2))

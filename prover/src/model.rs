@@ -16,8 +16,8 @@
 //!                            <op>.input_index   int64  (n_out * n_in,)
 //!                            <op>.reset         uint8  (n_out * n_in,)
 //! <run dir>/witness.npz      <model input>      int8   (n_in,)
-//!                            <op's output>      int8   (n_out,)   one per operation
-//!                            <op>.pre           int8   (n_out,)   saturated, before the activation
+//!                            <op's output>      int8   (n_out,)   one per operation; int16 if wide
+//!                            <op>.pre           int8   (n_out,)   saturated, before the activation; int16 if wide
 //!                            <op>.acc           int64  (n_out,)
 //!                            <op>.q, .r         int64  (n_out,)   rescale hints
 //!                            <op>.b_lo, .b_hi, .d  int64 (n_out,) saturate hints
@@ -26,7 +26,8 @@
 //! ```
 //!
 //! The activation table is 256 integers in `model.json`, entry `x + 128` for
-//! input `x`.
+//! input `x`. A wide tensor, of 9 to 16 bits (quantization spec v1), has
+//! `bits` in `model.json`, and what writes it has no table.
 
 use std::fmt;
 use std::path::Path;
@@ -37,9 +38,20 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m24";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m25";
 pub const FIELD: &str = "m31";
+/// The spec of a model whose tensors are all int8. Its files are as they
+/// were before spec v1.
 pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
+/// The spec of a model with a wide tensor.
+pub const QUANTIZATION_V1: &str = "stark-tinygrad-quant-v1";
+
+/// The width of an int8 tensor, and the narrowest a tensor may have.
+pub const INT8_BITS: u32 = 8;
+/// The widest a tensor may be: a wide tensor has 9 to 16 bits (spec v1).
+pub const MAX_BITS: u32 = 16;
+/// The lowest scale a tensor of spec v1 may have. One of v0 has none below 0.
+pub const MIN_SCALE: i32 = -24;
 
 /// A layer is accepted only if `q_bits + shift <= MAX_RESCALE_BITS`. See the
 /// quantization spec in docs/DESIGN.md. This is the second implementation of
@@ -58,6 +70,62 @@ pub const MAX_OPS: usize = 1024;
 /// equation, whose other side is below 2^29 as well, cannot hold in the
 /// field without holding over the integers.
 pub const MAX_INPUT_SHIFT: u32 = 21;
+
+/// An input of `b` bits that an add shifts left by `s` must have `b + s` at
+/// most this, for the same reason: a shifted wide value is as large as an
+/// int8 one shifted by as many bits more. For int8 it is the shift above.
+pub const MAX_SHIFTED_BITS: u32 = INT8_BITS + MAX_INPUT_SHIFT;
+
+/// Checks a tensor's width: 8 for int8, or 9 to 16 for a wide tensor.
+pub fn check_bits(what: &str, bits: u32) -> Result<(), ModelError> {
+    if !(INT8_BITS..=MAX_BITS).contains(&bits) {
+        return err(format!(
+            "{what}: a tensor is {INT8_BITS} to {MAX_BITS} bits wide, not {bits}"
+        ));
+    }
+    Ok(())
+}
+
+/// The bounds of a tensor of `bits` bits: -2^(bits-1) and 2^(bits-1) - 1.
+pub const fn bits_range(bits: u32) -> (i64, i64) {
+    (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+}
+
+/// What an operation's saturated values go through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation<'a> {
+    /// An int8 output's table: entry `x + 128` is the output for input `x`.
+    Table(&'a [i8]),
+    /// A wide output of this many bits. It has no activation, and is proved
+    /// as a lookup in the identity on its width, which is also the output's
+    /// range check.
+    Wide(u32),
+}
+
+impl<'a> Activation<'a> {
+    /// The width of what the activation reads and writes.
+    pub fn bits(self) -> u32 {
+        match self {
+            Activation::Table(_) => INT8_BITS,
+            Activation::Wide(bits) => bits,
+        }
+    }
+
+    /// The output for a saturated value, which must be of the activation's
+    /// width.
+    pub fn apply(self, x: i64) -> i64 {
+        match self {
+            Activation::Table(table) => table[(x + 128) as usize] as i64,
+            Activation::Wide(_) => x,
+        }
+    }
+
+    /// Every input of the activation's width, least first, with its output.
+    pub fn entries(self) -> impl Iterator<Item = (i64, i64)> + 'a {
+        let (low, high) = bits_range(self.bits());
+        (low..=high).map(move |x| (x, self.apply(x)))
+    }
+}
 
 /// The most elements a max pooling's window may have. A max pooling table
 /// has a handful of columns for each.
@@ -353,8 +421,12 @@ pub struct LinearOp {
     /// A convolution's shape. None for a dense layer.
     pub conv: Option<ConvShape>,
     /// The activation table: entry `x + 128` is the output for input `x`.
+    /// Empty for a wide output, which has none.
     pub table: Vec<i8>,
     pub bound: AccumulatorBound,
+    /// The width of the tensor read, and of the tensor written: 8 for int8.
+    pub input_bits: u32,
+    pub bits: u32,
     /// How this layer's products are proved. `Rows` for a dense layer until
     /// changed; always `Check` for a convolution.
     pub matmul: Matmul,
@@ -442,6 +514,8 @@ impl LinearOp {
             conv: None,
             table,
             bound,
+            input_bits: INT8_BITS,
+            bits: INT8_BITS,
             matmul: Matmul::Rows,
             layout: CheckLayout::for_layer(n_out, 1),
         })
@@ -545,6 +619,8 @@ impl LinearOp {
             conv: Some(shape),
             table,
             bound,
+            input_bits: INT8_BITS,
+            bits: INT8_BITS,
             matmul: Matmul::Check,
             layout: CheckLayout::for_layer(shape.c_out / conv_groups, positions),
         })
@@ -595,7 +671,7 @@ impl LinearOp {
     }
 
     /// Every accumulator, as the quantization spec defines it.
-    pub fn accumulate(&self, x: &[i8]) -> Vec<i64> {
+    pub fn accumulate<T: Copy + Into<i64>>(&self, x: &[T]) -> Vec<i64> {
         assert_eq!(x.len(), self.n_in);
         let mut acc: Vec<i64> = (0..self.n_out).map(|j| self.bias_of(j) as i64).collect();
         let (window, outputs) = (self.window(), self.group_outputs());
@@ -606,7 +682,7 @@ impl LinearOp {
                 let w = self.weight[o * window + (k - first)] as i64;
                 for p in 0..self.positions {
                     if let Some(i) = self.read_at(k, p) {
-                        acc[o * self.positions + p] += w * x[i] as i64;
+                        acc[o * self.positions + p] += w * x[i].into();
                     }
                 }
             }
@@ -614,9 +690,33 @@ impl LinearOp {
         acc
     }
 
-    /// The activation's output for a saturated value.
+    /// The activation's output for a saturated value, for an int8 output.
     pub fn activate(&self, x: i8) -> i8 {
         self.table[(x as i16 + 128) as usize]
+    }
+
+    /// The same layer reading a tensor of `input_bits` bits and writing one
+    /// of `bits`. Its bound is taken again for the input's width, and a wide
+    /// output has no activation, so its table goes.
+    pub fn with_widths(mut self, input_bits: u32, bits: u32) -> Result<Self, ModelError> {
+        check_bits(&self.name, input_bits)?;
+        check_bits(&self.name, bits)?;
+        let window = self.window();
+        self.bound =
+            accumulator_bound_of(&self.weight, &self.bias, window, self.shift, input_bits)?;
+        (self.input_bits, self.bits) = (input_bits, bits);
+        if bits > INT8_BITS {
+            self.table = Vec::new();
+        }
+        Ok(self)
+    }
+
+    /// What the layer's saturated values go through.
+    pub fn activation(&self) -> Activation<'_> {
+        match self.bits {
+            INT8_BITS => Activation::Table(&self.table),
+            bits => Activation::Wide(bits),
+        }
     }
 
     /// A dense layer with the standard wiring. Convenient for tests.
@@ -670,7 +770,11 @@ pub struct AddOp {
     /// The bounds of the rescale. None when there is none.
     pub bound: Option<AccumulatorBound>,
     /// The activation table: entry `x + 128` is the output for input `x`.
+    /// Empty for a wide output, which has none.
     pub table: Vec<i8>,
+    /// The widths of the two tensors read, and of the tensor written.
+    pub input_bits: [u32; 2],
+    pub bits: u32,
 }
 
 impl AddOp {
@@ -738,7 +842,52 @@ impl AddOp {
             shift,
             bound,
             table,
+            input_bits: [INT8_BITS; 2],
+            bits: INT8_BITS,
         })
+    }
+
+    /// The same add reading tensors of `input_bits` bits and writing one of
+    /// `bits`. Its bound is taken again for the inputs' widths, and a wide
+    /// output has no activation, so its table goes.
+    pub fn with_widths(mut self, input_bits: [u32; 2], bits: u32) -> Result<Self, ModelError> {
+        for b in input_bits.into_iter().chain([bits]) {
+            check_bits(&self.name, b)?;
+        }
+        if let Some(bound) = &mut self.bound {
+            let mut abs_acc = 0u64;
+            for (b, s) in input_bits.into_iter().zip(self.input_shifts) {
+                if b + s > MAX_SHIFTED_BITS {
+                    return err(format!(
+                        "{}: an add shifts an input of {b} bits by at most {}",
+                        self.name,
+                        MAX_SHIFTED_BITS - b
+                    ));
+                }
+                abs_acc += 1u64 << (b - 1 + s);
+            }
+            *bound = rescale_bound(abs_acc, self.shift)?;
+        }
+        (self.input_bits, self.bits) = (input_bits, bits);
+        if bits > INT8_BITS {
+            self.table = Vec::new();
+        }
+        Ok(self)
+    }
+
+    /// What the add's saturated values go through.
+    pub fn activation(&self) -> Activation<'_> {
+        match self.bits {
+            INT8_BITS => Activation::Table(&self.table),
+            bits => Activation::Wide(bits),
+        }
+    }
+
+    /// The width a plain add's saturation distance is checked to: that of
+    /// its wider input. A sum of a and b is past a bound of the output by
+    /// less than 2^(that width).
+    pub fn distance_bits(&self) -> u32 {
+        self.input_bits[0].max(self.input_bits[1])
     }
 
     /// Whether the add shifts and rescales.
@@ -747,8 +896,8 @@ impl AddOp {
     }
 
     /// The value before any rescale: the sum of the two shifted inputs.
-    pub fn sum(&self, a: i8, b: i8) -> i64 {
-        ((a as i64) << self.input_shifts[0]) + ((b as i64) << self.input_shifts[1])
+    pub fn sum<T: Into<i64>>(&self, a: T, b: T) -> i64 {
+        (a.into() << self.input_shifts[0]) + (b.into() << self.input_shifts[1])
     }
 
     pub fn activate(&self, x: i8) -> i8 {
@@ -772,7 +921,10 @@ pub struct ProductOp {
     pub shift: u32,
     pub bound: AccumulatorBound,
     /// The activation table: entry `x + 128` is the output for input `x`.
+    /// Empty for a wide output, which has none.
     pub table: Vec<i8>,
+    /// The width of the tensor written. Both tensors read are int8.
+    pub bits: u32,
 }
 
 impl ProductOp {
@@ -814,7 +966,27 @@ impl ProductOp {
             shift,
             bound,
             table,
+            bits: INT8_BITS,
         })
+    }
+
+    /// The same product writing a tensor of `bits` bits. A wide output has
+    /// no activation, so its table goes.
+    pub fn with_bits(mut self, bits: u32) -> Result<Self, ModelError> {
+        check_bits(&self.name, bits)?;
+        self.bits = bits;
+        if bits > INT8_BITS {
+            self.table = Vec::new();
+        }
+        Ok(self)
+    }
+
+    /// What the product's saturated values go through.
+    pub fn activation(&self) -> Activation<'_> {
+        match self.bits {
+            INT8_BITS => Activation::Table(&self.table),
+            bits => Activation::Wide(bits),
+        }
     }
 
     /// The value before the rescale.
@@ -2098,26 +2270,62 @@ impl Op {
         }
     }
 
-    /// The activation table. None for an operation that computes nothing: a
-    /// join, a part, a constant, or an embedding.
-    pub fn table(&self) -> Option<&[i8]> {
+    /// What the operation's saturated values go through: an int8 table, or
+    /// for a wide output the identity on its width. None for an operation
+    /// that computes nothing: a join, a part, a constant, or an embedding.
+    pub fn activation(&self) -> Option<Activation<'_>> {
         match self {
-            Op::Linear(op) => Some(&op.table),
-            Op::Add(op) => Some(&op.table),
-            Op::Product(op) => Some(&op.table),
-            Op::Rotary(op) => Some(&op.table),
-            Op::MaxPool(op) => Some(&op.table),
-            Op::Dot(op) => Some(&op.table),
-            Op::Softmax(op) => Some(&op.table),
-            Op::Norm(op) => Some(&op.table),
+            Op::Linear(op) => Some(op.activation()),
+            Op::Add(op) => Some(op.activation()),
+            Op::Product(op) => Some(op.activation()),
+            Op::Rotary(op) => Some(Activation::Table(&op.table)),
+            Op::MaxPool(op) => Some(Activation::Table(&op.table)),
+            Op::Dot(op) => Some(Activation::Table(&op.table)),
+            Op::Softmax(op) => Some(Activation::Table(&op.table)),
+            Op::Norm(op) => Some(Activation::Table(&op.table)),
             Op::Copy(_) | Op::Constant(_) | Op::Embedding(_) => None,
+        }
+    }
+
+    /// The int8 activation table. None for an operation with a wide output,
+    /// and for one with no activation.
+    pub fn table(&self) -> Option<&[i8]> {
+        match self.activation()? {
+            Activation::Table(table) => Some(table),
+            Activation::Wide(_) => None,
         }
     }
 
     /// The activation's output for a saturated value. Panics for an
     /// operation with no activation.
-    pub fn activate(&self, x: i8) -> i8 {
-        self.table().expect("an operation with an activation")[(x as i16 + 128) as usize]
+    pub fn activate(&self, x: i64) -> i64 {
+        self.activation()
+            .expect("an operation with an activation")
+            .apply(x)
+    }
+
+    /// The width of the tensor written. None for a join or a part, whose
+    /// output is as wide as what it reads.
+    pub fn bits(&self) -> Option<u32> {
+        match self {
+            Op::Linear(op) => Some(op.bits),
+            Op::Add(op) => Some(op.bits),
+            Op::Product(op) => Some(op.bits),
+            Op::Copy(_) => None,
+            _ => Some(INT8_BITS),
+        }
+    }
+
+    /// The width each tensor read must have, in the order of
+    /// [`Self::input_names`]. None for a join's or a part's, which may be of
+    /// any width, but one width for all.
+    pub fn input_bits(&self) -> Vec<Option<u32>> {
+        match self {
+            Op::Linear(op) => vec![Some(op.input_bits)],
+            Op::Add(op) => op.input_bits.map(Some).to_vec(),
+            Op::Copy(op) => vec![None; op.inputs.len()],
+            _ => vec![Some(INT8_BITS); self.input_names().len()],
+        }
     }
 
     /// The rescale shift and quotient width of an operation that rescales:
@@ -2193,6 +2401,18 @@ pub fn accumulator_bound(
     n_in: usize,
     shift: u32,
 ) -> Result<AccumulatorBound, ModelError> {
+    accumulator_bound_of(weight, bias, n_in, shift, INT8_BITS)
+}
+
+/// [`accumulator_bound`] for an input of `input_bits` bits: `2^(b-1)` in
+/// place of 128.
+pub fn accumulator_bound_of(
+    weight: &[i8],
+    bias: &[i32],
+    n_in: usize,
+    shift: u32,
+    input_bits: u32,
+) -> Result<AccumulatorBound, ModelError> {
     if !(1..MAX_RESCALE_BITS).contains(&shift) {
         return err(format!(
             "shift must be between 1 and {}, got {shift}",
@@ -2204,7 +2424,7 @@ pub fn accumulator_bound(
         .zip(bias)
         .map(|(row, &b)| {
             let sum_abs_w: u64 = row.iter().map(|&w| w.unsigned_abs() as u64).sum();
-            128 * sum_abs_w + b.unsigned_abs() as u64
+            (sum_abs_w << (input_bits - 1)) + b.unsigned_abs() as u64
         })
         .max()
         .unwrap_or(0);
@@ -2302,6 +2522,9 @@ pub struct Model {
     inputs: Vec<Vec<usize>>,
     /// The element count of each tensor.
     tensor_lens: Vec<usize>,
+    /// The width of each tensor: 8 for int8, 9 to 16 for a wide tensor. The
+    /// model's input and output are int8, or the input is token ids.
+    tensor_bits: Vec<u32>,
     /// The name of tensor 0.
     input_name: String,
     /// For a model whose input is token ids, the vocabulary's size. None for
@@ -2334,16 +2557,23 @@ impl Model {
         };
         // Every proof has a table for the activations, and a model that only
         // moves elements about would have nothing to put in it.
-        if ops.iter().all(|op| op.table().is_none()) {
+        if ops.iter().all(|op| op.activation().is_none()) {
             return err("a model needs an operation that computes something");
         }
         let mut names: Vec<&str> = vec![input_name];
         let mut tensor_lens = vec![input_len];
+        let mut tensor_bits = vec![INT8_BITS];
         let mut inputs = Vec::with_capacity(ops.len());
         let mut read = vec![false; ops.len() + 1];
         for op in &ops {
             let mut numbers = Vec::new();
-            for (name, len) in op.input_names().into_iter().zip(op.input_lens()) {
+            let mut widths = Vec::new();
+            for ((name, len), want) in op
+                .input_names()
+                .into_iter()
+                .zip(op.input_lens())
+                .zip(op.input_bits())
+            {
                 let Some(number) = names.iter().position(|known| *known == name) else {
                     return err(format!(
                         "operation {:?} must read the model's input or the output of an \
@@ -2358,12 +2588,53 @@ impl Model {
                         tensor_lens[number]
                     ));
                 }
+                // Each operation's bounds hold for the widths it was made
+                // for, and only a dense layer, a convolution, an add, a join
+                // and a part may read a wide tensor.
+                let bits = tensor_bits[number];
+                match want {
+                    Some(want) if want != bits => {
+                        return err(format!(
+                            "operation {:?} reads {name:?}, a tensor of {bits} bits, and is \
+                             made for one of {want}{}",
+                            op.name(),
+                            match bits > INT8_BITS && !matches!(op, Op::Linear(_) | Op::Add(_)) {
+                                true => ": it reads int8 alone",
+                                false => "",
+                            }
+                        ))
+                    }
+                    _ => {}
+                }
+                widths.push(bits);
                 read[number] = true;
                 numbers.push(number);
             }
+            // A join's tensors are of one width, and so is what it writes.
+            let bits = match op.bits() {
+                Some(bits) => bits,
+                None => {
+                    if widths.windows(2).any(|pair| pair[0] != pair[1]) {
+                        return err(format!(
+                            "operation {:?} joins tensors of {widths:?} bits: they must be of \
+                             one width",
+                            op.name()
+                        ));
+                    }
+                    widths[0]
+                }
+            };
             inputs.push(numbers);
             names.push(op.output());
             tensor_lens.push(op.n_out());
+            tensor_bits.push(bits);
+        }
+        // The verifier reads a model's output as int8.
+        if let Some(&bits) = tensor_bits.last().filter(|&&bits| bits != INT8_BITS) {
+            return err(format!(
+                "a model's output is int8, and {:?} is {bits} bits wide",
+                names[ops.len()]
+            ));
         }
         let mut op_names: Vec<&str> = ops.iter().map(Op::name).collect();
         for list in [&mut names.clone(), &mut op_names] {
@@ -2417,9 +2688,28 @@ impl Model {
             ops,
             inputs,
             tensor_lens,
+            tensor_bits,
             input_name,
             vocab,
         })
+    }
+
+    /// The width of tensor `t`: 8 for int8, 9 to 16 for a wide tensor.
+    pub fn tensor_bits(&self, t: usize) -> u32 {
+        self.tensor_bits[t]
+    }
+
+    /// Whether any tensor is wide, which makes the model one of spec v1.
+    pub fn is_wide(&self) -> bool {
+        self.tensor_bits.iter().any(|&bits| bits > INT8_BITS)
+    }
+
+    /// The quantization spec the model is of.
+    pub fn quantization(&self) -> &'static str {
+        match self.is_wide() {
+            true => QUANTIZATION_V1,
+            false => QUANTIZATION,
+        }
     }
 
     /// For a model whose input is token ids, the vocabulary's size: each id
@@ -2558,7 +2848,11 @@ struct ModelJson {
 struct TensorJson {
     name: String,
     shape: Vec<usize>,
-    scale: u32,
+    /// Spec v1 allows a scale down to `MIN_SCALE`, and v0 none below 0.
+    scale: i32,
+    /// A wide tensor's width, from 9 to 16 bits. An int8 tensor has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bits: Option<u32>,
     /// The vocabulary's size, on the input of a model whose input is token
     /// ids, and only there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2566,7 +2860,9 @@ struct TensorJson {
 }
 
 /// One operation of `model.json`. `table` is 256 int8 values: entry
-/// `x + 128` is the activation's output for `x`.
+/// `x + 128` is the activation's output for `x`. An operation that may
+/// write a wide tensor has a table where its output is int8, and none where
+/// it is wide.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum OperationJson {
@@ -2575,14 +2871,16 @@ enum OperationJson {
         input: String,
         output: String,
         shift: u32,
-        table: Vec<i64>,
+        #[serde(default)]
+        table: Option<Vec<i64>>,
     },
     Conv2d {
         name: String,
         input: String,
         output: String,
         shift: u32,
-        table: Vec<i64>,
+        #[serde(default)]
+        table: Option<Vec<i64>>,
         kernel: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
@@ -2592,7 +2890,8 @@ enum OperationJson {
         name: String,
         inputs: [String; 2],
         output: String,
-        table: Vec<i64>,
+        #[serde(default)]
+        table: Option<Vec<i64>>,
         input_shifts: [u32; 2],
         shift: u32,
     },
@@ -2601,7 +2900,8 @@ enum OperationJson {
         inputs: [String; 2],
         output: String,
         shift: u32,
-        table: Vec<i64>,
+        #[serde(default)]
+        table: Option<Vec<i64>>,
     },
     Rotary {
         name: String,
@@ -2702,6 +3002,20 @@ fn to_u32_indices(what: &str, data: &[i64], bound: usize) -> Result<Vec<u32>, Mo
         .collect()
 }
 
+/// The table of an operation that may write a wide tensor: one for an int8
+/// output, and none for a wide one, which stands in the identity until the
+/// operation is given its widths.
+fn table_for(name: &str, table: &Option<Vec<i64>>, bits: u32) -> Result<Vec<i8>, ModelError> {
+    match (table, bits) {
+        (Some(table), INT8_BITS) => int8_table(table),
+        (None, INT8_BITS) => err(format!("{name}: an int8 output has an activation table")),
+        (Some(_), _) => err(format!(
+            "{name}: a wide output has no activation, and no table"
+        )),
+        (None, _) => Ok(identity_table()),
+    }
+}
+
 fn int8_table(table: &[i64]) -> Result<Vec<i8>, ModelError> {
     table
         .iter()
@@ -2747,11 +3061,43 @@ impl Model {
         for (what, got, want) in [
             ("arithmetizer", &json.arithmetizer, ARITHMETIZER),
             ("field", &json.field, FIELD),
-            ("quantization", &json.quantization, QUANTIZATION),
         ] {
             if got != want {
                 return err(format!(
                     "model.json has {what} {got:?}, this prover needs {want:?}"
+                ));
+            }
+        }
+        if ![QUANTIZATION, QUANTIZATION_V1].contains(&json.quantization.as_str()) {
+            return err(format!(
+                "model.json has quantization {:?}, this prover reads {QUANTIZATION:?} and \
+                 {QUANTIZATION_V1:?}",
+                json.quantization
+            ));
+        }
+        let v1 = json.quantization == QUANTIZATION_V1;
+        for tensor in &json.tensors {
+            let name = &tensor.name;
+            match tensor.bits {
+                // Only a wide tensor says its width.
+                Some(bits) if !(INT8_BITS + 1..=MAX_BITS).contains(&bits) => {
+                    return err(format!(
+                        "tensor {name:?}: a wide tensor is {} to {MAX_BITS} bits, not {bits}",
+                        INT8_BITS + 1
+                    ))
+                }
+                Some(_) if !v1 => {
+                    return err(format!(
+                        "tensor {name:?} is wide, and a model of {QUANTIZATION:?} has none"
+                    ))
+                }
+                _ => {}
+            }
+            let lowest = if v1 { MIN_SCALE } else { 0 };
+            if tensor.scale < lowest {
+                return err(format!(
+                    "tensor {name:?} has scale {}, below the spec's {lowest}",
+                    tensor.scale
                 ));
             }
         }
@@ -2771,6 +3117,25 @@ impl Model {
                 .map(|t| t.shape.as_slice())
                 .ok_or_else(|| ModelError(format!("tensor {name:?} is not declared")))
         };
+        // The width a tensor is declared with. That it is the width its
+        // operations give it is checked once the model is built.
+        let bits_of = |name: &str| -> u32 {
+            json.tensors
+                .iter()
+                .find(|t| t.name == name)
+                .and_then(|t| t.bits)
+                .unwrap_or(INT8_BITS)
+        };
+        for op in &json.operations {
+            if let OperationJson::LayerNorm { name, input, .. } = op {
+                if bits_of(input) > INT8_BITS {
+                    return err(format!(
+                        "{name}: this prover does not yet prove a layer normalization of a wide \
+                         tensor"
+                    ));
+                }
+            }
+        }
 
         // Each archive holds exactly the arrays of every operation.
         let mut weight_keys = Vec::new();
@@ -2893,8 +3258,9 @@ impl Model {
                                 input_index,
                                 reset,
                             },
-                            int8_table(table)?,
+                            table_for(name, table, bits_of(output))?,
                         )?
+                        .with_widths(bits_of(input), bits_of(output))?
                         .into(),
                     );
                     output_shapes.push(vec![n_out]);
@@ -2953,8 +3319,9 @@ impl Model {
                         *shift,
                         weight.data.iter().map(|&v| v as i8).collect(),
                         bias.data.iter().map(|&v| v as i32).collect(),
-                        int8_table(table)?,
-                    )?;
+                        table_for(name, table, bits_of(output))?,
+                    )?
+                    .with_widths(bits_of(input), bits_of(output))?;
                     // The exporter's wiring, derived from tinygrad's own
                     // movement operations, must be the convolution the
                     // description declares. Without this a description could
@@ -2993,9 +3360,11 @@ impl Model {
                         .iter()
                         .try_fold(1usize, |n, &d| n.checked_mul(d))
                         .ok_or_else(|| ModelError("tensor is too large".into()))?;
-                    let table = int8_table(table)?;
+                    let table = table_for(name, table, bits_of(output))?;
                     ops.push(
-                        AddOp::scaled(name, a, b, output, n, *input_shifts, *shift, table)?.into(),
+                        AddOp::scaled(name, a, b, output, n, *input_shifts, *shift, table)?
+                            .with_widths([bits_of(a), bits_of(b)], bits_of(output))?
+                            .into(),
                     );
                     output_shapes.push(shape.to_vec());
                 }
@@ -3016,8 +3385,12 @@ impl Model {
                         .iter()
                         .try_fold(1usize, |n, &d| n.checked_mul(d))
                         .ok_or_else(|| ModelError("tensor is too large".into()))?;
-                    let table = int8_table(table)?;
-                    ops.push(ProductOp::new(name, a, b, output, n, *shift, table)?.into());
+                    let table = table_for(name, table, bits_of(output))?;
+                    ops.push(
+                        ProductOp::new(name, a, b, output, n, *shift, table)?
+                            .with_bits(bits_of(output))?
+                            .into(),
+                    );
                     output_shapes.push(shape.to_vec());
                 }
                 OperationJson::Embedding {
@@ -3348,6 +3721,25 @@ impl Model {
                 ));
             }
         }
+        // Each tensor is declared with the width its operation writes, which
+        // is the width its readers were made for.
+        for t in 0..=model.ops.len() {
+            let (name, bits) = (model.tensor_name(t), model.tensor_bits(t));
+            if bits_of(name) != bits {
+                return err(format!(
+                    "tensor {name:?} is declared {} bits wide, and is written {bits} bits wide",
+                    bits_of(name)
+                ));
+            }
+        }
+        if json.quantization != model.quantization() {
+            return err(format!(
+                "model.json has quantization {:?}, and a model {} wide tensors is of {:?}",
+                json.quantization,
+                if model.is_wide() { "with" } else { "without" },
+                model.quantization()
+            ));
+        }
         // The input says it is token ids, and of which vocabulary, exactly
         // when the model's embeddings read it.
         for tensor in &json.tensors {
@@ -3435,7 +3827,8 @@ pub struct LayerWitness {
     pub q: Vec<i64>,
     pub r: Vec<i64>,
     /// Saturate hints: 1 where the value is below -128, 1 where it is above
-    /// 127, and how far past the bound it is.
+    /// 127, and how far past the bound it is. For a wide output, the bounds
+    /// of its width.
     pub b_lo: Vec<i64>,
     pub b_hi: Vec<i64>,
     pub d: Vec<i64>,
@@ -3472,19 +3865,27 @@ pub struct LayerWitness {
     pub root: Vec<i64>,
 }
 
-/// The saturate hints and the saturated value for a value `q`.
-fn saturate_hints(q: i64) -> (i64, i64, i64, i64) {
+/// The saturate hints and the saturated value for a value `q`, saturated at
+/// the bounds of `bits` bits.
+fn saturate_hints(q: i64, bits: u32) -> (i64, i64, i64, i64) {
+    let (low, high) = bits_range(bits);
     let d = match q {
-        q if q > 127 => q - 128,
-        q if q < -128 => -129 - q,
+        q if q > high => q - high - 1,
+        q if q < low => low - 1 - q,
         _ => 0,
     };
-    ((q < -128) as i64, (q > 127) as i64, d, q.clamp(-128, 127))
+    ((q < low) as i64, (q > high) as i64, d, q.clamp(low, high))
+}
+
+/// Values that are int8, as an operation that reads int8 alone takes them.
+fn int8_values(values: &[i64]) -> Vec<i8> {
+    values.iter().map(|&v| v as i8).collect()
 }
 
 impl LayerWitness {
     fn from_values(op: &Op, acc: Vec<i64>, q: Vec<i64>, r: Vec<i64>, sums: &[i64]) -> Self {
-        let hints: Vec<_> = sums.iter().map(|&q| saturate_hints(q)).collect();
+        let bits = op.activation().expect("an operation that saturates").bits();
+        let hints: Vec<_> = sums.iter().map(|&q| saturate_hints(q, bits)).collect();
         let pre: Vec<i64> = hints.iter().map(|h| h.3).collect();
         Self {
             acc,
@@ -3493,7 +3894,7 @@ impl LayerWitness {
             b_lo: hints.iter().map(|h| h.0).collect(),
             b_hi: hints.iter().map(|h| h.1).collect(),
             d: hints.iter().map(|h| h.2).collect(),
-            y: pre.iter().map(|&v| op.activate(v as i8) as i64).collect(),
+            y: pre.iter().map(|&v| op.activate(v)).collect(),
             pre,
             ..Self::default()
         }
@@ -3581,15 +3982,22 @@ impl LayerWitness {
     }
 
     /// What the quantization spec defines for this operation on the tensors
-    /// it reads, in the order it reads them.
-    pub fn honest(op: &Op, inputs: &[&[i8]]) -> Self {
+    /// it reads, in the order it reads them. Each must be of the width the
+    /// operation reads.
+    pub fn honest<T: Copy + Into<i64>>(op: &Op, inputs: &[&[T]]) -> Self {
+        let wide: Vec<Vec<i64>> = inputs
+            .iter()
+            .map(|input| input.iter().map(|&v| v.into()).collect())
+            .collect();
+        let int8: Vec<Vec<i8>> = wide.iter().map(|input| int8_values(input)).collect();
+        let (inputs, wide) = (&int8, &wide);
         match op {
-            Op::Linear(linear) => Self::from_accumulators(op, linear.accumulate(inputs[0])),
+            Op::Linear(linear) => Self::from_accumulators(op, linear.accumulate(&wide[0])),
             Op::Add(add) => {
-                assert!(inputs[0].len() == add.n && inputs[1].len() == add.n);
-                let sums: Vec<i64> = inputs[0]
+                assert!(wide[0].len() == add.n && wide[1].len() == add.n);
+                let sums: Vec<i64> = wide[0]
                     .iter()
-                    .zip(inputs[1])
+                    .zip(&wide[1])
                     .map(|(&a, &b)| add.sum(a, b))
                     .collect();
                 if !add.is_scaled() {
@@ -3598,22 +4006,22 @@ impl LayerWitness {
                 // The sum is an accumulator, rescaled as a layer's is.
                 Self::from_accumulators(op, sums)
             }
-            Op::Dot(dot) => Self::from_accumulators(op, dot.accumulate(inputs[0], inputs[1])),
-            Op::Rotary(rotary) => Self::from_accumulators(op, rotary.accumulate(inputs[0])),
+            Op::Dot(dot) => Self::from_accumulators(op, dot.accumulate(&inputs[0], &inputs[1])),
+            Op::Rotary(rotary) => Self::from_accumulators(op, rotary.accumulate(&inputs[0])),
             Op::Embedding(_) => unreachable!("an embedding reads token ids: see ModelWitness"),
             Op::Product(product) => {
                 assert!(inputs[0].len() == product.n && inputs[1].len() == product.n);
                 let products = inputs[0]
                     .iter()
-                    .zip(inputs[1])
+                    .zip(&inputs[1])
                     .map(|(&a, &b)| ProductOp::product(a, b))
                     .collect();
                 Self::from_accumulators(op, products)
             }
             Op::MaxPool(pool) => {
-                let (pre, arg) = pool.pool(inputs[0]);
+                let (pre, arg) = pool.pool(&inputs[0]);
                 Self {
-                    y: pre.iter().map(|&v| op.activate(v as i8) as i64).collect(),
+                    y: pre.iter().map(|&v| op.activate(v)).collect(),
                     pre,
                     arg,
                     ..Self::default()
@@ -3645,19 +4053,20 @@ impl LayerWitness {
                         softmax.weights[distance as usize] as i64
                     })
                     .collect();
-                Self::from_softmax_weights(softmax, inputs[1], max, arg, weight)
+                Self::from_softmax_weights(softmax, &inputs[1], max, arg, weight)
             }
             Op::Norm(norm) => {
                 let sums = (0..norm.positions)
-                    .map(|position| norm.sums(inputs[0], position))
+                    .map(|position| norm.sums(&inputs[0], position))
                     .collect();
-                Self::from_norm_sums(norm, inputs[0], sums)
+                Self::from_norm_sums(norm, &inputs[0], sums)
             }
+            // A join or a part copies values of any width.
             Op::Copy(copy) => Self {
                 y: copy
                     .sources
                     .iter()
-                    .map(|&(input, at)| inputs[input][at] as i64)
+                    .map(|&(input, at)| wide[input][at])
                     .collect(),
                 ..Self::default()
             },
@@ -3705,10 +4114,9 @@ impl ModelWitness {
         given: &[LayerWitness],
     ) -> Self {
         assert_eq!(given.len(), from);
-        let int8 = |values: &[i64]| -> Vec<i8> { values.iter().map(|&v| v as i8).collect() };
-        let mut tensors: Vec<Vec<i8>> = vec![int8(&x)];
+        let mut tensors: Vec<Vec<i64>> = vec![x.clone()];
         let mut layers = given.to_vec();
-        tensors.extend(given.iter().map(|layer| int8(&layer.y)));
+        tensors.extend(given.iter().map(|layer| layer.y.clone()));
         for (k, op) in model.ops.iter().enumerate().skip(from) {
             let layer = match op {
                 Op::Embedding(embedding) => LayerWitness {
@@ -3716,7 +4124,7 @@ impl ModelWitness {
                     ..LayerWitness::default()
                 },
                 _ => {
-                    let inputs: Vec<&[i8]> = model
+                    let inputs: Vec<&[i64]> = model
                         .inputs(k)
                         .iter()
                         .map(|&t| tensors[t].as_slice())
@@ -3724,7 +4132,7 @@ impl ModelWitness {
                     LayerWitness::honest(op, &inputs)
                 }
             };
-            tensors.push(int8(&layer.y));
+            tensors.push(layer.y.clone());
             layers.push(layer);
         }
         Self { x, layers }
@@ -3779,7 +4187,7 @@ impl ModelWitness {
         for op in &model.ops {
             expected.push(op.output().to_string());
             // What an activation reads, for an operation that has one.
-            if op.table().is_some() {
+            if op.activation().is_some() {
                 expected.push(format!("{}.pre", op.name()));
             }
             expected.extend(hints(op).iter().map(|part| format!("{}.{part}", op.name())));
@@ -3799,7 +4207,12 @@ impl ModelWitness {
         };
         let x = read(model.input_name().to_string(), input_type, model.n_in())?;
         let mut layers = Vec::with_capacity(model.ops.len());
-        for op in &model.ops {
+        for (k, op) in model.ops.iter().enumerate() {
+            // A wide tensor is int16, and so is what its writer saturates.
+            let values = match model.tensor_bits(k + 1) {
+                INT8_BITS => DType::I8,
+                _ => DType::I16,
+            };
             let n = op.n_out();
             let key = |part: &str| format!("{}.{part}", op.name());
             let mut hint = |part: &str| -> Result<Vec<i64>, ModelError> {
@@ -3815,9 +4228,9 @@ impl ModelWitness {
             let (max, weight, total) = (hint("max")?, hint("weight")?, hint("total")?);
             let (sum, squares, root) = (hint("sum")?, hint("squares")?, hint("root")?);
             layers.push(LayerWitness {
-                y: read(op.output().to_string(), DType::I8, n)?,
-                pre: match op.table() {
-                    Some(_) => read(key("pre"), DType::I8, n)?,
+                y: read(op.output().to_string(), values, n)?,
+                pre: match op.activation() {
+                    Some(_) => read(key("pre"), values, n)?,
                     None => vec![],
                 },
                 acc,

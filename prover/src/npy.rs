@@ -29,6 +29,8 @@ use std::rc::Rc;
 pub enum DType {
     I8,
     U8,
+    /// A wide tensor's elements, of 9 to 16 bits.
+    I16,
     I32,
     I64,
 }
@@ -37,6 +39,7 @@ impl DType {
     const fn size(self) -> usize {
         match self {
             DType::I8 | DType::U8 => 1,
+            DType::I16 => 2,
             DType::I32 => 4,
             DType::I64 => 8,
         }
@@ -46,6 +49,7 @@ impl DType {
         match descr {
             "|i1" => Some(DType::I8),
             "|u1" => Some(DType::U8),
+            "<i2" => Some(DType::I16),
             "<i4" => Some(DType::I32),
             "<i8" => Some(DType::I64),
             _ => None,
@@ -126,6 +130,10 @@ pub fn parse(bytes: &[u8]) -> Result<Array, NpyError> {
     let data = match dtype {
         DType::I8 => body.iter().map(|&b| b as i8 as i64).collect(),
         DType::U8 => body.iter().map(|&b| b as i64).collect(),
+        DType::I16 => body
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as i64)
+            .collect(),
         DType::I32 => body
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)
@@ -583,6 +591,13 @@ pub(crate) mod testing {
         let (descr, body): (&str, Vec<u8>) = match dtype {
             DType::I8 => ("|i1", values.iter().map(|&v| v as i8 as u8).collect()),
             DType::U8 => ("|u1", values.iter().map(|&v| v as u8).collect()),
+            DType::I16 => (
+                "<i2",
+                values
+                    .iter()
+                    .flat_map(|&v| (v as i16).to_le_bytes())
+                    .collect(),
+            ),
             DType::I32 => (
                 "<i4",
                 values
@@ -682,9 +697,10 @@ mod tests {
 
     #[test]
     fn reads_each_supported_type() {
-        let cases: [(DType, &[i64]); 4] = [
+        let cases: [(DType, &[i64]); 5] = [
             (DType::I8, &[-128, -1, 0, 127]),
             (DType::U8, &[0, 1, 255, 7]),
+            (DType::I16, &[i16::MIN as i64, -1, 0, i16::MAX as i64]),
             (DType::I32, &[i32::MIN as i64, -1, 0, i32::MAX as i64]),
             (DType::I64, &[i64::MIN, -1, 0, i64::MAX]),
         ];

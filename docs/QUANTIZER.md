@@ -189,4 +189,4 @@ The model is the same one afterwards, which is checked on the samples before any
 
 where none has an activation, and each only as wide as every layer that reads it allows. An add or a layer normalization reads 16 bits. A convolution or dense layer reads a wide tensor while its accumulator, from its int8 weights alone, stays below 2^28. Anything else reads int8. A join and what it joins have one width. The weights, every other tensor, and the model's input and output stay int8. Scales may then be below zero, for tensors whose values pass 127 or 32,767.
 
-The model is then of spec v1, which the prover does not prove yet: see [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md), where milestone 25 measures it on Laya first. Without `max_bits` the quantizer makes what it made, and the model is written as v0.
+The model is then of spec v1. The prover proves it since milestone 25's step 3, but for a layer normalization of a wide tensor and a chain cut at a wide tensor, which come in steps 4 and 5: see [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md). Without `max_bits` the quantizer makes what it made, and the model is written as v0.

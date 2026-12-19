@@ -7,8 +7,9 @@ use stwo::core::vcs::blake2_hash::Blake2sHash;
 
 use crate::air::{bus_entries, TableSpec, ENTRIES_LOG_PART};
 use crate::model::{
-    Matmul, ARITHMETIZER, FIELD, MAX_INPUT_SHIFT, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_POOL_WINDOW,
-    MAX_RESCALE_BITS, MAX_SOFTMAX_KEYS, QUANTIZATION, SCHEMA_VERSION,
+    Matmul, ARITHMETIZER, FIELD, INT8_BITS, MAX_BITS, MAX_INPUT_SHIFT, MAX_LOG_TABLE_SIZE, MAX_OPS,
+    MAX_POOL_WINDOW, MAX_RESCALE_BITS, MAX_SHIFTED_BITS, MAX_SOFTMAX_KEYS, QUANTIZATION,
+    QUANTIZATION_V1, SCHEMA_VERSION,
 };
 use crate::util::{insecure_test_pcs_config, unreviewed_draft_1_pcs_config};
 
@@ -112,7 +113,6 @@ impl Commitment {
             ("arithmetizer", &self.arithmetizer, ARITHMETIZER),
             ("field", &self.field, FIELD),
             ("hash", &self.hash, HASH),
-            ("quantization", &self.quantization, QUANTIZATION),
             ("statement", &self.statement, STATEMENT),
         ] {
             if got != want {
@@ -150,7 +150,26 @@ impl Commitment {
             return Err("a model's output is int8, not token ids".into());
         }
         validate_tables(&self.tables)?;
+        let want = quantization_of(&self.tables);
+        if self.quantization != want {
+            return Err(format!(
+                "quantization is {:?}, and these tables are of {want:?}",
+                self.quantization
+            ));
+        }
         validate_bus_entries(&self.tables, self.public_input.len + self.public_output.len)
+    }
+}
+
+/// The quantization spec a table list is of: v1 where a table holds a wide
+/// tensor, which a model of v1 has, and v0 where every table is of int8.
+pub fn quantization_of(tables: &[TableSpec]) -> &'static str {
+    let wide = tables
+        .iter()
+        .any(|table| table.widths().iter().any(|&bits| bits > INT8_BITS));
+    match wide {
+        true => QUANTIZATION_V1,
+        false => QUANTIZATION,
     }
 }
 
@@ -286,7 +305,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         };
         let ops = table.ops();
         let order = match *table {
-            TableSpec::Activation { id } => {
+            TableSpec::Activation { id, .. } => {
                 if id != activations {
                     return malformed("activation tables are numbered from 0 in order");
                 }
@@ -519,6 +538,18 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                 table.log_size()
             ));
         }
+        // A tensor is 8 to 16 bits wide. A table's saturation, its distance's
+        // limbs and its activation's entries come from the widths.
+        if let Some(&bits) = table
+            .widths()
+            .iter()
+            .find(|&&b| !(INT8_BITS..=MAX_BITS).contains(&b))
+        {
+            return Err(format!(
+                "a table of tensors {bits} bits wide is outside the spec, which has {INT8_BITS} \
+                 to {MAX_BITS}"
+            ));
+        }
         match *table {
             // The limb layout of a rescale table comes from these two
             // numbers, and the proof's meaning depends on their sum staying
@@ -594,13 +625,23 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                 }
             }
             // With larger shifts the sum of two shifted int8 values could
-            // pass for another in the field.
+            // pass for another in the field, and a wide value has room for
+            // as many bits less of shift.
             TableSpec::ScaledAdd {
-                shift_a, shift_b, ..
+                shift_a,
+                shift_b,
+                bits_a,
+                bits_b,
+                ..
             } => {
-                if shift_a > MAX_INPUT_SHIFT || shift_b > MAX_INPUT_SHIFT {
+                if shift_a > MAX_INPUT_SHIFT
+                    || shift_b > MAX_INPUT_SHIFT
+                    || bits_a + shift_a > MAX_SHIFTED_BITS
+                    || bits_b + shift_b > MAX_SHIFTED_BITS
+                {
                     return Err(format!(
-                        "a scaled add's input shifts {shift_a} and {shift_b} are outside the spec"
+                        "a scaled add's input shifts {shift_a} and {shift_b}, for inputs of \
+                         {bits_a} and {bits_b} bits, are outside the spec"
                     ));
                 }
             }
@@ -741,8 +782,9 @@ mod tests {
                     shift: 3,
                     q_bits: 12,
                     matmul: Matmul::Rows,
+                    bits: 8,
                 },
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ],
             info: vec![OpInfo {
@@ -789,6 +831,7 @@ mod tests {
             shift,
             q_bits,
             matmul: Matmul::Rows,
+            bits: 8,
         };
     }
 
@@ -851,6 +894,111 @@ mod tests {
         c.validate().unwrap();
     }
 
+    /// The sample with its layer writing a wide tensor of `bits` bits, with
+    /// the activation table of the width, under the spec it is of.
+    fn wide_sample(bits: u32) -> Commitment {
+        let mut c = sample();
+        let TableSpec::Rescale { bits: b, .. } = &mut c.tables[2] else {
+            unreachable!("the sample's third table is its rescale")
+        };
+        *b = bits;
+        c.tables[3] = TableSpec::Activation { id: 0, bits };
+        c.quantization = QUANTIZATION_V1.into();
+        c
+    }
+
+    #[test]
+    fn a_commitment_names_the_spec_its_tables_are_of() {
+        sample().validate().unwrap();
+        for bits in [9, 12, 16] {
+            wide_sample(bits).validate().unwrap();
+        }
+        // v0 with a wide table, and v1 with none.
+        let mut c = wide_sample(12);
+        c.quantization = QUANTIZATION.into();
+        assert!(c.validate().unwrap_err().contains("quantization"));
+        let mut c = sample();
+        c.quantization = QUANTIZATION_V1.into();
+        assert!(c.validate().unwrap_err().contains("quantization"));
+        assert_eq!(quantization_of(&sample().tables), QUANTIZATION);
+        assert_eq!(quantization_of(&wide_sample(13).tables), QUANTIZATION_V1);
+    }
+
+    #[test]
+    fn widths_outside_the_spec_are_refused() {
+        for bits in [0, 7, 17, 32, u32::MAX] {
+            let refused = wide_sample(bits).validate().unwrap_err();
+            assert!(refused.contains("bits wide"), "{bits}: {refused}");
+            // An activation table alone.
+            let mut c = sample();
+            c.tables[3] = TableSpec::Activation { id: 0, bits };
+            c.quantization = QUANTIZATION_V1.into();
+            assert!(c.validate().is_err(), "{bits}");
+        }
+        // An add's, and its distance's.
+        let add = |bits, distance_bits| {
+            let mut c = sample();
+            c.tables[1] = TableSpec::Add {
+                ops: vec![0],
+                log_size: 4,
+                bits,
+                distance_bits,
+            };
+            c.tables.remove(2);
+            c.quantization = quantization_of(&c.tables).into();
+            c
+        };
+        add(8, 8).validate().unwrap();
+        add(16, 16).validate().unwrap();
+        for (bits, distance_bits) in [(17, 8), (8, 17), (7, 8), (8, 0)] {
+            assert!(
+                add(bits, distance_bits).validate().is_err(),
+                "{bits} {distance_bits}"
+            );
+        }
+    }
+
+    /// A scaled add's shifted inputs stay below 2^29 in size: an input of b
+    /// bits is shifted by at most 29 - b.
+    #[test]
+    fn a_scaled_adds_shifts_are_bounded_by_its_inputs_widths() {
+        let scaled = |shift_a, bits_a| {
+            let mut c = sample();
+            c.tables[1] = TableSpec::ScaledAdd {
+                ops: vec![0],
+                log_size: 4,
+                shift_a,
+                shift_b: 0,
+                bits_a,
+                bits_b: 8,
+            };
+            c.quantization = quantization_of(&c.tables).into();
+            c
+        };
+        for (shift, bits) in [(21, 8), (13, 16), (17, 12), (0, 16)] {
+            scaled(shift, bits).validate().unwrap();
+        }
+        for (shift, bits) in [(22, 8), (14, 16), (18, 12), (21, 9)] {
+            assert!(scaled(shift, bits).validate().is_err(), "{shift} {bits}");
+        }
+    }
+
+    #[test]
+    fn a_commitment_of_int8_tables_is_written_as_before_spec_v1() {
+        let json = serde_json::to_string(&sample()).unwrap();
+        for key in ["bits", "distance_bits", "bits_a", "bits_b"] {
+            assert!(!json.contains(&format!("\"{key}\"")), "{json}");
+        }
+        let wide = serde_json::to_string(&wide_sample(12)).unwrap();
+        assert!(
+            wide.contains(r#""kind":"activation","id":0,"bits":12"#),
+            "{wide}"
+        );
+        // Read back, a table without a width is int8.
+        let read: Commitment = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, sample());
+    }
+
     #[test]
     fn every_parameter_set_has_a_name_and_no_two_are_the_same() {
         let configs: Vec<PcsConfig> = PARAMETER_NAMES
@@ -903,8 +1051,9 @@ mod tests {
             shift: 3,
             q_bits: 12,
             matmul: Matmul::Rows,
+            bits: 8,
         });
-        tables.push(TableSpec::Activation { id: 0 });
+        tables.push(TableSpec::Activation { id: 0, bits: 8 });
         tables.push(TableSpec::Range {});
         tables
     }
@@ -943,6 +1092,7 @@ mod tests {
             shift: 20,
             q_bits: 12,
             matmul: Matmul::Rows,
+            bits: 8,
         };
         assert_eq!(n_ops(&bad_shift), Ok(2));
         assert!(validate_tables(&bad_shift).is_err());
@@ -966,6 +1116,7 @@ mod tests {
             shift: 3,
             q_bits: 12,
             matmul,
+            bits: 8,
         };
         let with = |first: TableSpec, second: TableSpec| {
             let mut c = sample();
@@ -1030,6 +1181,7 @@ mod tests {
             shift: 3,
             q_bits: 12,
             matmul,
+            bits: 8,
         }
     }
 
@@ -1061,9 +1213,11 @@ mod tests {
             TableSpec::Add {
                 ops: vec![2],
                 log_size: 4,
+                bits: 8,
+                distance_bits: 8,
             },
-            TableSpec::Activation { id: 0 },
-            TableSpec::Activation { id: 1 },
+            TableSpec::Activation { id: 0, bits: 8 },
+            TableSpec::Activation { id: 1, bits: 8 },
             TableSpec::Range {},
         ]
     }
@@ -1115,24 +1269,32 @@ mod tests {
                 t[5] = TableSpec::Add {
                     ops: vec![1],
                     log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 }
             }),
             ("the add under a number past the last", |t| {
                 t[5] = TableSpec::Add {
                     ops: vec![3],
                     log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 }
             }),
             ("the add listed twice", |t| {
                 t[5] = TableSpec::Add {
                     ops: vec![2, 2],
                     log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 }
             }),
             ("an add table of no operations", |t| {
                 t[5] = TableSpec::Add {
                     ops: vec![],
                     log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 }
             }),
             ("a second add table for the same add", |t| {
@@ -1141,6 +1303,8 @@ mod tests {
                     TableSpec::Add {
                         ops: vec![2],
                         log_size: 4,
+                        bits: 8,
+                        distance_bits: 8,
                     },
                 )
             }),
@@ -1178,11 +1342,11 @@ mod tests {
                 t.remove(6);
             }),
             ("activation tables numbered from 1", |t| {
-                t[6] = TableSpec::Activation { id: 1 };
-                t[7] = TableSpec::Activation { id: 2 };
+                t[6] = TableSpec::Activation { id: 1, bits: 8 };
+                t[7] = TableSpec::Activation { id: 2, bits: 8 };
             }),
             ("an activation table twice", |t| {
-                t[7] = TableSpec::Activation { id: 0 }
+                t[7] = TableSpec::Activation { id: 0, bits: 8 }
             }),
             // A row of a check table holds at least one of each, and no
             // more than the layer has.
@@ -1245,12 +1409,15 @@ mod tests {
                 shift: 5,
                 q_bits: 9,
                 matmul: Matmul::Check,
+                bits: 8,
             },
             TableSpec::Add {
                 ops: vec![2, 4],
                 log_size: 5,
+                bits: 8,
+                distance_bits: 8,
             },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Range {},
         ];
         validate_tables(&tables).unwrap();
@@ -1289,6 +1456,7 @@ mod tests {
             shift: 3,
             q_bits: 12,
             matmul: Matmul::Check,
+            bits: 8,
         };
         assert!(validate_tables(&small).is_err());
         // Two layers in one rescale table, with 48 outputs between them and
@@ -1307,7 +1475,7 @@ mod tests {
                 first,
                 second,
                 rescale_of(&[0, 1], Matmul::Check),
-                TableSpec::Activation { id: 0 },
+                TableSpec::Activation { id: 0, bits: 8 },
                 TableSpec::Range {},
             ]
         };
@@ -1335,6 +1503,8 @@ mod tests {
             TableSpec::Add {
                 ops: vec![5],
                 log_size: 4,
+                bits: 8,
+                distance_bits: 8,
             },
         );
         validate_tables(&more).unwrap();
@@ -1350,6 +1520,8 @@ mod tests {
             TableSpec::Add {
                 ops: vec![4],
                 log_size: 4,
+                bits: 8,
+                distance_bits: 8,
             },
         );
         assert!(validate_tables(&twice).is_err());
@@ -1360,6 +1532,7 @@ mod tests {
             shift: 5,
             q_bits: 9,
             matmul: Matmul::Check,
+            bits: 8,
         };
         assert!(validate_tables(&twice).is_err());
         // The list is canonical: operations in another order within a
@@ -1368,6 +1541,8 @@ mod tests {
         reordered[5] = TableSpec::Add {
             ops: vec![4, 2],
             log_size: 5,
+            bits: 8,
+            distance_bits: 8,
         };
         assert!(validate_tables(&reordered).is_err());
         let mut swapped = tables.clone();
@@ -1418,6 +1593,8 @@ mod tests {
                 t[5] = TableSpec::Add {
                     ops: vec![2, 4],
                     log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 }
             }),
             ("a pooling with a rescale table", |t| {
@@ -1481,6 +1658,8 @@ mod tests {
             log_size: 4,
             shift_a: shifts[0],
             shift_b: shifts[1],
+            bits_a: 8,
+            bits_b: 8,
         };
         // The graph's three operations, then two adds that shift. Their
         // sums go to the rescale table that takes accumulators over the
@@ -1525,6 +1704,8 @@ mod tests {
                 t[6] = TableSpec::Add {
                     ops: vec![2, 4],
                     log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 }
             }),
             ("an add that does not shift, with a rescale", |t| {
@@ -1536,6 +1717,8 @@ mod tests {
                     log_size: 4,
                     shift_a: 22,
                     shift_b: 0,
+                    bits_a: 8,
+                    bits_b: 8,
                 }
             }),
         ];
@@ -1573,6 +1756,8 @@ mod tests {
                 log_size: 4,
                 shift_a: 0,
                 shift_b: 2,
+                bits_a: 8,
+                bits_b: 8,
             },
         );
         tables.insert(4, product_of(&[3]));
@@ -1613,6 +1798,8 @@ mod tests {
                 t[7] = TableSpec::Add {
                     ops: vec![2, 3],
                     log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 }
             }),
             ("a product that is also a scaled add", |t| {
@@ -1621,6 +1808,8 @@ mod tests {
                     log_size: 4,
                     shift_a: 0,
                     shift_b: 2,
+                    bits_a: 8,
+                    bits_b: 8,
                 }
             }),
             ("a product in two product tables", |t| {
@@ -1665,7 +1854,7 @@ mod tests {
                 ops: vec![0],
                 log_size: 4,
             },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Entries {
                 op: 0,
                 part: 0,
@@ -1888,6 +2077,8 @@ mod tests {
                 t[6] = TableSpec::Add {
                     ops: vec![2, 4],
                     log_size: 4,
+                    bits: 8,
+                    distance_bits: 8,
                 }
             }),
             // 16 outputs of the layer and 24 of each dot's one group.
@@ -1931,7 +2122,7 @@ mod tests {
                 log_size: 4,
                 limbs: 2,
             },
-            TableSpec::Activation { id: 0 },
+            TableSpec::Activation { id: 0, bits: 8 },
             TableSpec::Exponential { id: 0 },
             TableSpec::Range {},
         ]
