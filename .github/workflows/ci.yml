@@ -68,6 +68,9 @@ jobs:
       # themselves the tests run on whatever backends they find.
       STARK_TINYGRAD_DEVICES: CPU,PYTHON
       DEV: CPU
+      # The Rust job runs the crate's tests and lint; this job does not run
+      # them again.
+      STARK_TINYGRAD_RUST_TESTED_ELSEWHERE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,7 +94,9 @@ jobs:
       - name: The compiler tinygrad's CPU backend uses
         run: clang --version
       - run: uv sync --locked
-      - run: uv run --locked pytest --durations=15
+      # The tests marked slow run whole training scripts, for minutes; they
+      # are left to a full run of the tests on a development machine.
+      - run: uv run --locked pytest -m "not slow" --durations=15
 
   wheel:
     name: Wheel

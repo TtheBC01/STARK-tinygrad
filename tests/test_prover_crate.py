@@ -1,9 +1,23 @@
-"""Drives the Rust side from pytest, so that `pytest` runs every test."""
+"""Drives the Rust side from pytest, so that `pytest` runs every test.
 
+Continuous integration runs the crate's tests and its lint in a job of its
+own, and sets STARK_TINYGRAD_RUST_TESTED_ELSEWHERE so that the Python job
+does not run them a second time.
+"""
+
+import os
 import re
 import subprocess
 
+import pytest
 
+rust_job_runs_it = pytest.mark.skipif(
+    bool(os.environ.get("STARK_TINYGRAD_RUST_TESTED_ELSEWHERE")),
+    reason="the Rust job of continuous integration runs this",
+)
+
+
+@rust_job_runs_it
 def test_rust_tests_pass(cargo):
     """Runs the crate's own tests, which hold the milestone 0 library probes
     and their negative tests."""
@@ -92,6 +106,7 @@ def test_verifier_builds_without_prover_code(cargo):
     assert result.returncode == 0, result.stderr[-4000:]
 
 
+@rust_job_runs_it
 def test_rust_code_is_formatted_and_lint_clean(cargo):
     fmt = cargo("fmt", "--check")
     assert fmt.returncode == 0, fmt.stdout[-4000:]

@@ -169,6 +169,7 @@ def test_the_trained_model_is_proved_on_real_images(
     assert commitment["parameters"] == parameters
 
 
+@pytest.mark.slow
 def test_the_training_script_trains_quantizes_and_measures(monkeypatch, capsys, tmp_path):
     """A short run of the script that made the stored model, on made-up data
     and with nothing written over the stored model. The script has no

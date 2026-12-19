@@ -502,6 +502,7 @@ def test_a_digit_the_model_gets_wrong_is_proved_like_any_other(
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_the_training_script_trains_quantizes_and_measures(mnist, monkeypatch, capsys):
     """A short run of the script that made the stored model: a few hundred
     steps, and nothing written. It learns, and its int8 model follows its

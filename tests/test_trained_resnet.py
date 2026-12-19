@@ -582,6 +582,7 @@ def test_an_untrained_network_quantizes_to_a_model_the_spec_accepts(trainer):
     assert np.abs(got - real).max() < 0.25 * spread
 
 
+@pytest.mark.slow
 def test_the_training_script_trains_quantizes_and_measures(trainer, monkeypatch, capsys, tmp_path):
     """A short run of the script that made the stored model, on a twentieth
     of the data, with nothing written. Its int8 model follows its real one.

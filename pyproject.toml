@@ -55,6 +55,11 @@ tinygrad = { git = "https://github.com/tinygrad/tinygrad", rev = "6f87158d77f66a
 testpaths = ["tests"]
 pythonpath = ["python"]
 addopts = "-ra"
+markers = [
+    # Runs a whole training script, if briefly. Continuous integration
+    # leaves these out; a full run of the tests here takes them.
+    "slow: minutes on a hosted runner; left out of continuous integration",
+]
 # The tests use the insecure parameters on purpose. Two tests check the warnings.
 filterwarnings = [
     "ignore:setting up with the \"insecure-test\" parameters",

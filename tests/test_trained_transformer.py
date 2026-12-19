@@ -208,6 +208,7 @@ def test_augmentation_blanks_a_square(trainer):
     assert (blank >= (trainer.BLANK // 2) ** 2).all() and (blank <= trainer.BLANK**2 + 4).all()
 
 
+@pytest.mark.slow
 def test_the_training_script_trains_quantizes_and_measures(
     trainer, monkeypatch, capsys, tmp_path, normalization
 ):
