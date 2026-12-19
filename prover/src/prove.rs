@@ -27,8 +27,8 @@ use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 use crate::air::{
     bus, components, division_limb_plan, index_column_name, real_column_name, rescale_limb_plans,
     weight_column_name, Bus, Challenges, CheckPowers, CheckShape, LimbPlan, Side, TableSpec,
-    ADD_DISTANCE_PLAN, LOG_BYTE_TABLE, ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN, ROOT_DISTANCE_PLAN,
-    ROOT_PLAN, ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET, ROOT_SUM_PLAN,
+    ADD_DISTANCE_PLAN, ENTRIES_LOG_PART, LOG_BYTE_TABLE, ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN,
+    ROOT_DISTANCE_PLAN, ROOT_PLAN, ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET, ROOT_SUM_PLAN,
 };
 use crate::commitment::{
     named_parameters, op_places, validate_bus_entries, Commitment, OpInfo, OpPlace, PublicTensor,
@@ -201,14 +201,22 @@ fn softmax_rows(op: &SoftmaxOp) -> usize {
     op.runs() * op.keys.div_ceil(op.score_cols)
 }
 
-/// How many rows an embedding has in its entries table: one for each entry.
-/// The table is its own, never shared, so it does not set the height that
+/// How many rows an embedding has in its entries tables: one for each entry.
+/// The tables are its own, never shared, so they do not set the height that
 /// shared tables may grow to. Zero for any other operation.
 fn entries_rows(op: &Op) -> usize {
     match op {
         Op::Embedding(op) => op.vocab * op.channels,
         _ => 0,
     }
+}
+
+/// How many entries part `part` of an embedding's table holds.
+fn entries_part_rows(op: &Op, part: u32) -> usize {
+    let first = (part as usize) << ENTRIES_LOG_PART;
+    entries_rows(op)
+        .saturating_sub(first)
+        .min(1 << ENTRIES_LOG_PART)
 }
 
 /// How many rows an operation has in its softmax table or its root table. Zero
@@ -390,10 +398,12 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
             }
             Op::Embedding(_) => {
                 join(&mut embeddings, (), op_id, main_rows, cap);
-                entries.push(TableSpec::Entries {
+                let parts = entries_rows(op).div_ceil(1 << ENTRIES_LOG_PART);
+                entries.extend((0..parts as u32).map(|part| TableSpec::Entries {
                     op: op_id,
-                    log_size: log_table_size(entries_rows(op)),
-                });
+                    part,
+                    log_size: log_table_size(entries_part_rows(op, part)),
+                }));
             }
             Op::Rotary(op) => {
                 join(&mut rotaries, (), op_id, main_rows, cap);
@@ -569,7 +579,7 @@ impl Layout {
                         let real = match table {
                             TableSpec::Rescale { .. } | TableSpec::Division { .. } => rescale,
                             TableSpec::Softmax { .. } | TableSpec::Root { .. } => helper_rows(held),
-                            TableSpec::Entries { .. } => entries_rows(held),
+                            TableSpec::Entries { part, .. } => entries_part_rows(held, *part),
                             _ => main,
                         };
                         let block = Block {
@@ -1340,18 +1350,22 @@ impl Preprocessed {
                     ]);
                     columns
                 }
-                (TableSpec::Entries { .. }, _) => {
+                (&TableSpec::Entries { part, .. }, _) => {
                     let Op::Embedding(embedding) = &model.ops[k] else {
                         unreachable!("an entries table is an embedding's")
                     };
-                    let n = entries_rows(&model.ops[k]);
+                    let first = (part as usize) << ENTRIES_LOG_PART;
+                    let keys = first..first + entries_part_rows(&model.ops[k], part);
                     vec![
-                        named("key", padded((0..n).map(M31::from), len)),
+                        named("key", padded(keys.clone().map(M31::from), len)),
                         named(
                             "value",
-                            padded((0..n).map(|key| felt(embedding.entry(key) as i64)), len),
+                            padded(
+                                keys.clone().map(|key| felt(embedding.entry(key) as i64)),
+                                len,
+                            ),
                         ),
-                        named("is_real", padded((0..n).map(|_| m31(1)), len)),
+                        named("is_real", padded(keys.map(|_| m31(1)), len)),
                     ]
                 }
                 (TableSpec::Rotary { .. }, _) => {
@@ -1616,8 +1630,9 @@ pub struct LayerTrace {
     pub copy: Vec<M31>,
     pub activation_mult: Vec<M31>,
     pub embedding: EmbeddingTrace,
-    /// How often each entry of an embedding's table is looked up.
-    pub entries_mult: Vec<M31>,
+    /// How often each entry of an embedding's table is looked up, part by
+    /// part.
+    pub entries_mult: Vec<Vec<M31>>,
     pub exponential_mult: Vec<M31>,
 }
 
@@ -1774,7 +1789,11 @@ impl LayerTrace {
     /// rows as they stand. A lookup of a key and value that is no entry is
     /// not counted, which leaves the lookup unbalanced.
     fn count_entries(&mut self, op: &EmbeddingOp) {
-        let mut uses = vec![0u32; self.entries_mult.len()];
+        let mut uses: Vec<Vec<u32>> = self
+            .entries_mult
+            .iter()
+            .map(|part| vec![0; part.len()])
+            .collect();
         for at in 0..op.n_out() {
             let key = op.key(0, at / op.tokens) as u64 + self.embedding.id[at].0 as u64;
             let Some(key) = usize::try_from(key)
@@ -1784,10 +1803,13 @@ impl LayerTrace {
                 continue;
             };
             if felt(op.entry(key) as i64) == self.embedding.value[at] {
-                uses[key] += 1;
+                uses[key >> ENTRIES_LOG_PART][key & ((1 << ENTRIES_LOG_PART) - 1)] += 1;
             }
         }
-        self.entries_mult = uses.into_iter().map(m31).collect();
+        self.entries_mult = uses
+            .into_iter()
+            .map(|part| part.into_iter().map(m31).collect())
+            .collect();
     }
 }
 
@@ -2081,7 +2103,7 @@ fn embedding_trace(
     ids: &[i64],
     hints: &crate::model::LayerWitness,
     main_len: usize,
-    entries_len: usize,
+    entries_lens: &[usize],
 ) -> LayerTrace {
     let n = op.n_out();
     let id: Vec<i64> = (0..n).map(|at| ids[at % op.tokens]).collect();
@@ -2090,7 +2112,7 @@ fn embedding_trace(
             id: scalar_column(&id, 0, main_len),
             value: scalar_column(&hints.y, 0, main_len),
         },
-        entries_mult: zeros(entries_len),
+        entries_mult: entries_lens.iter().map(|&len| zeros(len)).collect(),
         ..LayerTrace::default()
     };
     layer.count_entries(op);
@@ -2509,7 +2531,15 @@ fn build_traces_on(
                     witness.tensor(inputs[0]),
                     hints,
                     layout.main(k).len,
-                    layout.helper(k).len,
+                    &tables
+                        .iter()
+                        .filter_map(|table| match *table {
+                            TableSpec::Entries { op, log_size, .. } if op as usize == k => {
+                                Some(1usize << log_size)
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
                 ),
                 Op::Dot(op) => dot_trace(
                     op,
@@ -3124,7 +3154,9 @@ fn main_columns<'a>(
             across(blocks, |op| &layer(op).embedding.id),
             across(blocks, |op| &layer(op).embedding.value),
         ],
-        TableSpec::Entries { .. } => vec![across(blocks, |op| &layer(op).entries_mult)],
+        TableSpec::Entries { part, .. } => vec![across(blocks, move |op| {
+            &layer(op).entries_mult[part as usize]
+        })],
         // How often each entry is used, over every operation that uses the
         // table.
         TableSpec::Activation { id } => vec![Cow::Owned(total_uses(
@@ -6180,6 +6212,7 @@ mod tests {
 
     // ---- convolution -------------------------------------------------------
 
+    use crate::air::ENTRIES_LOG_PART;
     use crate::model::{AddOp, CheckLayout, ConvShape, EmbeddingOp, Op, ProductOp, ROTARY_MAX};
 
     /// One convolution, with random weights and input.
@@ -8119,22 +8152,36 @@ mod tests {
             ops: vec![0],
             log_size: 4,
         }));
-        assert_eq!(
-            f.commitment.tables[f.commitment.tables.len() - 2],
-            TableSpec::Entries {
-                op: 0,
-                log_size: 10,
-            }
-        );
+        // The 900 entries in parts of 64, the last of 4 in a table of 16:
+        // in these tests a part is 2^6 rows.
+        assert_eq!(ENTRIES_LOG_PART, 6);
+        let parts: Vec<(u32, u32)> = f
+            .commitment
+            .tables
+            .iter()
+            .filter_map(|t| match *t {
+                TableSpec::Entries { op, part, log_size } => {
+                    assert_eq!(op, 0);
+                    Some((part, log_size))
+                }
+                _ => None,
+            })
+            .collect();
+        let want: Vec<(u32, u32)> = (0..15).map(|p| (p, if p < 14 { 6 } else { 4 })).collect();
+        assert_eq!(parts, want);
         assert_eq!(f.commitment.info[0].kind, "embedding");
         let outcome = f.attempt(&f.io, &f.traces);
         assert!(matches!(outcome, Accepted), "{outcome:?}");
-        // Entry 7 of each channel is looked up twice, and entries no id
-        // names not at all.
+        // Entry 7 of each channel is looked up twice, in the part its key is
+        // in, and entries no id names not at all.
         let mult = &f.traces.layers[0].entries_mult;
-        assert_eq!(mult.len(), 1024);
-        assert!((0..3).all(|c| mult[c * VOCAB + 7] == m31(2)));
-        assert_eq!(mult.iter().filter(|&&m| m != M31::zero()).count(), 12);
+        assert_eq!(mult.len(), 15);
+        let at = |key: usize| mult[key >> 6][key & 63];
+        assert!((0..3).all(|c| at(c * VOCAB + 7) == m31(2)));
+        assert_eq!(
+            mult.iter().flatten().filter(|&&m| m != M31::zero()).count(),
+            12
+        );
 
         // Two embeddings of one vocabulary read the ids: one embedding table
         // for both, and an entries table for each.
@@ -8169,9 +8216,16 @@ mod tests {
         }));
         let entries: Vec<_> = tables
             .iter()
-            .filter(|t| matches!(t, TableSpec::Entries { .. }))
+            .filter_map(|t| match *t {
+                TableSpec::Entries { op, part, .. } => Some((op, part)),
+                _ => None,
+            })
             .collect();
-        assert_eq!(entries.len(), 2);
+        let want: Vec<_> = [0, 1]
+            .iter()
+            .flat_map(|&op| (0..10).map(move |p| (op, p)))
+            .collect();
+        assert_eq!(entries, want);
         let outcome = f.attempt(&f.io, &f.traces);
         assert!(matches!(outcome, Accepted), "{outcome:?}");
     }
@@ -8289,8 +8343,8 @@ mod tests {
         let f = embedded();
         let outcome = f.attempt_traces(|t| {
             let mult = &mut t.layers[0].entries_mult;
-            mult[7] -= m31(1);
-            mult[8] += m31(1);
+            mult[0][7] -= m31(1);
+            mult[0][8] += m31(1);
         });
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
         // Entry (0, 0) is not 0, so a value of 0 for it is no entry; a
@@ -8301,9 +8355,10 @@ mod tests {
         first.y[0] = 0;
         let forged = ModelWitness::honest_from_input(&f.model, f.witness.x.clone(), 1, &[first]);
         let mut traces = build_traces(&f.model, &forged).unwrap();
+        // The last part holds keys 896 to 899 in a table of 16 rows.
         let mult = &mut traces.layers[0].entries_mult;
-        assert_eq!(mult.len(), 1024);
-        mult[VOCAB * 3] = m31(1);
+        assert_eq!(mult[14].len(), 16);
+        mult[14][4] = m31(1);
         let outcome = f.attempt(&forged.public_io(), &traces);
         assert!(matches!(outcome, Refused), "{outcome:?}");
     }

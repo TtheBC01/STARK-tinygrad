@@ -31,7 +31,7 @@ from tinygrad import Tensor
 
 from .evaluate import model_from_steps, steps_of
 from .export import ModelDescription, OpDescription
-from .quant import QuantError
+from .quant import QuantError, check_ids
 from .run import run
 from .trace import CONSTANT, MOVING_KINDS
 
@@ -242,7 +242,14 @@ def run_chain(chain: Chain, x: Tensor | np.ndarray, run_dir: Path) -> Tensor:
     functions. ``run_dir/io.npz`` gets the chain's public input and output,
     the statement a chain proof is verified on.
     """
-    h = x if isinstance(x, Tensor) else Tensor(np.asarray(x, dtype=np.int8))
+    if isinstance(x, Tensor):
+        h = x
+    elif chain.description.vocab is not None:
+        # Token ids, checked before they are narrowed, so that none wraps
+        # round to another.
+        h = Tensor(check_ids(np.asarray(x), chain.description.vocab).astype(np.int32))
+    else:
+        h = Tensor(np.asarray(x, dtype=np.int8))
     first = h.numpy().reshape(-1)
     for index, part in enumerate(chain.segments):
         model = model_from_steps(steps_of(part.ops, part.input_name))

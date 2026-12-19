@@ -398,10 +398,15 @@ pub enum TableSpec {
         ops: Vec<u32>,
         log_size: u32,
     },
-    /// The table of one embedding: a row for each entry, vocabulary by
-    /// channels, at most 2^26.
+    /// Part of the table of one embedding: the entries whose keys are from
+    /// `part * 2^ENTRIES_LOG_PART` on, a row for each, at most
+    /// `2^ENTRIES_LOG_PART` of them. An embedding's parts together hold its
+    /// vocabulary by channels entries, at most 2^26. The proof library holds
+    /// memory in proportion to the tallest table, so one table of 2^26 rows
+    /// would cost several times what its cells do.
     Entries {
         op: u32,
+        part: u32,
         log_size: u32,
     },
     /// The max poolings with one size of window, each with its activation.
@@ -573,6 +578,13 @@ pub const EMBEDDING_PREPROCESSED: [&str; 8] = [
 ];
 /// An entry's key and value, and whether the row holds one.
 pub const ENTRIES_PREPROCESSED: [&str; 3] = ["key", "value", "is_real"];
+
+/// log2 of the most rows a part of an embedding's table has. The prover's
+/// own tests use parts of 64 rows, so that small embeddings have several.
+#[cfg(not(test))]
+pub const ENTRIES_LOG_PART: u32 = 22;
+#[cfg(test)]
+pub const ENTRIES_LOG_PART: u32 = 6;
 pub const ROTARY_PREPROCESSED: [&str; 7] =
     ["idx", "is_real", "partner", "src", "cos", "sin", "acc_bus"];
 /// A max pooling table's columns before those of its window: `src` is the
@@ -800,7 +812,7 @@ impl TableSpec {
             TableSpec::Product { .. } => format!("op{}/product", first()),
             TableSpec::Rotary { .. } => format!("op{}/rotary", first()),
             TableSpec::Embedding { .. } => format!("op{}/embedding", first()),
-            TableSpec::Entries { op, .. } => format!("op{op}/entries"),
+            TableSpec::Entries { op, part, .. } => format!("op{op}/entries{part}"),
             TableSpec::MaxPool { .. } => format!("op{}/max_pool", first()),
             TableSpec::Copy { .. } => format!("op{}/copy", first()),
             TableSpec::Constant { .. } => format!("op{}/constant", first()),

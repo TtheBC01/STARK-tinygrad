@@ -337,6 +337,16 @@ vocabulary's size in the commitment, and the verifier's check of each id. A mode
 up, proved and verified on the command line. The details are in
 [`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-6-embeddings-and-token-ids).
 
+## Step 7, the exit test
+
+On 2026-12-18. Small encoders with every new operation go through `st.segment`, setup, proving and
+verification as chains, and give what `st.evaluate_batch` gives. ModernBERT-large's shape, with random
+weights, proves as a chain at 128 tokens in 112 seconds with a peak of 17.2 GB, and at 512 tokens in
+745 seconds with a peak of 31.2 GB. Both are under the 40 GB the exit test asks for. That needed each
+embedding's entries split into tables of at most 2^22 rows, which the owner agreed. The third item,
+Laya's real weights proved, waits for int8 to be enough. The details are in
+[`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-7-the-exit-test).
+
 ## Steps
 
 Each ends with its tests passing and a report. Steps 1 and 2 are Python only.

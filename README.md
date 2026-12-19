@@ -156,12 +156,18 @@ Feed-forward int8 models with public weights, built from:
 | Any activation of one value, as a table of 256 entries | `st.activation` |
 | Joining tensors, and taking part of one | `st.concat`, `st.take` * |
 | A tensor that is the same for every input | `st.constant` * |
+| The product of two tensors, as a gated feed-forward layer has it | `st.product` * |
+| Rotary position encoding | `st.rotary` * |
+| Attention to the keys a mask keeps, such as a window | `st.softmax_average(..., mask=)` * |
+| The rows of a table that token ids name: a model's input may be ids | `st.embedding` * |
 
 \* Not in the 0.1.0a1 release.
 
 `st.quantize` takes all of these, written with the functions of `stark_tinygrad.real`. A transformer needs nothing more: [the script that trains one](examples/train_transformer_cifar10.py) is a model and a call to `st.quantize`.
 
-Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers. Language models have not been tried.
+Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers.
+
+Text encoders can be proved, as chains: a text is token ids, and a proof says what the committed model gives for those ids. The shape of ModernBERT-large, 28 blocks and 395 million weights with random values, proves at 128 tokens in 2 minutes and 17 GB as 8 proofs, and at 512 tokens in 12.4 minutes and 31 GB as 29, on a 16-thread desktop processor. A text must be exactly the length its commitment was made for. A trained encoder does not yet keep its accuracy in int8: [Laya's decision model](docs/TEXT_ENCODERS.md), measured, agrees with the real-number model on 36 to 75% of questions, so wider numbers are needed first. Decoders have not been tried.
 
 Six models are in the repository, with the scripts that made them. Five were trained for this project. DeiT-Tiny was not: it is a [vision transformer](https://github.com/facebookresearch/deit) of 5.7 million weights that Facebook AI published, and reads photographs of 224 × 224 pixels.
 

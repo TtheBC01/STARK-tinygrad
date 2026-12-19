@@ -142,3 +142,46 @@ def test_layer_norm_root():
             others += roots(n, squares, total, low_byte=False) != want
     # Without the check modulo 256 the same search finds another root.
     assert others > 300
+
+
+@pytest.mark.parametrize("shift", [1, 7, 14, 15])
+def test_product(shift):
+    """``acc = a * b`` of two int8 values read from tensors, rescaled with the
+    quotient width the product's bound gives."""
+    bound = quant.ProductParams(shift).bound
+    assert bound.abs_acc == 128 * 128 and bound.q_bits + shift <= quant.MAX_RESCALE_BITS
+    rng = np.random.default_rng(10 + shift)
+    half = 1 << (shift - 1)
+    pairs = [(-128, -128), (-128, 127), (127, 127), (127, -127), (0, 0), (1, -1), (-1, 1)]
+    pairs += zip(map(int, rng.integers(-128, 128, 20)), map(int, rng.integers(-128, 128, 20)))
+    for a, b in pairs:
+        acc = a * b
+        assert rescales(acc, shift, bound.q_bits) == {cut((acc + half) >> shift)}, (a, b)
+
+
+@pytest.mark.parametrize("shift", [4, 14, 15, 22])
+def test_rotary(shift):
+    """``acc = cos * a + sin * b`` with the integers at their largest, and
+    every sign, rescaled with the quotient width the rotary's bound gives."""
+    m = quant.ROTARY_MAX
+    rng = np.random.default_rng(20 + shift)
+    cases = [(c, s, a, b) for c in (m, -m) for s in (m, -m) for a in (-128, 127) for b in (-128, 127)]
+    cases += [(m, 0, -128, 5), (0, -m, 3, -128), (1, 1, 0, 0)]
+    cases += [
+        (int(c), int(s), int(a), int(b))
+        for c, s, a, b in zip(
+            rng.integers(-m, m + 1, 10),
+            rng.integers(-m, m + 1, 10),
+            rng.integers(-128, 128, 10),
+            rng.integers(-128, 128, 10),
+        )
+    ]
+    half = 1 << (shift - 1)
+    for c, s, a, b in cases:
+        integers = [np.full((2, 1, 1), v, np.int32) for v in (c, s)]
+        bound = quant.RotaryParams(*integers, shift, 1).bound
+        assert bound.q_bits + shift <= quant.MAX_RESCALE_BITS
+        acc = c * a + s * b
+        assert abs(acc) <= bound.abs_acc < P // 2
+        want = {cut((acc + half) >> shift)}
+        assert rescales(acc, shift, bound.q_bits) == want, (c, s, a, b)

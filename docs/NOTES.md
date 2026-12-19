@@ -2303,6 +2303,53 @@ where a model is built directly.
 **Not done in this step.** The cost of the entries table at Laya's size, 51.6 million entries, is
 measured in step 7.
 
+## Milestone 24: text encoders, step 7, the exit test
+
+On 2026-12-18.
+
+**Small encoders, as chains.** `tests/test_text_encoder_chain.py` takes four random models of text,
+with an embedding of token ids, rotary on queries and keys, softmaxes with masks and without, gated
+products and residual adds, from `st.export` through `st.segment` into two segments or more, setup,
+`st.run_chain`, `st.prove_chain` and `st.verify`. Each gives what `st.evaluate_batch` gives, and other
+ids or another output are not accepted. `st.run_chain` cast a numpy input to int8, which would have
+turned ids above 127 into others; it now checks ids against the vocabulary and keeps them as int32.
+
+**ModernBERT-large's shape.** `measure.rs` gained `modernbert:WIDTH:HEADS:TOKENS:DEPTH:INTER:VOCAB`: the
+embedding of 50,368 tokens and its layer normalization, 28 blocks with rotary on queries and keys, a
+window of 64 tokens in two blocks of three, the gated feed-forward layer of 2,624 channels, a last
+normalization, the mean of the tokens and a dense layer to 3. Random weights, 395 million of them. A
+chain's first cut is after the embedding and its normalization. With the `unreviewed-draft-1`
+parameters, on 16 threads:
+
+| Tokens | Segments | Cells | Prove | Prepare | Witness | Verify the chain | Proof | Peak, the largest segment |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 128 | 8 | 5.6 billion | 112 s | 18 s | 45 s | 0.43 s | 12.0 MB | 17.2 GB |
+| 512 | 29 | 28.3 billion | 745 s | 83 s | 184 s | 4.3 s | 52.5 MB | 31.2 GB |
+
+At 128 tokens the chain's output is the whole model's. At 512 the model is past the size at which the
+measurement holds the whole model's witness to compare, and the comparison was not made. A block at 512
+tokens proves in about 26 seconds with a peak of 27 to 31 GB, close to the plan's estimate of 33 GB;
+at 128, four blocks to a segment take 14 seconds and 17 GB. The witness is this crate's own integer
+forward pass on one thread, a yardstick and not an engine.
+
+**The embedding's table, split.** As one table, the 51.6 million entries, 2^26 rows, could not be
+proved within 44 GB: a segment holding the embedding and one block was stopped at that limit. Measured
+on smaller vocabularies, the embedding's segment took 4.5 GB with a table of 2^21 rows and 17.5 GB with
+one of 2^23, with the library's own part of the proof the most of it. That is the cost the notes of
+milestone 9 found: the proof library holds its quotients at the height of the tallest table, for each
+sample point, whatever the cells. At 2^26 it would be about 140 GB, where the plan had estimated 10.
+With the owner's agreement each embedding's entries are now tables of at most 2^22 rows, part p holding
+the keys from p · 2^22, all under the embedding's one bus id, and the commitment's `entries` gained
+`part`. The embedding's segment then proves in 16 seconds with a peak of 16.4 GB. The four conditions
+of the split were removed in turn; three were caught at once, and the rule that parts are numbered
+from 0 in order was caught once a list with a part skipped was added to the test.
+
+**The search for second answers** gained the product and the rotary: 108 and 116 cases, none with a
+second answer. See the audit's section on this milestone.
+
+**Not done.** One text through Laya's real weights, proved, was the exit test's third item if step 2
+passed. It did not: int8 is not enough for Laya, and that waits for wider numbers.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

@@ -5,7 +5,7 @@ use stwo::core::fields::m31::P;
 use stwo::core::pcs::PcsConfig;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 
-use crate::air::{bus_entries, TableSpec};
+use crate::air::{bus_entries, TableSpec, ENTRIES_LOG_PART};
 use crate::model::{
     Matmul, ARITHMETIZER, FIELD, MAX_INPUT_SHIFT, MAX_LOG_TABLE_SIZE, MAX_OPS, MAX_POOL_WINDOW,
     MAX_RESCALE_BITS, MAX_SOFTMAX_KEYS, QUANTIZATION, SCHEMA_VERSION,
@@ -157,6 +157,10 @@ impl Commitment {
 /// Smallest table the SIMD backend can hold.
 pub const MIN_LOG_TABLE_SIZE: u32 = 4;
 
+/// The most parts an embedding's table has: its 2^26 entries at most, in
+/// parts of `2^ENTRIES_LOG_PART`.
+pub const MAX_ENTRIES_PARTS: u32 = 1 << (MAX_LOG_TABLE_SIZE - ENTRIES_LOG_PART);
+
 /// What kind of operation a group of tables proves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpKind {
@@ -296,6 +300,14 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 exponentials += 1;
                 id
             }
+            // An embedding's parts come in order, after those of the
+            // embeddings before it.
+            TableSpec::Entries { op, part, .. } => {
+                if op as usize >= MAX_OPS || part >= MAX_ENTRIES_PARTS {
+                    return malformed("an entries table is of an operation and a part that exist");
+                }
+                op * MAX_ENTRIES_PARTS + part
+            }
             _ => {
                 let strictly_increasing = ops.windows(2).all(|pair| pair[0] < pair[1]);
                 let in_range = ops.iter().all(|&op| (op as usize) < MAX_OPS);
@@ -335,6 +347,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     let mut softmax: Vec<Option<(usize, usize)>> = vec![None; n_ops];
     let mut root: Vec<Option<(usize, usize)>> = vec![None; n_ops];
     let mut entries: Vec<Option<(usize, usize)>> = vec![None; n_ops];
+    let mut entries_parts: Vec<u32> = vec![0; n_ops];
     for (index, table) in middle.iter().enumerate() {
         // The index in the whole list, where the Input table is first.
         let index = index + 1;
@@ -356,10 +369,16 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 TableSpec::Product { .. } => Some(OpKind::Product),
                 TableSpec::Rotary { .. } => Some(OpKind::Rotary),
                 TableSpec::Embedding { .. } => Some(OpKind::Embedding),
-                TableSpec::Entries { .. } => {
-                    if entries[op].replace((index, position)).is_some() {
-                        return malformed("an operation is in two entries tables");
+                TableSpec::Entries { part, .. } => {
+                    // Numbered from 0, which is the one the operation's place
+                    // names.
+                    if part != entries_parts[op] {
+                        return malformed("an embedding's entries tables are numbered from 0");
                     }
+                    if part == 0 {
+                        entries[op] = Some((index, position));
+                    }
+                    entries_parts[op] += 1;
                     None
                 }
                 TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
@@ -582,6 +601,14 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                 if shift_a > MAX_INPUT_SHIFT || shift_b > MAX_INPUT_SHIFT {
                     return Err(format!(
                         "a scaled add's input shifts {shift_a} and {shift_b} are outside the spec"
+                    ));
+                }
+            }
+            // A part is no taller than a part may be.
+            TableSpec::Entries { log_size, .. } => {
+                if log_size > ENTRIES_LOG_PART {
+                    return Err(format!(
+                        "an entries table of 2^{log_size} rows is taller than a part may be"
                     ));
                 }
             }
@@ -1641,7 +1668,13 @@ mod tests {
             TableSpec::Activation { id: 0 },
             TableSpec::Entries {
                 op: 0,
-                log_size: 10,
+                part: 0,
+                log_size: 6,
+            },
+            TableSpec::Entries {
+                op: 0,
+                part: 1,
+                log_size: 4,
             },
             TableSpec::Range {},
         ];
@@ -1658,30 +1691,60 @@ mod tests {
         assert_eq!(matmul_choices(&tables).unwrap(), [None, Some(Matmul::Rows)]);
 
         type Edit = fn(&mut Vec<TableSpec>);
-        let bad: [(&str, Edit); 7] = [
-            ("no entries table", |t| drop(t.remove(5))),
+        let bad: [(&str, Edit); 12] = [
+            ("no entries table", |t| {
+                t.remove(5);
+                t.remove(5);
+            }),
+            ("no part 0", |t| drop(t.remove(5))),
+            ("the parts the other way round", |t| t.swap(5, 6)),
+            ("a part skipped", |t| {
+                t[6] = TableSpec::Entries {
+                    op: 0,
+                    part: 2,
+                    log_size: 4,
+                }
+            }),
+            ("a part twice", |t| t[6] = t[5].clone()),
+            ("a part taller than a part may be", |t| {
+                t[5] = TableSpec::Entries {
+                    op: 0,
+                    part: 0,
+                    log_size: ENTRIES_LOG_PART + 1,
+                }
+            }),
             ("entries before the activations", |t| t.swap(4, 5)),
             ("an embedding table after the activations", |t| t.swap(3, 4)),
-            ("two entries tables", |t| {
+            ("two parts 0", |t| {
                 t.insert(
                     6,
                     TableSpec::Entries {
                         op: 0,
-                        log_size: 10,
+                        part: 0,
+                        log_size: 6,
                     },
                 )
             }),
             ("an entries table for a dense layer", |t| {
                 t[5] = TableSpec::Entries {
                     op: 1,
-                    log_size: 10,
-                }
+                    part: 0,
+                    log_size: 6,
+                };
+                t.remove(6);
             }),
             ("an embedding with a rescale", |t| {
                 t[2] = rescale_of(&[0, 1], Matmul::Rows)
             }),
             ("an entries table of no embedding", |t| {
-                t.insert(6, TableSpec::Entries { op: 2, log_size: 4 })
+                t.insert(
+                    7,
+                    TableSpec::Entries {
+                        op: 2,
+                        part: 0,
+                        log_size: 4,
+                    },
+                )
             }),
         ];
         for (what, edit) in bad {

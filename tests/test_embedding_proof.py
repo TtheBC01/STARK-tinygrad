@@ -119,8 +119,9 @@ def test_what_setup_writes_for_token_ids(embedded):
     assert "vocab" not in commitment["public_output"]
     kinds = [table["kind"] for table in commitment["tables"]]
     assert kinds.count("embedding") == 1 and kinds.count("entries") == 1
+    # 4,000 entries are one part, a table of 2^12 rows.
     entries = commitment["tables"][kinds.index("entries")]
-    assert entries == {"kind": "entries", "op": 0, "log_size": 12}
+    assert entries == {"kind": "entries", "op": 0, "part": 0, "log_size": 12}
     assert commitment["info"][0]["kind"] == "embedding"
     model = json.loads((embedded.model_dir / "model.json").read_text())
     assert model["tensors"][0]["vocab"] == VOCAB

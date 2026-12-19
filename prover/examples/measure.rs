@@ -85,6 +85,19 @@
 //!                         and the dense layer reading the class token alone
 //!                         in place of the mean. deit:192:3:14:12:16 is
 //!                         DeiT-Tiny, with random weights.
+//! modernbert:WIDTH:HEADS:TOKENS:DEPTH:INTER:VOCAB  a text encoder of
+//!                         ModernBERT's shape: TOKENS token ids of a
+//!                         vocabulary of VOCAB, their embedding and its layer
+//!                         normalization, DEPTH blocks of attention with
+//!                         rotary on the queries and keys and a gated
+//!                         feed-forward layer of INTER channels, a last
+//!                         normalization, the mean of the tokens and a dense
+//!                         layer to 3. One block in three attends to every
+//!                         token, the others to tokens at most 64 away, by a
+//!                         mask; the first has no normalization before its
+//!                         attention. modernbert:1024:16:128:28:2624:50368
+//!                         is ModernBERT-large at 128 tokens, with random
+//!                         weights.
 //! ```
 //!
 //! The weights are random. Nothing here is a trained model. The `resnet`
@@ -113,8 +126,9 @@ use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, Table
 use stark_tinygrad_prover::chain::{verify_chain, ChainCommitment, ChainProof, Link};
 use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
 use stark_tinygrad_prover::model::{
-    identity_table, relu_table, AddOp, Axis, ConstantOp, ConvShape, CopyOp, DotOp, LinearOp,
-    MacWiring, Matmul, MaxPoolOp, Model, ModelWitness, NormOp, Op, SoftmaxOp,
+    identity_table, relu_table, AddOp, Axis, ConstantOp, ConvShape, CopyOp, DotOp, EmbeddingOp,
+    LinearOp, MacWiring, Matmul, MaxPoolOp, Model, ModelWitness, NormOp, Op, ProductOp, RotaryOp,
+    SoftmaxOp,
 };
 use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
 use stark_tinygrad_prover::verify::verify;
@@ -515,6 +529,20 @@ impl Builder {
         groups: usize,
         tokens: usize,
     ) -> usize {
+        self.softmax_masked(scores, values, channels, groups, tokens, None)
+    }
+
+    /// The same over the keys at most `reach` tokens from each query, or
+    /// over every key.
+    fn softmax_masked(
+        &mut self,
+        scores: usize,
+        values: usize,
+        channels: usize,
+        groups: usize,
+        tokens: usize,
+        reach: Option<usize>,
+    ) -> usize {
         let output = self.next_tensor();
         // The exponentials of scores at scale 4.
         let weights = (0..256)
@@ -531,6 +559,16 @@ impl Builder {
             identity_table(),
         )
         .expect("a softmax within the spec");
+        let op = match reach {
+            None => op,
+            Some(reach) => {
+                let mask = (0..tokens * tokens)
+                    .map(|at| ((at / tokens).abs_diff(at % tokens) <= reach) as u8)
+                    .collect();
+                op.with_mask(mask)
+                    .expect("a window keeps each query's own key")
+            }
+        };
         self.multiplies += (channels * tokens * tokens) as u64;
         self.ops.push(op.into());
         output
@@ -567,9 +605,157 @@ impl Builder {
     }
 }
 
+impl Builder {
+    /// An embedding of the model's input, token ids: its output is
+    /// `width` channels at `tokens` positions.
+    fn embedding(&mut self, vocab: usize, width: usize, tokens: usize) -> usize {
+        let output = self.next_tensor();
+        let rows = (0..vocab * width).map(|_| self.rng.int8()).collect();
+        let op = EmbeddingOp::new(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(0),
+            &Self::tensor(output),
+            [vocab, width],
+            tokens,
+            rows,
+        )
+        .expect("an embedding within the spec");
+        self.parameters += (vocab * width) as u64;
+        self.ops.push(op.into());
+        output
+    }
+
+    /// Rotary position encoding of `width` channels in heads of `head`, at
+    /// `tokens` positions, with angles for `base` at a scale of 2^14.
+    fn rotary(
+        &mut self,
+        input: usize,
+        width: usize,
+        head: usize,
+        tokens: usize,
+        base: f64,
+    ) -> usize {
+        let output = self.next_tensor();
+        let half = head / 2;
+        let one = (1 << 14) as f64;
+        let (mut cos, mut sin) = (Vec::new(), Vec::new());
+        for c in 0..width {
+            let pair = c % head % half;
+            let sign = if c % head < half { -1.0 } else { 1.0 };
+            for p in 0..tokens {
+                let angle = p as f64 / base.powf(2.0 * pair as f64 / head as f64);
+                cos.push((angle.cos() * one).round() as i32);
+                sin.push((sign * angle.sin() * one).round() as i32);
+            }
+        }
+        let op = RotaryOp::new(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            [width, tokens],
+            half,
+            14,
+            [cos, sin],
+            identity_table(),
+        )
+        .expect("a rotary within the spec");
+        self.multiplies += 2 * (width * tokens) as u64;
+        self.ops.push(op.into());
+        output
+    }
+
+    /// The product of two tensors of `n` elements.
+    fn product(&mut self, a: usize, b: usize, n: usize) -> usize {
+        let output = self.next_tensor();
+        let op = ProductOp::new(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(a),
+            &Self::tensor(b),
+            &Self::tensor(output),
+            n,
+            7,
+            identity_table(),
+        )
+        .expect("a product within the spec");
+        self.multiplies += n as u64;
+        self.ops.push(op.into());
+        output
+    }
+
+    /// The mean of `tokens` positions, a power of two, for each channel: a
+    /// convolution with a group for each channel and a weight of one.
+    fn mean(&mut self, input: usize, channels: usize, tokens: usize) -> usize {
+        assert!(tokens.is_power_of_two() && tokens >= 2);
+        let shape = ConvShape {
+            c_in: channels,
+            h: tokens,
+            w: 1,
+            c_out: channels,
+            kernel: [tokens, 1],
+            stride: [1, 1],
+            padding: [0, 0],
+        };
+        let output = self.next_tensor();
+        let op = LinearOp::grouped_conv(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            shape,
+            channels,
+            tokens.ilog2(),
+            vec![1i8; channels * tokens],
+            vec![0; channels],
+            identity_table(),
+        )
+        .expect("a mean within the accumulator bound");
+        self.count(&op);
+        self.ops.push(op.into());
+        output
+    }
+
+    /// A block of ModernBERT: attention with rotary and, but for one block in
+    /// three, a window of 64 tokens; then a gated feed-forward layer. The
+    /// first block has no normalization before its attention.
+    #[allow(clippy::too_many_arguments)]
+    fn modern_block(
+        &mut self,
+        input: usize,
+        layer: usize,
+        width: usize,
+        heads: usize,
+        tokens: usize,
+        inter: usize,
+    ) -> usize {
+        let n = width * tokens;
+        let global = layer.is_multiple_of(3);
+        let h = if layer == 0 {
+            input
+        } else {
+            self.norm(input, width, tokens)
+        };
+        let [q, k, v] = [0, 1, 2].map(|_| self.per_token(h, (width, width), tokens, false));
+        let base = if global { 160_000.0 } else { 10_000.0 };
+        let head = width / heads;
+        let q = self.rotary(q, width, head, tokens, base);
+        let k = self.rotary(k, width, head, tokens, base);
+        let scores = self.dot(q, k, width, heads, tokens);
+        let reach = (!global).then_some(64);
+        let average = self.softmax_masked(scores, v, width, heads, tokens, reach);
+        let out = self.per_token(average, (width, width), tokens, false);
+        let x = self.add_scaled(input, out, n, [0, 1], 1);
+        let h = self.norm(x, width, tokens);
+        let up = self.per_token(h, (width, inter), tokens, true);
+        let gate = self.per_token(h, (width, inter), tokens, false);
+        let gated = self.product(up, gate, inter * tokens);
+        let down = self.per_token(gated, (inter, width), tokens, false);
+        self.add_scaled(x, down, n, [0, 1], 1)
+    }
+}
+
 struct Built {
     model: Model,
-    input: Vec<i8>,
+    /// The model's input: int8 values, or token ids.
+    input: Vec<i64>,
     multiplies: u64,
     parameters: u64,
     describe: String,
@@ -799,9 +985,41 @@ fn build(spec: &str) -> Result<Built, String> {
                 format!("{what}, {width} channels, {heads} heads, {tokens} tokens"),
             )
         }
+        "modernbert" => {
+            let (width, heads, tokens) = (number(1)?, number(2)?, number(3)?);
+            let (depth, inter, vocab) = (number(4)?, number(5)?, number(6)?);
+            if width % heads != 0 || (width / heads) % 2 != 0 || !tokens.is_power_of_two() {
+                return Err(format!(
+                    "{spec:?}: the heads must divide the width into an even number of \
+                     channels each, and the tokens be a power of two"
+                ));
+            }
+            let at = b.embedding(vocab, width, tokens);
+            let mut at = b.norm(at, width, tokens);
+            for layer in 0..depth {
+                at = b.modern_block(at, layer, width, heads, tokens, inter);
+            }
+            at = b.norm(at, width, tokens);
+            at = b.mean(at, width, tokens);
+            b.dense(at, width, 3, false);
+            let ids = (0..tokens)
+                .map(|_| (b.rng.next() % vocab as u64) as i64)
+                .collect();
+            let model = Model::new(b.ops).map_err(|e| format!("{spec:?}: {e:?}"))?;
+            return Ok(Built {
+                model,
+                input: ids,
+                multiplies: b.multiplies,
+                parameters: b.parameters,
+                describe: format!(
+                    "text encoder of ModernBERT's shape, {depth} blocks, {width} channels, \
+                     {heads} heads, {tokens} tokens, a vocabulary of {vocab}"
+                ),
+            });
+        }
         other => return Err(format!("unknown model family {other:?}")),
     };
-    let input = (0..n_in).map(|_| b.rng.int8()).collect();
+    let input = (0..n_in).map(|_| b.rng.int8() as i64).collect();
     let model = Model::new(b.ops).map_err(|e| format!("{spec:?}: {e:?}"))?;
     Ok(Built {
         model,
@@ -894,7 +1112,7 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
     let model = &built.model;
 
     let start = Instant::now();
-    let witness = ModelWitness::honest(model, &built.input);
+    let witness = ModelWitness::honest_from_input(model, built.input.clone(), 0, &[]);
     let inference = start.elapsed();
     let io = witness.public_io();
     let activations: usize = (0..=model.ops.len()).map(|t| model.tensor_len(t)).sum();
@@ -1126,8 +1344,24 @@ fn computes(ops: &[Op]) -> bool {
 }
 
 /// Where to cut `model` into `segments`: at the places nearest to equal
-/// shares of its tensor elements, the input counted with the first.
+/// shares of its tensor elements, the input counted with the first. A
+/// model that begins with an embedding has its first cut after the
+/// embedding and the layer after it: the embedding's table of entries is as
+/// large as a block, whatever its tensor elements, and an embedding alone
+/// computes nothing to be a segment of its own.
 fn choose_cuts(model: &Model, segments: usize) -> Result<Vec<usize>, String> {
+    let ops = &model.ops;
+    if segments >= 2 && matches!(ops[0], Op::Embedding(_)) {
+        let mut cuts = vec![1];
+        cuts.extend(shares(model, segments - 1, 2)?);
+        return Ok(cuts);
+    }
+    shares(model, segments, 0)
+}
+
+/// Cuts for `segments` segments from operation `from` on, at the places
+/// nearest to equal shares of those operations' tensor elements.
+fn shares(model: &Model, segments: usize, from: usize) -> Result<Vec<usize>, String> {
     let ops = &model.ops;
     let mut cumulative = Vec::with_capacity(ops.len());
     let mut total = model.n_in() as u64;
@@ -1135,11 +1369,12 @@ fn choose_cuts(model: &Model, segments: usize) -> Result<Vec<usize>, String> {
         total += op.n_out() as u64;
         cumulative.push(total);
     }
-    let places = places(model);
+    let base = from.checked_sub(1).map_or(0, |k| cumulative[k]);
+    let places: Vec<usize> = places(model).into_iter().filter(|&p| p >= from).collect();
     let mut cuts: Vec<usize> = Vec::new();
     for j in 1..segments as u64 {
-        let target = total * j / segments as u64;
-        let start = cuts.last().map_or(0, |&c| c + 1);
+        let target = base + (total - base) * j / segments as u64;
+        let start = cuts.last().map_or(from, |&c| c + 1);
         let best = places
             .iter()
             .copied()
@@ -1152,7 +1387,7 @@ fn choose_cuts(model: &Model, segments: usize) -> Result<Vec<usize>, String> {
             })?;
         cuts.push(best);
     }
-    if !computes(&ops[cuts.last().map_or(0, |&c| c + 1)..]) {
+    if !computes(&ops[cuts.last().map_or(from, |&c| c + 1)..]) {
         return Err("the last segment would compute nothing".into());
     }
     Ok(cuts)
@@ -1196,7 +1431,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         let resident = status_kb("VmRSS:").map(|kb| kb as f64 / 1024.0);
         let model = Model::new(ops).map_err(|e| format!("a segment: {e:?}"))?;
         let start = Instant::now();
-        let witness = ModelWitness::honest(&model, &input);
+        let witness = ModelWitness::honest_from_input(&model, input.clone(), 0, &[]);
         let io = witness.public_io();
         let witness_time = start.elapsed();
         let start = Instant::now();
@@ -1252,7 +1487,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         if rows.len() < cuts.len() + 1 {
             links.push(Link::Public(io.output.clone()));
         }
-        input = io.output;
+        input = io.output.iter().map(|&v| v as i64).collect();
     }
 
     // The chain as `verify` takes it: the segments' commitments in one, and
@@ -1264,7 +1499,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         let decoded = ChainProof::from_bytes(&bytes).map_err(|e| e.to_string())?;
         let io = stark_tinygrad_prover::model::PublicIo {
             input: first_input.iter().map(|&v| v as i32).collect(),
-            output: input.clone(),
+            output: input.iter().map(|&v| v as i8).collect(),
         };
         let start = Instant::now();
         verify_chain(&commitment, &io, &decoded)
@@ -1278,9 +1513,12 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
     // is held for that, so a model larger than this is not checked.
     let whole = build(spec)?;
     let same = (activations <= CHECK_LIMIT).then(|| {
-        ModelWitness::honest(&whole.model, &whole.input)
+        ModelWitness::honest_from_input(&whole.model, whole.input.clone(), 0, &[])
             .public_io()
             .output
+            .iter()
+            .map(|&v| v as i64)
+            .collect::<Vec<_>>()
             == input
     });
     let sum = |name: &str| rows.iter().map(|row| field(row, name)).sum::<f64>();

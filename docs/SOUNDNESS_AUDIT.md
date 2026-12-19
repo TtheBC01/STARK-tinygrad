@@ -376,6 +376,42 @@ segments into both segments' transcripts before their challenges. A proof that v
 has a circuit that computes the hash function, which is the first paper's setting, and would need this
 question asked again from the start.
 
+## Milestone 24, the operations of a text encoder
+
+Added on 2026-12-18, after the audit above, for the four operations milestone 24 put in the prover
+(arithmetizer `stark-tinygrad-air/m24`). It was done as each was built, by the same assistant, in the
+same way, and is no more independent than the rest.
+
+### The constraints
+
+| Table | Why its output is the only one |
+| --- | --- |
+| Product | Both inputs are int8 by their lookups, and the committed product is constrained to equal theirs: at most 2^14. A rescale table takes it as it takes a layer's accumulator. |
+| Rotary | The element and its partner are int8 by their lookups, at preprocessed indices; cos and sin are preprocessed, at most 2^15 − 1. The committed sum is at most 2^23. |
+| Softmax with a mask | No new constraint. A dropped key's cell has its flag off in the softmax table and in the dot check, so it is not read, not looked up, not counted, not totalled and not summed: the same as a cell past the end of a row, which the audit read. Every query keeps a key, so the total is at least 1. |
+| Embedding | The id is read from the input and the value looked up under the key `channel × vocab + id`, whose base is preprocessed. Entries are preprocessed, as an activation table's are; a padding row's multiplicity is constrained to 0. |
+
+**The statement.** A model's input may be token ids. The verifier then rejects any id that is negative
+or not below the vocabulary's size, which the commitment states, and binds the ids, the size and the
+word `ids` to the transcript before any challenge. Only embeddings may read ids, and setup refuses a
+model where anything else does. With the key's layout an id outside the vocabulary has no entry in its
+first or its last channel, so the check is a second safeguard as well as what keeps the statement
+exact.
+
+### The search for second answers
+
+`tests/test_second_answers.py` gained the product and the rotary: the rescale and saturation of their
+accumulators, with the quotient widths the package's own bounds give, at the extremes of every sign and
+at random. 108 cases of the product and 116 of the rotary, none with a second answer.
+
+### Removal checks
+
+Each new condition was removed or altered in turn, in a copy of the repository: 14 for the product, 10
+for the mask, 13 for the rotary, 16 for the embedding and ids, and 4 for the entries' parts. 53 of the
+57 were caught on the first run. Each of the other four passed because another condition refused the
+same cases, or, once, because no test used an operand of 3; each now has a case of its own, and all 57
+are caught. The details are in `NOTES.md`, a section for each step.
+
 ## What was not checked
 
 - **Stwo's cryptography**: FRI over circle codes, its lifting of short columns, and its field
