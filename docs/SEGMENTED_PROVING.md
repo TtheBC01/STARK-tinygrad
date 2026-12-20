@@ -150,7 +150,7 @@ verifier, which is why each of these is a check in the verifier with a test of i
 | Each segment's weights and wiring | Its preprocessed root, in its entry |
 | That consecutive segments fit | Each entry's output length is the next entry's input length |
 | One parameter set | Every entry has the chain's parameters |
-| A boundary's range | Its elements are int8 by their type, as public values are now |
+| A boundary's range | Its elements are int8 by their type, as public values are now; a wide boundary's (milestone 25) are 16-bit values the verifier checks against the width the commitment gives |
 | The chain commitment to the model | `check-commitment`, which recomputes it from the model's files |
 
 Security is the weakest segment's, less log2 of the number of segments: about 5 bits for 28. Against
@@ -212,7 +212,8 @@ A schema 1 file is read as it is today. Whether a chain of one is allowed, or mu
 1, is a detail to settle; the proposal is that it must be schema 1, so that one model has one form.
 
 **The chain proof**, `<run dir>/proof.bin`: its own magic and version, then the links and the segment
-proofs in order. A link is its kind, `public`, and the boundary's int8 elements. A segment proof is the
+proofs in order. A link is its kind, `public`, and the boundary's int8 elements; since milestone 25 a
+wide boundary's link is `wide`, its elements as 16-bit values, which makes the file version 2. A segment proof is the
 bytes of a `proof.bin` of today. The rule that a proof is accepted only in the one encoding of its
 contents applies to the whole file.
 

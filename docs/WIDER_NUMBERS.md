@@ -317,7 +317,7 @@ The owner accepted these results, score's 83.6% included, and asked for the prov
 
 The prover reads `stark-tinygrad-quant-v1` and proves a model with wide tensors, but for a layer
 normalization of one, which is step 4, and a chain whose boundary is wide, which is step 5. Both
-are refused with a message that says so.
+were refused with a message that said so until those steps.
 
 - **The width is a table parameter.** A rescale table and an add table saturate at the width
   they hold, so operations of different widths go to different tables. The saturate gadget is the
@@ -383,6 +383,41 @@ their own, and an operation's two tables must be of one kind, which the verifier
   be field elements that still recompose to the value the bus carries; whether some choice of them
   satisfies all eight columns of the equation in bytes with carries in range has not been searched,
   and no test refuses such a forgery. They stay, as the design has them.
+
+## Step 5: as built
+
+A chain may be cut at a wide tensor. Its segments are proved as they were; what is new is at the
+boundary between two of them.
+
+- **A segment may begin or end at a wide tensor.** Its commitment's `public_input` or
+  `public_output` has `bits`, left out where it is 8, and a segment with a wide end is of v1. So a
+  chain's commitment gives each boundary's width, and two segments fit only if the writer's width
+  is the reader's.
+- **A whole model's input and output stay int8**, or its input token ids, as the spec says. Setting
+  up a single model refuses a wide end, and a chain's commitment refuses one at the chain's ends.
+- **The verifier checks a wide public value against its width**, as it always checked an int8 input.
+  For a segment's output this is also proved, by the lookup of what wrote it. For a segment's
+  input it is not: a test proves the segment after a boundary of 12 bits on an input of 2,048, and
+  the proof is accepted but for this check.
+- **The transcript binds a wide public tensor with its width**: the word `wide`, the width, and
+  each value in 16 bits. Int8 values are bound as before.
+- **A chain's proof holds a wide boundary as a `Wide` link**, its elements as 16-bit values, which
+  makes the file version 2. A chain whose boundaries are all int8 keeps version 1 and its bytes. The
+  verifier refuses a boundary in the other form than its width's, even where its values would fit,
+  and a value past its width.
+- **`io.npz`** holds a wide public tensor as int16, read only inside its width, and `witness.npz` a
+  wide input the same way. `st.segment` and `st.run_chain` already handled wide boundaries, from
+  step 1.
+- **The tests** prove chains with boundaries of 12 and 16 bits, in Rust and through the package's
+  own functions, and refuse: a wide boundary given as int8, both where its values are cut and
+  where they fit; an int8 boundary given as 16-bit values; a value past a boundary's width, at the
+  chain and at each segment alone; a segment proved on an input past its width; a commitment whose
+  widths do not fit, or whose chain ends are wide; a segment's commitment with another width for an
+  end, which its values fit; a proof whose version is not its boundaries'; and an `io.npz` of the
+  wrong type or past a width.
+- **Each condition removed in turn.** Of 21, 20 are each caught by a test. The one that is not is
+  the word `wide` in the transcript: the commitment fixes each end's width, so no statement can be
+  read in the other form, and the word is there only to keep the two encodings apart. It stays.
 
 ## The wide layer normalization's constraints
 
@@ -509,7 +544,8 @@ than 8 bits, as every other range check of the prover is.
   the `layer_norm` and `root` tables with `wide: true`. A chain's commitment
   gives each boundary's width.
 - **`proof.bin`**: unchanged for one model. A chain's proof holds a boundary of a wide tensor as
-  16-bit values, which takes its format from version 1 to 2.
+  16-bit values, which takes its format from version 1 to 2. As built, a chain proof whose
+  boundaries are all int8 stays at version 1, so its bytes are as they were.
 - **The arithmetizer's name** moves, once, as in every milestone that touched the constraints.
 
 ## What it costs

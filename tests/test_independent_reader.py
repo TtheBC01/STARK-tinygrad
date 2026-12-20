@@ -19,6 +19,7 @@ import pytest
 from tinygrad import Tensor
 
 import stark_tinygrad as st
+from stark_tinygrad.chain import part_dir
 
 
 def evaluate(model_dir, x):
@@ -438,6 +439,63 @@ def test_the_prover_proves_a_layer_normalization_of_a_wide_tensor(prover_binary,
         assert verdict is accepted
 
 
+def test_a_chain_with_wide_boundaries_is_set_up_proved_and_verified(prover_binary, tmp_path):
+    """A chain cut at a tensor of 12 bits and at one of 16: each boundary is
+    a segment's wide output and the next one's wide input, and is checked
+    against its width where it is read."""
+    rng = np.random.default_rng(5)
+
+    def conv(input_bits, bits):
+        weight = rng.integers(-128, 128, size=(6, 6, 1, 1)).astype(np.int8)
+        bias = rng.integers(-5000, 5000, size=6).astype(np.int32)
+        return st.ConvParams(weight, bias, 3 if bits > 8 else 9, input_bits=input_bits, bits=bits)
+
+    convs = [conv(8, 12), conv(12, 16), conv(16, 8)]
+    table = st.relu_table()
+
+    def model(x):
+        h = st.conv2d(st.conv2d(x, convs[0]), convs[1])
+        return st.activation(st.conv2d(h, convs[2]), table)
+
+    description = st.export(model, (6, 3, 3))
+    boundaries = [op.output for op in description.ops[:2]]
+    assert [description.bits[name] for name in boundaries] == [12, 16]
+    chain = st.segment(description, cuts=boundaries)
+    prover = st.Prover(prover_binary)
+    model_dir, run_dir = tmp_path / "model", tmp_path / "run"
+    commitment = st.setup(chain, model_dir, parameters="insecure-test", prover=prover)
+    stated = json.loads(commitment.read_text())
+    widths = [[s["public_input"].get("bits", 8), s["public_output"].get("bits", 8)] for s in stated["segments"]]
+    assert widths == [[8, 12], [12, 16], [16, 8]]
+    assert stated["quantization"] == "stark-tinygrad-quant-v1"
+    assert st.check_commitment(commitment, model_dir, prover=prover)
+    x = rng.integers(-128, 128, size=(6, 3, 3)).astype(np.int8)
+    y = st.run_chain(chain, Tensor(x), run_dir).numpy().reshape(-1)
+    assert np.array_equal(y, st.evaluate_batch(description, x[None])[0].reshape(-1))
+    with np.load(part_dir(run_dir, 1, 3) / "io.npz") as io:
+        values = io[boundaries[0]]
+        assert values.dtype == np.int16 and np.abs(values).max() > 127
+    proof = st.prove_chain(model_dir, run_dir, prover=prover)
+    assert proof.read_bytes()[:5] == b"STGC\x02"
+    for output, accepted in [(y, True), (y ^ 1, False)]:
+        verdict = st.verify(commitment, public_input=x, public_output=output, proof=proof, prover=prover)
+        assert verdict is accepted
+
+    # The boundary in a segment's io.npz as int8, and past its width: the
+    # prover reads neither.
+    io_path = part_dir(run_dir, 1, 3) / "io.npz"
+    with np.load(io_path) as io:
+        arrays = {name: io[name] for name in io.files}
+    for changed, message in [
+        (arrays[boundaries[0]].astype(np.int8), "has element type I8, expected I16"),
+        (np.where(np.arange(len(values)) == 0, 2048, values).astype(np.int16), "12 bits wide, and holds 2048"),
+    ]:
+        np.savez(io_path, **{**arrays, boundaries[0]: changed})
+        (part_dir(run_dir, 1, 3) / "proof.bin").unlink(missing_ok=True)
+        with pytest.raises(st.ProverError, match=message):
+            st.prove_chain(model_dir, run_dir, prover=prover)
+
+
 @pytest.mark.parametrize(
     "change, message",
     [
@@ -445,6 +503,8 @@ def test_the_prover_proves_a_layer_normalization_of_a_wide_tensor(prover_binary,
         # width changed alone is another model: each operation takes the
         # widths of the tensors it reads and writes.
         (lambda c: (c["tensors"][2].update(bits=12), c["operations"][1].pop("table")), "output is int8"),
+        # A whole model's input is int8 too; a segment's may be wide.
+        (lambda c: c["tensors"][0].update(bits=12), "input is int8"),
         (lambda c: c["tensors"][1].update(bits=8), "a wide tensor is 9 to 16 bits"),
         (lambda c: c["tensors"][1].update(bits=17), "a wide tensor is 9 to 16 bits"),
         (lambda c: c["tensors"][1].pop("bits"), "has an activation table"),

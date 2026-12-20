@@ -2662,6 +2662,21 @@ fn check_dense_wiring(wiring: &MacWiring, n_in: usize, n_out: usize) -> Result<(
     Ok(())
 }
 
+/// The model's input and its length: the first tensor read that no operation
+/// has written. That is what the first operation reads, unless it is a
+/// constant.
+fn input_of(ops: &[Op]) -> Option<(&str, usize)> {
+    let mut written: Vec<&str> = Vec::new();
+    for op in ops {
+        let mut reads = op.input_names().into_iter().zip(op.input_lens());
+        if let Some(found) = reads.find(|(name, _)| !written.contains(name)) {
+            return Some(found);
+        }
+        written.push(op.output());
+    }
+    None
+}
+
 /// The model: operations in the order they run. Each reads the model's input
 /// or the output of an earlier operation, a tensor may be read more than
 /// once, and the last operation's output is the model's.
@@ -2676,7 +2691,8 @@ pub struct Model {
     /// The element count of each tensor.
     tensor_lens: Vec<usize>,
     /// The width of each tensor: 8 for int8, 9 to 16 for a wide tensor. The
-    /// model's input and output are int8, or the input is token ids.
+    /// input and output of a whole model are int8, or the input is token ids;
+    /// a segment of a chain may begin or end at a wide tensor.
     tensor_bits: Vec<u32>,
     /// The name of tensor 0.
     input_name: String,
@@ -2686,26 +2702,22 @@ pub struct Model {
 }
 
 impl Model {
-    /// Checks that the operations form a model.
+    /// Checks that the operations form a model, whose input is int8 or
+    /// token ids.
     pub fn new<T: Into<Op>>(ops: Vec<T>) -> Result<Self, ModelError> {
+        Self::reading(ops, INT8_BITS)
+    }
+
+    /// Checks that the operations form a model whose input is `input_bits`
+    /// bits wide: 8, or 9 to 16 for a segment of a chain that begins at a
+    /// wide tensor.
+    pub fn reading<T: Into<Op>>(ops: Vec<T>, input_bits: u32) -> Result<Self, ModelError> {
+        check_bits("the model's input", input_bits)?;
         let ops: Vec<Op> = ops.into_iter().map(Into::into).collect();
         if ops.is_empty() || ops.len() > MAX_OPS {
             return err(format!("a model has between 1 and {MAX_OPS} operations"));
         }
-        // The model's input is the first tensor read that no operation has
-        // written. That is what the first operation reads, unless it is a
-        // constant.
-        let mut written: Vec<&str> = Vec::new();
-        let mut found = None;
-        for op in &ops {
-            let mut reads = op.input_names().into_iter().zip(op.input_lens());
-            found = reads.find(|(name, _)| !written.contains(name));
-            if found.is_some() {
-                break;
-            }
-            written.push(op.output());
-        }
-        let Some((input_name, input_len)) = found else {
+        let Some((input_name, input_len)) = input_of(&ops) else {
             return err("a model must read its input");
         };
         // Every proof has a table for the activations, and a model that only
@@ -2715,7 +2727,7 @@ impl Model {
         }
         let mut names: Vec<&str> = vec![input_name];
         let mut tensor_lens = vec![input_len];
-        let mut tensor_bits = vec![INT8_BITS];
+        let mut tensor_bits = vec![input_bits];
         let mut inputs = Vec::with_capacity(ops.len());
         let mut read = vec![false; ops.len() + 1];
         for op in &ops {
@@ -2783,13 +2795,6 @@ impl Model {
             names.push(op.output());
             tensor_lens.push(op.n_out());
             tensor_bits.push(bits);
-        }
-        // The verifier reads a model's output as int8.
-        if let Some(&bits) = tensor_bits.last().filter(|&&bits| bits != INT8_BITS) {
-            return err(format!(
-                "a model's output is int8, and {:?} is {bits} bits wide",
-                names[ops.len()]
-            ));
         }
         let mut op_names: Vec<&str> = ops.iter().map(Op::name).collect();
         for list in [&mut names.clone(), &mut op_names] {
@@ -2901,6 +2906,27 @@ impl Model {
 
     pub fn n_in(&self) -> usize {
         self.tensor_lens[0]
+    }
+
+    /// The width of the model's input: 8, or more for a segment that begins
+    /// at a wide tensor. Token ids are counted as 8.
+    pub fn input_bits(&self) -> u32 {
+        self.tensor_bits[0]
+    }
+
+    /// The width of the model's output: 8, or more for a segment that ends
+    /// at a wide tensor.
+    pub fn output_bits(&self) -> u32 {
+        self.tensor_bits[self.ops.len()]
+    }
+
+    /// How the model's public values are read.
+    pub fn widths(&self) -> crate::commitment::PublicWidths {
+        crate::commitment::PublicWidths {
+            vocab: self.vocab,
+            input_bits: self.input_bits(),
+            output_bits: self.output_bits(),
+        }
     }
 
     pub fn n_out(&self) -> usize {
@@ -3847,7 +3873,9 @@ impl Model {
                 }
             }
         }
-        let model = Self::new(ops)?;
+        // A segment of a chain may begin at a wide tensor, and says so.
+        let input_bits = input_of(&ops).map_or(INT8_BITS, |(name, _)| bits_of(name));
+        let model = Self::reading(ops, input_bits)?;
 
         // The tensor list must declare exactly the model's tensors, each
         // with the shape its operation gives it.
@@ -3916,25 +3944,26 @@ impl Model {
 
 /// The public statement of one inference: the model's input and the output
 /// the prover claims for it. The input is int8 values, or token ids for a
-/// model whose input is ids.
+/// model whose input is ids. A segment of a chain may begin or end at a wide
+/// tensor, whose values are of its width.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicIo {
     pub input: Vec<i32>,
-    pub output: Vec<i8>,
+    pub output: Vec<i32>,
 }
 
 impl PublicIo {
-    /// Reads `io.npz`. The output must be int8 by element type, which is the
-    /// range check on it, and so must the input, unless `vocab` says it is
-    /// token ids: then it is int32, each id at least 0 and below `vocab`. Both
-    /// must have the given lengths.
+    /// Reads `io.npz`. A tensor of 8 bits must be int8 by element type, which
+    /// is the range check on it, and one of 9 to 16 bits int16 and inside its
+    /// width; unless `vocab` says the input is token ids: then it is int32,
+    /// each id at least 0 and below `vocab`. Both must have the given lengths.
     pub fn load(
         path: &Path,
-        (input, input_len, vocab): (&str, usize, Option<usize>),
-        output: (&str, usize),
+        (input, input_len, vocab, input_bits): (&str, usize, Option<usize>, u32),
+        (output, output_len, output_bits): (&str, usize, u32),
     ) -> Result<Self, ModelError> {
         let mut io = Npz::open(path)?;
-        io.require_keys(&[input.to_string(), output.0.to_string()])?;
+        io.require_keys(&[input.to_string(), output.to_string()])?;
         let mut read = |name: &str, len: usize, dtype| -> Result<Vec<i64>, ModelError> {
             let array = io.array(name, dtype)?;
             if array.shape != [len] {
@@ -3942,6 +3971,23 @@ impl PublicIo {
             }
             Ok(array.data)
         };
+        // A tensor of 8 bits is int8, which is its range check, and a wide
+        // one int16, checked against its width.
+        let dtype = |bits: u32| match bits {
+            INT8_BITS => DType::I8,
+            _ => DType::I16,
+        };
+        let within = |name: &str, bits: u32, values: Vec<i64>| -> Result<Vec<i64>, ModelError> {
+            let (low, high) = bits_range(bits);
+            if let Some(v) = values.iter().find(|&&v| !(low..=high).contains(&v)) {
+                return err(format!(
+                    "public tensor {name:?} is {bits} bits wide, and holds {v}"
+                ));
+            }
+            Ok(values)
+        };
+        check_bits(input, input_bits)?;
+        check_bits(output, output_bits)?;
         let input = match vocab {
             Some(vocab) => {
                 let ids = read(input, input_len, DType::I32)?;
@@ -3952,14 +3998,21 @@ impl PublicIo {
                 }
                 ids
             }
-            None => read(input, input_len, DType::I8)?,
+            None => within(
+                input,
+                input_bits,
+                read(input, input_len, dtype(input_bits))?,
+            )?,
         };
+        let output = within(
+            output,
+            output_bits,
+            read(output, output_len, dtype(output_bits))?,
+        )?;
+        let narrow = |values: Vec<i64>| values.into_iter().map(|v| v as i32).collect();
         Ok(Self {
-            input: input.iter().map(|&v| v as i32).collect(),
-            output: read(output.0, output.1, DType::I8)?
-                .iter()
-                .map(|&v| v as i8)
-                .collect(),
+            input: narrow(input),
+            output: narrow(output),
         })
     }
 }
@@ -4308,7 +4361,7 @@ impl ModelWitness {
         let last = &self.layers[self.layers.len() - 1];
         PublicIo {
             input: self.x.iter().map(|&v| v as i32).collect(),
-            output: last.y.iter().map(|&v| v as i8).collect(),
+            output: last.y.iter().map(|&v| v as i32).collect(),
         }
     }
 
@@ -4356,10 +4409,11 @@ impl ModelWitness {
             }
             Ok(array.data)
         };
-        // Token ids are int32, and int8 values int8.
-        let input_type = match model.vocab() {
-            Some(_) => DType::I32,
-            None => DType::I8,
+        // Token ids are int32, int8 values int8, and a wide input int16.
+        let input_type = match (model.vocab(), model.input_bits()) {
+            (Some(_), _) => DType::I32,
+            (None, INT8_BITS) => DType::I8,
+            (None, _) => DType::I16,
         };
         let x = read(model.input_name().to_string(), input_type, model.n_in())?;
         let mut layers = Vec::with_capacity(model.ops.len());
@@ -5940,5 +5994,57 @@ mod tests {
         assert_eq!(model.read_counts(1), [2, 2]);
         assert_eq!(model.read_counts(2), [0, 0, 0, 1, 1, 0, 0, 0, 1, 1]);
         assert_eq!(model.read_counts(3), [2; 4]);
+    }
+
+    /// `io.npz` holds each public tensor at its width: int8 for 8 bits,
+    /// int16 inside the width for 9 to 16, int32 for token ids.
+    #[test]
+    fn public_values_are_read_at_their_widths() {
+        use crate::npy::testing::{encode_ints, encode_npz};
+        let dir = std::env::temp_dir().join(format!("stark-tinygrad-io-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("io.npz");
+        let write = |x: (DType, &[i64]), y: (DType, &[i64])| {
+            let bytes = encode_npz(
+                &[
+                    ("x", encode_ints(x.0, &[x.1.len()], x.1)),
+                    ("y", encode_ints(y.0, &[y.1.len()], y.1)),
+                ],
+                zip::CompressionMethod::Stored,
+            );
+            std::fs::write(&path, bytes).unwrap();
+        };
+        let load = |input_bits, output_bits| {
+            PublicIo::load(&path, ("x", 3, None, input_bits), ("y", 2, output_bits))
+        };
+        // A wide input and a wide output, at the edges of their widths.
+        write(
+            (DType::I16, &[-2048, 2047, 5]),
+            (DType::I16, &[-32768, 32767]),
+        );
+        let io = load(12, 16).unwrap();
+        assert_eq!(
+            (io.input, io.output),
+            (vec![-2048, 2047, 5], vec![-32768, 32767])
+        );
+        // Past a width.
+        assert!(load(11, 16)
+            .unwrap_err()
+            .0
+            .contains("11 bits wide, and holds -2048"));
+        write((DType::I16, &[1, 2, 3]), (DType::I16, &[-4097, 0]));
+        assert!(load(12, 13).unwrap_err().0.contains("holds -4097"));
+        assert!(load(12, 14).is_ok());
+        // Int8 values where a tensor is wide, and int16 where it is int8.
+        write((DType::I8, &[1, 2, 3]), (DType::I16, &[0, 0]));
+        assert!(load(12, 12).is_err());
+        assert!(load(8, 12).is_ok());
+        write((DType::I16, &[1, 2, 3]), (DType::I8, &[0, 0]));
+        assert!(load(12, 12).is_err());
+        assert!(load(8, 8).is_err());
+        assert!(load(12, 8).is_ok());
+        // A width outside the spec.
+        assert!(load(17, 8).unwrap_err().0.contains("bits wide"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

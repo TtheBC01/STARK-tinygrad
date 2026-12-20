@@ -158,8 +158,8 @@ fn read_io(
 ) -> Result<PublicIo, String> {
     PublicIo::load(
         path,
-        (&input.name, input.len, input.vocab),
-        (&output.name, output.len),
+        (&input.name, input.len, input.vocab, input.bits),
+        (&output.name, output.len, output.bits),
     )
     .map_err(|e| e.to_string())
 }
@@ -217,19 +217,35 @@ fn segment_dirs(model_dir: &Path) -> Result<Option<Vec<PathBuf>>, String> {
     Ok(Some(dirs))
 }
 
-/// Sets up the model in `model_dir` and writes its `commitment.json`.
+/// Sets up the model in `model_dir` and writes its `commitment.json`. A
+/// whole model reads and writes int8, or reads token ids; a segment of a
+/// chain may begin or end at a wide tensor.
 #[cfg(feature = "prover")]
 fn setup_model(
     model_dir: &Path,
     params: &str,
     matmul: stark_tinygrad_prover::model::Matmul,
+    segment: bool,
 ) -> Result<Commitment, String> {
-    use stark_tinygrad_prover::model::Model;
+    use stark_tinygrad_prover::model::{Model, INT8_BITS};
     use stark_tinygrad_prover::prove::setup;
 
     let model = Model::load(model_dir)
         .map_err(|e| e.to_string())?
         .with_matmul(matmul);
+    if !segment {
+        for (what, name, bits) in [
+            ("input", model.input_name(), model.input_bits()),
+            ("output", model.output_name(), model.output_bits()),
+        ] {
+            if bits != INT8_BITS {
+                return Err(format!(
+                    "a model's {what} is int8, and {name:?} is {bits} bits wide; a segment of \
+                     a chain may begin or end at a wide tensor"
+                ));
+            }
+        }
+    }
     let commitment = setup(&model, params)?;
     write_json(&model_dir.join("commitment.json"), &commitment)?;
     Ok(commitment)
@@ -262,7 +278,7 @@ fn cmd_setup(args: &Args) -> ExitCode {
     let dirs = match segment_dirs(model_dir) {
         Ok(Some(dirs)) => dirs,
         Ok(None) => {
-            return match setup_model(model_dir, params, matmul) {
+            return match setup_model(model_dir, params, matmul, false) {
                 Ok(_) => ExitCode::from(EXIT_OK),
                 Err(e) => fail(e),
             }
@@ -272,7 +288,7 @@ fn cmd_setup(args: &Args) -> ExitCode {
     // One segment at a time: each is set up, written and let go.
     let mut commitments = Vec::with_capacity(dirs.len());
     for (index, dir) in dirs.iter().enumerate() {
-        match setup_model(dir, params, matmul) {
+        match setup_model(dir, params, matmul, true) {
             Ok(commitment) => {
                 let cells: u64 = size(&commitment.tables).cells.iter().sum();
                 println!(
@@ -351,8 +367,13 @@ fn prove_model(
         // the two disagree the prover still runs; the proof will not verify.
         let io = PublicIo::load(
             &run_dir.join("io.npz"),
-            (model.input_name(), model.n_in(), model.vocab()),
-            (model.output_name(), model.n_out()),
+            (
+                model.input_name(),
+                model.n_in(),
+                model.vocab(),
+                model.input_bits(),
+            ),
+            (model.output_name(), model.n_out(), model.output_bits()),
         )
         .map_err(|e| fail(e.to_string()))?;
         let path = run_dir.join("proof.bin");
@@ -384,18 +405,17 @@ fn chain_proof(chain: &ChainCommitment, run_dir: &Path) -> Result<ChainProof, St
     let n = chain.segments.len();
     let mut links = Vec::with_capacity(n - 1);
     let mut proofs = Vec::with_capacity(n);
-    let mut previous: Option<Vec<i8>> = None;
+    let mut previous: Option<Vec<i32>> = None;
     for (index, segment) in chain.segments.iter().enumerate() {
         let dir = run_dir.join("segments").join(segment_name(index));
         let (input, output) = (&segment.public_input, &segment.public_output);
         let io = PublicIo::load(
             &dir.join("io.npz"),
-            (&input.name, input.len, input.vocab),
-            (&output.name, output.len),
+            (&input.name, input.len, input.vocab, input.bits),
+            (&output.name, output.len, output.bits),
         )
         .map_err(|e| e.to_string())?;
-        let widened = |values: &[i8]| -> Vec<i32> { values.iter().map(|&v| v as i32).collect() };
-        if previous.is_some_and(|previous| widened(&previous) != io.input) {
+        if previous.is_some_and(|previous| previous != io.input) {
             return Err(format!(
                 "segment {}'s input is not segment {}'s output",
                 segment_name(index),
@@ -405,7 +425,8 @@ fn chain_proof(chain: &ChainCommitment, run_dir: &Path) -> Result<ChainProof, St
         let path = dir.join("proof.bin");
         proofs.push(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?);
         if index < n - 1 {
-            links.push(Link::Public(io.output.clone()));
+            // io.npz was read inside the boundary's width.
+            links.push(Link::of(&io.output, output.bits).expect("read inside its width"));
         }
         previous = Some(io.output);
     }

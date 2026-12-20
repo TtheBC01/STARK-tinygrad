@@ -5,7 +5,7 @@ use stwo::core::fields::m31::P;
 use stwo::core::pcs::PcsConfig;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 
-use crate::air::{bus_entries, TableSpec, ENTRIES_LOG_PART};
+use crate::air::{bus_entries, int8_bits, is_int8_bits, TableSpec, ENTRIES_LOG_PART};
 use crate::model::{
     Matmul, ARITHMETIZER, FIELD, INT8_BITS, MAX_BITS, MAX_INPUT_SHIFT, MAX_LOG_TABLE_SIZE, MAX_OPS,
     MAX_POOL_WINDOW, MAX_RESCALE_BITS, MAX_SHIFTED_BITS, MAX_SOFTMAX_KEYS, QUANTIZATION,
@@ -51,6 +51,11 @@ pub struct PublicTensor {
     /// output always is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocab: Option<usize>,
+    /// Its width: 8, which is left out, or 9 to 16 for the input or output
+    /// of a segment of a chain that begins or ends at a wide tensor. The
+    /// verifier accepts each value only inside it.
+    #[serde(default = "int8_bits", skip_serializing_if = "is_int8_bits")]
+    pub bits: u32,
 }
 
 /// Facts about an operation, for people reading the file. Verification does
@@ -133,6 +138,15 @@ impl Commitment {
             if tensor.len == 0 || tensor.len > 1 << MAX_LOG_TABLE_SIZE {
                 return Err(format!("public tensor {:?} has a bad length", tensor.name));
             }
+            if !(INT8_BITS..=MAX_BITS).contains(&tensor.bits) {
+                return Err(format!(
+                    "public tensor {:?} is {INT8_BITS} to {MAX_BITS} bits wide, not {}",
+                    tensor.name, tensor.bits
+                ));
+            }
+        }
+        if self.public_input.vocab.is_some() && self.public_input.bits != INT8_BITS {
+            return Err("token ids are not a wide tensor".into());
         }
         if self.public_input.name == self.public_output.name {
             return Err("the public input and output must have different names".into());
@@ -150,14 +164,58 @@ impl Commitment {
             return Err("a model's output is int8, not token ids".into());
         }
         validate_tables(&self.tables)?;
-        let want = quantization_of(&self.tables);
+        let want = statement_quantization(&self.tables, self.widths());
         if self.quantization != want {
             return Err(format!(
-                "quantization is {:?}, and these tables are of {want:?}",
+                "quantization is {:?}, and these tables and public tensors are of {want:?}",
                 self.quantization
             ));
         }
         validate_bus_entries(&self.tables, self.public_input.len + self.public_output.len)
+    }
+}
+
+impl Commitment {
+    /// How the statement's public values are read.
+    pub fn widths(&self) -> PublicWidths {
+        PublicWidths {
+            vocab: self.public_input.vocab,
+            input_bits: self.public_input.bits,
+            output_bits: self.public_output.bits,
+        }
+    }
+}
+
+/// How a statement's public values are read: whether the input is token
+/// ids, of which vocabulary, and the width of each of the two tensors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicWidths {
+    pub vocab: Option<usize>,
+    pub input_bits: u32,
+    pub output_bits: u32,
+}
+
+impl PublicWidths {
+    /// A model's: int8 values or token ids in, int8 values out.
+    pub const fn int8(vocab: Option<usize>) -> Self {
+        Self {
+            vocab,
+            input_bits: INT8_BITS,
+            output_bits: INT8_BITS,
+        }
+    }
+
+    pub const fn is_wide(&self) -> bool {
+        self.input_bits > INT8_BITS || self.output_bits > INT8_BITS
+    }
+}
+
+/// The quantization spec a statement is of: v1 where its tables are, or
+/// where its input or output is wide, which only a segment of a chain's is.
+pub fn statement_quantization(tables: &[TableSpec], widths: PublicWidths) -> &'static str {
+    match widths.is_wide() {
+        true => QUANTIZATION_V1,
+        false => quantization_of(tables),
     }
 }
 
@@ -769,11 +827,13 @@ mod tests {
                 name: "x".into(),
                 len: 8,
                 vocab: None,
+                bits: INT8_BITS,
             },
             public_output: PublicTensor {
                 name: "y".into(),
                 len: 8,
                 vocab: None,
+                bits: INT8_BITS,
             },
             tables: vec![
                 TableSpec::Input { log_size: 4 },
@@ -928,6 +988,45 @@ mod tests {
         assert!(c.validate().unwrap_err().contains("quantization"));
         assert_eq!(quantization_of(&sample().tables), QUANTIZATION);
         assert_eq!(quantization_of(&wide_sample(13).tables), QUANTIZATION_V1);
+    }
+
+    /// A public tensor's width: 8, left out of the file, or 9 to 16, which
+    /// makes the commitment one of v1. Token ids are never wide.
+    #[test]
+    fn a_public_tensors_width_is_in_the_spec_and_names_v1() {
+        let json = serde_json::to_string(&sample()).unwrap();
+        assert!(!json.contains("\"bits\""), "{json}");
+        for input in [true, false] {
+            let with = |bits| {
+                let mut c = sample();
+                let tensor = match input {
+                    true => &mut c.public_input,
+                    false => &mut c.public_output,
+                };
+                tensor.bits = bits;
+                c
+            };
+            for bits in [9, 12, 16] {
+                let mut c = with(bits);
+                assert!(c.validate().unwrap_err().contains("quantization"), "{bits}");
+                c.quantization = QUANTIZATION_V1.into();
+                c.validate().unwrap();
+                let json = serde_json::to_string(&c).unwrap();
+                assert!(json.contains(&format!("\"bits\":{bits}")), "{json}");
+                assert_eq!(serde_json::from_str::<Commitment>(&json).unwrap(), c);
+            }
+            for bits in [0, 7, 17, u32::MAX] {
+                let mut c = with(bits);
+                c.quantization = QUANTIZATION_V1.into();
+                assert!(c.validate().unwrap_err().contains("bits wide"), "{bits}");
+            }
+        }
+        let mut c = sample();
+        c.public_input.vocab = Some(10);
+        c.validate().unwrap();
+        c.public_input.bits = 12;
+        c.quantization = QUANTIZATION_V1.into();
+        assert!(c.validate().unwrap_err().contains("token ids"));
     }
 
     #[test]

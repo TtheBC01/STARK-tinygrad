@@ -1422,6 +1422,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
 
     let mut input = built.input;
     let first_input = input.clone();
+    let mut input_bits = stark_tinygrad_prover::model::INT8_BITS;
     let mut rows = Vec::new();
     let mut first_op = 0;
     let (mut commitments, mut links, mut proofs) = (Vec::new(), Vec::new(), Vec::new());
@@ -1429,7 +1430,9 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         let count = ops.len();
         reset_peak();
         let resident = status_kb("VmRSS:").map(|kb| kb as f64 / 1024.0);
-        let model = Model::new(ops).map_err(|e| format!("a segment: {e:?}"))?;
+        // A segment after a wide boundary reads it as wide.
+        let model = Model::reading(ops, input_bits).map_err(|e| format!("a segment: {e:?}"))?;
+        input_bits = model.output_bits();
         let start = Instant::now();
         let witness = ModelWitness::honest_from_input(&model, input.clone(), 0, &[]);
         let io = witness.public_io();
@@ -1483,10 +1486,13 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         }));
         first_op += count;
         proofs.push(proof.to_bytes());
-        commitments.push(commitment);
         if rows.len() < cuts.len() + 1 {
-            links.push(Link::Public(io.output.clone()));
+            links.push(
+                Link::of(&io.output, commitment.public_output.bits)
+                    .ok_or("a boundary is outside its width")?,
+            );
         }
+        commitments.push(commitment);
         input = io.output.iter().map(|&v| v as i64).collect();
     }
 
@@ -1499,7 +1505,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         let decoded = ChainProof::from_bytes(&bytes).map_err(|e| e.to_string())?;
         let io = stark_tinygrad_prover::model::PublicIo {
             input: first_input.iter().map(|&v| v as i32).collect(),
-            output: input.iter().map(|&v| v as i8).collect(),
+            output: input.iter().map(|&v| v as i32).collect(),
         };
         let start = Instant::now();
         verify_chain(&commitment, &io, &decoded)

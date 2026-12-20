@@ -75,7 +75,8 @@ impl Fixture {
 /// `numpy.savez` would write it.
 fn npz(io: &PublicIo) -> Vec<u8> {
     let input: Vec<i8> = io.input.iter().map(|&v| v as i8).collect();
-    npz_named(("x", &input), ("y", &io.output))
+    let output: Vec<i8> = io.output.iter().map(|&v| v as i8).collect();
+    npz_named(("x", &input), ("y", &output))
 }
 
 /// The same, with the arrays' names given.
@@ -260,11 +261,11 @@ impl ChainFixture {
             let proof = prove(&model, commitment.config, &io, &traces).unwrap();
             proofs.push(proof.to_bytes());
             if k == 0 {
-                links.push(Link::Public(io.output.clone()));
+                links.push(Link::of(&io.output, 8).unwrap());
                 first_proof = Some(proof);
             }
             commitments.push(commitment);
-            input = io.output;
+            input = io.output.iter().map(|&v| v as i8).collect();
         }
         let dir = std::env::temp_dir().join(format!(
             "stark-tinygrad-cli-chain-{}-{name}",
@@ -285,7 +286,9 @@ impl ChainFixture {
             "first.json",
             serde_json::to_string(&first).unwrap().as_bytes(),
         );
-        let Link::Public(boundary) = &proof.links[0];
+        let Link::Public(boundary) = &proof.links[0] else {
+            unreachable!("the boundary is int8")
+        };
         write("first.npz", &npz_named(("t0", &x), ("t1", boundary)));
         let first_proof = first_proof.unwrap();
         Self {
@@ -322,7 +325,9 @@ fn a_chain_is_verified_by_the_same_command() {
 
     // A boundary changed: the segment that wrote it refuses it.
     let mut proof = f.proof.clone();
-    let Link::Public(values) = &mut proof.links[0];
+    let Link::Public(values) = &mut proof.links[0] else {
+        unreachable!("the boundary is int8")
+    };
     values[0] ^= 1;
     let (status, stdout) = f.verify("commitment.json", "io.npz", &proof.to_bytes());
     assert_eq!(status, Some(1), "{stdout}");

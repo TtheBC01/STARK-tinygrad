@@ -300,11 +300,11 @@ pub const LOG_BYTE_TABLE: u32 = 8;
 /// it is in the table's preprocessed columns, under the root.
 /// The width of an int8 tensor: what a table's width is when the
 /// commitment does not say.
-const fn int8_bits() -> u32 {
+pub(crate) const fn int8_bits() -> u32 {
     INT8_BITS
 }
 
-fn is_int8_bits(bits: &u32) -> bool {
+pub(crate) fn is_int8_bits(bits: &u32) -> bool {
     *bits == INT8_BITS
 }
 

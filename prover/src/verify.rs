@@ -16,8 +16,8 @@ use stwo::core::verifier::{verify as stwo_verify, VerificationError};
 use stwo_constraint_framework::Relation;
 
 use crate::air::{bus, column_log_sizes, components, Bus, Challenges, TableSpec};
-use crate::commitment::{n_ops, quantization_of, Commitment, STATEMENT};
-use crate::model::{PublicIo, ARITHMETIZER};
+use crate::commitment::{n_ops, statement_quantization, Commitment, PublicWidths, STATEMENT};
+use crate::model::{bits_range, PublicIo, ARITHMETIZER, INT8_BITS};
 use crate::util::{checked_inverse, felt, m31};
 
 /// Number of Merkle roots in a proof: preprocessed, main trace, interaction
@@ -184,8 +184,9 @@ pub enum VerifyError {
     RootMismatch,
     /// The public input or output does not have the committed length.
     PublicValueShape,
-    /// A public input value is outside its range: an int8, or a token id
-    /// below the committed vocabulary's size.
+    /// A public value is outside its range: its tensor's width, int8 unless
+    /// the commitment says it is wide, or for a token id below the committed
+    /// vocabulary's size.
     PublicValueRange,
     /// A field element in the proof is not in canonical form.
     NonCanonicalFieldElement,
@@ -210,9 +211,7 @@ impl fmt::Display for VerifyError {
             VerifyError::PublicValueShape => {
                 f.write_str("the public input or output has the wrong length")
             }
-            VerifyError::PublicValueRange => {
-                f.write_str("a public input value is outside its range")
-            }
+            VerifyError::PublicValueRange => f.write_str("a public value is outside its range"),
             VerifyError::NonCanonicalFieldElement => {
                 f.write_str("proof holds a field element that is not in canonical form")
             }
@@ -242,15 +241,33 @@ fn mix_int8(channel: &mut Blake2sChannel, values: &[i8]) {
     channel.mix_u32s(&values.iter().map(|&v| v as u8 as u32).collect::<Vec<_>>());
 }
 
-/// The public input: int8 values as an output is mixed, or token ids, each
-/// whole, after the word `ids` and the vocabulary's size, so that one kind is
-/// never read as the other.
-fn mix_input(channel: &mut Blake2sChannel, values: &[i32], vocab: Option<usize>) {
-    match vocab {
-        None => mix_int8(
+/// The values of a wide tensor: the word `wide` and the width, then each
+/// value as 16 bits, so that they are never read as int8 values or ids.
+fn mix_wide(channel: &mut Blake2sChannel, values: &[i32], bits: u32) {
+    mix_text(channel, "wide");
+    channel.mix_u64(bits as u64);
+    channel.mix_u64(values.len() as u64);
+    channel.mix_u32s(&values.iter().map(|&v| v as u16 as u32).collect::<Vec<_>>());
+}
+
+/// A public tensor of int8 values or of a wide tensor's. Int8 values are
+/// mixed as they were before tensors had widths.
+fn mix_values(channel: &mut Blake2sChannel, values: &[i32], bits: u32) {
+    match bits {
+        INT8_BITS => mix_int8(
             channel,
             &values.iter().map(|&v| v as i8).collect::<Vec<_>>(),
         ),
+        _ => mix_wide(channel, values, bits),
+    }
+}
+
+/// The public input: values as an output's are mixed, or token ids, each
+/// whole, after the word `ids` and the vocabulary's size, so that one kind is
+/// never read as the other.
+fn mix_input(channel: &mut Blake2sChannel, values: &[i32], widths: PublicWidths) {
+    match widths.vocab {
+        None => mix_values(channel, values, widths.input_bits),
         Some(vocab) => {
             mix_text(channel, "ids");
             channel.mix_u64(vocab as u64);
@@ -260,16 +277,26 @@ fn mix_input(channel: &mut Blake2sChannel, values: &[i32], vocab: Option<usize>)
     }
 }
 
-/// Whether each public input value is in its range: an int8, or for token
-/// ids from 0 to one less than the vocabulary's size. Everything after this
-/// takes it as given: an id at or past the size would name a row of another
-/// channel of an embedding, and a value past int8 would break every bound.
-pub fn input_in_range(values: &[i32], vocab: Option<usize>) -> bool {
-    let range = match vocab {
-        Some(vocab) => 0..vocab.min(i32::MAX as usize) as i64,
-        None => -128..128,
-    };
-    values.iter().all(|&v| range.contains(&(v as i64)))
+/// Whether each public input value is in its range: inside its width, an
+/// int8 unless the input is a wide tensor, or for token ids from 0 to one
+/// less than the vocabulary's size. Everything after this takes it as given:
+/// an id at or past the size would name a row of another channel of an
+/// embedding, and a value past its width would break every bound of what
+/// reads it.
+pub fn input_in_range(values: &[i32], vocab: Option<usize>, bits: u32) -> bool {
+    match vocab {
+        Some(vocab) => {
+            let range = 0..vocab.min(i32::MAX as usize) as i64;
+            values.iter().all(|&v| range.contains(&(v as i64)))
+        }
+        None => in_width(values, bits),
+    }
+}
+
+/// Whether each value is inside a tensor of `bits` bits.
+pub fn in_width(values: &[i32], bits: u32) -> bool {
+    let (low, high) = bits_range(bits);
+    values.iter().all(|&v| (low..=high).contains(&(v as i64)))
 }
 
 /// Binds the statement to the transcript before any challenge is drawn: the
@@ -281,17 +308,17 @@ pub fn mix_statement(
     channel: &mut Blake2sChannel,
     tables: &[TableSpec],
     io: &PublicIo,
-    vocab: Option<usize>,
+    widths: PublicWidths,
 ) {
     mix_text(channel, ARITHMETIZER);
-    mix_text(channel, quantization_of(tables));
+    mix_text(channel, statement_quantization(tables, widths));
     mix_text(channel, STATEMENT);
     mix_text(
         channel,
         &serde_json::to_string(tables).expect("a table list serializes"),
     );
-    mix_input(channel, &io.input, vocab);
-    mix_int8(channel, &io.output);
+    mix_input(channel, &io.input, widths);
+    mix_values(channel, &io.output, widths.output_bits);
 }
 
 /// The bus id of the model's output tensor: the output of its last operation.
@@ -346,7 +373,12 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
     {
         return Err(VerifyError::PublicValueShape);
     }
-    if !input_in_range(&io.input, commitment.public_input.vocab) {
+    // The output's range is also proved, by the lookup of what wrote it;
+    // the input's is not, and is checked here alone.
+    let widths = commitment.widths();
+    if !input_in_range(&io.input, widths.vocab, widths.input_bits)
+        || !in_width(&io.output, widths.output_bits)
+    {
         return Err(VerifyError::PublicValueRange);
     }
     // The proof carries its own parameters; they must be the commitment's.
@@ -377,7 +409,7 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
 
     // The root comes from the commitment, never from the proof.
     commitment_scheme.commit(commitment.preprocessed_root, &sizes[0], channel);
-    mix_statement(channel, tables, io, commitment.public_input.vocab);
+    mix_statement(channel, tables, io, widths);
     commitment_scheme.commit(proof.stark_proof.commitments[1], &sizes[1], channel);
 
     let challenges = Challenges::draw(channel);

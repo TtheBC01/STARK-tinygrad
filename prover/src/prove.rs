@@ -3925,11 +3925,13 @@ impl<'a> ModelProver<'a> {
                 name: self.model.input_name().into(),
                 len: self.model.n_in(),
                 vocab: self.model.vocab(),
+                bits: self.model.input_bits(),
             },
             public_output: PublicTensor {
                 name: self.model.output_name().into(),
                 len: self.model.n_out(),
                 vocab: None,
+                bits: self.model.output_bits(),
             },
             tables: self.tables.clone(),
             info: self
@@ -4032,7 +4034,7 @@ impl<'a> ModelProver<'a> {
         commitment_scheme.commit_tree(MaybeOwned::Borrowed(&self.tree), channel);
         timings.preprocessed = lap();
 
-        mix_statement(channel, tables, io, self.model.vocab());
+        mix_statement(channel, tables, io, self.model.widths());
 
         // Tree 1: main trace, table by table. A table's columns are its
         // operations' columns one after another.
@@ -5469,7 +5471,7 @@ mod tests {
                 w.d[j] = w.q[j] - 128;
                 w.pre[j] = 127;
                 w.y[j] = relu_127 as i64;
-                io.output[j] = relu_127;
+                io.output[j] = i32::from(relu_127);
             });
             assert!(sum_check_rejects(&outcome), "{outcome:?}");
             // The same on the low side.
@@ -5479,7 +5481,7 @@ mod tests {
                 w.d[j] = -129 - w.q[j];
                 w.pre[j] = -128;
                 w.y[j] = relu_low as i64;
-                io.output[j] = relu_low;
+                io.output[j] = i32::from(relu_low);
             });
             assert!(sum_check_rejects(&outcome), "{outcome:?}");
         }
@@ -5593,8 +5595,12 @@ mod tests {
                 w.d[j] = d;
                 w.pre[j] = t as i64;
                 w.y[j] = t as i64;
-                assert_ne!(io.output[j], t, "the claim under test must be false");
-                io.output[j] = t;
+                assert_ne!(
+                    io.output[j],
+                    i32::from(t),
+                    "the claim under test must be false"
+                );
+                io.output[j] = i32::from(t);
             });
             assert!(matches!(outcome, Refused), "high = {high}: {outcome:?}");
         }
@@ -5737,7 +5743,7 @@ mod tests {
                 let outcome = f.attempt_edit(|w, io| {
                     let altered = if w.y[j] < 127 { w.y[j] + 1 } else { w.y[j] - 1 };
                     w.y[j] = altered;
-                    io.output[j] = altered as i8;
+                    io.output[j] = altered as i8 as i32;
                 });
                 assert!(sum_check_rejects(&outcome), "output {j}: {outcome:?}");
                 // And without touching the statement.
@@ -5764,7 +5770,7 @@ mod tests {
             }
             for j in [0, 8] {
                 let mut io = f.io.clone();
-                io.output[j] = io.output[j].wrapping_add(1);
+                io.output[j] = (io.output[j] as i8).wrapping_add(1) as i32;
                 assert!(
                     verify(&f.commitment, &io, proof.clone()).is_err(),
                     "output {j}"
@@ -5783,7 +5789,7 @@ mod tests {
             eprintln!("fixture: {:?}", f.modes());
             for j in [0, 8] {
                 let mut io = f.io.clone();
-                io.output[j] = io.output[j].wrapping_add(1);
+                io.output[j] = (io.output[j] as i8).wrapping_add(1) as i32;
                 let outcome = f.attempt(&io, &f.traces);
                 assert!(sum_check_rejects(&outcome), "output {j}: {outcome:?}");
             }
@@ -5889,7 +5895,7 @@ mod tests {
         traces.recount_multiplicities(&f.model);
 
         let mut io = f.io.clone();
-        io.output[0] = other.layers[0].y[0] as i8;
+        io.output[0] = other.layers[0].y[0] as i8 as i32;
         let outcome = f.attempt(&io, &traces);
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
     }
@@ -6273,7 +6279,7 @@ mod tests {
     #[test]
     fn claiming_an_intermediate_tensor_as_the_output_is_rejected() {
         let f = mlp_fixture(9, &[8, 6, 6], &[7, 6], vec![relu_table(), relu_table()]);
-        let intermediate: Vec<i8> = f.witness.layers[0].y.iter().map(|&v| v as i8).collect();
+        let intermediate: Vec<i32> = f.witness.layers[0].y.iter().map(|&v| v as i32).collect();
         assert_ne!(intermediate, f.io.output);
         let io = PublicIo {
             input: wide(&f.x),
@@ -9523,7 +9529,7 @@ mod tests {
             w.q[j] += 1;
             w.pre[j] += 1;
             w.y[j] = op.activate(w.pre[j] as i8) as i64;
-            io.output[j] = w.y[j] as i8;
+            io.output[j] = w.y[j] as i8 as i32;
         });
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
     }
@@ -11542,7 +11548,7 @@ mod tests {
             let outcome = f.attempt_model_edit(|witness, io| {
                 let y = &mut witness.layers[0].y[0];
                 *y = if *y == 127 { 126 } else { *y + 1 };
-                io.output[0] = *y as i8;
+                io.output[0] = *y as i8 as i32;
             });
             assert!(!matches!(outcome, Accepted), "{outcome:?}");
         }
@@ -12792,7 +12798,7 @@ mod tests {
                 vec![value; keys],
             );
             assert_eq!(f.witness.layers[0].total, [255 * keys as i64]);
-            assert_eq!(f.io.output, [value]);
+            assert_eq!(f.io.output, [i32::from(value)]);
             let outcome = f.attempt(&f.io, &f.traces);
             assert!(matches!(outcome, Accepted), "{value}: {outcome:?}");
             // The neighbouring answer, with the remainder it would need.
@@ -12802,7 +12808,7 @@ mod tests {
                 layer.pre[0] += step;
                 layer.y[0] += step;
                 layer.r[0] -= step * 2 * layer.total[0];
-                io.output[0] = layer.y[0] as i8;
+                io.output[0] = layer.y[0] as i8 as i32;
             });
             assert!(sum_check_rejects(&outcome), "{value}: {outcome:?}");
         }
@@ -13181,7 +13187,7 @@ mod tests {
                 out,
                 decompose(2 * total - 1 - r, plan),
             );
-            io.output[out] = y as i8;
+            io.output[out] = y as i8 as i32;
             traces.recount_multiplicities(&f.model);
             let outcome = f.attempt(&io, &traces);
             assert!(sum_check_rejects(&outcome), "{total}: {outcome:?}");
@@ -13202,7 +13208,7 @@ mod tests {
                     layer.pre[out] += step;
                     layer.y[out] = layer.pre[out];
                     layer.r[out] -= step * 2 * total;
-                    io.output[out] = layer.y[out] as i8;
+                    io.output[out] = layer.y[out] as i8 as i32;
                 });
                 assert!(sum_check_rejects(&outcome), "{out}, {step}: {outcome:?}");
             }
@@ -13227,7 +13233,7 @@ mod tests {
             set_limbs(&mut division.gap_limbs, out, decompose(0, plan));
             traces.recount_multiplicities(&f.model);
             let mut io = f.io.clone();
-            io.output[out] = y as i8;
+            io.output[out] = y as i8 as i32;
             let outcome = f.attempt(&io, &traces);
             assert!(
                 matches!(outcome, Refused),
@@ -13852,7 +13858,7 @@ mod tests {
             set_limbs(&mut norm.below_limbs, row, decompose(below, plan));
             traces.recount_multiplicities(&f.model);
             let mut io = f.io.clone();
-            io.output[at] = y as i8;
+            io.output[at] = y as i8 as i32;
             let outcome = f.attempt(&io, &traces);
             assert!(matches!(outcome, Refused), "{what}: {outcome:?}");
         }
@@ -13910,7 +13916,7 @@ mod tests {
                 let outcome = f.attempt_model_edit(|witness, io| {
                     let layer = &mut witness.layers[0];
                     (layer.pre[at], layer.y[at]) = (y, y);
-                    io.output[at] = y as i8;
+                    io.output[at] = y as i8 as i32;
                 });
                 assert!(
                     sum_check_rejects(&outcome),
@@ -13928,7 +13934,7 @@ mod tests {
                 set_limbs(&mut norm.below_limbs, row, decompose(1, plan));
                 traces.recount_multiplicities(&f.model);
                 let mut io = f.io.clone();
-                io.output[at] = y as i8;
+                io.output[at] = y as i8 as i32;
                 let outcome = f.attempt(&io, &traces);
                 assert!(matches!(outcome, Refused), "{y}: {outcome:?}");
             }
@@ -14225,7 +14231,7 @@ mod tests {
         assert_eq!(y(PART), [12, 12, 23, -27, -46, -57]);
         assert_eq!(y(TWICE), [y(PART), y(PART)].concat());
         assert_eq!(y(LAST), [-27, -46, -57, 12, 12, 23, -27, -46, -57]);
-        assert_eq!(f.io.output, int8s(&y(LAST)));
+        assert_eq!(f.io.output, wide(&int8s(&y(LAST))));
         // The public input is what the first operation that reads one reads.
         assert_eq!((f.model.input_name(), f.model.n_in()), ("t0", 6));
         // No table here is taller than 16 rows, so the copies are in three.
@@ -14807,8 +14813,9 @@ mod tests {
 
     /// Each operation is made for the widths it reads, and only a dense
     /// layer, a convolution, an add, a join and a part may read a wide
-    /// tensor. A model's output is int8, and a join's tensors are of one
-    /// width.
+    /// tensor. A join's tensors are of one width. A model's input may be
+    /// wide, read by what is made for its width; a model's output may be
+    /// wide, which is a segment's that ends at a wide tensor.
     #[test]
     fn a_wide_tensor_given_where_it_cannot_be_read_is_refused_at_setup() {
         let n = 4;
@@ -14905,12 +14912,43 @@ mod tests {
                 ],
                 "of one width",
             ),
-            ("a wide output", vec![wide().into()], "output is int8"),
         ];
         for (what, ops, message) in cases {
             let refused = Model::new(ops).unwrap_err();
             assert!(refused.0.contains(message), "{what}: {refused}");
         }
+        // A wide input, given to a layer made for int8 or another width.
+        for (input_bits, made_for) in [(12, 8), (12, 13), (8, 12)] {
+            let refused =
+                Model::reading(vec![narrow("r", "x", "y", made_for)], input_bits).unwrap_err();
+            assert!(
+                refused.0.contains(&format!("made for one of {made_for}")),
+                "{input_bits}: {refused}"
+            );
+        }
+        for input_bits in [7, 17] {
+            let refused = Model::reading(vec![narrow("r", "x", "y", 8)], input_bits).unwrap_err();
+            assert!(refused.0.contains("bits wide"), "{input_bits}: {refused}");
+        }
+        // Token ids are never a wide tensor: an embedding reads int8 alone,
+        // which ids are counted as.
+        let embedded = || -> Vec<Op> {
+            vec![
+                EmbeddingOp::new("e", "ids", "e1", [6, 2], n / 2, vec![1; 12])
+                    .unwrap()
+                    .into(),
+                narrow("r", "e1", "y", 8),
+            ]
+        };
+        assert!(Model::new(embedded()).is_ok());
+        let refused = Model::reading(embedded(), 12).unwrap_err();
+        assert!(refused.0.contains("made for one of 8"), "{refused}");
+        // What reads its width, and a wide output.
+        let model = Model::reading(vec![narrow("r", "x", "y", 12)], 12).unwrap();
+        assert_eq!((model.input_bits(), model.output_bits()), (12, 8));
+        let model = Model::new(vec![wide()]).unwrap();
+        assert_eq!((model.input_bits(), model.output_bits()), (8, 12));
+        assert_eq!(model.quantization(), crate::model::QUANTIZATION_V1);
     }
 
     #[test]
@@ -15071,7 +15109,7 @@ mod tests {
         let mut io = f.io.clone();
         for (row, e) in values.elements.iter().enumerate() {
             let (position, k) = (row / op.channels, row % op.channels);
-            io.output[k * op.positions + position] = e.y as i8;
+            io.output[k * op.positions + position] = e.y as i8 as i32;
         }
         f.attempt(&io, &traces)
     }
