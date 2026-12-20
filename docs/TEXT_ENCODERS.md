@@ -429,8 +429,8 @@ between its attention and its feed-forward layer.
 
 [The target](#the-target-layas-decision-model) says how each part is covered. What is left out:
 
-- **Padding**: a text must be exactly the commitment's length.
-- **The second head**, which says whether to act.
+- **Padding**: a text must be exactly the commitment's length. Planned in [`PADDING.md`](PADDING.md).
+- **The second head**, which says whether to act. Planned in [`SECOND_HEAD.md`](SECOND_HEAD.md).
 
 Its publisher's package now uses another engine by default, and calls this model the classic encoder.
 The owner chose it as the smallest open decision model.
