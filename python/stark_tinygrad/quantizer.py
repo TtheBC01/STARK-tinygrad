@@ -41,6 +41,7 @@ from .evaluate import (
     embedder,
     evaluate_batch,
     evaluate_steps,
+    lengths_of,
     model_from_steps,
     steps_of,
 )
@@ -48,6 +49,7 @@ from .export import ModelDescription, export, read_layers, read_vocab
 from .quant import (
     INT8_MAX,
     INT8_MIN,
+    POSITIONS,
     AddLayer,
     ConstantLayer,
     ConvLayer,
@@ -285,7 +287,9 @@ def load_quantized(directory: Path, *, device: str | None = None) -> Quantized:
             raise QuantError(f"{directory} does not hold a model written by this package")
         steps.append((entry["layer"], tuple(index[name] for name in entry["inputs"])))
         index[entry["output"]] = k + 1
-    description = export(model_from_steps(steps), input_shape, vocab=vocab, device=device)
+    first = steps[0][0] if steps else None
+    pad = first.pad if isinstance(first, EmbeddingLayer) else None
+    description = export(model_from_steps(steps), input_shape, vocab=vocab, device=device, pad=pad)
     report = dict(contents["report"])
     # A percentile is a number, and the other way of measuring a word.
     report["scores"] = {p: float(s) for p, s in report["scores"]}
@@ -327,20 +331,90 @@ class _Largest:
         return a + (b - a) * (position - low)
 
 
+def _live(kind: str, shape: tuple[int, ...], lengths: np.ndarray | None) -> np.ndarray | None:
+    """In a padded model, which elements of a batch of a tensor of ``shape``
+    are at the texts' positions, as booleans that broadcast against (n,
+    *shape): positions before each text's ``lengths``. A channel dot's
+    scores are at two, a query's and a key's. None where every element is.
+
+    Nothing reads a value at a padded position on the way to one at a text's,
+    so those values do not choose a scale."""
+    if lengths is None:
+        return None
+    lengths = np.asarray(lengths).reshape(-1, 1, 1, 1)
+    if kind == CHANNEL_DOT:
+        _, queries, keys = shape
+        q, k = np.arange(queries).reshape(1, 1, -1, 1), np.arange(keys).reshape(1, 1, 1, -1)
+        return (q < lengths) & (k < lengths)
+    _, h, w = shape
+    return np.arange(h * w).reshape(1, 1, h, w) < lengths
+
+
+def _live_tensor(kind: str, shape: tuple[int, ...], lengths: Tensor | None) -> Tensor | None:
+    """`_live` in tinygrad, as float32 ones and zeros:
+    ``min(max(length - position, 0), 1)``."""
+    if lengths is None:
+        return None
+    lengths = lengths.reshape(-1, 1, 1, 1)
+
+    def before(positions: np.ndarray) -> Tensor:
+        at = Tensor(positions.astype(np.int32), device=lengths.device)
+        return (lengths - at).clip(0, 1).float()
+
+    if kind == CHANNEL_DOT:
+        _, queries, keys = shape
+        return before(np.arange(queries).reshape(1, 1, -1, 1)) * before(np.arange(keys).reshape(1, 1, 1, -1))
+    _, h, w = shape
+    return before(np.arange(h * w).reshape(1, 1, h, w))
+
+
+def _check_padded_ops(ops: list[RealOp]) -> None:
+    """In a padded model nothing but attention mixes positions: see
+    `ModelDescription`, which checks the same of the int8 model."""
+    for k, op in enumerate(ops):
+        mixes = op.kind in (LINEAR, MAX_POOL2D, AVG_POOL2D) or (
+            op.kind == CONV2D
+            and (op.weight.shape[2:] != (1, 1) or op.stride != (1, 1) or op.padding != (0, 0))
+        )
+        if op.kind in (CONCAT, TAKE) and op.move.axis == POSITIONS:
+            mixes = True
+        if mixes:
+            raise QuantError(
+                f"{_name(k, op)} mixes positions, and in a padded model only attention does"
+            )
+
+
 def _measure(
-    ops: list[RealOp], run: Batched, samples: np.ndarray, percentiles: Sequence[float], device
+    ops: list[RealOp],
+    run: Batched,
+    samples: np.ndarray,
+    percentiles: Sequence[float],
+    device,
+    lengths: np.ndarray | None = None,
 ) -> dict[float, list[tuple[float, float]]]:
     """For each percentile, how large each layer's value gets before its
-    activation and after."""
+    activation and after, at the texts' positions in a padded model, whose
+    ``lengths`` are given."""
     trackers = None
     for start in range(0, len(samples), run.batch):
         values = run(samples[start : start + run.batch], device)
+        part = None if lengths is None else lengths[start : start + run.batch]
         if trackers is None:
-            each = [math.prod(pre.shape[1:]) * len(samples) for pre, _ in values]
+
+            def count(op: RealOp, shape: tuple[int, ...]) -> int:
+                live = _live(op.kind, shape, lengths)
+                if live is None:
+                    return math.prod(shape) * len(samples)
+                return int(np.broadcast_to(live, (len(samples), *shape)).sum())
+
+            each = [count(op, tuple(pre.shape[1:])) for op, (pre, _) in zip(ops, values)]
             trackers = [tuple(_Largest(n, min(percentiles)) for _ in range(2)) for n in each]
         for k, (op, (pre, post), pair) in enumerate(zip(ops, values, trackers)):
+            live = _live(op.kind, tuple(pre.shape[1:]), part)
             for tensor, tracker in zip((pre, post), pair):
                 array = tensor.numpy()
+                if live is not None:
+                    array = array[np.broadcast_to(live, array.shape)]
                 if not np.isfinite(array).all():
                     raise QuantError(f"{_name(k, op)} gives a value that is not finite on the samples")
                 tracker.add(array)
@@ -350,9 +424,13 @@ def _measure(
     return {p: [(a.percentile(p), b.percentile(p)) for a, b in trackers] for p in percentiles}
 
 
-def _errors(value: Tensor, scales: Tensor, bits: int = 8) -> Tensor:
+def _errors(value: Tensor, scales: Tensor, bits: int = 8, live: Tensor | None = None) -> Tensor:
     """The squared error of ``value`` in ``bits`` bits at each scale, added
-    up. ``scales`` are the powers of two themselves."""
+    up, over the elements ``live`` has as 1 where it is given: the others are
+    taken as 0, which every scale holds exactly. ``scales`` are the powers of
+    two themselves."""
+    if live is not None:
+        value = value * live
     value, scales = value.reshape(1, -1), scales.reshape(-1, 1)
     held = (value * scales).round().clip(*quant.int_range(bits)) / scales
     return (held - value).square().sum(axis=1)
@@ -367,10 +445,13 @@ def _least_error_sizes(
     before: Callable | None = None,
     widths: Sequence[int] | None = None,
     lowest: int = 0,
+    lengths: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> list[tuple[float, float]]:
     """For each layer's value before its activation and after, the size that
     stands for the scale of least error: the largest value it holds, in the
-    layer's width. ``widths`` has one for each tensor, the input first."""
+    layer's width. ``widths`` has one for each tensor, the input first. A
+    padded model's ``lengths`` give the texts' lengths, and the errors are at
+    the texts' positions alone."""
     widths = [8] * (len(ops) + 1) if widths is None else widths
     first = [
         tuple(ptq.scale_for(size, bits, lowest) for size in pair)
@@ -384,15 +465,26 @@ def _least_error_sizes(
         for pair in first
     ]
 
-    def errors(x: Tensor) -> Tensor:
+    def errors(x: Tensor, *given: Tensor) -> Tensor:
+        found = given[0] if given else None
+        # One mask for each shape, and not one for each tensor: a kernel that
+        # reads hundreds of buffers stalls tinygrad's NV backend.
+        masks: dict[tuple, Tensor | None] = {}
+
+        def live(op: RealOp, value: Tensor) -> Tensor | None:
+            key = (op.kind == CHANNEL_DOT, tuple(value.shape[2:]))
+            if key not in masks:
+                masks[key] = _live_tensor(op.kind, tuple(value.shape[1:]), found)
+            return masks[key]
+
         rows = [
-            _errors(value, scales, bits)
-            for pair, powers, bits in zip(real.run_ops(ops, x), tried, widths[1:])
+            _errors(value, scales, bits, live(op, value))
+            for op, pair, powers, bits in zip(ops, real.run_ops(ops, x, found), tried, widths[1:])
             for value, scales in zip(pair, powers)
         ]
         return Tensor.stack(*rows).realize()
 
-    run = Batched(errors, batch, before)
+    run = Batched(errors, batch, before, lengths)
     total = np.zeros((2 * len(ops), ERROR_SCALES))
     for start in range(0, len(samples), batch):
         total += run(samples[start : start + batch], device).numpy()
@@ -707,7 +799,7 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
         table, f_y = _table(op, f_pre, size_out, lowest)
         weights = quant.softmax_weights(f_x, op.temperature)
         mask = None if op.mask is None else op.mask.astype(np.uint8)
-        layer = SoftmaxLayer(SoftmaxParams(weights, op.shape[1:], mask), table)
+        layer = SoftmaxLayer(SoftmaxParams(weights, op.shape[1:], mask, op.padded), table)
     elif op.kind == PRODUCT:
         # As a channel dot's: a product has both scales.
         f_pre = min(ptq.scale_for(size, bits, lowest), sum(given) - 1)
@@ -738,11 +830,11 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
             largest = np.abs(op.value).max(axis=1, keepdims=True)
             stretch = np.divide(INT8_MAX, largest, out=np.zeros_like(largest), where=largest > 0)
             rows = np.clip(np.rint(op.value * stretch), INT8_MIN, INT8_MAX).astype(np.int8)
-            layer = EmbeddingLayer(rows)
+            layer = EmbeddingLayer(rows, op.pad)
             c.place.append(c.step(layer, inputs, f_y))
             c.choices.append(_Choice(c.place[-1], None, 0, f_pre, f_y, rows=True))
             return
-        layer = EmbeddingLayer(ptq.quantize_values(op.value, f_pre))
+        layer = EmbeddingLayer(ptq.quantize_values(op.value, f_pre), op.pad)
     elif op.kind == LAYER_NORM:
         f_pre = ptq.scale_for(size)
         table, f_y = _table(op, f_pre, size_out, lowest)
@@ -782,27 +874,34 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
 # --------------------------------------------------------------------------
 
 
-def _compare(ops, run, converted, sizes, samples, device) -> tuple[TensorReport, ...]:
-    """Runs both models on the samples and compares them, tensor by tensor."""
+def _compare(ops, run, converted, sizes, samples, device, lengths=None) -> tuple[TensorReport, ...]:
+    """Runs both models on the samples and compares them, tensor by tensor:
+    in a padded model, whose ``lengths`` give the texts' lengths, at the
+    texts' positions alone."""
     choices, input_scale = converted.choices, converted.scales[0]
     first = converted.steps[0][0]
     ids = isinstance(first, EmbeddingLayer)
 
-    def held(x: Tensor) -> list[tuple[Tensor, Tensor]]:
-        values = evaluate_steps(converted.steps, x)
+    def held(x: Tensor, *given: Tensor) -> list[tuple[Tensor, Tensor]]:
+        values = evaluate_steps(converted.steps, x, *given)
         return [values[choice.tensor - 1] for choice in choices]
 
-    run_int8 = Batched(held, run.batch, embedder(first) if ids else None)
+    run_int8 = Batched(held, run.batch, embedder(first) if ids else None, run.lengths)
     counts = np.zeros(len(ops))
     saturated, squares, magnitudes = (np.zeros(len(ops)) for _ in range(3))
     for start in range(0, len(samples), run.batch):
         part = samples[start : start + run.batch]
         reals = run(part, device)
         integers = run_int8(part if ids else ptq.quantize_values(part, input_scale), device)
-        for k, ((_, want), (q, got), choice) in enumerate(zip(reals, integers, choices)):
+        found = None if lengths is None else lengths[start : start + run.batch]
+        for k, ((_, want), (q, got), choice, op) in enumerate(zip(reals, integers, choices, ops)):
             q = q.numpy()
             want = want.numpy().astype(np.float64)
             got = ptq.dequantize(got.numpy(), choice.scale).reshape(want.shape)
+            live = _live(op.kind, tuple(want.shape[1:]), found)
+            if live is not None:
+                q = q.reshape(want.shape)[np.broadcast_to(live, want.shape)]
+                got, want = (a[np.broadcast_to(live, a.shape)] for a in (got, want))
             low, high = quant.int_range(choice.bits)
             counts[k] += q.size
             saturated[k] += np.count_nonzero((q < low) | (q > high))
@@ -978,6 +1077,13 @@ def quantize(
     batch = min(batch, len(samples))
     ops, output = real.record_real(model, Tensor(samples[:batch], device=device))
     vocab = None
+    pad = ops[0].pad if ops[0].kind == EMBEDDING else None
+    lengths = None if pad is None else quant.text_lengths(samples, pad)
+    lengths_from = lengths_of(pad)
+    if pad is not None and channel_numbers > 1:
+        raise QuantError("a padded model is held with max_bits, not channel_numbers")
+    if pad is not None:
+        _check_padded_ops(ops)
     if ids:
         if ops[0].kind != EMBEDDING:
             raise QuantError("a model that reads token ids begins with an embedding")
@@ -988,7 +1094,7 @@ def quantize(
 
     else:
         before = None
-    run = Batched(lambda x: real.run_ops(ops, x), batch, before)
+    run = Batched(lambda x, *found: real.run_ops(ops, x, *found), batch, before, lengths_from)
     # The layers were noted on the first batch. A model that does something
     # else to other inputs, as one that branches on its data may, is not the
     # record, and the int8 model would silently follow the record. So every
@@ -1013,16 +1119,18 @@ def quantize(
     numbers = [p for p in percentiles if p != LEAST_ERROR]
     if LEAST_ERROR in percentiles and 100.0 not in numbers:
         numbers.append(100.0)
-    sizes = _measure(ops, run, samples, numbers, device)
+    sizes = _measure(ops, run, samples, numbers, device, lengths)
     if LEAST_ERROR in percentiles:
         sizes[LEAST_ERROR] = _least_error_sizes(
-            ops, samples, sizes[100.0], batch, device, before, widths, lowest
+            ops, samples, sizes[100.0], batch, device, before, widths, lowest, lengths_from
         )
     shape = tuple(samples.shape[1:])
     best, best_score, scores = None, None, {}
     for p in percentiles:
         converted = _choose(ops, sizes[p], shape, input_scale, widths, lowest)
-        description = export(model_from_steps(converted.steps), shape, vocab=vocab, device=device)
+        description = export(
+            model_from_steps(converted.steps), shape, vocab=vocab, device=device, pad=pad
+        )
         scales = dict(zip(description.shapes, converted.scales, strict=True))
         candidate = Quantized(description, scales, Report(len(samples), p, {}, ()))
         if score is not None:
@@ -1036,7 +1144,7 @@ def quantize(
         best = (candidate, converted)
     candidate, converted = best
     p = candidate.report.percentile
-    tensors = _compare(ops, run, converted, sizes[p], samples, device)
+    tensors = _compare(ops, run, converted, sizes[p], samples, device, lengths)
     return Quantized(candidate.description, candidate.scales, Report(len(samples), p, scores, tensors))
 
 

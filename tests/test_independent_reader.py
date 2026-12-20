@@ -91,6 +91,10 @@ def evaluate(model_dir, x):
         elif kind == "softmax_average":
             (groups, queries, keys), channels = sizes[0], sizes[1][0]
             mask = weights[f"{name}.mask"] if op.get("mask") else [[1] * keys] * queries
+            if op.get("padded"):
+                # A padded text's keys are those before its length, and a
+                # query past it keeps its own key as well.
+                mask = [[m and (j < length or j == i) for j, m in enumerate(r)] for i, r in enumerate(mask)]
             for c in range(channels):
                 g = c // (channels // groups)
                 for i in range(queries):
@@ -166,6 +170,11 @@ def evaluate(model_dir, x):
         elif kind == "embedding":
             rows, ids = weights[f"{name}.rows"], read[0]
             assert model["tensors"][0]["vocab"] == len(rows)
+            if "pad" in op:
+                # The text is the ids before the first padding token, and
+                # every id after that is one.
+                length = ids.index(op["pad"]) if op["pad"] in ids else len(ids)
+                assert length >= 1 and all(i == op["pad"] for i in ids[length:])
             out = [rows[i][c] for c in range(len(rows[0])) for i in ids]
         else:
             raise AssertionError(kind)

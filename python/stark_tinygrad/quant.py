@@ -54,6 +54,11 @@ Operations
   the sum of the row's weights: their weighted average, rounded half up.
   With a mask, which is part of the model, only the keys it keeps take
   part: the largest score, the weights and the total are over them alone.
+  A padded softmax, in a model of text whose embedding has a padding token,
+  also leaves out the keys at or after the text's length ``n``: query ``q``
+  takes key ``k`` where the mask keeps it and ``k < n or k == q``. A query
+  at or after ``n`` keeps its own key, so that it has one; nothing before
+  ``n`` reads what it gives. See `text_length`.
 * Product of two tensors: ``acc = a * b`` for each element, then rescale and
   saturate, as for a linear layer.
 * Rotary: ``acc = cos * x + sin * x'`` for each element, where ``x'`` is the
@@ -79,7 +84,12 @@ input. Their elements are other tensors' elements, or the model's own,
 unchanged.
 
 Token ids are the one input that is not int8: integers from 0 to the
-vocabulary's size, read by an embedding and by nothing else.
+vocabulary's size, read by an embedding and by nothing else. An embedding may
+have a padding token. Its model is then padded: the text is the ids before the
+first padding token, every id from there on must be the padding token, and
+every softmax of the model is padded. Positions meet only in channel dots
+read by those softmaxes, so the outputs at the text's positions are what the
+model gives for the text alone.
 
 A model that uses nothing of v1, no wide tensor and no scale below zero, is
 a model of v0 and is described as one, so that its files are what they were.
@@ -561,9 +571,15 @@ class SoftmaxParams:
     #: uint8, shape (queries, keys), 1 where a query may attend to a key and
     #: 0 where it may not; the same for every group. None: every key.
     mask: np.ndarray | None = None
+    #: Whether the keys at or after the text's length are left out, in a
+    #: padded model. See `keep`.
+    padded: bool = False
 
     def __post_init__(self) -> None:
         validate_softmax_weights(self.weights)
+        if not isinstance(self.padded, (bool, np.bool_)):
+            raise QuantError("a softmax's padded is True or False")
+        object.__setattr__(self, "padded", bool(self.padded))
         object.__setattr__(self, "shape", _pair(self.shape, "shape", 1))
         if self.mask is not None:
             mask = self.mask
@@ -583,13 +599,28 @@ class SoftmaxParams:
         if (self.mask is None) != (other.mask is None):
             return False
         same_mask = self.mask is None or np.array_equal(self.mask, other.mask)
-        return same_mask and self.shape == other.shape and np.array_equal(self.weights, other.weights)
+        return (
+            same_mask
+            and self.padded == other.padded
+            and self.shape == other.shape
+            and np.array_equal(self.weights, other.weights)
+        )
 
-    def keep(self, queries: int, keys: int) -> np.ndarray:
-        """Which keys each query attends to, as booleans of (queries, keys)."""
-        if self.mask is None:
-            return np.ones((queries, keys), dtype=bool)
-        return self.mask.astype(bool)
+    def keep(self, queries: int, keys: int, length: int | None = None) -> np.ndarray:
+        """Which keys each query attends to, as booleans of (queries, keys).
+        A padded softmax needs the text's ``length``, and keeps for query
+        ``q`` the keys before it and ``q`` itself; another takes none."""
+        fixed = np.ones((queries, keys), dtype=bool) if self.mask is None else self.mask.astype(bool)
+        if not self.padded:
+            if length is not None:
+                raise QuantError("a softmax that is not padded takes no text length")
+            return fixed
+        if queries != keys:
+            raise QuantError("a padded softmax has a query for each key: attention of a text to itself")
+        if isinstance(length, bool) or not isinstance(length, (int, np.integer)) or not 1 <= length <= keys:
+            raise QuantError(f"a padded softmax needs the text's length, from 1 to {keys}, got {length!r}")
+        k = np.arange(keys)
+        return fixed & ((k[None, :] < length) | (k[None, :] == k[:, None]))
 
     def output_shape(
         self, scores_shape: tuple[int, ...], values_shape: tuple[int, ...]
@@ -620,6 +651,13 @@ class SoftmaxParams:
                 f"a softmax's mask has shape {self.mask.shape}, and its scores are "
                 f"{queries} queries by {keys} keys"
             )
+        if self.padded:
+            if queries != keys:
+                raise QuantError(
+                    "a padded softmax has a query for each key: attention of a text to itself"
+                )
+            if self.mask is not None and not np.diagonal(self.mask).all():
+                raise QuantError("a padded softmax's mask keeps each query's own key")
         return (int(channels), *self.shape)
 
 
@@ -1105,6 +1143,9 @@ class EmbeddingLayer:
 
     #: int8, shape (vocabulary, channels).
     rows: np.ndarray
+    #: The padding token's id, in a padded model; None in another. See
+    #: `text_length`.
+    pad: int | None = None
     table: ClassVar[None] = None
 
     def __post_init__(self) -> None:
@@ -1115,6 +1156,12 @@ class EmbeddingLayer:
             raise QuantError(
                 f"an embedding has 1 to {MAX_EMBEDDING_ENTRIES} entries, not {rows.size}"
             )
+        if self.pad is not None:
+            if isinstance(self.pad, bool) or not isinstance(self.pad, (int, np.integer)):
+                raise QuantError("an embedding's padding token is an id")
+            if not 0 <= self.pad < rows.shape[0]:
+                raise QuantError(f"an embedding's padding token is an id from 0 to {rows.shape[0] - 1}")
+            object.__setattr__(self, "pad", int(self.pad))
 
     @property
     def vocab(self) -> int:
@@ -1123,7 +1170,7 @@ class EmbeddingLayer:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, EmbeddingLayer):
             return NotImplemented
-        return np.array_equal(self.rows, other.rows)
+        return self.pad == other.pad and np.array_equal(self.rows, other.rows)
 
     def output_shape(self, ids_shape: tuple[int, ...]) -> tuple[int, int, int]:
         if len(ids_shape) != 1:
@@ -1139,6 +1186,32 @@ def check_ids(ids: np.ndarray, vocab: int) -> np.ndarray:
     if ids.size and (ids.min() < 0 or ids.max() >= vocab):
         raise QuantError(f"token ids are from 0 to {vocab - 1}")
     return ids
+
+
+def text_length(ids: np.ndarray, pad: int) -> int:
+    """The length of the text that the token ids of (tokens,) hold, in a
+    padded model whose padding token is ``pad``: the number of ids before the
+    first padding token. Refused unless every id from there on is the
+    padding token, and the text has at least one."""
+    return int(text_lengths(np.asarray(ids).reshape(1, -1), pad)[0])
+
+
+def text_lengths(ids: np.ndarray, pad: int) -> np.ndarray:
+    """`text_length` of each row of a batch of ids of (n, tokens), as
+    int32 of (n,)."""
+    if not isinstance(ids, np.ndarray) or not np.issubdtype(ids.dtype, np.integer) or ids.ndim != 2:
+        raise QuantError("token ids are an integer numpy array of (n, tokens)")
+    padding = ids == pad
+    lengths = np.where(padding.any(axis=1), padding.argmax(axis=1), ids.shape[1])
+    after = np.arange(ids.shape[1])[None, :] >= lengths[:, None]
+    if (padding != after).any():
+        raise QuantError(
+            f"a padded text's ids are its tokens, then the padding token {pad} to the end, "
+            "and the padding token is nowhere else"
+        )
+    if (lengths < 1).any():
+        raise QuantError("a padded text has at least one token")
+    return lengths.astype(np.int32)
 
 
 # --------------------------------------------------------------------------
@@ -1557,11 +1630,12 @@ class SoftmaxHints:
 
 
 def softmax_hints_ref(
-    scores: np.ndarray, values: np.ndarray, params: SoftmaxParams
+    scores: np.ndarray, values: np.ndarray, params: SoftmaxParams, length: int | None = None
 ) -> SoftmaxHints:
     """The softmax average by its definition, with every value on the way.
 
     A loop over the rows of scores and the channels they weight. Inputs int8.
+    A padded softmax needs the text's ``length``.
     """
     _check_int8_array(scores, "scores")
     _check_int8_array(values, "values")
@@ -1570,7 +1644,7 @@ def softmax_hints_ref(
     per_group = channels // groups
     s64, v64 = scores.astype(np.int64), values.astype(np.int64).reshape(channels, keys)
     table = params.weights.astype(np.int64)
-    keep = params.keep(queries, keys)
+    keep = params.keep(queries, keys, length)
     largest, arg, total = (np.empty((groups, queries), dtype=np.int64) for _ in range(3))
     weight = np.zeros((groups, queries, keys), dtype=np.int64)
     acc, y, r = (np.empty((channels, queries), dtype=np.int64) for _ in range(3))
@@ -1593,11 +1667,11 @@ def softmax_hints_ref(
 
 
 def softmax_average_ref(
-    scores: np.ndarray, values: np.ndarray, params: SoftmaxParams
+    scores: np.ndarray, values: np.ndarray, params: SoftmaxParams, length: int | None = None
 ) -> np.ndarray:
     """The average, as int8. It is one without saturating: it lies between
     the smallest value and the largest."""
-    return _int8_average(softmax_hints_ref(scores, values, params).y)
+    return _int8_average(softmax_hints_ref(scores, values, params, length).y)
 
 
 def _int8_average(y: np.ndarray) -> np.ndarray:
@@ -1606,14 +1680,16 @@ def _int8_average(y: np.ndarray) -> np.ndarray:
     return y.astype(np.int8)
 
 
-def softmax_hints(scores: np.ndarray, values: np.ndarray, params: SoftmaxParams) -> SoftmaxHints:
+def softmax_hints(
+    scores: np.ndarray, values: np.ndarray, params: SoftmaxParams, length: int | None = None
+) -> SoftmaxHints:
     """What `softmax_hints_ref` gives, without its loops, for a run. It is not
     the reference: a test holds it to that."""
     _check_int8_array(scores, "scores")
     _check_int8_array(values, "values")
     channels, oh, ow = params.output_shape(scores.shape, values.shape)
     groups, queries, keys = scores.shape
-    keep = params.keep(queries, keys)[None]
+    keep = params.keep(queries, keys, length)[None]
     # Below every int8 score, so that a key not kept is never the largest.
     s64 = np.where(keep, scores.astype(np.int64), INT8_MIN - 1)
     largest, arg = s64.max(axis=2), s64.argmax(axis=2)
@@ -1963,17 +2039,21 @@ def channel_dot(a: Tensor, b: Tensor, params: DotParams) -> Tensor:
 
 
 def softmax_sums(
-    scores: Tensor, values: Tensor, params: SoftmaxParams
+    scores: Tensor, values: Tensor, params: SoftmaxParams, length: int | None = None
 ) -> tuple[Tensor, Tensor]:
     """The weighted sums of the values, and for each the total of its
-    weights, both int32 and in the output's shape."""
+    weights, both int32 and in the output's shape. A padded softmax needs the
+    text's ``length``."""
     _require_dtype(scores, dtypes.int8, "scores")
     _require_dtype(values, dtypes.int8, "values")
     channels, oh, ow = params.output_shape(tuple(scores.shape), tuple(values.shape))
     groups, queries, keys = scores.shape
     per_group = channels // groups
     s = scores.cast(dtypes.int32)
-    weight = softmax_weight_of(s, params, axis=2)
+    keep = None
+    if params.padded or length is not None:
+        keep = Tensor(params.keep(queries, keys, length), device=s.device)
+    weight = softmax_weight_of(s, params, axis=2, keep=keep)
     # (groups, k, 1, j) * (groups, 1, i, j), summed over the keys j.
     v = values.cast(dtypes.int32).reshape(groups, per_group, 1, keys)
     acc = (v * weight.reshape(groups, 1, queries, keys)).sum(axis=3)
@@ -1981,15 +2061,22 @@ def softmax_sums(
     return acc.reshape(channels, oh, ow), total.reshape(channels, oh, ow)
 
 
-def softmax_weight_of(s: Tensor, params: SoftmaxParams, axis: int) -> Tensor:
+def softmax_weight_of(
+    s: Tensor, params: SoftmaxParams, axis: int, keep: Tensor | None = None
+) -> Tensor:
     """The weight of each score of int32 scores ``s`` whose last two axes
     are (queries, keys): ``W[max - s]`` over the keys a query keeps, and 0
-    for the others. ``axis`` is the keys' axis."""
+    for the others. ``axis`` is the keys' axis. ``keep``, booleans that end
+    in (queries, keys), says which keys are kept where a padded softmax's
+    depend on the text: see `padded_keep`."""
     table = Tensor(params.weights.astype(np.int32), device=s.device)
-    if params.mask is None:
+    if keep is None and params.padded:
+        raise QuantError("a padded softmax needs the text's length")
+    if keep is None and params.mask is None:
         return table[s.max(axis=axis, keepdim=True) - s]
     queries, keys = s.shape[-2:]
-    keep = Tensor(params.keep(queries, keys), device=s.device)
+    if keep is None:
+        keep = Tensor(params.keep(queries, keys), device=s.device)
     largest = keep.where(s, INT8_MIN - 1).max(axis=axis, keepdim=True)
     return keep.where(table[keep.where(largest - s, 0)], 0)
 
@@ -2002,9 +2089,25 @@ def rounded_quotient(acc: Tensor, total: Tensor) -> Tensor:
     return (acc * 2 + total) // (total * 2)
 
 
-def softmax_average(scores: Tensor, values: Tensor, params: SoftmaxParams) -> Tensor:
-    """Softmax and the product after it. int8 in, int8 out."""
-    return rounded_quotient(*softmax_sums(scores, values, params)).cast(dtypes.int8)
+def softmax_average(
+    scores: Tensor, values: Tensor, params: SoftmaxParams, length: int | None = None
+) -> Tensor:
+    """Softmax and the product after it. int8 in, int8 out. A padded softmax
+    needs the text's ``length``."""
+    return rounded_quotient(*softmax_sums(scores, values, params, length)).cast(dtypes.int8)
+
+
+def padded_keep(params: SoftmaxParams, queries: int, keys: int, lengths: Tensor) -> Tensor:
+    """Which keys each query keeps in a padded softmax, for a batch of
+    texts of ``lengths``, int32 of (n,): booleans of (n, 1, queries, keys),
+    `SoftmaxParams.keep` for each."""
+    if not params.padded or queries != keys:
+        raise QuantError("only a padded softmax keeps keys by a text's length")
+    fixed = Tensor(params.keep(queries, keys, keys), device=lengths.device).reshape(1, 1, queries, keys)
+    k = Tensor(np.arange(keys, dtype=np.int32), device=lengths.device)
+    before = k.reshape(1, 1, 1, keys) < lengths.reshape(-1, 1, 1, 1)
+    own = k.reshape(1, 1, keys, 1) == k.reshape(1, 1, 1, keys)
+    return fixed & (before | own)
 
 
 def product_accumulate(a: Tensor, b: Tensor, params: ProductParams) -> Tensor:

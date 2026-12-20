@@ -20,7 +20,8 @@ step 2 of milestone 24:
 `LAYA_DIR` holds Laya's `model.safetensors` and `encoder/config.json`, and
 `QUESTIONS.npz` is from `tools/laya_questions.py`. `OUT.npz` has `scores`,
 every token's score for each question, and `hidden`, the encoder's output for
-the first few.
+the first few. Questions of their own lengths (`--natural`) are each scored
+alone, at their length, with no padding; their scores past it are 0.
 """
 
 from __future__ import annotations
@@ -141,8 +142,20 @@ def score_questions(laya: str, questions: str, out: str, batch: int = 16, keep_h
     print("loaded", left)
     with np.load(questions) as z:
         ids, types = z["ids"], z["question_type"]
+        lengths = z["length"] if "length" in z.files else None
     scores, hidden = [], []
-    for start in range(0, len(ids), batch):
+    if lengths is not None and (lengths < ids.shape[1]).any():
+        for k, (row, n) in enumerate(zip(ids, lengths)):
+            x = torch.from_numpy(row[None, :n].astype(np.int64))
+            h = encoder(input_ids=x, attention_mask=torch.ones_like(x)).last_hidden_state
+            if k < keep_hidden:
+                hidden.append(np.pad(h.numpy(), ((0, 0), (0, ids.shape[1] - n), (0, 0))))
+            row_scores = head(h, torch.from_numpy(types[k : k + 1].astype(np.int64))).numpy()
+            scores.append(np.pad(row_scores, ((0, 0), (0, ids.shape[1] - n))))
+            if (k + 1) % 16 == 0:
+                print(f"{k + 1} of {len(ids)}", flush=True)
+        batch = len(ids)
+    for start in range(0, len(ids) if not scores else 0, batch):
         x = torch.from_numpy(ids[start : start + batch].astype(np.int64))
         h = encoder(input_ids=x, attention_mask=torch.ones_like(x)).last_hidden_state
         if len(hidden) * batch < keep_hidden:

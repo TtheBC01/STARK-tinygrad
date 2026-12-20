@@ -77,7 +77,7 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
                 values.append(constant(layer.value, device=x.device))
                 continue
             if isinstance(layer, EmbeddingLayer):
-                values.append(embedding(values[inputs[0]], layer.rows))
+                values.append(embedding(values[inputs[0]], layer.rows, pad=layer.pad))
                 continue
             h = values[inputs[0]]
             if isinstance(layer, DenseLayer):
@@ -101,7 +101,12 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
             elif isinstance(layer, SoftmaxLayer):
                 softmax = layer.softmax
                 y = softmax_average(
-                    h, values[inputs[1]], softmax.weights, shape=softmax.shape, mask=softmax.mask
+                    h,
+                    values[inputs[1]],
+                    softmax.weights,
+                    shape=softmax.shape,
+                    mask=softmax.mask,
+                    padded=softmax.padded,
                 )
             elif isinstance(layer, ProductLayer):
                 y = product(
@@ -135,9 +140,10 @@ def _windows(x: Tensor, kernel, stride, padding, pad_value: int) -> Tensor:
     return padded._pool(kernel, stride)
 
 
-def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
+def _accumulate(layer: Layer, inputs: list[Tensor], lengths: Tensor | None = None) -> Tensor:
     """What a layer rescales, or for a layer with no rescale the value
-    before its activation, as int32."""
+    before its activation, as int32. ``lengths`` are the texts' lengths, for
+    a padded model."""
     h = inputs[0].cast(dtypes.int32)
     n = h.shape[0]
 
@@ -177,7 +183,12 @@ def _accumulate(layer: Layer, inputs: list[Tensor]) -> Tensor:
             tuple(inputs[0].shape[1:]), tuple(values.shape[1:])
         )
         groups, queries, keys = inputs[0].shape[1:]
-        weight = quant.softmax_weight_of(h, layer.softmax, axis=3)
+        keep = None
+        if layer.softmax.padded:
+            if lengths is None:
+                raise QuantError("a padded softmax needs the texts' lengths")
+            keep = quant.padded_keep(layer.softmax, queries, keys, lengths)
+        weight = quant.softmax_weight_of(h, layer.softmax, axis=3, keep=keep)
         # (n, groups, k, 1, j) * (n, groups, 1, i, j), summed over the keys.
         products = values.reshape(n, groups, -1, 1, keys) * weight.unsqueeze(2)
         total = weight.sum(axis=3).unsqueeze(2)
@@ -238,9 +249,12 @@ def _activate(pre: Tensor, table: np.ndarray | None) -> Tensor:
     return quant.activation(pre, table)
 
 
-def evaluate_steps(steps: Sequence[Step], x: Tensor) -> list[tuple[Tensor, Tensor]]:
+def evaluate_steps(
+    steps: Sequence[Step], x: Tensor, lengths: Tensor | None = None
+) -> list[tuple[Tensor, Tensor]]:
     """Every operation on the int8 batch ``x``: the value it saturates, and
-    its output. For one that computes nothing the two are the same."""
+    its output. For one that computes nothing the two are the same. A padded
+    model needs the texts' ``lengths``, int32 of (n,): see `lengths_of`."""
     values, out, first = [x], [], 0
     if steps and isinstance(steps[0][0], EmbeddingLayer) and x.dtype == dtypes.int8:
         # The embedding was taken outside, in numpy, and ``x`` is its output.
@@ -254,7 +268,7 @@ def evaluate_steps(steps: Sequence[Step], x: Tensor) -> list[tuple[Tensor, Tenso
             out.append((moved, moved))
             values.append(moved)
             continue
-        q = _accumulate(layer, [values[i] for i in inputs])
+        q = _accumulate(layer, [values[i] for i in inputs], lengths)
         shift = _shift(layer)
         q = (quant.rescale(q, shift) if shift else q).realize()
         bits = _bits(layer)
@@ -279,6 +293,14 @@ def embedder(layer: EmbeddingLayer) -> Callable[[np.ndarray], np.ndarray]:
     return embed
 
 
+def lengths_of(pad: int | None) -> Callable[[np.ndarray], np.ndarray] | None:
+    """For a padded model, what gives a batch of ids' lengths; None for
+    another."""
+    if pad is None:
+        return None
+    return lambda ids: quant.text_lengths(np.asarray(ids), pad)
+
+
 class Batched:
     """A function of a batch, compiled once for full batches. A smaller one,
     as the last may be, runs as it is.
@@ -287,17 +309,29 @@ class Batched:
     be read before then.
     """
 
-    def __init__(self, fn: Callable, batch: int, before: Callable | None = None) -> None:
+    def __init__(
+        self,
+        fn: Callable,
+        batch: int,
+        before: Callable | None = None,
+        lengths: Callable[[np.ndarray], np.ndarray] | None = None,
+    ) -> None:
         self.fn, self.batch, self.compiled = fn, batch, TinyJit(fn)
         #: What is done to a batch in numpy before it goes in: an embedding,
         #: which a compiled function cannot hold.
         self.before = before
+        #: For a padded model, what gives the lengths of a batch of ids,
+        #: which then go in as the function's second argument.
+        self.lengths = lengths
 
     def __call__(self, x: np.ndarray, device: str | None = None):
+        args = []
+        if self.lengths is not None:
+            args.append(Tensor(self.lengths(x), device=device).realize())
         if self.before is not None:
             x = self.before(x)
         part = Tensor(x, device=device).realize()
-        return (self.compiled if part.shape[0] == self.batch else self.fn)(part)
+        return (self.compiled if part.shape[0] == self.batch else self.fn)(part, *args)
 
 
 def evaluate_batch(
@@ -334,6 +368,11 @@ def evaluate_batch(
         raise QuantError("batch must be at least 1")
     steps = steps_of(description.ops, description.input_name)
     before = embedder(description.ops[0].layer) if ids else None
-    outputs = Batched(lambda part: evaluate_steps(steps, part)[-1][1], batch, before)
+    outputs = Batched(
+        lambda part, *lengths: evaluate_steps(steps, part, *lengths)[-1][1],
+        batch,
+        before,
+        lengths_of(description.pad),
+    )
     parts = (x[start : start + batch] for start in range(0, len(x), batch))
     return np.concatenate([outputs(part, device).numpy() for part in parts])

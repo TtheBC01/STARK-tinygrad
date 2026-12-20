@@ -15,7 +15,10 @@ Each is put together as Laya's `build_sequence` does,
 
 and made exactly `--tokens` long: the state is cut, or, if it is short,
 neutral sentences that do not change the answer are added before the cut.
-That is the one length a commitment has.
+That is the one length a commitment has. With `--natural` nothing is added:
+a question keeps its own length, cut at `--tokens`, and is padded to it with
+the padding token, for a padded model (`docs/PADDING.md`). The same seed gives
+the same questions either way.
 
 Run in an environment with Hugging Face `tokenizers`, which the package does
 not depend on, with Laya's `tokenizer.json`:
@@ -23,8 +26,9 @@ not depend on, with Laya's `tokenizer.json`:
     python tools/laya_questions.py TOKENIZER_JSON OUT.npz [--tokens 128] [--seed 24]
 
 `OUT.npz` holds `ids` (n, tokens) int32, `markers` (n, 6) int32 with -1 for
-none, `question_type` (n,), `answer` (n,), `family` (n,) and `text` (n,) the
-questions as JSON. Nothing is downloaded.
+none, `question_type` (n,), `answer` (n,), `family` (n,), `text` (n,) the
+questions as JSON, `length` (n,) each question's own length and `pad` the
+padding token. Nothing is downloaded.
 """
 
 from __future__ import annotations
@@ -342,11 +346,21 @@ def serialize(state) -> str:
     return state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
 
 
-def build(tok, state, q: dict, keys: list[str], filler: list[str], tokens: int, rng: random.Random):
+def build(
+    tok,
+    state,
+    q: dict,
+    keys: list[str],
+    filler: list[str],
+    tokens: int,
+    rng: random.Random,
+    natural: bool = False,
+):
     """As Laya's `build_sequence`, for a question whose options fit, then
-    made exactly ``tokens`` long. Each of ``keys``, the sentences the answer
-    rests on, must be in what is kept."""
-    mask, cls, sep = (tok.token_to_id(t) for t in ("[MASK]", "[CLS]", "[SEP]"))
+    made exactly ``tokens`` long, or with ``natural`` cut at ``tokens`` and
+    padded to it. Each of ``keys``, the sentences the answer rests on, must
+    be in what is kept."""
+    mask, cls, sep, pad = (tok.token_to_id(t) for t in ("[MASK]", "[CLS]", "[SEP]", "[PAD]"))
 
     def encode(text: str) -> list[int]:
         return tok.encode(text.replace("[MASK]", " "), add_special_tokens=False).ids
@@ -363,7 +377,7 @@ def build(tok, state, q: dict, keys: list[str], filler: list[str], tokens: int, 
     extra = [f for f in filler if f not in serialize(state)]
     rng.shuffle(extra)
     state_ids = encode(serialize(state))
-    while len(state_ids) < room:
+    while len(state_ids) < room and not natural:
         if not extra:
             raise ValueError("a state too short to fill")
         if isinstance(state, dict):
@@ -377,6 +391,9 @@ def build(tok, state, q: dict, keys: list[str], filler: list[str], tokens: int, 
         if key not in kept:
             raise ValueError(f"the cut loses {key!r}")
     ids += state_ids[:room] + [sep]
+    if pad in ids:
+        raise ValueError("a question holds the padding token")
+    ids += [pad] * (tokens - len(ids))
     assert len(ids) == tokens
     return ids, markers, state
 
@@ -387,6 +404,7 @@ def main() -> None:
     parser.add_argument("out")
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--seed", type=int, default=24)
+    parser.add_argument("--natural", action="store_true", help="each question its own length, padded")
     args = parser.parse_args()
 
     import numpy as np
@@ -399,9 +417,11 @@ def main() -> None:
         for _ in range(count):
             state, known, keys = make(rng)
             for q, answer, family in ask(state, known):
-                ids, markers, full = build(tok, state, q, keys, filler, args.tokens, rng)
+                ids, markers, full = build(tok, state, q, keys, filler, args.tokens, rng, args.natural)
                 rows.append((ids, markers, q, answer, family, full))
     n = len(rows)
+    pad = tok.token_to_id("[PAD]")
+    lengths = np.array([r[0].index(pad) if pad in r[0] else len(r[0]) for r in rows], dtype=np.int32)
     markers = np.full((n, 6), -1, dtype=np.int32)
     for i, row in enumerate(rows):
         markers[i, : len(row[1])] = row[1]
@@ -413,9 +433,12 @@ def main() -> None:
         answer=np.array([r[3] for r in rows], dtype=np.int32),
         family=np.array([r[4] for r in rows]),
         text=np.array([json.dumps({"q": r[2], "state": r[5]}, ensure_ascii=False) for r in rows]),
+        length=lengths,
+        pad=np.int32(pad),
     )
     families = sorted({r[4] for r in rows})
-    print(f"wrote {args.out}: {n} questions of {args.tokens} tokens;",
+    print(f"wrote {args.out}: {n} questions of {args.tokens} tokens, {lengths.min()} to "
+          f"{lengths.max()} of their own;",
           ", ".join(f"{f} {sum(r[4] == f for r in rows)}" for f in families))
 
 

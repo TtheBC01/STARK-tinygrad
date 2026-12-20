@@ -357,6 +357,56 @@ class ModelDescription:
                 )
         elif any(op.kind == EMBEDDING for op in self.ops):
             raise QuantError("an embedding reads token ids, and this model's input is not ids")
+        self._check_padding()
+
+    @property
+    def pad(self) -> int | None:
+        """The padding token of a padded model, which its embedding holds;
+        None for another."""
+        first = self.ops[0]
+        return first.layer.pad if first.kind == EMBEDDING else None
+
+    def _check_padding(self) -> None:
+        """A padded model's softmaxes are all padded, and nothing else in it
+        mixes positions: the outputs at a text's positions must be what the
+        model gives for the text alone. A model that is not padded has no
+        padded softmax."""
+        softmaxes = [op for op in self.ops if op.kind == SOFTMAX_AVERAGE]
+        if self.pad is None:
+            if any(op.params.padded for op in softmaxes):
+                raise QuantError(
+                    "a softmax is padded only in a model whose embedding has a padding token"
+                )
+            return
+        if not all(op.params.padded for op in softmaxes):
+            raise QuantError("a padded model's softmaxes are all padded")
+        scores = {op.inputs[0] for op in softmaxes}
+        for op in self.ops:
+            if op.kind == CHANNEL_DOT:
+                readers = [r for r in self.ops if op.output in r.inputs]
+                if not readers or any(
+                    r.kind != SOFTMAX_AVERAGE or r.inputs[0] != op.output or op.output in r.inputs[1:]
+                    for r in readers
+                ):
+                    raise QuantError(
+                        f"{op.name}: in a padded model a channel dot's scores are read by softmaxes "
+                        "alone, as their scores"
+                    )
+            elif op.kind == LINEAR or op.kind == MAX_POOL2D:
+                raise QuantError(f"{op.name}: a padded model has no {op.kind}, which mixes positions")
+            elif op.kind == CONV2D and (
+                op.params.kernel != (1, 1) or op.params.stride != (1, 1) or op.params.padding != (0, 0)
+            ):
+                raise QuantError(
+                    f"{op.name}: a padded model's convolutions are of one position, 1 x 1 with a "
+                    "stride of 1 and no padding"
+                )
+            elif op.kind in (CONCAT, TAKE) and op.layer.axis == POSITIONS:
+                raise QuantError(
+                    f"{op.name}: a padded model joins and takes along the channels alone"
+                )
+            elif op.output in scores and op.kind != CHANNEL_DOT:
+                raise QuantError(f"{op.name}: a padded softmax's scores are a channel dot's")
 
     @property
     def output_name(self) -> str:
@@ -417,6 +467,8 @@ class ModelDescription:
                 if op.params.mask is not None:
                     entry["mask"] = True
                     weights[f"{op.name}.mask"] = op.params.mask
+                if op.params.padded:
+                    entry["padded"] = True
             elif op.kind == LAYER_NORM:
                 entry["input"] = op.input
                 entry["output"] = op.output
@@ -452,6 +504,8 @@ class ModelDescription:
             elif op.kind == EMBEDDING:
                 entry["input"] = op.input
                 entry["output"] = op.output
+                if op.layer.pad is not None:
+                    entry["pad"] = op.layer.pad
                 weights[f"{op.name}.rows"] = op.layer.rows
             elif op.kind == MAX_POOL2D:
                 # No weights and no rescale: there is nothing to shift.
@@ -589,8 +643,13 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 layer = DotLayer(dot=DotParams(channels, op["shift"], op["groups"]), table=table)
             elif kind == SOFTMAX_AVERAGE:
                 mask = weights[f"{name}.mask"] if op.get("mask") is True else None
+                if op.get("padded", True) is not True:
+                    raise QuantError(f"{name}: a softmax's padded is true, or left out")
                 params = SoftmaxParams(
-                    _integers(op["weights"], np.uint8), shapes[op["output"]][1:], mask
+                    _integers(op["weights"], np.uint8),
+                    shapes[op["output"]][1:],
+                    mask,
+                    "padded" in op,
                 )
                 layer = SoftmaxLayer(softmax=params, table=table)
             elif kind == PRODUCT:
@@ -601,7 +660,10 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                 )
                 layer = RotaryLayer(rotary=params, table=table)
             elif kind == EMBEDDING:
-                layer = EmbeddingLayer(weights[f"{name}.rows"])
+                pad = op.get("pad")
+                if "pad" in op and type(pad) is not int:
+                    raise QuantError(f"{name}: an embedding's padding token is an integer")
+                layer = EmbeddingLayer(weights[f"{name}.rows"], pad)
             elif kind == LAYER_NORM:
                 if first > 8:
                     params = LayerNormParams.wide_of(weights[f"{name}.gain"], op["shift"], first)
@@ -932,10 +994,12 @@ def softmax_values(
     scores: np.ndarray,
     values: np.ndarray,
     hints_of: Callable[..., quant.SoftmaxHints] = quant.softmax_hints_ref,
+    length: int | None = None,
 ) -> SoftmaxValues:
     """A softmax's values, from the two tensors it reads, in their shapes, by
-    the reference unless told otherwise."""
-    hints = hints_of(scores, values, op.params)
+    the reference unless told otherwise. A padded softmax needs the text's
+    ``length``."""
+    hints = hints_of(scores, values, op.params, length)
     pre = quant._int8_average(hints.y).reshape(-1)
     parts = {part: getattr(hints, part).reshape(-1) for part in SOFTMAX_HINT_PARTS}
     return SoftmaxValues(
@@ -1013,6 +1077,7 @@ def evaluate_ref(
         if x.size != description.n_in:
             raise QuantError(f"x must be an array of {description.n_in} elements")
     tensors = {description.input_name: x.reshape(-1)}
+    length = None if description.pad is None else quant.text_length(x.reshape(-1), description.pad)
     values = []
     for op in description.ops:
         inputs = [tensors[name] for name in op.inputs]
@@ -1034,7 +1099,7 @@ def evaluate_ref(
             layer = dot_values(op, a, b, acc, quant.rescale_ref(acc, op.params.shift))
         elif op.kind == SOFTMAX_AVERAGE:
             a, b = (x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs))
-            layer = softmax_values(op, a, b)
+            layer = softmax_values(op, a, b, length=length)
         elif op.kind == CONCAT:
             shaped = [x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs)]
             layer = MovedValues(quant.concat_ref(shaped, op.layer).reshape(-1))
@@ -1081,15 +1146,22 @@ def evaluate_ref(
 
 
 def _probe_input(
-    shape: tuple[int, ...], vocab: int | None = None, input_bits: int = 8
+    shape: tuple[int, ...], vocab: int | None = None, input_bits: int = 8, pad: int | None = None
 ) -> np.ndarray:
-    """A fixed input that exercises the extremes."""
+    """A fixed input that exercises the extremes. For a padded model, a text
+    of about two thirds of its length, then the padding token."""
     rng = np.random.default_rng(0x5EED)
     n_in = int(np.prod(shape))
     if vocab is not None:
         ids = rng.integers(0, vocab, size=n_in)
         ids[rng.random(n_in) < 0.1] = 0
         ids[rng.random(n_in) < 0.1] = vocab - 1
+        if pad is not None:
+            if vocab < 2:
+                raise QuantError("a padded model's vocabulary has a token beside the padding token")
+            others = np.delete(np.arange(vocab), pad)
+            ids = np.where(ids == pad, others[ids % len(others)], ids)
+            ids[max(1, -(-2 * n_in // 3)) :] = pad
         return ids.astype(np.int32).reshape(shape)
     low, high = quant.int_range(input_bits)
     x = rng.integers(low, high + 1, size=n_in, dtype=np.int64)
@@ -1105,12 +1177,14 @@ def export(
     vocab: int | None = None,
     device: str | None = None,
     input_bits: int = 8,
+    pad: int | None = None,
 ) -> ModelDescription:
     """Records ``model`` and returns its description.
 
     For a model of text, whose input is token ids read by an `embedding`,
     ``input_shape`` is the number of tokens and ``vocab`` the vocabulary's
-    size. ``input_bits`` is the width of an input that is not int8, as a
+    size. ``pad`` is the padding token of a padded model, whose embedding
+    has it; the probe input is then padded. ``input_bits`` is the width of an input that is not int8, as a
     segment of a chain may read.
 
     The model is called once on a probe input. The description is then
@@ -1124,8 +1198,16 @@ def export(
         )
     if vocab is not None and len(shape) != 1:
         raise QuantError("token ids have one dimension: the number of tokens")
-    probe = _probe_input(shape, vocab, input_bits)
+    if pad is not None and vocab is None:
+        raise QuantError("a padded model reads token ids")
+    probe = _probe_input(shape, vocab, input_bits, pad)
     recorded = record(model, Tensor(probe, device=device), input_bits)
+    first = recorded.ops[0] if recorded.ops else None
+    has = first.params.pad if first is not None and first.kind == EMBEDDING else None
+    if has != pad:
+        raise QuantError(
+            f"export was given the padding token {pad}, and the model's embedding has {has}"
+        )
 
     ops = []
     for k, op in enumerate(recorded.ops):

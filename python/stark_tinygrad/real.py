@@ -37,6 +37,11 @@ are the places. Rotary position encoding is `rotary`, attention to the
 tokens near each one a ``mask`` of `softmax_average`, and a gated
 feed-forward layer `product`.
 
+A padded model of text has a padding token, given to its `embedding`: a
+text shorter than the model's length is its ids, then the padding token to
+the end. Its lengths are `text_lengths`, and every `softmax_average` is given
+them, so that it leaves out the keys at or after each text's length.
+
 Nothing here is part of what a proof certifies.
 """
 
@@ -58,6 +63,7 @@ from .quant import (
     _pair,
     check_ids,
     rotary_partner,
+    text_lengths as _text_lengths,
     rotary_partners,
 )
 
@@ -117,6 +123,10 @@ class RealOp:
     #: The keys a softmax's queries attend to, as booleans of (queries,
     #: keys), or None for all.
     mask: np.ndarray | None = None
+    #: Whether a softmax leaves out the keys at or after its text's length.
+    padded: bool = False
+    #: An embedding's padding token, in a padded model.
+    pad: int | None = None
 
 
 def _relu(x: Tensor) -> Tensor:
@@ -137,6 +147,9 @@ class RealRecorder:
         #: The object a layer itself produced, which is the only one an
         #: activation or a normalization of it may read.
         self._direct: dict[int, int] = {}
+        #: The input's texts' lengths, in a padded model: found by the
+        #: embedding from its padding token.
+        self.lengths: np.ndarray | None = None
 
     def index(self, x: Tensor, what: str) -> int:
         index = self._known.get(id(x))
@@ -221,7 +234,20 @@ def record_real(model: Callable[[Tensor], Tensor], x: Tensor) -> tuple[list[Real
     finally:
         _active.reset(token)
     recorder.finish(result)
+    _check_padded(recorder.ops)
     return fold_affines(recorder.ops), result
+
+
+def _check_padded(ops: list[RealOp]) -> None:
+    """A model whose embedding has a padding token gives every softmax the
+    texts' lengths, and one whose embedding has none gives them to none."""
+    pad = ops[0].pad if ops[0].kind == EMBEDDING else None
+    for op in ops:
+        if op.kind == SOFTMAX_AVERAGE and op.padded != (pad is not None):
+            raise QuantError(
+                "a softmax is given the texts' lengths in a model whose embedding has a padding "
+                "token, and every softmax of such a model is given them"
+            )
 
 
 # --------------------------------------------------------------------------
@@ -649,11 +675,31 @@ def channel_dot(a: Tensor, b: Tensor, *, groups: int = 1) -> Tensor:
     return out
 
 
-def embedding(ids: Tensor, table: np.ndarray) -> Tensor:
+def text_lengths(ids: Tensor, pad: int) -> Tensor:
+    """The lengths of a batch of padded texts, int32 of (n,): for each row
+    of token ids, the ids before the first padding token. Every id after it
+    must be the padding token. Give them to each `softmax_average` of a
+    padded model."""
+    if not isinstance(ids, Tensor) or dtypes.is_float(ids.dtype) or len(ids.shape) != 2:
+        raise QuantError("a text's length is of a batch of token ids, integers of (n, tokens)")
+    return Tensor(_text_lengths(ids.numpy(), pad), device=ids.device)
+
+
+def _padded_keep(keep: np.ndarray, lengths: Tensor) -> Tensor:
+    """Booleans of (n, 1, queries, keys): what ``keep`` keeps, of keys
+    before each text's length and each query's own."""
+    queries, keys = keep.shape
+    k = Tensor(np.arange(keys, dtype=np.int32), device=lengths.device)
+    before = k.reshape(1, 1, 1, keys) < lengths.reshape(-1, 1, 1, 1)
+    own = k.reshape(1, 1, keys, 1) == k.reshape(1, 1, 1, keys)
+    return Tensor(keep, device=lengths.device).reshape(1, 1, queries, keys) & (before | own)
+
+
+def embedding(ids: Tensor, table: np.ndarray, *, pad: int | None = None) -> Tensor:
     """The rows of ``table``, real numbers of (vocabulary, channels), that a
     batch of token ids names, as `st.embedding`: (n, tokens) ids give (n,
     channels, 1, tokens). The ids are the model's input, and this is its
-    first layer."""
+    first layer. ``pad`` is the padding token of a padded model."""
     what = "an embedding"
     table = table.numpy() if isinstance(table, Tensor) else np.asarray(table)
     if table.dtype.kind != "f" or table.ndim != 2:
@@ -661,12 +707,19 @@ def embedding(ids: Tensor, table: np.ndarray) -> Tensor:
     if not isinstance(ids, Tensor) or dtypes.is_float(ids.dtype) or len(ids.shape) != 2:
         raise QuantError(f"{what} reads a batch of token ids, integers of (n, tokens)")
     table = table.astype(np.float32)
+    if pad is not None and (
+        isinstance(pad, bool) or not isinstance(pad, (int, np.integer)) or not 0 <= pad < len(table)
+    ):
+        raise QuantError(f"{what}'s padding token is an id from 0 to {len(table) - 1}")
     out = Tensor(embed(table, ids.numpy()), device=ids.device)
     recorder = _active.get()
     if recorder is not None:
         if recorder.index(ids, what) != 0 or recorder.ops:
             raise QuantError(f"{what} reads the model's input, and is its first layer")
-        recorder.append(RealOp(kind=EMBEDDING, inputs=(0,), value=table), out)
+        if pad is not None:
+            recorder.lengths = _text_lengths(ids.numpy(), int(pad))
+        op = RealOp(kind=EMBEDDING, inputs=(0,), value=table, pad=None if pad is None else int(pad))
+        recorder.append(op, out)
     return out
 
 
@@ -744,9 +797,14 @@ def softmax_average(
     temperature: float = 1.0,
     shape: tuple[int, int] | None = None,
     mask: np.ndarray | None = None,
+    lengths: Tensor | None = None,
 ) -> Tensor:
     """Softmax over each row of ``scores / temperature``, and the average of
     ``values`` with the probabilities it gives, as `st.softmax_average`.
+
+    ``lengths``, in a padded model, are the texts' lengths from
+    `text_lengths`: the keys at or after a text's length are left out, but
+    that a query keeps its own key.
 
     ``scores`` are what `channel_dot` returns, of queries with keys, and
     ``values`` a (n, channels, height, width) batch with a place for each
@@ -777,6 +835,16 @@ def softmax_average(
                 f"{what}'s mask is booleans of (queries, keys), {(queries, keys)}, keeping a key "
                 "for every query"
             )
+    if lengths is not None:
+        if queries != keys or (mask is not None and not np.diagonal(mask).all()):
+            raise QuantError(
+                f"{what} of a padded text is of the text to itself, keeping each query's own key"
+            )
+        if not isinstance(lengths, Tensor) or tuple(lengths.shape) != (n,):
+            raise QuantError(f"{what}'s lengths are a Tensor of one for each text of the batch")
+        keep = np.ones((queries, keys), dtype=bool) if mask is None else mask
+        scaled = _padded_keep(keep, lengths).where(scaled, float("-inf"))
+    elif mask is not None:
         scaled = Tensor(mask, device=scores.device).where(scaled, float("-inf"))
     probabilities = scaled.softmax(-1)
     out = values.reshape(n, groups, channels // groups, keys) @ probabilities.transpose(2, 3)
@@ -784,8 +852,19 @@ def softmax_average(
     recorder = _active.get()
     if recorder is not None:
         inputs = (recorder.index(scores, what), recorder.index(values, what))
+        if lengths is not None and (
+            recorder.lengths is None or not np.array_equal(lengths.numpy(), recorder.lengths)
+        ):
+            raise QuantError(
+                f"{what}'s lengths are those of the model's input, from its embedding's padding "
+                "token by text_lengths"
+            )
         op = RealOp(
-            kind=SOFTMAX_AVERAGE, inputs=inputs, temperature=float(temperature), mask=mask
+            kind=SOFTMAX_AVERAGE,
+            inputs=inputs,
+            temperature=float(temperature),
+            mask=mask,
+            padded=lengths is not None,
         )
         recorder.append(op, out)
     return out
@@ -956,10 +1035,12 @@ def flatten(x: Tensor) -> Tensor:
 # --------------------------------------------------------------------------
 
 
-def run_ops(ops: list[RealOp], x: Tensor) -> list[tuple[Tensor, Tensor]]:
+def run_ops(
+    ops: list[RealOp], x: Tensor, lengths: Tensor | None = None
+) -> list[tuple[Tensor, Tensor]]:
     """Every layer of the recorded model on the batch ``x``: its value before
     its activation and after. Uses the recorded weights alone, with the batch
-    normalizations folded in."""
+    normalizations folded in. A padded model needs the texts' ``lengths``."""
     values, out = [x.realize()], []
 
     def float32(a: np.ndarray) -> Tensor:
@@ -999,6 +1080,7 @@ def run_ops(ops: list[RealOp], x: Tensor) -> list[tuple[Tensor, Tensor]]:
                 temperature=op.temperature,
                 shape=op.shape[1:],
                 mask=op.mask,
+                lengths=lengths if op.padded else None,
             )
         elif op.kind == PRODUCT:
             pre = h * values[op.inputs[1]]
@@ -1043,5 +1125,6 @@ __all__ = [
     "rotary_numbers",
     "softmax_average",
     "take",
+    "text_lengths",
     "window_mask",
 ]

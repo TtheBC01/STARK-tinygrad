@@ -1,6 +1,8 @@
 # Padding: a plan
 
-Written on 2026-12-20, from a reading of the prover and of Laya's code that day. Not yet agreed.
+Written on 2026-12-20, from a reading of the prover and of Laya's code that day. The owner started
+it the same day and chose that the ids say a text's length (decision 2). Step 1 is
+[built](#step-1-built); where it differs from the plan below, its report says so.
 Figures marked as estimates are estimates. It is one of four plans for what Laya still lacks: this
 one, [the second head](SECOND_HEAD.md), [wider attention](WIDER_ATTENTION.md) and
 [long texts](LONG_TEXTS.md).
@@ -30,6 +32,79 @@ The proposal:
 
 One commitment then proves every length up to N, at the cost of N. A few commitments, such as 64,
 128, 256 and 512, keep the waste under half.
+
+## Step 1, built
+
+On 2026-12-20: padding in the spec and the Python package, and a measurement on Laya. The prover is
+untouched, and refuses a padded model.
+
+**As decided.** The owner chose that the ids say a text's length. The length is the position of the
+first padding token, every id from there on must be it, and the text holds none. So a model keeps
+one input, and `io.npz` does not change: the plan's `length` is gone. The verifier of step 3 will
+count the length from the ids and check the padding. Two more differences from the plan:
+- **The padding token is on the embedding** (`pad` in its entry of `model.json`), not on the input
+  tensor, since the embedding is the one reader of the ids.
+- **Each softmax also says `padded`.** A model must have both or neither.
+
+**What was built**:
+- **`quant.py`**: the rule in `SoftmaxParams.keep`, `text_length`, and the length in every softmax
+  function and its references.
+- **Tracing** finds the length from the embedding's padding token.
+- **`ModelDescription`** refuses a padded model in which anything but attention mixes positions,
+  and an unpadded softmax in a padded model.
+- **`evaluate_batch`** works the lengths out in numpy, beside the embedding, and gives them to the
+  compiled function.
+- **In real numbers**: `real.text_lengths`, and `real.softmax_average(..., lengths=)`.
+- **`st.quantize`** measures each tensor's size and error at the texts' positions alone. Values at
+  padded positions are never read on the way to a text's, so they do not choose a scale.
+- **The independent reader**, `examples/laya.py` with `Config.pad`, and
+  `tools/laya_questions.py --natural`.
+- `st.segment` refuses a padded model until step 4.
+
+**Tests** (`tests/test_padding.py`):
+- The rule.
+- The references against each other.
+- Laya padded, in real numbers and in integers, against the same model run on the text alone. In
+  integers it is equal exactly, for several lengths.
+- The ways of evaluating, against each other and the independent reader.
+- Writing and reading.
+- Calibration that ignores padded positions. With it removed, the test fails.
+- What a padded model may not be.
+- The prover's refusal.
+
+**On the way**: a mask for every tensor in the compiled search for the least error stalled tinygrad's
+NV backend: a kernel that read hundreds of buffers. With one mask for each shape it runs.
+
+**The measurement.** Laya's weights, padded at 128 tokens, quantized as in milestone 25:
+- least error, `max_bits=16`, on 32 calibration questions of each type;
+- measured on the same 460 held-out questions;
+- each question at its own length, with no filler (`tools/laya_questions.py --natural`, seeds 24 and
+  25 as before);
+- the real model in PyTorch scoring each question alone, at its length, with no padding
+  (`tools/measure_laya.py --padded`; 18 minutes on one GPU).
+
+The questions are 65 to 128 tokens long. Of the 460, 428 are shorter than 128 and padded.
+
+| Type | Questions | Lengths, median | Padded picks the real model's option | Of those padded | Milestone 25, filled to 128 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Yes or no | 190 | 101 | **93.2%** (177) | 93.2% of 190 | 93.2% (177) |
+| Choice | 130 | 122 | **96.2%** (125) | 97.1% of 102 | 93.8% (122) |
+| Score | 140 | 116 | **86.4%** (121) | 86.0% of 136 | 83.6% (117) |
+
+- **Every type is at or above the rate accepted in milestone 25**, which was decision 4's bar. Score
+  is above 85% for the first time. The questions are not the same texts as milestone 25's, since
+  they have no filler, so the two columns differ by more than the padding. The difference is inside
+  the measurement's spread of about 3 points.
+- **The padded real model is the real model.** Against PyTorch on the text alone, the scores at the
+  options' markers are within 4e-4 and the chosen option is the same on all 460. So the padding
+  changes nothing that the real model computes.
+- **The real model is right** on 78.9%, 92.3% and 58.6% of the yes-or-no, choice and score questions,
+  and the padded integer model on 80.5%, 92.3% and 53.6%.
+- **The quantizer made as many wide tensors, of each width, as in milestone 25**: 149, of 13 to 16
+  bits. No value of the stream saturates.
+- **What it does not show**: texts much shorter than the commitment. The shortest here is half of it.
+  A commitment of 512 tokens holding a question of 100 is the case [long texts](LONG_TEXTS.md) will
+  measure.
 
 ## What the prover does now
 

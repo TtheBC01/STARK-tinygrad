@@ -123,6 +123,9 @@ class Recorder:
         self._read: set[int] = set()
         #: Whether the input is token ids, which an embedding alone reads.
         self.ids = x.dtype == dtypes.int32
+        #: The text's length, in a padded model: found from the ids by the
+        #: embedding, which has the padding token. None in another.
+        self.length: int | None = None
         #: What the model returned: its last layer's output, as the model
         #: shaped it.
         self.result: Tensor | None = None
@@ -217,7 +220,12 @@ class Recorder:
 
     def softmax_average(self, scores: Tensor, values: Tensor, params: SoftmaxParams) -> Tensor:
         inputs = self._require(scores, "a softmax"), self._require(values, "a softmax")
-        acc, total = quant.softmax_sums(scores, values, params)
+        if params.padded != (self.length is not None):
+            raise QuantError(
+                "a padded model's softmaxes are all padded, and a softmax is padded only in a "
+                "model whose embedding has a padding token"
+            )
+        acc, total = quant.softmax_sums(scores, values, params, self.length)
         acc = acc.realize()
         q = quant.rounded_quotient(acc, total).realize()
         return self._append(SOFTMAX_AVERAGE, params, inputs, (scores, values), acc, q)
@@ -285,6 +293,8 @@ class Recorder:
             raise QuantError("an embedding reads the model's input, which must be token ids")
         if self.ops:
             raise QuantError("an embedding of the token ids is the model's first layer")
+        if layer.pad is not None:
+            self.length = quant.text_length(ids.numpy(), layer.pad)
         return self._append_moved(EMBEDDING, layer, (0,), (ids,), quant.embedding(ids, layer))
 
     def activation(self, x: Tensor, table: np.ndarray) -> Tensor:
@@ -397,6 +407,8 @@ def softmax_average(
     *,
     shape: tuple[int, int] | None = None,
     mask: np.ndarray | None = None,
+    padded: bool = False,
+    length: int | None = None,
 ) -> Tensor:
     """Softmax over each row of ``scores``, and the average of ``values``
     with the probabilities it gives, as one operation.
@@ -411,13 +423,21 @@ def softmax_average(
     ``mask``, uint8 or bool of (queries, keys), keeps for each query the keys
     it may attend to: attention to tokens near each one, or to those before
     it. It is part of the model. Left out, every key is kept.
+
+    ``padded``, in a model whose `embedding` has a padding token, also
+    leaves out the keys at or after the text's length, which a recorded model
+    finds from its ids. Called outside a recording, give the ``length``.
     """
     if not isinstance(values, Tensor) or len(values.shape) != 3:
         raise QuantError("a softmax's values are a (channels, height, width) tensor")
-    params = SoftmaxParams(weights, tuple(values.shape[1:]) if shape is None else shape, mask)
+    params = SoftmaxParams(
+        weights, tuple(values.shape[1:]) if shape is None else shape, mask, padded
+    )
     recorder = _active.get()
     if recorder is None:
-        return quant.softmax_average(scores, values, params)
+        return quant.softmax_average(scores, values, params, length)
+    if length is not None:
+        raise QuantError("a recorded model's softmax finds the text's length from its ids")
     return recorder.softmax_average(scores, values, params)
 
 
@@ -448,11 +468,15 @@ def rotary(
     return recorder.rotary(x, params)
 
 
-def embedding(ids: Tensor, rows: np.ndarray) -> Tensor:
+def embedding(ids: Tensor, rows: np.ndarray, *, pad: int | None = None) -> Tensor:
     """The rows of ``rows``, int8 of (vocabulary, channels), that the token
     ids name: int32 ids of (tokens,) give a (channels, 1, tokens) int8
-    tensor. The ids are the model's input, and this is its first layer."""
-    layer = EmbeddingLayer(rows)
+    tensor. The ids are the model's input, and this is its first layer.
+
+    ``pad`` is the padding token, for a padded model: the text is the ids
+    before the first one, and every softmax is then padded. See
+    `quant.text_length`."""
+    layer = EmbeddingLayer(rows, pad)
     recorder = _active.get()
     if recorder is None:
         return quant.embedding(ids, layer)

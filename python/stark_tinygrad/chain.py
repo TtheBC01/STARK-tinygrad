@@ -141,6 +141,10 @@ def segment(
     """
     if cuts is not None and max_elements is not None:
         raise ValueError("give the cuts or max_elements, not both")
+    if description.pad is not None:
+        # Each segment past the first would need the text's length, which
+        # step 4 of the plan in docs/PADDING.md gives it.
+        raise QuantError("a padded model cannot be cut into a chain yet")
     if max_elements is not None:
         at = _greedy(description, max_elements)
     else:

@@ -14,6 +14,11 @@ residual stream up to 1, 4, 16 and 64, or with wide tensors of up to
 
     python tools/measure_laya.py LAYA_DIR CALIBRATION.npz QUESTIONS.npz TORCH.npz OUT.json
     python tools/measure_laya.py ... OUT.json --numbers "" --max-bits 16
+    python tools/measure_laya.py ... OUT.json --numbers "" --max-bits 16 --padded
+
+With `--padded` the model is padded (`docs/PADDING.md`), and the questions
+are of their own lengths, from `tools/laya_questions.py --natural`; the real
+model in PyTorch scored each alone.
 
 The questions are from `tools/laya_questions.py`, and `TORCH.npz` from
 `tools/laya_reference.py --laya` on `QUESTIONS.npz`.
@@ -74,6 +79,7 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--calibration-count", type=int, default=32)
     parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--padded", action="store_true", help="a padded model, on questions of their own lengths")
     args = parser.parse_args()
 
     weights = laya.read_safetensors(Path(args.laya) / "model.safetensors")
@@ -84,8 +90,9 @@ def main() -> None:
         calibration = {k: z[k] for k in z.files}
     with np.load(args.torch) as z:
         torch_scores = z["scores"]
-    config = laya.Config(tokens=args.tokens)
-    results = {"tokens": args.tokens, "types": {}}
+    pad = int(questions["pad"]) if args.padded else None
+    config = laya.Config(tokens=args.tokens, pad=pad)
+    results = {"tokens": args.tokens, "padded": args.padded, "types": {}}
 
     for name in args.types.split(","):
         t = laya.QUESTION_TYPES.index(name)
@@ -100,8 +107,12 @@ def main() -> None:
         reals = real_scores(model, ids, args.batch)
         want = torch_scores[pick]
         at = [(i, m) for i, row in enumerate(markers) for m in row if m >= 0]
+        # The scores at padded positions mean nothing, and PyTorch's are 0.
+        lengths = questions["length"][pick] if args.padded else np.full(len(ids), ids.shape[1])
+        text = np.arange(ids.shape[1])[None, :] < lengths[:, None]
+        shorter = lengths < ids.shape[1]
         to_torch = {
-            "all tokens": float(np.abs(reals - want).max()),
+            "all tokens": float(np.abs(np.where(text, reals - want, 0)).max()),
             "markers": float(max(abs(reals[i, m] - want[i, m]) for i, m in at)),
             "scale": float(np.abs(want).max()),
         }
@@ -145,6 +156,10 @@ def main() -> None:
             streams = [r for r in report.tensors if r.kind == "add"]
             entry["int8"][numbers] = {
                 "same choice": float(np.mean(choice_int8 == choice_real)),
+                "same choice, shorter texts": float(np.mean((choice_int8 == choice_real)[shorter]))
+                if shorter.any()
+                else None,
+                "shorter texts": int(shorter.sum()),
                 "right": float(np.mean(choice_int8 == answers)),
                 "right by family": {
                     f: float(np.mean(choice_int8[families == f] == answers[families == f])) for f in sorted(set(families))

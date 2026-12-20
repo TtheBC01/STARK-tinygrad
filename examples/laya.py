@@ -18,7 +18,11 @@ the model reads at places the input chooses. The question's type is part of
 the model: its learned vector is added to every token as a constant. The
 second head, which says whether to act, is left out.
 
-One length: a text of exactly `Config.tokens` tokens, with no padding.
+A commitment is for one length, `Config.tokens`. With `Config.pad`, the
+padding token, a shorter text is its ids then the padding token to the end,
+and every attention leaves the padded keys out, as Laya's own code does with
+its attention mask (`docs/PADDING.md`). Without it, a text has exactly
+`Config.tokens` tokens.
 
 This module is an example, not part of the package. `docs/TEXT_ENCODERS.md`
 is the plan it belongs to.
@@ -61,6 +65,9 @@ class Config:
     head_hidden: int = 4096
     #: The length of the texts this model is for.
     tokens: int = 512
+    #: The padding token, for a padded model; ModernBERT's is 50283. None:
+    #: every text has exactly `tokens` tokens.
+    pad: int | None = None
 
     @property
     def head_channels(self) -> int:
@@ -106,7 +113,7 @@ class EncoderLayer:
         )
         self.mask = None if self.attends_to_all else real.window_mask(config.tokens, config.reach)
 
-    def __call__(self, x: Tensor) -> Tensor:
+    def __call__(self, x: Tensor, lengths: Tensor | None = None) -> Tensor:
         config = self.config
         h = x if self.attn_norm is None else real.layer_norm(x, self.attn_norm)
         half = config.head_channels // 2
@@ -118,6 +125,7 @@ class EncoderLayer:
             real.conv2d(h, self.value),
             temperature=float(np.sqrt(config.head_channels)),
             mask=self.mask,
+            lengths=lengths,
         )
         x = real.add(x, real.conv2d(average, self.out))
         h = real.layer_norm(x, self.mlp_norm)
@@ -139,13 +147,14 @@ class HeadLayer:
         self.query, self.key, self.value, self.out = (conv(c, c, True) for _ in range(4))
         self.up, self.down = conv(c, config.head_hidden, True), conv(config.head_hidden, c, True)
 
-    def __call__(self, x: Tensor) -> Tensor:
+    def __call__(self, x: Tensor, lengths: Tensor | None = None) -> Tensor:
         heads = self.config.head_heads
         h = real.layer_norm(x, self.norm1)
         q, k, v = (real.conv2d(h, layer) for layer in (self.query, self.key, self.value))
         scores = real.channel_dot(q, k, groups=heads)
         temperature = float(np.sqrt(self.config.channels // heads))
-        x = real.add(x, real.conv2d(real.softmax_average(scores, v, temperature=temperature), self.out))
+        average = real.softmax_average(scores, v, temperature=temperature, lengths=lengths)
+        x = real.add(x, real.conv2d(average, self.out))
         h = real.relu(real.conv2d(real.layer_norm(x, self.norm2), self.up))
         return real.add(x, real.conv2d(h, self.down))
 
@@ -171,13 +180,15 @@ class Laya:
         self.scorer_out = conv(c, 1, True)
 
     def __call__(self, ids: Tensor) -> Tensor:
-        h = real.layer_norm(real.embedding(ids, self.table), self.embedding_norm)
+        pad = self.config.pad
+        lengths = None if pad is None else real.text_lengths(ids, pad)
+        h = real.layer_norm(real.embedding(ids, self.table, pad=pad), self.embedding_norm)
         for layer in self.layers:
-            h = layer(h)
+            h = layer(h, lengths)
         h = real.layer_norm(h, self.final_norm)
         h = real.add(h, real.constant(self.type_vector, h))
         for layer in self.head:
-            h = layer(h)
+            h = layer(h, lengths)
         h = real.activation(real.conv2d(real.layer_norm(h, self.scorer_norm), self.scorer_dense), gelu)
         return real.conv2d(h, self.scorer_out)
 
