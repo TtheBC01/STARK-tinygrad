@@ -2,7 +2,8 @@
 
 Written on 2026-12-20, from a reading of the prover and of Laya's code that day. The owner started
 it the same day and chose that the ids say a text's length (decision 2). Step 1 is
-[built](#step-1-built); where it differs from the plan below, its report says so.
+[built](#step-1-built), and step 2 [wrote the constraints down](#the-padded-softmaxs-constraints).
+Where they differ from the plan below, their reports say so.
 Figures marked as estimates are estimates. It is one of four plans for what Laya still lacks: this
 one, [the second head](SECOND_HEAD.md), [wider attention](WIDER_ATTENTION.md) and
 [long texts](LONG_TEXTS.md).
@@ -105,6 +106,121 @@ The questions are 65 to 128 tokens long. Of the 460, 428 are shorter than 128 an
 - **What it does not show**: texts much shorter than the commitment. The shortest here is half of it.
   A commitment of 512 tokens holding a question of 100 is the case [long texts](LONG_TEXTS.md) will
   measure.
+
+## Step 2, the constraints written down
+
+On 2026-12-20, before any of it is built: step 3 builds [the constraints below](#the-padded-softmaxs-constraints)
+as they stand, or changes them here first. They differ from the proposal in one way: no column
+`w` for the weight a cell emits. Its own weight is held to 0 where the cell is off, which needs one
+column fewer and leaves the dot check and the total as they are.
+
+The search for second answers is `tests/test_second_answers.py`, the tests named `padded`. It
+writes the equations of one run of a padded softmax over the field again and tries every largest
+score from −128 to 383. A weight that the table does not fix may be any of five field values. It
+does this on 400 runs, with the following chosen at random:
+- up to 7 keys and a window;
+- the text's length;
+- the query, before the text's end or past it.
+
+- **With every check, the one answer is the spec's**: `softmax_hints_ref`'s largest score and
+  weights.
+- **Without the weight's check**, a key that is off takes any weight, and second answers get in on
+  145 of the 400 runs.
+- **With `real` in place of `on` as the exponential lookup's multiplicity**, no second answer gets
+  in. But 89 honest runs have no answer at all, since a key past the text would then have to be
+  within 255 of the largest score and weigh 0. So `on` there is for completeness.
+- **Without a query's own key**, a query past the text has no key on 47 runs, and takes other keys
+  than the spec's on 33. That is the rule of the spec, and what keeps a query from having no key.
+
+## The padded softmax's constraints
+
+**The verifier's bits.** The verifier finds n from the ids, and checks them natively:
+- the first id is not the padding token;
+- every id from the first padding token on is the padding token.
+
+For each position p below N it supplies the tuple `(LENGTH, p, L_p)` with L\_p = 1 where p < n
+and 0 where not, and adds its term to the LogUp sum as it adds the public input's. It binds n to
+the transcript with the public input, before any challenge. In a chain, every segment with a padded
+softmax is given the chain's n, which the first segment's ids give.
+
+**The length table**, one for each proof with a padded softmax, of a row for each of the N
+positions:
+
+| Column | Kind | What it is |
+| --- | --- | --- |
+| `position` | preprocessed | p |
+| `is_real` | preprocessed | 1 on the N rows, 0 on the rows that pad the table out |
+| `reads` | preprocessed | how many real cells of the proof's padded softmax tables have key p |
+| `L` | committed | the position's bit |
+
+It reads `(LENGTH, p, L)` with multiplicity `is_real`, and puts `(LIVE, p, L)` on the bus with
+multiplicity `−reads`. It has no constraint: the verifier's term balances the read for its own bit
+and no other value.
+
+**A padded softmax table** holds padded operations alone, and says so in the commitment. Beside a
+softmax table's columns it has:
+
+| Column | Kind | What it is |
+| --- | --- | --- |
+| `key` | preprocessed, one for each row | the key of the row's first cell. A row holds consecutive keys of one run, so cell t's is `key + t` |
+| `own_t` | preprocessed, one for each cell | 1 where the cell's key is its query's own position. Only where `real_t` is 1 |
+| `l_t` | committed, one for each cell | the cell's key's bit |
+| `on_t` | committed, one for each cell | whether the cell takes part |
+
+For each cell:
+
+```text
+on_t = real_t · l_t + own_t · (1 − l_t)                  degree 2
+(real_t − on_t) · weight_t = 0                         degree 2
+read (LIVE, key + t, l_t)            with multiplicity real_t      new
+look (exponential, m − s_t, weight_t) up with multiplicity on_t    was real_t
+```
+
+and over the run, as now but with `on_t` for `real_t` where a cell is chosen:
+
+```text
+count = keep · count_prev + Σ_t selector_t · on_t                  degree 2
+Σ_t selector_t · on_t · (m − s_t) = 0                              degree 3, as now
+total = keep · total_prev + Σ_t real_t · weight_t                   as now
+```
+
+- **For a real cell, `l_t` is its key's bit.** The read balances only against the length table's
+  `(LIVE, p, L_p)`, and those are the verifier's bits. So `on_t` is the spec's: 1 for a key before
+  n, and for the query's own key, and 0 for the others. A cell that is not real has `own_t` = 0, so
+  `on_t` = 0 whatever `l_t` is.
+- **A cell that is off weighs 0**, by the second equation, since `real_t − on_t` is then 1. So the
+  total adds the weights of the cells that are on, and the dot check table, which reads every real
+  cell's weight, adds nothing for the others. It does not change.
+- **The largest score is of a cell that is on**, and every cell that is on is within the table's
+  256 distances of it, as `real` did before. Nothing ties it to the scores of cells that are off.
+- **Every query has a cell that is on**: its own key. So the count can reach 1 and the total is at
+  least W[0], as now.
+- **The scores are read with `real_t`**, as now. So the tables that write them, and their read
+  counts, do not change.
+- **Every constraint is of degree 3 or less**, and every lookup's multiplicity is one column.
+  That is what the library's bound of 3 needs: see [what the prover does now](#what-the-prover-does-now).
+
+**Setup refuses**:
+- a padded table with an operation that is not padded, and the reverse;
+- a padded softmax whose queries and keys are not the same N positions, or whose mask leaves out a
+  query's own key;
+- a padded model in which anything but attention mixes positions, as the Python does.
+
+It counts each position's `reads` from the masks.
+
+**Bus ids.** `LENGTH` and `LIVE` take fixed ids 3 and 4, of the thirteen free below the numbered
+kinds. No kind is renumbered.
+
+**What it costs.** Each cell gains two committed columns and a lookup: half a LogUp pair, two
+columns of the interaction trace. A cell has nine columns now (three committed and six of
+interaction), so the softmax tables grow by about 45%. In milestone 25's measurement at 128 tokens
+they are 1.7% of a proof's cells, so this is 0.75% more. At 512 tokens the scores are four times as
+large a share, by an estimate, so about 3%.
+
+**Weighed and not chosen: one lookup for a row**, of the row's first key and its number of live
+keys c, with the cells' bits held to `c` by constraints: bits, in order, adding up to c. It saves
+about half of the cost above, at the price of more constraints. It can be done later if the softmax
+tables matter at 512 tokens.
 
 ## What the prover does now
 

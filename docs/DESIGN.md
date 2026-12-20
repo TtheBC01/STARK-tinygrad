@@ -781,7 +781,7 @@ j < n \quad \text{or} \quad j = i
 - **The maximum, the weights and the total are over those keys alone**, as with a mask. A query past the text keeps its own key, so that it has one.
 - **Nothing else in a padded model mixes positions**: no dense layer, no pooling, no convolution but 1 × 1 ones with a stride of 1 and no padding, no join or part along the positions, and a channel dot's scores are read by softmaxes alone. A padded softmax's queries and keys are the same N positions, and its mask keeps each query's own key.
 - **So the outputs at the first n positions are what the model gives for the text alone**, as a model for exactly n tokens. The outputs past them are computed and mean nothing.
-- **The prover does not prove it yet.** It refuses a `model.json` with `pad` or `padded`.
+- **The prover does not prove it yet.** It refuses a `model.json` with `pad` or `padded`. The constraints that will prove it are written down in [`PADDING.md`](PADDING.md#the-padded-softmaxs-constraints).
 
 **Layer normalization**, added to the spec at milestone 20 with the owner's agreement. It reads a tensor x of shape (n, h, w) and normalizes the n channels of each position. Each channel k has two integers, a scale a\_k from 1 to 65,535 and a gain g\_k, and the operation has a shift s of 0 or more. For each position:
 

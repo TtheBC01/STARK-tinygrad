@@ -10,6 +10,7 @@ constraints, so a constraint that is changed must be changed here by hand.
 The bounds come from the package, and the inputs go up to them.
 """
 
+import itertools
 from math import isqrt
 
 import numpy as np
@@ -351,3 +352,93 @@ def test_wide_layer_norm_numerator():
     # Without the second check of N' a quotient 2**(31 - t) away gets in,
     # at the largest shifts.
     assert others > 0
+
+
+# The padded softmax of docs/PADDING.md, step 2: a cell's flag `on` in place
+# of `real` where the cell takes part, from the key's bit `l` that the
+# verifier gives, and the weight of a cell that is off held to 0.
+
+PADDED_CHECKS = ("weight", "on", "own")
+#: Field values a weight left free might take, beside the table's.
+FREE_WEIGHTS = (0, 1, 2, 255, P - 1)
+
+
+def padded_run_answers(scores, real, own, live, table, checks=PADDED_CHECKS):
+    """Every (largest, weights) that the equations of one run of a padded
+    softmax allow, for the run's cells that are real. ``live`` is each key's
+    bit, which the length table fixes by the verifier's. The equations, with
+    ``on = real * l + own * (1 - l)``:
+
+    * ``(on - ...) = 0`` as above, a field equation with ``l`` a bit;
+    * ``(real - on) * weight = 0`` ("weight");
+    * ``(m - s, weight)`` in the exponential table, with multiplicity ``on``
+      ("on"; ``real`` without it);
+    * selectors that are bits, ``sum sel * on = 1`` and
+      ``sum sel * on * (m - s) = 0`` over the run.
+
+    Without "own" a cell's flag is ``real * l``.
+    """
+    cells = [t for t in range(len(scores)) if real[t]]
+    on = {t: live[t] or ("own" in checks and own[t]) for t in cells}
+    looked = {t: on[t] if "on" in checks else True for t in cells}
+    found = set()
+    for m in range(-128, 384):
+        # One selected cell that is on, at distance 0: every term of the
+        # sums is a bit times a distance from 0 to 255.
+        if not any(on[t] and scores[t] == m for t in cells):
+            continue
+        choices = []
+        for t in cells:
+            d = m - scores[t]
+            if looked[t]:
+                if not 0 <= d < len(table):
+                    break
+                options = [int(table[d])]
+            else:
+                options = list(FREE_WEIGHTS)
+            if "weight" in checks and not on[t]:
+                options = [w for w in options if w == 0]
+            if not options:
+                break
+            choices.append(options)
+        else:
+            for weights in itertools.product(*choices):
+                found.add((m, weights))
+    return found
+
+
+def padded_case(rng):
+    keys = int(rng.integers(1, 8))
+    n, q = int(rng.integers(1, keys + 1)), int(rng.integers(0, keys))
+    scores = rng.integers(-128, 128, (1, keys, keys)).astype(np.int8)
+    at = np.arange(keys)
+    window = (np.abs(at[:, None] - at[None, :]) <= int(rng.integers(0, keys))).astype(np.uint8)
+    table = quant.softmax_weights(2)
+    params = quant.SoftmaxParams(table, (1, keys), window, padded=True)
+    hints = quant.softmax_hints_ref(scores, np.zeros((1, 1, keys), dtype=np.int8), params, n)
+    real = window[q].astype(bool)
+    own = real & (np.arange(keys) == q)
+    live = np.arange(keys) < n
+    want = (int(hints.max[0, q]), tuple(int(w) for w in hints.weight[0, q][real]))
+    return [int(s) for s in scores[0, q]], real, own, live, table, want
+
+
+def test_padded_softmax():
+    rng = np.random.default_rng(34)
+    for _ in range(400):
+        scores, real, own, live, table, want = padded_case(rng)
+        assert padded_run_answers(scores, real, own, live, table) == {want}
+
+
+@pytest.mark.parametrize("left_out", PADDED_CHECKS)
+def test_the_search_finds_what_each_check_of_the_padded_softmax_keeps_out(left_out):
+    """Without the weight's check a key that is off takes any weight; with
+    `real` for `on` in the lookup a key that is off sets the largest score;
+    without a query's own key one past the text may have no key at all."""
+    rng = np.random.default_rng(35)
+    differ = 0
+    for _ in range(400):
+        scores, real, own, live, table, want = padded_case(rng)
+        checks = tuple(c for c in PADDED_CHECKS if c != left_out)
+        differ += padded_run_answers(scores, real, own, live, table, checks) != {want}
+    assert differ > 0
