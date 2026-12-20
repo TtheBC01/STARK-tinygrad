@@ -98,6 +98,15 @@
 //!                         attention. modernbert:1024:16:128:28:2624:50368
 //!                         is ModernBERT-large at 128 tokens, with random
 //!                         weights.
+//! modernbert:WIDTH:HEADS:TOKENS:DEPTH:INTER:VOCAB:wide  the same with the
+//!                         widths of spec v1 that Laya's quantized model has:
+//!                         the residual stream, its adds and the two
+//!                         convolutions that write into them at 16 bits, the
+//!                         gated products at 13 and 14 bits in turn, and the
+//!                         layer normalizations of the stream wide. The
+//!                         convolution that reads a product has random
+//!                         weights of at most 8 in size, so that it fits its
+//!                         bound at that width, as Laya's trained weights do.
 //! ```
 //!
 //! The weights are random. Nothing here is a trained model. The `resnet`
@@ -128,7 +137,7 @@ use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TE
 use stark_tinygrad_prover::model::{
     identity_table, relu_table, AddOp, Axis, ConstantOp, ConvShape, CopyOp, DotOp, EmbeddingOp,
     LinearOp, MacWiring, Matmul, MaxPoolOp, Model, ModelWitness, NormOp, Op, ProductOp, RotaryOp,
-    SoftmaxOp,
+    SoftmaxOp, INT8_BITS,
 };
 use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
 use stark_tinygrad_prover::verify::verify;
@@ -462,6 +471,90 @@ impl Builder {
         output
     }
 
+    /// The same of a tensor of `input_bits` bits: a wide one, if it is
+    /// wider than int8, with every scale 1.
+    fn norm_of(
+        &mut self,
+        input: usize,
+        channels: usize,
+        positions: usize,
+        input_bits: u32,
+    ) -> usize {
+        if input_bits == INT8_BITS {
+            return self.norm(input, channels, positions);
+        }
+        let output = self.next_tensor();
+        let gain: Vec<i32> = (0..channels)
+            .map(|_| 600 + (self.rng.next() % 800) as i32)
+            .collect();
+        let op = (0..=5)
+            .find_map(|less| {
+                NormOp::wide(
+                    &format!("op{}", self.ops.len()),
+                    &Self::tensor(input),
+                    &Self::tensor(output),
+                    positions,
+                    gain.iter().map(|g| g >> less).collect(),
+                    5 - less,
+                    input_bits,
+                    identity_table(),
+                )
+                .ok()
+            })
+            .expect("a wide layer normalization within its bounds");
+        self.parameters += channels as u64;
+        self.ops.push(op.into());
+        output
+    }
+
+    /// A linear layer applied to every token that reads a tensor of
+    /// `input_bits` bits and writes one of `bits`, with random weights of at
+    /// most `weight_max` in size, and a shift that spreads its outputs over
+    /// its width as `shift_for` does over int8.
+    fn per_token_wide(
+        &mut self,
+        input: usize,
+        channels: (usize, usize),
+        tokens: usize,
+        [input_bits, bits]: [u32; 2],
+        weight_max: u8,
+    ) -> usize {
+        let shape = ConvShape {
+            c_in: channels.0,
+            h: tokens,
+            w: 1,
+            c_out: channels.1,
+            kernel: [1, 1],
+            stride: [1, 1],
+            padding: [0, 0],
+        };
+        let output = self.next_tensor();
+        let span = 2 * u64::from(weight_max) + 1;
+        let weight = (0..shape.c_out * shape.groups())
+            .map(|_| ((self.rng.next() % span) as i64 - i64::from(weight_max)) as i8)
+            .collect();
+        let bias = (0..shape.c_out).map(|_| self.rng.bias()).collect();
+        let narrower = (128 / (u32::from(weight_max) + 1)).ilog2() as i64;
+        let shift =
+            (shift_for(shape.groups()) as i64 + i64::from(input_bits) - i64::from(bits) - narrower)
+                .max(1) as u32;
+        let op = LinearOp::conv(
+            &format!("op{}", self.ops.len()),
+            &Self::tensor(input),
+            &Self::tensor(output),
+            shape,
+            shift,
+            weight,
+            bias,
+            identity_table(),
+        )
+        .and_then(|op| op.with_widths(input_bits, bits))
+        .expect("a wide layer within the accumulator bound");
+        self.count(&op);
+        self.ops.push(op.into());
+        output
+    }
+
     /// A block of a transformer with layer normalization before each half.
     fn block(&mut self, input: usize, width: usize, heads: usize, tokens: usize) -> usize {
         let n = width * tokens;
@@ -588,6 +681,20 @@ impl Builder {
         input_shifts: [u32; 2],
         shift: u32,
     ) -> usize {
+        self.add_wide(a, b, n, input_shifts, shift, [INT8_BITS; 3])
+    }
+
+    /// The same reading tensors of `bits[0]` and `bits[1]` bits and writing
+    /// one of `bits[2]`.
+    fn add_wide(
+        &mut self,
+        a: usize,
+        b: usize,
+        n: usize,
+        input_shifts: [u32; 2],
+        shift: u32,
+        bits: [u32; 3],
+    ) -> usize {
         let output = self.next_tensor();
         let op = AddOp::scaled(
             &format!("op{}", self.ops.len()),
@@ -599,6 +706,7 @@ impl Builder {
             shift,
             relu_table(),
         )
+        .and_then(|op| op.with_widths([bits[0], bits[1]], bits[2]))
         .expect("an add");
         self.ops.push(op.into());
         output
@@ -664,8 +772,10 @@ impl Builder {
         output
     }
 
-    /// The product of two tensors of `n` elements.
-    fn product(&mut self, a: usize, b: usize, n: usize) -> usize {
+    /// The product of two tensors of `n` elements, written in `bits` bits:
+    /// shifted by 7 to int8, and by less to a wider tensor, down to 1 for
+    /// 14 bits.
+    fn product(&mut self, a: usize, b: usize, n: usize, bits: u32) -> usize {
         let output = self.next_tensor();
         let op = ProductOp::new(
             &format!("op{}", self.ops.len()),
@@ -673,9 +783,10 @@ impl Builder {
             &Self::tensor(b),
             &Self::tensor(output),
             n,
-            7,
+            15 - bits,
             identity_table(),
         )
+        .and_then(|op| op.with_bits(bits))
         .expect("a product within the spec");
         self.multiplies += n as u64;
         self.ops.push(op.into());
@@ -715,7 +826,10 @@ impl Builder {
 
     /// A block of ModernBERT: attention with rotary and, but for one block in
     /// three, a window of 64 tokens; then a gated feed-forward layer. The
-    /// first block has no normalization before its attention.
+    /// first block has no normalization before its attention. `wide` makes
+    /// the stream, what writes into it and the product wide, as Laya's
+    /// quantized model has them; the block's input is then of 16 bits but
+    /// for the first block's.
     #[allow(clippy::too_many_arguments)]
     fn modern_block(
         &mut self,
@@ -725,13 +839,19 @@ impl Builder {
         heads: usize,
         tokens: usize,
         inter: usize,
+        wide: bool,
     ) -> usize {
         let n = width * tokens;
         let global = layer.is_multiple_of(3);
+        let (stream, product) = match wide {
+            true => (16, 13 + (layer % 2) as u32),
+            false => (INT8_BITS, INT8_BITS),
+        };
+        let input_bits = if layer == 0 { INT8_BITS } else { stream };
         let h = if layer == 0 {
             input
         } else {
-            self.norm(input, width, tokens)
+            self.norm_of(input, width, tokens, input_bits)
         };
         let [q, k, v] = [0, 1, 2].map(|_| self.per_token(h, (width, width), tokens, false));
         let base = if global { 160_000.0 } else { 10_000.0 };
@@ -741,14 +861,24 @@ impl Builder {
         let scores = self.dot(q, k, width, heads, tokens);
         let reach = (!global).then_some(64);
         let average = self.softmax_masked(scores, v, width, heads, tokens, reach);
-        let out = self.per_token(average, (width, width), tokens, false);
-        let x = self.add_scaled(input, out, n, [0, 1], 1);
-        let h = self.norm(x, width, tokens);
+        let x = if wide {
+            let out = self.per_token_wide(average, (width, width), tokens, [8, stream], 127);
+            self.add_wide(input, out, n, [0, 1], 1, [input_bits, stream, stream])
+        } else {
+            let out = self.per_token(average, (width, width), tokens, false);
+            self.add_scaled(input, out, n, [0, 1], 1)
+        };
+        let h = self.norm_of(x, width, tokens, stream);
         let up = self.per_token(h, (width, inter), tokens, true);
         let gate = self.per_token(h, (width, inter), tokens, false);
-        let gated = self.product(up, gate, inter * tokens);
-        let down = self.per_token(gated, (inter, width), tokens, false);
-        self.add_scaled(x, down, n, [0, 1], 1)
+        let gated = self.product(up, gate, inter * tokens, product);
+        if wide {
+            let down = self.per_token_wide(gated, (inter, width), tokens, [product, stream], 8);
+            self.add_wide(x, down, n, [0, 1], 1, [stream; 3])
+        } else {
+            let down = self.per_token(gated, (inter, width), tokens, false);
+            self.add_scaled(x, down, n, [0, 1], 1)
+        }
     }
 }
 
@@ -994,12 +1124,18 @@ fn build(spec: &str) -> Result<Built, String> {
                      channels each, and the tokens be a power of two"
                 ));
             }
+            let wide = match parts.get(7) {
+                None => false,
+                Some(&"wide") => true,
+                Some(other) => return Err(format!("{spec:?}: {other:?} is not \"wide\"")),
+            };
             let at = b.embedding(vocab, width, tokens);
             let mut at = b.norm(at, width, tokens);
             for layer in 0..depth {
-                at = b.modern_block(at, layer, width, heads, tokens, inter);
+                at = b.modern_block(at, layer, width, heads, tokens, inter, wide);
             }
-            at = b.norm(at, width, tokens);
+            let stream = if wide && depth > 0 { 16 } else { INT8_BITS };
+            at = b.norm_of(at, width, tokens, stream);
             at = b.mean(at, width, tokens);
             b.dense(at, width, 3, false);
             let ids = (0..tokens)
@@ -1013,7 +1149,8 @@ fn build(spec: &str) -> Result<Built, String> {
                 parameters: b.parameters,
                 describe: format!(
                     "text encoder of ModernBERT's shape, {depth} blocks, {width} channels, \
-                     {heads} heads, {tokens} tokens, a vocabulary of {vocab}"
+                     {heads} heads, {tokens} tokens, a vocabulary of {vocab}{}",
+                    if wide { ", wide" } else { "" }
                 ),
             });
         }
@@ -1422,7 +1559,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
 
     let mut input = built.input;
     let first_input = input.clone();
-    let mut input_bits = stark_tinygrad_prover::model::INT8_BITS;
+    let mut input_bits = INT8_BITS;
     let mut rows = Vec::new();
     let mut first_op = 0;
     let (mut commitments, mut links, mut proofs) = (Vec::new(), Vec::new(), Vec::new());

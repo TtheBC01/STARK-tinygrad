@@ -344,7 +344,8 @@ verification as chains, and give what `st.evaluate_batch` gives. ModernBERT-larg
 weights, proves as a chain at 128 tokens in 112 seconds with a peak of 17.2 GB, and at 512 tokens in
 745 seconds with a peak of 31.2 GB. Both are under the 40 GB the exit test asks for. That needed each
 embedding's entries split into tables of at most 2^22 rows, which the owner agreed. The third item,
-Laya's real weights proved, waits for int8 to be enough. The details are in
+Laya's real weights proved, waited for int8 to be enough; it was done with wider numbers, in
+[milestone 25's exit test](WIDER_NUMBERS.md#step-6-the-exit-test). The details are in
 [`NOTES.md`](NOTES.md#milestone-24-text-encoders-step-7-the-exit-test).
 
 ## Steps

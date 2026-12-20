@@ -87,6 +87,8 @@ y, witness = st.run(quantized.model, x, description)
 
 `samples` are inputs like those the model will see; they decide the scales, and need no labels. `quantized.evaluate` gives the int8 outputs of a whole batch, to measure accuracy with. A proof is about the int8 model. How closely that follows the original is measured, not proved.
 
+`st.quantize(..., max_bits=16)` makes some tensors wider than int8, up to 16 bits: a residual stream, what writes into it, and a gated product, each as wide as what reads it allows. Weights stay int8. A trained text encoder needs this; a model quantized without it is as it was. *Not in the 0.1.0a1 release.*
+
 ### A model too large for one proof
 
 A model can be proved as a chain of segments, each a proof of its own, linked by the tensor that crosses from one to the next. Memory is then one segment's. A model is cut where one tensor alone crosses, as between a transformer's blocks:
@@ -142,7 +144,7 @@ The prover is built for the processor it is built on. [`.cargo/config.toml`](.ca
 
 ## What it can prove
 
-Feed-forward int8 models with public weights, built from:
+Feed-forward int8 models with public weights, some of whose tensors may be up to 16 bits wide, built from:
 
 | Layer | Function |
 | --- | --- |
@@ -167,7 +169,7 @@ Feed-forward int8 models with public weights, built from:
 
 Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers.
 
-Text encoders can be proved, as chains: a text is token ids, and a proof says what the committed model gives for those ids. The shape of ModernBERT-large, 28 blocks and 395 million weights with random values, proves at 128 tokens in 2 minutes and 17 GB as 8 proofs, and at 512 tokens in 12.4 minutes and 31 GB as 29, on a 16-thread desktop processor. A text must be exactly the length its commitment was made for. A trained encoder does not yet keep its accuracy in int8: [Laya's decision model](docs/TEXT_ENCODERS.md), measured, agrees with the real-number model on 36 to 75% of questions, so wider numbers are needed first. Decoders have not been tried.
+Text encoders can be proved, as chains: a text is token ids, and a proof says what the committed model gives for those ids. The shape of ModernBERT-large, 28 blocks and 395 million weights with random values, proves at 128 tokens in 2 minutes and 17 GB as 8 proofs, and at 512 tokens in 12.4 minutes and 31 GB as 29, on a 16-thread desktop processor. A text must be exactly the length its commitment was made for. A trained encoder does not keep its accuracy in int8, and needs some tensors at 16 bits: with them [Laya's decision model](docs/WIDER_NUMBERS.md) picks the real-number model's option on 84 to 94% of questions, where int8 alone gave 36 to 75%. One question through Laya's real weights, 8 proofs at 128 tokens, proves in 2.2 minutes and 21 GB, with the option the real model picks. With those widths ModernBERT-large's shape proves at 512 tokens in 13.5 minutes and 35 GB. Decoders have not been tried.
 
 Six models are in the repository, with the scripts that made them. Five were trained for this project. DeiT-Tiny was not: it is a [vision transformer](https://github.com/facebookresearch/deit) of 5.7 million weights that Facebook AI published, and reads photographs of 224 × 224 pixels.
 

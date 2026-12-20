@@ -412,6 +412,53 @@ for the mask, 13 for the rotary, 16 for the embedding and ids, and 4 for the ent
 same cases, or, once, because no test used an operand of 3; each now has a case of its own, and all 57
 are caught. The details are in `NOTES.md`, a section for each step.
 
+## Milestone 25, wide tensors
+
+Added on 2026-12-19, for what milestone 25 put in the prover (arithmetizer
+`stark-tinygrad-air/m25`, quantization spec `stark-tinygrad-quant-v1`): tensors of 9 to 16 bits.
+It was done as each step was built, by the same assistant, in the same way, and is no more
+independent than the rest. The design is in [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md).
+
+### The constraints
+
+| Table | Why its output is the only one |
+| --- | --- |
+| Rescale and add of a wide output | The saturate gadget of milestone 3, with −2^(b−1) and 2^(b−1) − 1 in place of −128 and 127. The width is a parameter of the table, so operations of different widths are in different tables. A plain add's saturation distance is checked to the width of its wider input, which a sum passes a bound by less than. |
+| A wide output's range | A lookup in the identity on its width, a preprocessed table of 2^b rows, as an int8 output's activation table is its range check. |
+| A reader's bound | Setup takes each layer's accumulator bound again for the width it reads, and refuses a reader whose bound fails, a tensor wider than its reader was made for, and a wide tensor given to an operation that reads int8 alone. A scaled add table states the widths it reads, and the verifier bounds its shifts by 29 − b. |
+| Layer normalization of a wide tensor | Each value is in a range a lookup checks, and each equation's two sides stay far below p for values in those ranges, so it holds over the integers. The root's equation, up to 2^52, is eight columns of bytes with carries. The position's shift is proved from selectors, and the numerator's range depends on it, which refuses a second quotient 2^(31−t) away. |
+| A boundary of a chain | A segment's commitment gives the width of each end, and two segments fit only where the writer's is the reader's. The verifier checks each wide public value against its width, and binds the word `wide`, the width and each value to the transcript. A chain's proof holds a wide boundary in a form of its own, and the verifier refuses one in the other form. |
+
+**The statement.** A commitment names the spec its tables are of, and the verifier refuses one that
+names the other; the transcript binds the name. A whole model's input and output stay int8, or its
+input token ids; setup and a chain's commitment refuse a wide end.
+
+**A finding.** A segment's wide input is range-checked by the verifier and not inside the proof. A
+segment proved on an input of 2,048 at a boundary of 12 bits gives a proof that only that check
+refuses; a test keeps it so. A segment's output is also range-checked inside the proof, by the lookup
+of what wrote it. An int8 input was always so, and the same check covers both.
+
+### The search for second answers
+
+`tests/test_second_answers.py` gained the wide layer normalization, before it was built: the sums'
+exactness in the field, the columns of the root's equation, the root, the position's shift and the
+numerator, at 2,047 channels, against every other answer its equations allow. None has a second answer
+with every check in place. With the scaled remainder's check, the numerator's range or the root's bytes
+left out, the searches find second answers.
+
+### Removal checks
+
+Each new condition was removed or altered in turn, in a copy of the repository. Step 3, the widths:
+22 of 22 caught. Step 4, the wide layer normalization: of 21 equations and 20 sets of range lookups,
+34 caught. The seven not caught are range checks on values that other checks tie down as well: the
+remainders of the element's shift and of the root, which the searches show no forgery needs, and the
+top bytes of the three sums, of the offset sum and of the root. Without one of those five the limbs
+could be field elements that still recompose to the value the bus carries; whether some choice of them
+satisfies the equation in bytes with carries in range has not been searched. Step 5, the boundaries:
+20 of 21 caught; the one not caught is the word `wide` in the transcript, which the commitment's widths
+make redundant. Each of the eight stays, as the design has it. The details are in each step's report in
+[`WIDER_NUMBERS.md`](WIDER_NUMBERS.md).
+
 ## What was not checked
 
 - **Stwo's cryptography**: FRI over circle codes, its lifting of short columns, and its field

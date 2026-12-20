@@ -1,9 +1,10 @@
 # Wider numbers: a plan
 
-A plan for milestone 25, drafted on 2026-12-19. Nothing here is built, but for a simulation,
-[`tools/simulate_widths.py`](../tools/simulate_widths.py), whose results are below. It changes the
-quantization spec, so it needs the owner's agreement before any of it starts:
-see [Decisions](#decisions-for-the-owner).
+A plan for milestone 25, drafted on 2026-12-19 from a simulation,
+[`tools/simulate_widths.py`](../tools/simulate_widths.py), whose results are below. The owner agreed
+to it, and it was built in the six steps it lists: each has a report below, and where the build
+differs from the plan the report says so. The exit test is
+[Step 6](#step-6-the-exit-test).
 
 ## The short version
 
@@ -419,6 +420,74 @@ boundary between two of them.
   the word `wide` in the transcript: the commitment fixes each end's width, so no statement can be
   read in the other form, and the word is there only to keep the two encodings apart. It stays.
 
+## Step 6: the exit test
+
+On 2026-12-19. Each item of [the exit test](#exit-test), in turn.
+
+**A small model with every kind of wide tensor.** `tests/test_wide_chain.py` takes the small Laya
+of `tests/test_laya.py`, with random weights: four blocks of 32 channels and the head, at 12 tokens.
+It is quantized with `max_bits=16`, which makes its adds, the convolutions that write into them and
+its gated products wide, and its layer normalizations read the wide stream. Cut at an int8 tensor and
+at three wide ones into five segments, it is set up, run, proved and verified on the command line for
+two inputs, and gives what `st.evaluate_batch` gives. Other ids, or another output, are refused. The
+chain's proof is of version 2.
+
+**Laya, with its own weights, on the 460 questions.** The integer model is the one step 2 measured:
+nothing in the package's integer functions or its quantizer has changed since, only the
+arithmetizer's name in the files. So step 2's 93.2%, 93.8% and 83.6% stand. For yes or no it was
+measured again, from a new quantization (`tools/prove_laya.py --agreement`): 177 of 190, 93.2%, as
+step 2 had it.
+
+**One question through Laya's real weights, proved.** `tools/prove_laya.py` quantizes Laya's yes or
+no model as step 2 did, on 32 calibration questions at least-error scales with `max_bits=16`: 149 of
+its 480 tensors are wide, 123 at 16 bits, 11 at 15, 12 at 14 and 3 at 13. Setup took every segment as
+the quantizer made it. The chain has eight segments: the first ends after the embedding's
+normalization, at an int8 tensor, as `measure.rs` cuts ModernBERT's shape, and the other six cuts are
+on the wide stream, near equal shares of the rest. The question is the first held-out one of its type,
+taken as it came, at 128 tokens:
+
+| | |
+| --- | --- |
+| The real model's option | the second of two, at 0.984 |
+| The integer model's option | the second, at 0.971 |
+| The proved output's option | the second, which is also the question's answer |
+| Quantize, on one GPU | 382 s |
+| Set up the chain | 19.5 s |
+| Run it | 15.5 s |
+| Prove | 130 s |
+| Verify | 0.6 s, and another output is refused |
+| The chain's proof | 17.4 MB, of version 2 |
+| Peak memory of a prover process | 20.6 GB |
+
+On a 16-thread desktop processor, with the `unreviewed-draft-1` parameters. This is the item milestone
+24 could not do. It is one question: it shows the whole path works on the real model, not how often
+the proof's option is the real model's, which is the agreement above.
+
+**ModernBERT-large's shape, measured again.** `measure.rs` gained `modernbert:...:wide`, the same
+shape with Laya's widths: the stream, its adds and the two convolutions that write into it at 16 bits,
+the gated products at 13 and 14 bits in turn, and the layer normalizations of the stream wide. Random
+weights, but those of the convolution that reads a product are at most 8 in size, so that it fits its
+bound at that width, as Laya's trained ones do. With `unreviewed-draft-1`, on 16 threads, beside
+milestone 24's int8 measurement of the same shape:
+
+| Tokens | Widths | Segments | Cells | Prove | Prepare | Witness | Verify the chain | Proof | Peak, the largest segment |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | int8, milestone 24 | 8 | 5.6 billion | 112 s | 18 s | 45 s | 0.43 s | 12.0 MB | 17.2 GB |
+| 128 | wide | 8 | 6.4 billion | 121 s | 17 s | 42 s | 0.45 s | 14.2 MB | 19.9 GB |
+| 512 | int8, milestone 24 | 29 | 28.3 billion | 745 s | 83 s | 184 s | 4.3 s | 52.5 MB | 31.2 GB |
+| 512 | wide | 29 | 30.9 billion | 810 s | 85 s | 174 s | 4.4 s | 70.0 MB | 35.3 GB |
+
+At 128 tokens the chain's output is the whole model's; at 512 the comparison is not made, as in
+milestone 24. The raw numbers are in [`measurements/m25.jsonl`](measurements/m25.jsonl).
+
+So the shape stays under 40 GB at 512 tokens. Proving takes 8 to 9% longer. The proof grows by 18
+and 33%: the boundaries, which are twice the bytes, and the segments' proofs, of more columns. **The cells grow by 15% at 128 tokens
+and 9% at 512, where the plan estimated 6 to 8%.** At 512 the attention, which stays int8 and grows
+with the square of the tokens, is more of the whole. On four blocks at 128 tokens proved as one, by kind of table: the layer normalizations add 7.3
+points, close to the plan's 6; the rescales 5.7, where the plan expected about nothing: a rescale's
+values are range-checked in byte limbs, and a wide output, or the larger accumulators of the
+convolution that reads a product, take more of them; and the products 1.1.
+
 ## The wide layer normalization's constraints
 
 Written in step 1, before any of it is built: the prover steps build it as it stands here, or
@@ -561,7 +630,8 @@ rescales 55%, layer normalization 12%, the matmul checks 12%.
 - **Boundaries**: twice the bytes for each, in a chain's proof: 0.25 MB a boundary at 128 tokens,
   where a segment's proof is 1.4 MB.
 
-So 6 to 8% more cells, and about as much time and memory. ModernBERT-large's shape at 512 tokens
+So 6 to 8% more cells, and about as much time and memory. Measured in [step 6](#step-6-the-exit-test): 15% more cells at 128 tokens and 9% at
+512, 8 to 9% more time, and a peak of 35.3 GB at 512. ModernBERT-large's shape at 512 tokens
 peaked at 31.2 GB in milestone 24, so it should stay under 40.
 
 ## Steps
