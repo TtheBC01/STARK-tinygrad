@@ -1,9 +1,95 @@
 # Wider attention and feed-forward inputs: a plan
 
-Written on 2026-12-20, from milestone 25's simulation and a reading of the prover that day. Not yet
-agreed. Figures marked as estimates are estimates. It is one of four plans for what Laya still lacks:
-[padding](PADDING.md), [the second head](SECOND_HEAD.md), this one and
-[long texts](LONG_TEXTS.md).
+Written on 2026-12-20, from milestone 25's simulation and a reading of the prover that day. The
+owner started it on 2026-12-21, and chose to add the four readers to v1 (decision 1) and step 1's
+bar (decision 2). Step 1 is [built and measured](#step-1-built-and-measured), and **misses the
+bar**: the score questions did not move. The owner **stopped the plan there** the same day, and
+kept step 1's Python behind `wide_reads`; see [the outcome](#the-outcome). Figures marked as estimates are estimates. It is one of
+four plans for what Laya still lacks: [padding](PADDING.md), [the second head](SECOND_HEAD.md),
+this one and [long texts](LONG_TEXTS.md).
+
+## Step 1, built and measured
+
+**What was built**, all in the Python package:
+- **The spec** (`quant.py`):
+  - a product reads two tensors of any widths, with the bound `2^(a−1) · 2^(b−1)`;
+  - a rotary reads a wide tensor, with its bound from that width, and still writes int8;
+  - a softmax's values may be wide, and its average then has their width. A row has at most
+    8,192 / 2^(b−8) keys, so 512 at 12 bits, which keeps the weighted sums below 2^28 as for int8;
+  - a dense layer or a convolution that writes a wide tensor may have an activation table of 2^b
+    entries of b bits, applied after its saturation.
+- **The recorder, the evaluator, export and its reference** carry these widths. In `model.json` a
+  wide output of a dense layer or a convolution may have a `table` of 2^b integers. Nothing else in
+  the files changes. The independent reader in the tests applies such tables.
+- **`st.quantize(..., wide_reads=12)`**, with `max_bits`, widens what a convolution or dense layer
+  writes where everything that reads it is a rotary, a product or a softmax's values, with its
+  activation. Without it, nothing changes: every model quantizes to what it did.
+- **`tools/measure_laya.py --wide-reads`.**
+
+**Tests**, in `tests/test_wide_reads.py` (38):
+- each function against its reference at 9, 12 and 13 bits;
+- the bounds of each, and what they refuse;
+- tables of the wrong width or size, and an activation of a wide tensor after anything but a dense
+  layer or a convolution;
+- each reader given a width it was not made for;
+- a model with every new kind of wide read, whose files the independent reader evaluates to what
+  `st.run` and `st.evaluate_batch` give;
+- four ways its files can be wrong;
+- the small Laya quantized with wide reads;
+- the prover refusing such a model, until steps 2 and 3.
+
+**The measurement.** Laya's weights, padded at 128 tokens, as in padding step 5, with
+`wide_reads=12`, on the same 460 questions. In each block that widens the queries, keys and values,
+the feed-forward layer's two halves with the GELU's table of 4,096 entries, and the averages: 172
+tensors at 12 bits.
+
+| Type | Questions | Picks the real model's option | Padding step 5 | The bar |
+| --- | ---: | ---: | ---: | ---: |
+| Yes or no | 190 | 91.1% (173) | 93.2% (177) | at least 93.2% |
+| Choice | 130 | 95.4% (124) | 96.2% (125) | at least 96.2% |
+| Score | 140 | **86.4%** (121) | 86.4% (121) | at least 88% |
+
+**It misses the bar.** Score picks the same number of options; choice loses one question and yes or no four,
+which is inside the measurement's spread of about 3 points.
+
+**The numbers did get closer**, a little:
+
+| Type | Output error, before and after | Probability difference, mean | Score correlation at the markers |
+| --- | --- | --- | --- |
+| Yes or no | 0.542 → 0.537 | 0.072 → 0.073 | 0.862 → 0.848 |
+| Choice | 0.380 → 0.314 | 0.046 → 0.038 | 0.986 → 0.988 |
+| Score | 0.230 → 0.205 | 0.144 → 0.133 | 0.943 → 0.954 |
+
+**Why so little.** Each of the five convolutions reads a layer normalization's output, which is
+int8. In the first block of score questions the normalization's error is 0.068 and the query's 0.061
+at int8; at 12 bits the query's is 0.059. Most of a convolution's error comes from what it reads, so
+widening what it writes removes little. Milestone 25's simulation gave 93% for score with these
+tensors at 12 bits, but its own tables put that gain inside their noise. The integer model has
+landed 3 to 5 points below the simulation before, and here the whole gain is gone.
+
+**On the way**: the time to quantize each type barely changed, 320 to 372 seconds, though each GELU
+table is 16 times as tall.
+
+The figures are in `docs/measurements/wider_attention.jsonl`.
+
+**What it means for the plan.** Steps 2 to 5, the prover's part, were for a gain that is not there.
+What the owner may choose:
+- **stop here and take the spec additions out**, keeping this report and the measurement, so that
+  v1 says nothing the prover does not prove;
+- **stop here and keep them**, behind `wide_reads`, refused by the prover;
+- **look further first**: a layer normalization that writes a wide tensor is what this points at.
+  That is another change to the spec and the prover, and wants a measurement of its own.
+
+## The outcome
+
+The owner chose to stop here and keep the spec additions, on 2026-12-21.
+- **They stay in v1, behind `st.quantize(..., wide_reads=...)`**, which nothing uses by default.
+  Every model quantizes as it did, and Laya's is milestone 25's, padded.
+- **The prover refuses a model that uses them**, and a test holds it to that
+  (`test_the_prover_does_not_yet_take_wide_reads`). Steps 2 to 5 are not done.
+- **What would come next**, if accuracy on score questions is wanted again: a layer normalization
+  that writes a wide tensor, measured first in the integer model, since the simulation was wrong
+  here.
 
 ## The short version
 

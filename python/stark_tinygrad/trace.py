@@ -220,7 +220,7 @@ class Recorder:
         return self._append(CHANNEL_DOT, params, (ia, ib), (a, b), acc, q)
 
     def softmax_average(self, scores: Tensor, values: Tensor, params: SoftmaxParams) -> Tensor:
-        inputs = self._require(scores, "a softmax"), self._require(values, "a softmax")
+        inputs = self._require(scores, "a softmax"), self._require(values, "a softmax", params.bits)
         if params.padded != (self.length is not None):
             raise QuantError(
                 "a padded model's softmaxes are all padded, and a softmax is padded only in a "
@@ -229,16 +229,17 @@ class Recorder:
         acc, total = quant.softmax_sums(scores, values, params, self.length)
         acc = acc.realize()
         q = quant.rounded_quotient(acc, total).realize()
-        return self._append(SOFTMAX_AVERAGE, params, inputs, (scores, values), acc, q)
+        return self._append(SOFTMAX_AVERAGE, params, inputs, (scores, values), acc, q, params.bits)
 
     def product(self, a: Tensor, b: Tensor, params: ProductParams) -> Tensor:
-        ia, ib = self._require(a, "a product"), self._require(b, "a product")
+        ia = self._require(a, "a product", params.input_bits[0])
+        ib = self._require(b, "a product", params.input_bits[1])
         acc = quant.product_accumulate(a, b, params).realize()
         q = quant.rescale(acc, params.shift).realize()
         return self._append(PRODUCT, params, (ia, ib), (a, b), acc, q, params.bits)
 
     def rotary(self, x: Tensor, params: RotaryParams) -> Tensor:
-        index = self._require(x, "a rotary")
+        index = self._require(x, "a rotary", params.input_bits)
         acc = quant.rotary_accumulate(x, params).realize()
         q = quant.rescale(acc, params.shift).realize()
         return self._append(ROTARY, params, (index,), (x,), acc, q)
@@ -301,8 +302,13 @@ class Recorder:
         return self._append_moved(EMBEDDING, layer, (0,), (ids,), quant.embedding(ids, layer))
 
     def activation(self, x: Tensor, table: np.ndarray) -> Tensor:
-        index = self._require(x, "an activation")
+        bits = quant.table_bits(table)
+        index = self._require(x, "an activation", bits)
         op = self.ops[index - 1] if index > 0 else None
+        if bits > 8 and (op is None or op.kind not in (LINEAR, CONV2D)):
+            raise QuantError(
+                "an activation of a wide tensor follows a dense layer or a convolution alone"
+            )
         if op is not None and op.kind in MOVING_KINDS:
             raise QuantError(
                 "an activation cannot follow a join, a part or a constant, which compute "
@@ -412,13 +418,14 @@ def softmax_average(
     mask: np.ndarray | None = None,
     padded: bool = False,
     length: int | None = None,
+    bits: int = 8,
 ) -> Tensor:
     """Softmax over each row of ``scores``, and the average of ``values``
     with the probabilities it gives, as one operation.
 
     ``scores`` are int8 of shape (groups, queries, keys), which is what
-    `channel_dot` returns, and ``values`` int8 of shape (channels, h, w)
-    with a position for each key. ``weights`` is what `softmax_weights`
+    `channel_dot` returns, and ``values`` of shape (channels, h, w) with a
+    position for each key, of ``bits`` bits, as is the average. ``weights`` is what `softmax_weights`
     gives for the scores' scale. The output has the values' channels and
     scale, and a position for each query. ``shape`` is its height and width;
     left out, it is the values', which takes as many queries as keys.
@@ -434,7 +441,7 @@ def softmax_average(
     if not isinstance(values, Tensor) or len(values.shape) != 3:
         raise QuantError("a softmax's values are a (channels, height, width) tensor")
     params = SoftmaxParams(
-        weights, tuple(values.shape[1:]) if shape is None else shape, mask, padded
+        weights, tuple(values.shape[1:]) if shape is None else shape, mask, padded, bits
     )
     recorder = _active.get()
     if recorder is None:
@@ -444,13 +451,16 @@ def softmax_average(
     return recorder.softmax_average(scores, values, params)
 
 
-def product(a: Tensor, b: Tensor, *, shift: int, bits: int = 8) -> Tensor:
-    """The product of two int8 tensors of one shape, element by element,
+def product(
+    a: Tensor, b: Tensor, *, shift: int, bits: int = 8, input_bits: tuple[int, int] = (8, 8)
+) -> Tensor:
+    """The product of two tensors of one shape, element by element,
     rescaled by ``shift`` and saturated: the gate of a gated feed-forward
-    layer, ``activation(up) * gate``. ``shift`` is ``f_a + f_b - f_y``, and
-    ``bits`` the width of the output: a product of two int8 values has up to
-    15 bits, which an int8 output cuts to its largest 8."""
-    params = ProductParams(shift, bits)
+    layer, ``activation(up) * gate``. ``shift`` is ``f_a + f_b - f_y``,
+    ``input_bits`` the widths of the two, and ``bits`` the width of the
+    output: a product of two int8 values has up to 15 bits, which an int8
+    output cuts to its largest 8."""
+    params = ProductParams(shift, bits, input_bits)
     recorder = _active.get()
     if recorder is None:
         return quant.product(a, b, params)
@@ -458,13 +468,14 @@ def product(a: Tensor, b: Tensor, *, shift: int, bits: int = 8) -> Tensor:
 
 
 def rotary(
-    x: Tensor, cos: np.ndarray, sin: np.ndarray, *, shift: int, half: int
+    x: Tensor, cos: np.ndarray, sin: np.ndarray, *, shift: int, half: int, input_bits: int = 8
 ) -> Tensor:
-    """Rotary position encoding of a (channels, height, width) int8 tensor:
-    each channel paired with the one ``half`` after it, in runs of ``2 *
-    half``, and rotated by the integers ``cos`` and ``sin`` of its position,
-    rescaled by ``shift`` and saturated. See `quant.RotaryParams`."""
-    params = RotaryParams(cos, sin, shift, half)
+    """Rotary position encoding of a (channels, height, width) tensor of
+    ``input_bits`` bits: each channel paired with the one ``half`` after it,
+    in runs of ``2 * half``, and rotated by the integers ``cos`` and ``sin``
+    of its position, rescaled by ``shift`` and saturated to int8. See
+    `quant.RotaryParams`."""
+    params = RotaryParams(cos, sin, shift, half, input_bits)
     recorder = _active.get()
     if recorder is None:
         return quant.rotary(x, params)

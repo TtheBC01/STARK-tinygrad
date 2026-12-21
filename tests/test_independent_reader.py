@@ -181,10 +181,12 @@ def evaluate(model_dir, x):
         assert len(out) == math.prod(shape), name
         bits = widths[op["output"]]
         if "table" in op:
-            assert bits == 8
-            out = [op["table"][cut(v) + 128] for v in out]
+            # Of 2**bits entries, for a wide tensor after a dense layer or a
+            # convolution.
+            assert len(op["table"]) == 1 << bits and (bits == 8 or kind in ("linear", "conv2d"))
+            out = [op["table"][cut(v, bits) + (1 << (bits - 1))] for v in out]
         elif kind not in ("concat", "take", "constant", "embedding"):
-            # A wide tensor has no table: it is cut to its width.
+            # A wide tensor with no table is cut to its width.
             assert bits > 8
             out = [cut(v, bits) for v in out]
         values[op["output"]] = out

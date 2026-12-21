@@ -211,7 +211,11 @@ def test_the_bounds_of_a_wide_layer_normalization():
 # --------------------------------------------------------------------------
 
 
-def test_a_wide_tensor_has_no_activation():
+def test_a_wide_tensor_has_no_activation_but_one_of_its_width_after_a_layer():
+    """Since wider attention (`test_wide_reads.py`), a dense layer or a
+    convolution may give a wide tensor an activation by a table of its own
+    width; an int8 table, and an activation after anything else, are still
+    refused."""
     conv = Q.ConvParams(np.ones((2, 2, 1, 1), np.int8), np.zeros(2, np.int32), 1, bits=12)
     with pytest.raises(Q.QuantError):
         Q.ConvLayer(conv, Q.relu_table())

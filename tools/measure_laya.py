@@ -17,6 +17,7 @@ residual stream up to 1, 4, 16 and 64, or with wide tensors of up to
     python tools/measure_laya.py LAYA_DIR CALIBRATION.npz QUESTIONS.npz TORCH.npz OUT.json
     python tools/measure_laya.py ... OUT.json --numbers "" --max-bits 16
     python tools/measure_laya.py ... OUT.json --numbers "" --max-bits 16 --padded
+    python tools/measure_laya.py ... OUT.json --numbers "" --max-bits 16 --padded --wide-reads 12
 
 With `--padded` the model is padded (`docs/PADDING.md`), and the questions
 are of their own lengths, from `tools/laya_questions.py --natural`; the real
@@ -101,6 +102,9 @@ def main() -> None:
     parser.add_argument("out")
     parser.add_argument("--numbers", default="1,4,16,64")
     parser.add_argument("--max-bits", default="", help="widths to try, as 16 or 12,16")
+    parser.add_argument(
+        "--wide-reads", type=int, default=None, help="with --max-bits, st.quantize's wide_reads (docs/WIDER_ATTENTION.md)"
+    )
     parser.add_argument("--types", default="choice,score,noul")
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--calibration-count", type=int, default=32)
@@ -122,7 +126,13 @@ def main() -> None:
     head = laya.ActHead.from_arrays(weights, laya.Config().channels)
     pad = int(questions["pad"]) if args.padded else None
     config = laya.Config(tokens=args.tokens, pad=pad, second_head=args.second_head, act_scale=args.act_scale)
-    results = {"tokens": args.tokens, "padded": args.padded, "act scale": args.act_scale, "types": {}}
+    results = {
+        "tokens": args.tokens,
+        "padded": args.padded,
+        "wide reads": args.wide_reads,
+        "act scale": args.act_scale,
+        "types": {},
+    }
 
     for name in args.types.split(","):
         t = laya.QUESTION_TYPES.index(name)
@@ -175,7 +185,7 @@ def main() -> None:
         print(name, json.dumps(entry, indent=1), flush=True)
 
         ways = [(f"numbers {n}", dict(channel_numbers=int(n))) for n in args.numbers.split(",") if n]
-        ways += [(f"bits {b}", dict(max_bits=int(b))) for b in args.max_bits.split(",") if b]
+        ways += [(f"bits {b}", dict(max_bits=int(b), wide_reads=args.wide_reads)) for b in args.max_bits.split(",") if b]
         for numbers, way in ways:
             start = time.time()
             try:

@@ -213,9 +213,10 @@ class OpDescription:
     def output_bits(self, input_bits: list[int]) -> int:
         """The width of the output, given the widths of the inputs. Raises if
         the operation does not read tensors of those widths: a dense layer, a
-        convolution, an add and a layer normalization read the widths their
-        parameters were bounded for, a join tensors of one width, and every
-        other operation int8."""
+        convolution, an add, a layer normalization, a product and a rotary read
+        the widths their parameters were bounded for, a softmax int8 scores
+        and values of its width, a join tensors of one width, and every other
+        operation int8."""
         if self.kind == EMBEDDING:
             return 8
         declared = {
@@ -223,6 +224,9 @@ class OpDescription:
             CONV2D: lambda: [self.layer.conv.input_bits],
             ADD: lambda: list(self.layer.input_bits),
             LAYER_NORM: lambda: [self.layer.norm.input_bits],
+            PRODUCT: lambda: list(self.layer.product.input_bits),
+            ROTARY: lambda: [self.layer.rotary.input_bits],
+            SOFTMAX_AVERAGE: lambda: [8, self.layer.softmax.bits],
         }.get(self.kind)
         if self.kind in (CONCAT, TAKE):
             if len(set(input_bits)) != 1:
@@ -527,8 +531,9 @@ class ModelDescription:
                 entry["shift"] = int(op.params.shift)
                 weights[f"{op.name}.weight"] = op.params.weight
                 weights[f"{op.name}.bias"] = op.params.bias
-            # A wide tensor has no activation, and no table.
-            if op.kind not in MOVING_KINDS and self.bits[op.output] == 8:
+            # A wide tensor has no table, unless a dense layer or a
+            # convolution gives it an activation.
+            if op.kind not in MOVING_KINDS and (self.bits[op.output] == 8 or op.layer.table is not None):
                 entry["table"] = [int(v) for v in op.table]
             if op.kind in (CONV2D, MAX_POOL2D):
                 entry["kernel"] = list(op.params.kernel)
@@ -633,11 +638,15 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
             reads = [widths[t] for t in (op["inputs"] if "inputs" in op else [op["input"]] if "input" in op else [])]
             first = reads[0] if reads else 8
             bits = widths[op["output"]]
-            # A wide tensor has no activation, and no table.
-            has_table = kind not in MOVING_KINDS and bits == 8
+            # A wide tensor has no table, unless a dense layer or a
+            # convolution gives it an activation.
+            has_table = kind not in MOVING_KINDS and (bits == 8 or kind in (LINEAR, CONV2D) and "table" in op)
             if has_table != ("table" in op):
-                raise QuantError(f"{name}: an int8 output has a table, and a wide one none")
-            table = _integers(op["table"], np.int8) if has_table else None
+                raise QuantError(
+                    f"{name}: an int8 output has a table, and a wide one none unless a dense layer "
+                    "or a convolution writes it"
+                )
+            table = _integers(op["table"], quant.numpy_dtype(bits)) if has_table else None
             if kind in (CONCAT, TAKE):
                 # Along the channels the positions are the input's.
                 shape = shapes[op["output"]][1:] if op["axis"] == POSITIONS else None
@@ -667,13 +676,14 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                     shapes[op["output"]][1:],
                     mask,
                     "padded" in op,
+                    reads[1],
                 )
                 layer = SoftmaxLayer(softmax=params, table=table)
             elif kind == PRODUCT:
-                layer = ProductLayer(product=ProductParams(op["shift"], bits), table=table)
+                layer = ProductLayer(product=ProductParams(op["shift"], bits, tuple(reads)), table=table)
             elif kind == ROTARY:
                 params = RotaryParams(
-                    weights[f"{name}.cos"], weights[f"{name}.sin"], op["shift"], op["half"]
+                    weights[f"{name}.cos"], weights[f"{name}.sin"], op["shift"], op["half"], first
                 )
                 layer = RotaryLayer(rotary=params, table=table)
             elif kind == EMBEDDING:
@@ -967,9 +977,11 @@ def _bits(op: OpDescription) -> int:
 
 
 def _activated(op: OpDescription, pre: np.ndarray) -> np.ndarray:
-    """The output: the activation of ``pre``, or for a wide tensor, which has
-    none, ``pre`` itself."""
-    return pre if _bits(op) > 8 else quant.activation_ref(pre, op.table)
+    """The output: the activation of ``pre``, or for a wide tensor with no
+    activation ``pre`` itself."""
+    if _bits(op) > 8 and op.layer.table is None:
+        return pre
+    return quant.activation_ref(pre, op.table)
 
 
 def add_values(op: OpDescription, a: np.ndarray, b: np.ndarray, q: np.ndarray) -> AddValues:
@@ -1017,13 +1029,13 @@ def softmax_values(
     the reference unless told otherwise. A padded softmax needs the text's
     ``length``."""
     hints = hints_of(scores, values, op.params, length)
-    pre = quant._int8_average(hints.y).reshape(-1)
+    pre = quant._int8_average(hints.y, op.params.bits).reshape(-1)
     parts = {part: getattr(hints, part).reshape(-1) for part in SOFTMAX_HINT_PARTS}
     return SoftmaxValues(
         a=scores.reshape(-1),
         b=values.reshape(-1),
         pre=pre,
-        y=quant.activation_ref(pre, op.table),
+        y=_activated(op, pre),
         q=pre.astype(np.int64),
         **parts,
     )

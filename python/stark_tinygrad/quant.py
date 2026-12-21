@@ -17,9 +17,11 @@ Values
 * A tensor has a width ``b`` of 8 to 16 bits, and holds integers from
   ``-2**(b-1)`` to ``2**(b-1) - 1``. Most are int8, ``b = 8``, which is every
   tensor of spec v0. A wider one is written by a dense layer, a convolution,
-  an add, a product or a join or part of wide tensors, and read by a dense
-  layer, a convolution, an add, a layer normalization, or a join or part.
-  Every other operation reads int8 alone.
+  an add, a product, a softmax average of wide values, or a join or part of
+  wide tensors, and read by a dense layer, a convolution, an add, a layer
+  normalization, a product, a rotary, a softmax average as its values, or a
+  join or part. Every other operation reads int8 alone, and a channel dot, a
+  softmax's scores and a rotary's output are always int8.
 * A tensor's scale is an integer ``f``, its number of fractional bits: real
   value = integer * 2**-f. It may be below zero since v1, for a tensor whose
   values pass what its width holds at scale 0.
@@ -39,7 +41,9 @@ Operations
   ``y = min(max(q, -2**(b-1)), 2**(b-1) - 1)``, which for int8 is
   ``min(max(q, -128), 127)``.
 * Activation: ``y = T[x + 128]`` for a 256-entry int8 table ``T``. A wide
-  tensor has no activation.
+  tensor has an activation only after the rescale of a dense layer or a
+  convolution: ``y = T[x + 2**(b-1)]`` for a table of ``2**b`` entries of
+  ``b`` bits, the width of the tensor written.
 * Elementwise add of two tensors at the same scale: ``q = a + b``, then
   saturate.
 * Elementwise add with shifts, for tensors at different scales or an output
@@ -51,7 +55,8 @@ Operations
 * Softmax average: for each row of scores, ``w_j = W[max - s_j]`` for a
   256-entry table ``W``, and for each channel of the values
   ``y = floor((2 * sum_j w_j * v_j + total) / (2 * total))`` with ``total``
-  the sum of the row's weights: their weighted average, rounded half up.
+  the sum of the row's weights: their weighted average, rounded half up. It
+  is as wide as its values, and lies between the smallest and the largest.
   With a mask, which is part of the model, only the keys it keeps take
   part: the largest score, the weights and the total are over them alone.
   A padded softmax, in a model of text whose embedding has a padding token,
@@ -511,9 +516,17 @@ class DotParams:
 SOFTMAX_WEIGHTS = 256
 #: The largest weight.
 SOFTMAX_WEIGHT_MAX = 255
-#: The most scores in a row of a softmax. The sums of so many weights and
-#: products keep the division's equation below the prover's field size.
+#: The most scores in a row of a softmax of int8 values. The sums of so many
+#: weights and products keep the division's equation below the prover's
+#: field size.
 MAX_SOFTMAX_KEYS = 1 << 13
+
+
+def max_softmax_keys(bits: int) -> int:
+    """The most scores in a row of a softmax whose values have ``bits`` bits:
+    half as many for each bit past 8, so that the weighted sums stay below
+    2**28 as they do for int8 values."""
+    return MAX_SOFTMAX_KEYS >> (check_bits(bits, "the values' width") - 8)
 
 
 def validate_softmax_weights(weights: np.ndarray) -> None:
@@ -558,8 +571,9 @@ class SoftmaxParams:
     a position for each query.
 
     The probabilities of a softmax are never rounded: the output is the
-    rounded quotient of two exact sums. An average of int8 values is an
-    int8, so nothing saturates, and the output has the values' scale.
+    rounded quotient of two exact sums. An average of values of ``bits`` bits
+    has as many, so nothing saturates, and the output has the values' scale
+    and width. The scores are int8.
     """
 
     #: uint8, shape (256,): the weight of a score by its distance below the
@@ -574,9 +588,12 @@ class SoftmaxParams:
     #: Whether the keys at or after the text's length are left out, in a
     #: padded model. See `keep`.
     padded: bool = False
+    #: The width of the values, and of the average.
+    bits: int = 8
 
     def __post_init__(self) -> None:
         validate_softmax_weights(self.weights)
+        object.__setattr__(self, "bits", check_bits(self.bits, "the values' width"))
         if not isinstance(self.padded, (bool, np.bool_)):
             raise QuantError("a softmax's padded is True or False")
         object.__setattr__(self, "padded", bool(self.padded))
@@ -602,6 +619,7 @@ class SoftmaxParams:
         return (
             same_mask
             and self.padded == other.padded
+            and self.bits == other.bits
             and self.shape == other.shape
             and np.array_equal(self.weights, other.weights)
         )
@@ -639,8 +657,11 @@ class SoftmaxParams:
             raise QuantError(
                 f"a softmax over {keys} scores needs values at as many positions, not {h} x {w}"
             )
-        if keys > MAX_SOFTMAX_KEYS:
-            raise QuantError(f"a softmax has at most {MAX_SOFTMAX_KEYS} scores in a row")
+        if keys > max_softmax_keys(self.bits):
+            raise QuantError(
+                f"a softmax of values of {self.bits} bits has at most "
+                f"{max_softmax_keys(self.bits)} scores in a row"
+            )
         if self.shape[0] * self.shape[1] != queries:
             raise QuantError(
                 f"a softmax with {queries} rows of scores cannot write a tensor of height and "
@@ -1030,20 +1051,28 @@ class ProductParams:
     and saturated: a gated feed-forward layer's gate.
 
     Neither side is fixed by the model, so the bound takes both at their
-    largest: ``128 * 128``.
+    largest: ``128 * 128`` for two int8 inputs, ``2**(a-1) * 2**(b-1)`` for
+    inputs of ``a`` and ``b`` bits.
     """
 
     #: The rescale shift s = f_a + f_b - f_y, at least 1.
     shift: int
-    #: The width of what it writes. It reads int8.
+    #: The width of what it writes.
     bits: int = 8
+    #: The widths of the two tensors it reads.
+    input_bits: tuple[int, int] = (8, 8)
     bound: AccumulatorBound = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
         _check_shift(self.shift)
         object.__setattr__(self, "shift", int(self.shift))
         object.__setattr__(self, "bits", check_bits(self.bits, "an output's width"))
-        abs_acc = INT8_ABS_MAX * INT8_ABS_MAX
+        widths = tuple(self.input_bits) if isinstance(self.input_bits, (tuple, list)) else ()
+        if len(widths) != 2:
+            raise QuantError(f"a product has two input widths, got {self.input_bits!r}")
+        widths = tuple(check_bits(b, "an input's width") for b in widths)
+        object.__setattr__(self, "input_bits", widths)
+        abs_acc = abs_max(widths[0]) * abs_max(widths[1])
         object.__setattr__(self, "bound", rescale_bound(abs_acc, self.shift, "product"))
 
     def output_shape(
@@ -1090,6 +1119,9 @@ class RotaryParams:
     #: Channels are paired in runs of ``2 * half``: channel ``i`` of a run
     #: with channel ``i + half``. A head's channels, for attention.
     half: int
+    #: The width of what it reads. What it writes is int8, which a channel
+    #: dot reads.
+    input_bits: int = 8
     bound: AccumulatorBound = field(init=False)
 
     def __post_init__(self) -> None:
@@ -1107,15 +1139,16 @@ class RotaryParams:
         rotary_partners(self.cos.shape[0], self.half)
         _check_shift(self.shift)
         object.__setattr__(self, "shift", int(self.shift))
+        object.__setattr__(self, "input_bits", check_bits(self.input_bits, "an input's width"))
         largest = np.abs(self.cos.astype(np.int64)) + np.abs(self.sin.astype(np.int64))
-        abs_acc = INT8_ABS_MAX * int(largest.max(initial=0))
+        abs_acc = abs_max(self.input_bits) * int(largest.max(initial=0))
         object.__setattr__(self, "bound", rescale_bound(abs_acc, self.shift, "rotary"))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RotaryParams):
             return NotImplemented
         return (
-            (self.shift, self.half) == (other.shift, other.half)
+            (self.shift, self.half, self.input_bits) == (other.shift, other.half, other.input_bits)
             and np.array_equal(self.cos, other.cos)
             and np.array_equal(self.sin, other.sin)
         )
@@ -1331,13 +1364,35 @@ def bits_of(x: np.ndarray | Tensor) -> int:
 # --------------------------------------------------------------------------
 
 
-def validate_table(table: np.ndarray) -> None:
-    if (
-        not isinstance(table, np.ndarray)
-        or table.dtype != np.int8
-        or table.shape != (ACTIVATION_TABLE_SIZE,)
-    ):
-        raise QuantError("an activation table must be an int8 numpy array of shape (256,)")
+def validate_table(table: np.ndarray, bits: int = 8) -> None:
+    """An activation table for a tensor of ``bits`` bits: int8 of 256
+    entries, or for a wide one int16 of ``2**bits`` entries of ``bits``
+    bits."""
+    bits = check_bits(bits, "a table's width")
+    if bits == 8:
+        if (
+            not isinstance(table, np.ndarray)
+            or table.dtype != np.int8
+            or table.shape != (ACTIVATION_TABLE_SIZE,)
+        ):
+            raise QuantError("an activation table must be an int8 numpy array of shape (256,)")
+        return
+    if not isinstance(table, np.ndarray) or table.dtype != np.int16 or table.shape != (1 << bits,):
+        raise QuantError(
+            f"an activation table of {bits} bits must be an int16 numpy array of shape ({1 << bits},)"
+        )
+    _check_int_array(table, bits, "an activation table")
+
+
+def table_bits(table: np.ndarray) -> int:
+    """The width of the tensors a valid activation table maps: 8 for 256
+    entries, ``b`` for ``2**b``."""
+    size = int(np.shape(table)[0]) if np.ndim(table) == 1 else 0
+    bits = size.bit_length() - 1
+    if size < ACTIVATION_TABLE_SIZE or size != 1 << bits or bits > MAX_BITS:
+        raise QuantError("an activation table has 2**b entries, for b of 8 to 16")
+    validate_table(table, bits)
+    return bits
 
 
 def relu_table() -> np.ndarray:
@@ -1351,24 +1406,27 @@ def identity_table() -> np.ndarray:
     return np.arange(INT8_MIN, INT8_MAX + 1, dtype=np.int64).astype(np.int8)
 
 
-def table_from_function(fn: Callable[[float], float], f_in: int, f_out: int) -> np.ndarray:
+def table_from_function(
+    fn: Callable[[float], float], f_in: int, f_out: int, bits: int = 8
+) -> np.ndarray:
     """Builds the table of a real function for input scale f_in and output
-    scale f_out.
+    scale f_out, for tensors of ``bits`` bits.
 
-    ``T[x + 128] = saturate(floor(fn(x * 2**-f_in) * 2**f_out + 0.5))``,
+    ``T[x + 2**(b-1)] = saturate(floor(fn(x * 2**-f_in) * 2**f_out + 0.5))``,
     computed in float64. The result is data: the stored values are what a
     proof is about, so a table built on another machine with a slightly
     different ``fn`` is simply a different model.
     """
     _check_scale("f_in", f_in)
     _check_scale("f_out", f_out)
+    low, high = int_range(bits)
     values = []
-    for x in range(INT8_MIN, INT8_MAX + 1):
+    for x in range(low, high + 1):
         real = float(fn(x * 2.0**-f_in)) * 2.0**f_out
         if not np.isfinite(real):
             raise QuantError(f"activation function is not finite at x = {x}")
-        values.append(min(max(int(np.floor(real + 0.5)), INT8_MIN), INT8_MAX))
-    return np.array(values, dtype=np.int8)
+        values.append(min(max(int(np.floor(real + 0.5)), low), high))
+    return np.array(values, dtype=numpy_dtype(bits))
 
 
 # --------------------------------------------------------------------------
@@ -1500,10 +1558,11 @@ def linear_ref(x: np.ndarray, params: LinearParams) -> np.ndarray:
 
 
 def activation_ref(x: np.ndarray, table: np.ndarray) -> np.ndarray:
-    """y = T[x + 128]."""
-    _check_int8_array(x, "x")
-    validate_table(table)
-    return table[x.astype(np.int64) + INT8_ABS_MAX]
+    """y = T[x + 128], or for a table of ``2**b`` entries T[x + 2**(b-1)],
+    with ``x`` of ``b`` bits."""
+    bits = table_bits(table)
+    _check_int_array(x, bits, "x")
+    return table[x.astype(np.int64) + abs_max(bits)]
 
 
 def add_sum_ref(
@@ -1567,8 +1626,8 @@ def channel_dot_ref(a: np.ndarray, b: np.ndarray, params: DotParams) -> np.ndarr
 
 def product_accumulate_ref(a: np.ndarray, b: np.ndarray, params: ProductParams) -> np.ndarray:
     """acc = a * b, element by element, in int64."""
-    _check_int8_array(a, "a")
-    _check_int8_array(b, "b")
+    _check_int_array(a, params.input_bits[0], "a")
+    _check_int_array(b, params.input_bits[1], "b")
     params.output_shape(a.shape, b.shape)
     return a.astype(np.int64) * b.astype(np.int64)
 
@@ -1582,7 +1641,7 @@ def product_ref(a: np.ndarray, b: np.ndarray, params: ProductParams) -> np.ndarr
 def rotary_accumulate_ref(x: np.ndarray, params: RotaryParams) -> np.ndarray:
     """acc = cos * x + sin * x', in int64. Written as the definition: a loop
     over the channels."""
-    _check_int8_array(x, "x")
+    _check_int_array(x, params.input_bits, "x")
     params.output_shape(x.shape)
     partners = rotary_partners(x.shape[0], params.half)
     x64 = x.astype(np.int64)
@@ -1634,11 +1693,12 @@ def softmax_hints_ref(
 ) -> SoftmaxHints:
     """The softmax average by its definition, with every value on the way.
 
-    A loop over the rows of scores and the channels they weight. Inputs int8.
-    A padded softmax needs the text's ``length``.
+    A loop over the rows of scores and the channels they weight. The scores
+    are int8 and the values of the params' width. A padded softmax needs the
+    text's ``length``.
     """
     _check_int8_array(scores, "scores")
-    _check_int8_array(values, "values")
+    _check_int_array(values, params.bits, "values")
     channels, oh, ow = params.output_shape(scores.shape, values.shape)
     groups, queries, keys = scores.shape
     per_group = channels // groups
@@ -1669,15 +1729,16 @@ def softmax_hints_ref(
 def softmax_average_ref(
     scores: np.ndarray, values: np.ndarray, params: SoftmaxParams, length: int | None = None
 ) -> np.ndarray:
-    """The average, as int8. It is one without saturating: it lies between
-    the smallest value and the largest."""
-    return _int8_average(softmax_hints_ref(scores, values, params, length).y)
+    """The average, of the values' width. It is one without saturating: it
+    lies between the smallest value and the largest."""
+    return _int8_average(softmax_hints_ref(scores, values, params, length).y, params.bits)
 
 
-def _int8_average(y: np.ndarray) -> np.ndarray:
-    if y.min() < INT8_MIN or y.max() > INT8_MAX:
-        raise AssertionError("an average of int8 values is an int8")
-    return y.astype(np.int8)
+def _int8_average(y: np.ndarray, bits: int = 8) -> np.ndarray:
+    low, high = int_range(bits)
+    if y.size and (y.min() < low or y.max() > high):
+        raise AssertionError(f"an average of values of {bits} bits has {bits} bits")
+    return y.astype(numpy_dtype(bits))
 
 
 def softmax_hints(
@@ -1686,7 +1747,7 @@ def softmax_hints(
     """What `softmax_hints_ref` gives, without its loops, for a run. It is not
     the reference: a test holds it to that."""
     _check_int8_array(scores, "scores")
-    _check_int8_array(values, "values")
+    _check_int_array(values, params.bits, "values")
     channels, oh, ow = params.output_shape(scores.shape, values.shape)
     groups, queries, keys = scores.shape
     keep = params.keep(queries, keys, length)[None]
@@ -1697,7 +1758,7 @@ def softmax_hints(
     weight = np.where(keep, params.weights.astype(np.int64)[distance], 0)
     total = weight.sum(axis=2)
     # In float64, where numpy has a fast product. Every sum is an integer of
-    # at most 255 * 128 * 8192, so it is exact.
+    # at most 255 * 2**20 (`max_softmax_keys`), so it is exact.
     v = values.reshape(groups, channels // groups, keys).astype(np.float64)
     acc = (v @ weight.transpose(0, 2, 1).astype(np.float64)).astype(np.int64)
     y, r = np.divmod(2 * acc + total[:, None], 2 * total[:, None])
@@ -1983,10 +2044,10 @@ def linear(x: Tensor, params: LinearParams) -> Tensor:
 
 
 def activation(x: Tensor, table: np.ndarray) -> Tensor:
-    """y = T[x + 128]."""
-    _require_dtype(x, dtypes.int8, "x")
-    validate_table(table)
-    return Tensor(table, device=x.device)[x.cast(dtypes.int32) + INT8_ABS_MAX]
+    """y = T[x + 128], or for a table of ``2**b`` entries T[x + 2**(b-1)]."""
+    bits = table_bits(table)
+    _require_dtype(x, tensor_dtype(bits), "x")
+    return Tensor(table, device=x.device)[x.cast(dtypes.int32) + abs_max(bits)]
 
 
 def add_sum(
@@ -2045,7 +2106,7 @@ def softmax_sums(
     weights, both int32 and in the output's shape. A padded softmax needs the
     text's ``length``."""
     _require_dtype(scores, dtypes.int8, "scores")
-    _require_dtype(values, dtypes.int8, "values")
+    _require_dtype(values, tensor_dtype(params.bits), "values")
     channels, oh, ow = params.output_shape(tuple(scores.shape), tuple(values.shape))
     groups, queries, keys = scores.shape
     per_group = channels // groups
@@ -2092,9 +2153,11 @@ def rounded_quotient(acc: Tensor, total: Tensor) -> Tensor:
 def softmax_average(
     scores: Tensor, values: Tensor, params: SoftmaxParams, length: int | None = None
 ) -> Tensor:
-    """Softmax and the product after it. int8 in, int8 out. A padded softmax
-    needs the text's ``length``."""
-    return rounded_quotient(*softmax_sums(scores, values, params, length)).cast(dtypes.int8)
+    """Softmax and the product after it: int8 scores, and values and an
+    output of the params' width. A padded softmax needs the text's
+    ``length``."""
+    average = rounded_quotient(*softmax_sums(scores, values, params, length))
+    return average.cast(tensor_dtype(params.bits))
 
 
 def padded_keep(params: SoftmaxParams, queries: int, keys: int, lengths: Tensor) -> Tensor:
@@ -2112,8 +2175,8 @@ def padded_keep(params: SoftmaxParams, queries: int, keys: int, lengths: Tensor)
 
 def product_accumulate(a: Tensor, b: Tensor, params: ProductParams) -> Tensor:
     """acc = a * b, as int32. `ProductParams` guarantees the result fits."""
-    _require_dtype(a, dtypes.int8, "a")
-    _require_dtype(b, dtypes.int8, "b")
+    _require_dtype(a, tensor_dtype(params.input_bits[0]), "a")
+    _require_dtype(b, tensor_dtype(params.input_bits[1]), "b")
     params.output_shape(tuple(a.shape), tuple(b.shape))
     return a.cast(dtypes.int32) * b.cast(dtypes.int32)
 
@@ -2135,7 +2198,7 @@ def rotary_partner(x: Tensor, half: int) -> Tensor:
 def rotary_accumulate(x: Tensor, params: RotaryParams) -> Tensor:
     """acc = cos * x + sin * x', as int32. `RotaryParams` guarantees the
     result fits."""
-    _require_dtype(x, dtypes.int8, "x")
+    _require_dtype(x, tensor_dtype(params.input_bits), "x")
     params.output_shape(tuple(x.shape))
     h = x.cast(dtypes.int32)
     cos = Tensor(params.cos, device=x.device)
@@ -2287,14 +2350,16 @@ def layer_norm(x: Tensor, params: LayerNormParams) -> Tensor:
 # --------------------------------------------------------------------------
 
 
-def _check_layer_table(table: np.ndarray | None, bits: int) -> None:
+def _check_layer_table(table: np.ndarray | None, bits: int, wide: bool = False) -> None:
     """A layer's activation table: one of 256 entries, or none. A layer that
-    writes a wide tensor has none."""
+    writes a wide tensor has none, but a dense layer or a convolution
+    (``wide``), whose activation follows its rescale, may have one of
+    ``2**bits`` entries."""
     if table is None:
         return
-    if bits > 8:
+    if bits > 8 and not wide:
         raise QuantError("a layer that writes a wide tensor has no activation")
-    validate_table(table)
+    validate_table(table, bits)
 
 
 @dataclass(frozen=True)
@@ -2302,11 +2367,12 @@ class DenseLayer:
     """A linear layer followed by an optional table activation."""
 
     linear: LinearParams
-    #: int8 table of 256 entries, or None for no activation.
+    #: int8 table of 256 entries, or None for no activation; for a wide
+    #: output, int16 of 2**bits entries.
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        _check_layer_table(self.table, self.linear.bits)
+        _check_layer_table(self.table, self.linear.bits, wide=True)
 
 
 @dataclass(frozen=True)
@@ -2317,7 +2383,7 @@ class ConvLayer:
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        _check_layer_table(self.table, self.conv.bits)
+        _check_layer_table(self.table, self.conv.bits, wide=True)
 
 
 @dataclass(frozen=True)
@@ -2376,8 +2442,7 @@ class SoftmaxLayer:
     table: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        if self.table is not None:
-            validate_table(self.table)
+        _check_layer_table(self.table, self.softmax.bits)
 
 
 @dataclass(frozen=True)

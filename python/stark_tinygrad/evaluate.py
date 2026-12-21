@@ -107,14 +107,19 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
                     shape=softmax.shape,
                     mask=softmax.mask,
                     padded=softmax.padded,
+                    bits=softmax.bits,
                 )
             elif isinstance(layer, ProductLayer):
                 y = product(
-                    h, values[inputs[1]], shift=layer.product.shift, bits=layer.product.bits
+                    h,
+                    values[inputs[1]],
+                    shift=layer.product.shift,
+                    bits=layer.product.bits,
+                    input_bits=layer.product.input_bits,
                 )
             elif isinstance(layer, RotaryLayer):
                 r = layer.rotary
-                y = rotary(h, r.cos, r.sin, shift=r.shift, half=r.half)
+                y = rotary(h, r.cos, r.sin, shift=r.shift, half=r.half, input_bits=r.input_bits)
             elif isinstance(layer, LayerNormLayer):
                 y = layer_norm(h, layer.norm)
             elif isinstance(layer, ConcatLayer):
@@ -238,12 +243,16 @@ def _bits(layer: Layer) -> int:
         return layer.conv.bits
     if isinstance(layer, ProductLayer):
         return layer.product.bits
+    if isinstance(layer, SoftmaxLayer):
+        return layer.softmax.bits
     return layer.bits if isinstance(layer, AddLayer) else 8
 
 
 def _activate(pre: Tensor, table: np.ndarray | None) -> Tensor:
     if table is None or np.array_equal(table, quant.identity_table()):
         return pre
+    if len(table) != quant.ACTIVATION_TABLE_SIZE:
+        return quant.activation(pre, table)
     if np.array_equal(table, quant.relu_table()):
         return pre.maximum(0)
     return quant.activation(pre, table)
@@ -272,8 +281,9 @@ def evaluate_steps(
         shift = _shift(layer)
         q = (quant.rescale(q, shift) if shift else q).realize()
         bits = _bits(layer)
-        # A wide tensor has no activation.
-        y = quant.saturate(q, bits) if bits > 8 else _activate(quant.saturate(q), layer.table)
+        # A wide tensor has an activation only after a dense layer's or a
+        # convolution's rescale, by a table of its width.
+        y = _activate(quant.saturate(q, bits), layer.table)
         y = y.realize()
         if y.dtype != quant.tensor_dtype(bits):
             raise QuantError(f"a layer gave {y.dtype} where {quant.tensor_dtype(bits)} was expected")

@@ -545,36 +545,41 @@ def _input_scale(samples: np.ndarray) -> int:
 
 
 def _table(
-    op: RealOp, f_in: int, size_out: float, lowest: int = 0
+    op: RealOp, f_in: int, size_out: float, lowest: int = 0, bits: int = 8
 ) -> tuple[np.ndarray | None, int]:
-    """The activation table of a layer whose value is at scale ``f_in``, and
-    the scale of what it gives."""
+    """The activation table of a layer whose value is at scale ``f_in`` and
+    of ``bits`` bits, and the scale of what it gives."""
     if op.activation is None:
         return None, f_in
-    if op.activation is real._relu:
+    if op.activation is real._relu and bits == 8:
         # max(x, 0) at any scale, so the scale stays.
         return quant.relu_table(), f_in
-    points = np.arange(INT8_MIN, INT8_MAX + 1) * 2.0**-f_in
+    low, high = quant.int_range(bits)
+    n = high - low + 1
+    points = np.arange(low, high + 1) * 2.0**-f_in
 
     def values(x: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
         out = op.activation(Tensor(x.astype(np.float32).reshape(shape)))
         return out.numpy().astype(np.float64).reshape(-1)
 
-    given = values(points, (1, 256))
+    given = values(points, (1, n))
     # In parts, in another order and shape, an element has other neighbours
-    # and must give the same. The parts matter: all 256 points have one mean
+    # and must give the same. The parts matter: all the points have one mean
     # in any order.
-    order = np.random.default_rng(0).permutation(256)
-    again = np.empty(256)
-    for part, shape in ((order[:96], (2, 3, 4, 4)), (order[96:], (32, 5))):
+    order = np.random.default_rng(0).permutation(n)
+    again = np.empty(n)
+    rest = (32, 5) if n == 256 else (-1, 8)
+    for part, shape in ((order[:96], (2, 3, 4, 4)), (order[96:], rest)):
         again[part] = values(points[part], shape)
     if not np.isfinite(given).all():
-        raise QuantError("its activation is not finite everywhere on the int8 range")
+        raise QuantError(f"its activation is not finite everywhere on the range of {bits} bits")
     if not np.allclose(given, again, rtol=1e-4, atol=1e-6):
         raise QuantError("its activation is not a function of one value at a time")
-    f_out = ptq.scale_for(size_out, 8, lowest)
+    if op.activation is real._relu:
+        return quant.table_from_function(lambda v: max(v, 0.0), f_in, f_in, bits), f_in
+    f_out = ptq.scale_for(size_out, bits, lowest)
     by_point = dict(zip(points.tolist(), given.tolist()))
-    return quant.table_from_function(lambda v: by_point[v], f_in, f_out), f_out
+    return quant.table_from_function(lambda v: by_point[v], f_in, f_out, bits), f_out
 
 
 #: A layer reading a wide tensor is given it only where its accumulator,
@@ -583,10 +588,36 @@ def _table(
 WIDE_READER_BITS = 28
 
 
-def _reader_bits(op: RealOp, max_bits: int) -> int:
-    """The widest tensor of at most ``max_bits`` bits that ``op`` can read."""
+#: A softmax's values, as `_widths` and `_reader_bits` name what reads them.
+VALUES = 1
+
+
+def _reader_bits(op: RealOp, max_bits: int, slot: int = 0, shape: tuple[int, ...] = ()) -> int:
+    """The widest tensor of at most ``max_bits`` bits that ``op`` can read as
+    its input ``slot``, a tensor of ``shape``."""
     if op.kind == ADD:
         return max_bits
+    if op.kind == ROTARY:
+        cos, sin = (np.rint(a * 2.0**ROTARY_SCALE).astype(np.int64) for a in (op.cos, op.sin))
+        largest = int((np.abs(cos) + np.abs(sin)).max(initial=1))
+        for bits in range(max_bits, 8, -1):
+            if quant.abs_max(bits) * largest < 1 << WIDE_READER_BITS:
+                return bits
+        return 8
+    if op.kind == PRODUCT:
+        # Both sides at their largest, of one width.
+        for bits in range(max_bits, 8, -1):
+            if quant.abs_max(bits) ** 2 < 1 << WIDE_READER_BITS:
+                return bits
+        return 8
+    if op.kind == SOFTMAX_AVERAGE:
+        if slot != VALUES:
+            return 8
+        keys = int(np.prod(shape[1:]))
+        for bits in range(max_bits, 8, -1):
+            if keys <= quant.max_softmax_keys(bits):
+                return bits
+        return 8
     if op.kind == LAYER_NORM:
         if op.scale is not None:
             return 8
@@ -610,7 +641,7 @@ def _reader_bits(op: RealOp, max_bits: int) -> int:
     return max_bits if op.kind in (CONCAT, TAKE) else 8
 
 
-def _widths(ops: list[RealOp], max_bits: int) -> list[int]:
+def _widths(ops: list[RealOp], max_bits: int, wide_reads: int | None = None) -> list[int]:
     """The width of each tensor of the real model, the input first.
 
     A tensor is wide where it has no activation and is written by an add, by
@@ -619,31 +650,51 @@ def _widths(ops: list[RealOp], max_bits: int) -> list[int]:
     then as wide, up to ``max_bits``, as every layer that reads it allows. A
     join and the tensors it joins have one width, and a part has its input's.
     The model's input and output are int8.
+
+    With ``wide_reads``, so is what a convolution or dense layer writes, with
+    or without an activation, where everything that reads it is a rotary, a
+    product, or a softmax as its values: up to ``wide_reads`` bits. A
+    softmax's average is then as wide as its values.
     """
     n = len(ops)
     widths = [8] * (n + 1)
     if max_bits == 8:
         return widths
+    readers: list[list[tuple[RealOp, int]]] = [[] for _ in range(n + 1)]
+    for op in ops:
+        for slot, t in enumerate(op.inputs):
+            readers[t].append((op, slot))
     added = {t for op in ops if op.kind == ADD for t in op.inputs}
     for k, op in enumerate(ops):
-        if op.activation is not None or k + 1 == n:
+        if k + 1 == n:
+            continue
+        if wide_reads is not None and op.kind in (CONV2D, LINEAR) and readers[k + 1] and all(
+            o.kind in (ROTARY, PRODUCT) or (o.kind == SOFTMAX_AVERAGE and slot == VALUES)
+            for o, slot in readers[k + 1]
+        ):
+            widths[k + 1] = min(wide_reads, max_bits)
+            continue
+        if op.activation is not None:
             continue
         if op.kind in (ADD, PRODUCT) or (op.kind in (CONV2D, LINEAR) and k + 1 in added):
             widths[k + 1] = max_bits
-    # Copies: a join or part and what it reads, which must be alike.
+    # Copies: a join or part and what it reads, which must be alike; and a
+    # softmax's average and its values.
     tied = [[t, k + 1] for k, op in enumerate(ops) if op.kind in (CONCAT, TAKE) for t in op.inputs]
     for k, op in enumerate(ops):
         if op.kind in (CONCAT, TAKE) and k + 1 != n:
             widths[k + 1] = max_bits
-    readers: list[list[RealOp]] = [[] for _ in range(n + 1)]
-    for op in ops:
-        for t in op.inputs:
-            readers[t].append(op)
+        if op.kind == SOFTMAX_AVERAGE and wide_reads is not None and k + 1 != n:
+            tied.append([op.inputs[VALUES], k + 1])
+            widths[k + 1] = max_bits
     changed = True
     while changed:
         changed = False
         for t in range(n + 1):
-            allowed = min([widths[t]] + [_reader_bits(op, max_bits) for op in readers[t]])
+            shape = ops[t - 1].shape if t > 0 else ()
+            allowed = min(
+                [widths[t]] + [_reader_bits(op, max_bits, slot, shape) for op, slot in readers[t]]
+            )
             for a, b in tied:
                 if t in (a, b):
                     allowed = min(allowed, widths[a], widths[b])
@@ -770,7 +821,7 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
     if op.kind in (CONV2D, LINEAR):
         q = ptq.quantize_layer(op.weight, op.bias, f_x, size, bits, lowest)
         f_w, shift, f_pre = q.f_w, q.shift, q.f_y
-        table, f_y = _table(op, f_pre, size_out, lowest)
+        table, f_y = _table(op, f_pre, size_out, lowest, bits)
         widths = dict(input_bits=read[0], bits=bits)
         if op.kind == LINEAR:
             layer = DenseLayer(LinearParams(q.weight, q.bias, q.shift, **widths), table)
@@ -799,7 +850,8 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
         table, f_y = _table(op, f_pre, size_out, lowest)
         weights = quant.softmax_weights(f_x, op.temperature)
         mask = None if op.mask is None else op.mask.astype(np.uint8)
-        layer = SoftmaxLayer(SoftmaxParams(weights, op.shape[1:], mask, op.padded), table)
+        bits = read[VALUES]
+        layer = SoftmaxLayer(SoftmaxParams(weights, op.shape[1:], mask, op.padded, bits), table)
     elif op.kind == PRODUCT:
         # As a channel dot's: a product has both scales.
         f_pre = min(ptq.scale_for(size, bits, lowest), sum(given) - 1)
@@ -807,7 +859,7 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
             raise QuantError(f"its inputs are at scales {given}, which leaves no shift")
         shift = sum(given) - f_pre
         table, f_y = _table(op, f_pre, size_out, lowest)
-        layer = ProductLayer(ProductParams(shift, bits), table)
+        layer = ProductLayer(ProductParams(shift, bits, tuple(read)), table)
     elif op.kind == ROTARY:
         cos, sin = (
             np.rint(a * 2.0**ROTARY_SCALE).astype(np.int32) for a in (op.cos, op.sin)
@@ -815,7 +867,7 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
         f_pre = min(ptq.scale_for(size, 8, lowest), f_x + ROTARY_SCALE - 1)
         shift = f_x + ROTARY_SCALE - f_pre
         table, f_y = _table(op, f_pre, size_out, lowest)
-        layer = RotaryLayer(RotaryParams(cos, sin, shift, op.half), table)
+        layer = RotaryLayer(RotaryParams(cos, sin, shift, op.half, read[0]), table)
     elif op.kind == EMBEDDING:
         # The largest entry of the whole table, and not only of the rows the
         # samples read, so that no row is cut.
@@ -1001,6 +1053,7 @@ def quantize(
     input_scale: int | None = None,
     channel_numbers: int = 1,
     max_bits: int = 8,
+    wide_reads: int | None = None,
     batch: int = 100,
     device: str | None = None,
 ) -> Quantized:
@@ -1038,6 +1091,12 @@ def quantize(
     below 0. The weights stay int8, and so do every other tensor and the
     model's input and output. It cannot be given with ``channel_numbers``.
 
+    ``wide_reads``, with ``max_bits`` above 8, widens what reads a layer
+    normalization in a transformer block as well: what a convolution or dense
+    layer writes into a rotary, a product or a softmax's values, with its
+    activation, up to that many bits, and a softmax's average with its values.
+    The prover does not yet take these (`docs/WIDER_ATTENTION.md`).
+
     ``input_scale`` is the input's number of fractional bits: an int8 ``v``
     stands for ``v * 2**-input_scale``. By default it is the largest that
     holds every sample. Give it where the range of the input is known.
@@ -1073,6 +1132,10 @@ def quantize(
             "channel_numbers and max_bits are two ways of holding a residual stream; give one"
         )
     lowest = quant.MIN_SCALE if max_bits > 8 else 0
+    if wide_reads is not None:
+        if max_bits == 8:
+            raise QuantError("wide_reads is for a model of wide tensors: give max_bits as well")
+        wide_reads = quant.check_bits(wide_reads, "wide_reads")
 
     batch = min(batch, len(samples))
     ops, output = real.record_real(model, Tensor(samples[:batch], device=device))
@@ -1115,7 +1178,7 @@ def quantize(
         # It must still be the same model.
         _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
 
-    widths = _widths(ops, max_bits)
+    widths = _widths(ops, max_bits, wide_reads)
     numbers = [p for p in percentiles if p != LEAST_ERROR]
     if LEAST_ERROR in percentiles and 100.0 not in numbers:
         numbers.append(100.0)
