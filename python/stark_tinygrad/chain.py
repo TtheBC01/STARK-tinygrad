@@ -31,9 +31,9 @@ from tinygrad import Tensor
 
 from .evaluate import model_from_steps, steps_of
 from .export import ModelDescription, OpDescription
-from .quant import QuantError, check_ids
+from .quant import QuantError, check_ids, text_length
 from .run import run
-from .trace import CONSTANT, MOVING_KINDS
+from .trace import CONSTANT, MOVING_KINDS, SOFTMAX_AVERAGE
 
 #: The most operations a segment may have: the prover's limit for a model,
 #: ``MAX_OPS`` in ``prover/src/model.rs``.
@@ -141,10 +141,6 @@ def segment(
     """
     if cuts is not None and max_elements is not None:
         raise ValueError("give the cuts or max_elements, not both")
-    if description.pad is not None:
-        # Each segment past the first would need the text's length, which
-        # step 4 of the plan in docs/PADDING.md gives it.
-        raise QuantError("a padded model cannot be cut into a chain yet")
     if max_elements is not None:
         at = _greedy(description, max_elements)
     else:
@@ -169,6 +165,11 @@ def segment(
             vocab=description.vocab if start == 0 else None,
             # A segment may begin at a wide tensor, and end at one.
             input_bits=description.bits[input_name],
+            # A segment of a padded model after the first, with a padded
+            # softmax, is given the text's length.
+            padded=start > 0
+            and description.pad is not None
+            and any(op.kind == SOFTMAX_AVERAGE for op in ops),
         )
         if part.input_name != input_name:
             raise AssertionError(f"segment {index} reads {part.input_name}, not {input_name}")
@@ -257,9 +258,11 @@ def run_chain(chain: Chain, x: Tensor | np.ndarray, run_dir: Path) -> Tensor:
     else:
         h = Tensor(np.asarray(x, dtype=np.int8))
     first = h.numpy().reshape(-1)
+    pad = chain.description.pad
+    length = None if pad is None else text_length(first, pad)
     for index, part in enumerate(chain.segments):
         model = model_from_steps(steps_of(part.ops, part.input_name))
-        h, witness = run(model, h, part)
+        h, witness = run(model, h, part, length if part.padded else None)
         witness.write(part_dir(run_dir, index, len(chain.segments)), part)
         del witness
     np.savez(

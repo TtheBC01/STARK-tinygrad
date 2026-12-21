@@ -57,6 +57,12 @@ pub struct PublicTensor {
     /// position's bit from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad: Option<usize>,
+    /// For a part of a padded model that does not read the ids, a segment of
+    /// a chain, on its public input: the number of the text's positions. Its
+    /// statement gives the text's length, from 1 to this, and the verifier
+    /// gives the length table each position's bit from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<usize>,
     /// Its width: 8, which is left out, or 9 to 16 for the input or output
     /// of a segment of a chain that begins or ends at a wide tensor. The
     /// verifier accepts each value only inside it.
@@ -166,7 +172,10 @@ impl Commitment {
         {
             return Err("the vocabulary's size is outside the spec".into());
         }
-        if self.public_output.vocab.is_some() || self.public_output.pad.is_some() {
+        if self.public_output.vocab.is_some()
+            || self.public_output.pad.is_some()
+            || self.public_output.tokens.is_some()
+        {
             return Err("a model's output is int8, not token ids".into());
         }
         if let Some(pad) = self.public_input.pad {
@@ -176,16 +185,30 @@ impl Commitment {
         }
         validate_tables(&self.tables)?;
         // The length table and padded softmax tables are of a padded model,
-        // and its padding token says how to find each position's bit.
+        // and its padding token says how to find each position's bit; or of a
+        // part of one, whose statement gives the length.
         let length = self.tables.get(1).is_some_and(TableSpec::is_length);
         let padded = self.tables.iter().any(TableSpec::is_padded);
-        if length != padded || (length && self.public_input.pad.is_none()) {
+        let (pad, tokens) = (self.public_input.pad, self.public_input.tokens);
+        if length != padded || (length && pad.is_none() && tokens.is_none()) {
             return Err(
-                "a padded softmax table needs the length table, and both a padding token".into(),
+                "a padded softmax table needs the length table, and both a padding token or the \
+                 text's positions"
+                    .into(),
             );
         }
+        if let Some(tokens) = tokens {
+            if !length || pad.is_some() || self.public_input.vocab.is_some() || tokens == 0 {
+                return Err(
+                    "a statement gives the text's length only for a part of a padded model that \
+                     does not read its ids, with a length table"
+                        .into(),
+                );
+            }
+        }
         if let Some(TableSpec::Length { log_size }) = self.tables.get(1) {
-            if 1usize << log_size < self.public_input.len {
+            let positions = tokens.unwrap_or(self.public_input.len);
+            if 1usize << log_size < positions {
                 return Err("the length table has a row for each position of the text".into());
             }
         }
@@ -198,7 +221,10 @@ impl Commitment {
         }
         // The verifier adds each public value, and a padded model's bit for
         // each position.
-        let bits = if length { self.public_input.len } else { 0 };
+        let bits = match length {
+            true => tokens.unwrap_or(self.public_input.len),
+            false => 0,
+        };
         validate_bus_entries(
             &self.tables,
             self.public_input.len + self.public_output.len + bits,
@@ -212,6 +238,7 @@ impl Commitment {
         PublicWidths {
             vocab: self.public_input.vocab,
             pad: self.public_input.pad,
+            tokens: self.public_input.tokens,
             input_bits: self.public_input.bits,
             output_bits: self.public_output.bits,
         }
@@ -225,6 +252,8 @@ pub struct PublicWidths {
     pub vocab: Option<usize>,
     /// For a padded model, its padding token.
     pub pad: Option<usize>,
+    /// For a part of one that does not read the ids, the text's positions.
+    pub tokens: Option<usize>,
     pub input_bits: u32,
     pub output_bits: u32,
 }
@@ -235,6 +264,7 @@ impl PublicWidths {
         Self {
             vocab,
             pad: None,
+            tokens: None,
             input_bits: INT8_BITS,
             output_bits: INT8_BITS,
         }
@@ -870,6 +900,7 @@ mod tests {
                 vocab: None,
                 pad: None,
                 bits: INT8_BITS,
+                tokens: None,
             },
             public_output: PublicTensor {
                 name: "y".into(),
@@ -877,6 +908,7 @@ mod tests {
                 vocab: None,
                 pad: None,
                 bits: INT8_BITS,
+                tokens: None,
             },
             tables: vec![
                 TableSpec::Input { log_size: 4 },

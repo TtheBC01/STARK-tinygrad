@@ -4,10 +4,12 @@ A padded model of text has a padding token. A text is its ids, then the
 padding token to the end, and every softmax leaves out the keys at or after
 the text's length but each query's own. Nothing else mixes positions, so the
 outputs at the text's positions are what the model gives for the text alone.
-The prover proves one since step 3; a chain of one is step 4.
+The prover proves one since step 3, and a chain of one since step 4.
 """
 
+import dataclasses
 import json
+import warnings
 
 import numpy as np
 import pytest
@@ -17,6 +19,7 @@ from tinygrad import Tensor
 
 import stark_tinygrad as st
 from stark_tinygrad import quant
+from stark_tinygrad.chain import part_dir
 from stark_tinygrad.evaluate import model_from_steps, steps_of
 from stark_tinygrad.export import OpDescription
 from stark_tinygrad.quant import (
@@ -309,11 +312,66 @@ def test_a_padded_real_model_gives_every_softmax_its_input_lengths(reference):
         st.quantize(model, ids, max_bits=16)
 
 
-def test_a_padded_model_is_not_cut_into_a_chain_yet(quantized):
+def test_a_padded_model_is_proved_as_a_chain(quantized, prover_binary, tmp_path):
+    """Step 4: the segments after the first that have a padded softmax are
+    given the text's length, which the chain's verifier finds from its ids."""
+    prover = st.Prover(prover_binary)
+    description = quantized.description
+    places = st.cuts(description)
+    cuts = [places[1], places[len(places) // 2], places[-2]]
+    chain = st.segment(description, cuts=cuts)
+    flags = [part.padded for part in chain.segments]
+    assert flags[0] is False and chain.segments[0].pad == PAD and any(flags[1:])
+    model_dir = tmp_path / "model"
+    commitment = st.setup(chain, model_dir, parameters="insecure-test", prover=prover)
+    held = json.loads(commitment.read_text())
+    tokens = [segment["public_input"].get("tokens") for segment in held["segments"]]
+    assert tokens == [TOKENS if flag else None for flag in flags]
+    for n in (7, 1):
+        (ids,) = padded_ids(np.random.default_rng(n), [n])
+        run = tmp_path / f"run{n}"
+        y = st.run_chain(chain, ids, run).numpy()
+        assert np.array_equal(y.reshape(-1), quantized.evaluate(ids[None])[0].reshape(-1))
+        for index, flag in enumerate(flags):
+            with np.load(part_dir(run, index, len(flags)) / "io.npz") as io:
+                assert ("length" in io.files) == flag
+                if flag:
+                    assert io["length"].tolist() == [n]
+        proof = st.prove_chain(model_dir, run, prover=prover)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", st.InsecureParametersWarning)
+            assert st.verify(commitment, public_input=ids, public_output=y, proof=proof, prover=prover)
+            longer = ids.copy()
+            longer[n] = 7
+            broken = ids.copy()
+            broken[-1] = 7
+            for other in (longer, broken):
+                assert not st.verify(commitment, public_input=other, public_output=y, proof=proof, prover=prover)
+            wrong = y.copy()
+            wrong.flat[0] = wrong.flat[0] ^ 1
+            assert not st.verify(commitment, public_input=ids, public_output=wrong, proof=proof, prover=prover)
+
+
+def test_a_segment_of_a_padded_text_is_written_read_and_given_its_length(quantized, tmp_path):
+    description = quantized.description
+    chain = st.segment(description, cuts=[st.cuts(description)[1]])
+    second = chain.segments[1]
+    assert second.padded and second.pad is None
+    second.write(tmp_path)
+    assert json.loads((tmp_path / "model.json").read_text())["tensors"][0]["padded"] is True
+    assert st.ModelDescription.read(tmp_path).padded
+    x = np.zeros(second.input_shape, dtype=np.int8)
+    model = model_from_steps(steps_of(second.ops, second.input_name))
     with pytest.raises(st.QuantError):
-        st.segment(quantized.description, cuts=[])
-
-
+        st.run(model, Tensor(x), second)
+    with pytest.raises(st.QuantError):
+        st.evaluate_ref(second, x)
+    out, witness = st.run(model, Tensor(x), second, 3)
+    assert witness.length == 3
+    assert np.array_equal(out.numpy().reshape(-1), st.evaluate_ref(second, x, 3)[-1].y)
+    # A segment that reads the ids, or has no padded softmax, is not given one.
+    with pytest.raises(st.QuantError):
+        dataclasses.replace(chain.segments[0], padded=True)
 def test_a_padded_model_is_proved_and_verified(quantized, prover_binary, tmp_path):
     """Step 3: the prover proves a padded model, and the verifier finds the
     text's length from the ids."""

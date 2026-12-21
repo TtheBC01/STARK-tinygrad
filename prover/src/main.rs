@@ -158,10 +158,11 @@ fn read_io(
     path: &Path,
     (input, output): (&PublicTensor, &PublicTensor),
 ) -> Result<PublicIo, String> {
-    PublicIo::load(
+    PublicIo::load_text(
         path,
         (&input.name, input.len, input.vocab, input.bits),
         (&output.name, output.len, output.bits),
+        input.tokens,
     )
     .map_err(|e| e.to_string())
 }
@@ -367,7 +368,7 @@ fn prove_model(
         };
         // The statement is read from io.npz, separately from the witness. If
         // the two disagree the prover still runs; the proof will not verify.
-        let io = PublicIo::load(
+        let io = PublicIo::load_text(
             &run_dir.join("io.npz"),
             (
                 model.input_name(),
@@ -376,6 +377,7 @@ fn prove_model(
                 model.input_bits(),
             ),
             (model.output_name(), model.n_out(), model.output_bits()),
+            model.text_tokens(),
         )
         .map_err(|e| fail(e.to_string()))?;
         let path = run_dir.join("proof.bin");
@@ -388,7 +390,10 @@ fn prove_model(
                 continue;
             }
         }
-        let witness = ModelWitness::load(run_dir, &model).map_err(|e| fail(e.to_string()))?;
+        let mut witness = ModelWitness::load(run_dir, &model).map_err(|e| fail(e.to_string()))?;
+        // A part of a padded model is given the text's length with its
+        // statement.
+        witness.length = io.length;
         let traces = build_traces(&model, &witness).map_err(|e| fail(e.to_string()))?;
         drop(witness);
         let proof = prepared
@@ -411,10 +416,11 @@ fn chain_proof(chain: &ChainCommitment, run_dir: &Path) -> Result<ChainProof, St
     for (index, segment) in chain.segments.iter().enumerate() {
         let dir = run_dir.join("segments").join(segment_name(index));
         let (input, output) = (&segment.public_input, &segment.public_output);
-        let io = PublicIo::load(
+        let io = PublicIo::load_text(
             &dir.join("io.npz"),
             (&input.name, input.len, input.vocab, input.bits),
             (&output.name, output.len, output.bits),
+            input.tokens,
         )
         .map_err(|e| e.to_string())?;
         if previous.is_some_and(|previous| previous != io.input) {

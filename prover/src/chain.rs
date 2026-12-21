@@ -22,7 +22,7 @@ use stwo::core::pcs::PcsConfig;
 
 use crate::commitment::{named_parameters, Commitment, PublicTensor, HASH};
 use crate::model::{PublicIo, FIELD, INT8_BITS, QUANTIZATION, QUANTIZATION_V1};
-use crate::verify::{in_width, verify, Proof};
+use crate::verify::{in_width, input_length, verify, Proof};
 
 /// The `schema_version` of a chain's `commitment.json`. A single model's is 1.
 pub const CHAIN_SCHEMA_VERSION: u32 = 2;
@@ -140,7 +140,13 @@ impl ChainCommitment {
             }
         }
         for (index, pair) in self.segments.windows(2).enumerate() {
-            let (output, input) = (&pair[0].public_output, &pair[1].public_input);
+            let output = &pair[0].public_output;
+            // A segment's input may say that its statement gives the text's
+            // length, which the tensor before it does not.
+            let input = &PublicTensor {
+                tokens: None,
+                ..pair[1].public_input.clone()
+            };
             if output != input {
                 return Err(format!(
                     "segment {index} writes {:?} of {} elements of {} bits, and segment {} \
@@ -157,6 +163,20 @@ impl ChainCommitment {
         }
         if self.public_input().name == self.public_output().name {
             return Err("the chain's input and output must have different names".into());
+        }
+        // A segment given the text's length is of a padded chain, whose first
+        // segment reads the ids with their padding token, and has as many
+        // positions as there are ids.
+        let first = self.public_input();
+        for (index, segment) in self.segments.iter().enumerate().skip(1) {
+            if let Some(tokens) = segment.public_input.tokens {
+                if first.pad.is_none() || tokens != first.len {
+                    return Err(format!(
+                        "segment {index} is given the length of a text of {tokens} positions, and \
+                         the chain reads no such padded text"
+                    ));
+                }
+            }
         }
         // The chain's ends are the model's, and a model's input and output
         // are int8, or its input token ids. Only a boundary may be wide.
@@ -365,6 +385,18 @@ pub fn verify_chain(
             "the public input or output has the wrong length".into(),
         ));
     }
+    // A padded chain's text: its ids before the padding token, which the
+    // first segment's statement names. Every segment after it that has a
+    // padded softmax is given the length; validation saw that each has the
+    // text's positions.
+    let length = match segments[0].public_input.pad {
+        Some(pad) => Some(input_length(&io.input, pad).ok_or_else(|| {
+            ChainVerifyError::Shape(
+                "the ids are not a text then its padding token to the end".into(),
+            )
+        })?),
+        None => None,
+    };
     let mut boundaries = Vec::with_capacity(n - 1);
     for (index, link) in proof.links.iter().enumerate() {
         let tensor = &segments[index].public_output;
@@ -412,6 +444,7 @@ pub fn verify_chain(
         let segment_io = PublicIo {
             input: input.clone(),
             output: output.clone(),
+            length: segment.public_input.tokens.and(length),
         };
         verify(segment, &segment_io, segment_proof).map_err(|e| fail(e.to_string()))?;
     }
@@ -532,6 +565,7 @@ mod tests {
         let io = PublicIo {
             input: parts[0].io.input.clone(),
             output: parts[parts.len() - 1].io.output.clone(),
+            length: None,
         };
         let proof = ChainProof {
             links: parts[..parts.len() - 1]
@@ -637,10 +671,12 @@ mod tests {
             let as_output = PublicIo {
                 input: writer.io.input.clone(),
                 output: changed.iter().map(|&v| v as i32).collect(),
+                length: None,
             };
             let as_input = PublicIo {
                 input: changed.iter().map(|&v| v as i32).collect(),
                 output: reader.io.output.clone(),
+                length: None,
             };
             assert!(verify(&writer.commitment, &as_output, writer.proof.clone()).is_err());
             assert!(verify(&reader.commitment, &as_input, reader.proof.clone()).is_err());
@@ -1151,10 +1187,12 @@ mod tests {
         let as_output = PublicIo {
             input: c.parts[0].io.input.clone(),
             output: changed.clone(),
+            length: None,
         };
         let as_input = PublicIo {
             input: changed,
             output: c.parts[1].io.output.clone(),
+            length: None,
         };
         for (part, io) in [(&c.parts[0], as_output), (&c.parts[1], as_input)] {
             assert!(matches!(
@@ -1259,5 +1297,231 @@ mod tests {
                 "edit {k}"
             );
         }
+    }
+
+    // ---- padded chains ---------------------------------------------------------
+
+    use crate::model::{ConvShape, DotOp, EmbeddingOp, Op, SoftmaxOp};
+
+    const VOCAB: usize = 50;
+    const PAD: usize = 0;
+    const TEXT: usize = 6;
+
+    /// A padded model of text as three segments: the embedding of four
+    /// channels with its padding token and a 1 x 1 convolution; attention over
+    /// the text, a padded softmax with a window, which is a part of the text
+    /// given its length; and a convolution after it.
+    fn padded_segments(seed: u64) -> [Vec<Op>; 3] {
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as i64
+        };
+        let mut int8s =
+            |n: usize| -> Vec<i8> { (0..n).map(|_| (next() % 256 - 128) as i8).collect() };
+        let shape = ConvShape {
+            c_in: 4,
+            h: 1,
+            w: TEXT,
+            c_out: 4,
+            kernel: [1, 1],
+            stride: [1, 1],
+            padding: [0, 0],
+        };
+        let conv = |name: &str, input: &str, output: &str, weights: Vec<i8>| -> Op {
+            LinearOp::conv(
+                name,
+                input,
+                output,
+                shape,
+                7,
+                weights,
+                vec![0; 4],
+                identity_table(),
+            )
+            .unwrap()
+            .into()
+        };
+        let rows = int8s(VOCAB * 4);
+        let embedding = EmbeddingOp::new("embed", "ids", "e", [VOCAB, 4], TEXT, rows)
+            .unwrap()
+            .with_pad(PAD)
+            .unwrap();
+        let h = conv("h", "e", "h", int8s(16));
+        let q = conv("q", "h", "qs", int8s(16));
+        let k = conv("k", "h", "ks", int8s(16));
+        let v = conv("v", "h", "vs", int8s(16));
+        let dot = DotOp::new(
+            "dot",
+            "qs",
+            "ks",
+            "s",
+            4,
+            2,
+            [TEXT, TEXT],
+            6,
+            identity_table(),
+        )
+        .unwrap();
+        let window: Vec<u8> = (0..TEXT * TEXT)
+            .map(|at| ((at / TEXT).abs_diff(at % TEXT) <= 2) as u8)
+            .collect();
+        let weights: Vec<u8> = (0..256).map(|d| (255 - d).max(1) as u8).collect();
+        let softmax = SoftmaxOp::new(
+            "softmax",
+            ["s", "vs"],
+            "y",
+            4,
+            2,
+            [TEXT, TEXT],
+            weights,
+            identity_table(),
+        )
+        .unwrap()
+        .with_mask(window)
+        .unwrap()
+        .with_padding()
+        .unwrap();
+        let out = conv("out", "y", "z", int8s(16));
+        [
+            vec![embedding.into(), h],
+            vec![q, k, v, dot.into(), softmax.into()],
+            vec![out],
+        ]
+    }
+
+    fn padded_text(seed: i64, length: usize) -> Vec<i64> {
+        (0..TEXT as i64)
+            .map(|p| match p < length as i64 {
+                true => 1 + (p * 7 + seed * 13) % (VOCAB as i64 - 1),
+                false => PAD as i64,
+            })
+            .collect()
+    }
+
+    /// The three segments proved on `ids`, the middle one for a text of
+    /// `claimed` tokens; and the whole model's witness.
+    fn padded_parts(ids: &[i64], claimed: usize) -> (Vec<Part>, ModelWitness) {
+        let [first, middle, last] = padded_segments(3);
+        let whole = Model::new([first.clone(), middle.clone(), last.clone()].concat()).unwrap();
+        let whole_witness = ModelWitness::honest_ids(&whole, ids);
+        let mut parts = Vec::new();
+        let mut x = ids.to_vec();
+        for model in [
+            Model::new(first).unwrap(),
+            Model::part_of_text(middle, INT8_BITS).unwrap(),
+            Model::new(last).unwrap(),
+        ] {
+            let length = model.text_tokens().map(|_| claimed);
+            let witness = ModelWitness::honest_from_text(&model, x.clone(), 0, &[], length);
+            let io = witness.public_io();
+            let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
+            let traces = build_traces(&model, &witness).unwrap();
+            let proof = prove(&model, commitment.config, &io, &traces).unwrap();
+            x = witness.layers.last().unwrap().y.clone();
+            parts.push(Part {
+                model,
+                commitment,
+                io,
+                proof,
+            });
+        }
+        (parts, whole_witness)
+    }
+
+    #[test]
+    fn honest_padded_chains_verify_and_give_the_whole_model() {
+        for length in [1, 3, TEXT] {
+            let ids = padded_text(length as i64, length);
+            let (parts, whole) = padded_parts(&ids, length);
+            assert_eq!(parts[1].commitment.public_input.tokens, Some(TEXT));
+            assert_eq!(parts[1].io.length, Some(length));
+            assert_eq!(parts[0].commitment.public_input.pad, Some(PAD));
+            assert_eq!(parts[2].commitment.public_input.tokens, None);
+            let c = chain_of(parts);
+            let want: Vec<i32> = whole
+                .layers
+                .last()
+                .unwrap()
+                .y
+                .iter()
+                .map(|&v| v as i32)
+                .collect();
+            assert_eq!(c.io.output, want, "{length}");
+            verify_chain(&c.commitment, &c.io, &c.proof).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_segment_proved_for_another_length_is_rejected() {
+        // The middle segment is proved for a text of 4, on the boundary of a
+        // text of 2: the chain gives it the length its ids say.
+        let ids = padded_text(2, 2);
+        let (parts, _) = padded_parts(&ids, 4);
+        let c = chain_of(parts);
+        let result = verify_chain(&c.commitment, &c.io, &c.proof);
+        assert!(
+            matches!(result, Err(ChainVerifyError::Segment { index: 1, .. })),
+            "{result:?}"
+        );
+        // Alone, it verifies for the length it was proved for, and not for
+        // the chain's, nor with none.
+        let part = &c.parts[1];
+        assert!(verify(&part.commitment, &part.io, part.proof.clone()).is_ok());
+        for length in [Some(2), None, Some(0), Some(TEXT + 1)] {
+            let io = PublicIo {
+                length,
+                ..part.io.clone()
+            };
+            assert!(
+                verify(&part.commitment, &io, part.proof.clone()).is_err(),
+                "{length:?}"
+            );
+        }
+        // A segment not given a length is not to be given one.
+        let first = &c.parts[0];
+        let io = PublicIo {
+            length: Some(2),
+            ..first.io.clone()
+        };
+        assert!(verify(&first.commitment, &io, first.proof.clone()).is_err());
+    }
+
+    #[test]
+    fn a_padded_chain_refuses_ids_that_are_not_a_text() {
+        let ids = padded_text(5, 3);
+        let (parts, _) = padded_parts(&ids, 3);
+        let mut c = chain_of(parts);
+        c.io.input[4] = 9;
+        let result = verify_chain(&c.commitment, &c.io, &c.proof);
+        assert!(
+            matches!(result, Err(ChainVerifyError::Shape(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_chain_gives_a_length_only_to_segments_of_its_padded_text() {
+        let ids = padded_text(1, 3);
+        let (parts, _) = padded_parts(&ids, 3);
+        let c = chain_of(parts);
+        assert!(c.commitment.validate().is_ok());
+        let mut other = c.commitment.clone();
+        other.segments[1].public_input.tokens = Some(TEXT + 1);
+        assert!(other.validate().is_err(), "another number of positions");
+        let mut other = c.commitment.clone();
+        other.segments[0].public_input.pad = None;
+        assert!(
+            other.validate().is_err(),
+            "a first segment with no padding token"
+        );
+        let mut other = c.commitment.clone();
+        other.segments[2].public_input.tokens = Some(TEXT);
+        assert!(
+            other.validate().is_err(),
+            "a segment with no padded softmax given the length"
+        );
     }
 }

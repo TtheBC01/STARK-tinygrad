@@ -451,10 +451,12 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         log_size: log_table_size(model.n_in()),
     }];
     // A padded model's positions, for its padded softmaxes.
-    if softmaxes.iter().any(|group| group.key.1) {
-        tables.push(TableSpec::Length {
-            log_size: log_table_size(model.n_in()),
-        });
+    if let Some(positions) = model.text_positions() {
+        if softmaxes.iter().any(|group| group.key.1) {
+            tables.push(TableSpec::Length {
+                log_size: log_table_size(positions),
+            });
+        }
     }
     tables.extend(mac);
     tables.extend(checks.into_iter().map(|group| TableSpec::MatmulCheck {
@@ -1204,7 +1206,10 @@ impl Preprocessed {
                     // A position's bit is read once for each padded cell
                     // whose key it is.
                     TableSpec::Length { log_size } => {
-                        let (n, len) = (model.n_in(), 1 << log_size);
+                        let n = model
+                            .text_positions()
+                            .expect("a padded model has positions");
+                        let len = 1 << log_size;
                         let reads = model.length_reads();
                         vec![
                             named("position", padded((0..n).map(M31::from), len)),
@@ -2521,15 +2526,28 @@ fn build_traces_on(
     witness: &ModelWitness,
     threads: usize,
 ) -> Result<Traces, ModelError> {
-    // A padded model's text: its ids before the padding token.
-    let length = model.text_length(&witness.x);
-    if model.pad().is_some() && length.is_none() {
-        return Err(ModelError(
-            "a padded model's input is a text of at least one token, then its padding token to \
-             the end"
-                .into(),
-        ));
-    }
+    // A padded model's text: its ids before the padding token. A part of
+    // one that does not read the ids is given the length.
+    let length = match (model.pad(), model.text_tokens()) {
+        (Some(_), _) => Some(model.text_length(&witness.x).ok_or_else(|| {
+            ModelError(
+                "a padded model's input is a text of at least one token, then its padding \
+                 token to the end"
+                    .into(),
+            )
+        })?),
+        (None, Some(tokens)) => Some(
+            witness
+                .length
+                .filter(|n| (1..=tokens).contains(n))
+                .ok_or_else(|| {
+                    ModelError(format!(
+                        "a part of a padded model is given the text's length, from 1 to {tokens}"
+                    ))
+                })?,
+        ),
+        (None, None) => None,
+    };
     build_traces_at(model, witness, threads, length)
 }
 
@@ -2738,7 +2756,7 @@ fn build_traces_at(
 
     let length_bits = match (tables.get(1), length) {
         (Some(TableSpec::Length { log_size }), Some(length)) => padded(
-            (0..model.n_in()).map(|p| m31((p < length) as u32)),
+            (0..model.text_positions().unwrap_or(0)).map(|p| m31((p < length) as u32)),
             1 << log_size,
         ),
         _ => vec![],
@@ -3990,7 +4008,7 @@ impl<'a> ModelProver<'a> {
         let tables = table_specs(model);
         // Checked again with the commitment. Here it comes before the work.
         let bits = match tables.get(1) {
-            Some(TableSpec::Length { .. }) => model.n_in(),
+            Some(TableSpec::Length { .. }) => model.text_positions().unwrap_or(0),
             _ => 0,
         };
         validate_bus_entries(&tables, model.n_in() + model.n_out() + bits)?;
@@ -4055,6 +4073,7 @@ impl<'a> ModelProver<'a> {
                 len: self.model.n_in(),
                 vocab: self.model.vocab(),
                 pad: self.model.pad(),
+                tokens: self.model.text_tokens(),
                 bits: self.model.input_bits(),
             },
             public_output: PublicTensor {
@@ -4062,6 +4081,7 @@ impl<'a> ModelProver<'a> {
                 len: self.model.n_out(),
                 vocab: None,
                 pad: None,
+                tokens: None,
                 bits: self.model.output_bits(),
             },
             tables: self.tables.clone(),
@@ -5945,6 +5965,7 @@ mod tests {
             let io = PublicIo {
                 input: wide(&f.x),
                 output: other.public_io().output,
+                length: None,
             };
             let outcome = f.attempt(&io, &traces);
             assert!(sum_check_rejects(&outcome), "{outcome:?}");
@@ -6125,6 +6146,7 @@ mod tests {
             let io = PublicIo {
                 input: wide(&f.x),
                 output: other.public_io().output,
+                length: None,
             };
             let outcome = f.attempt(&io, &traces);
             assert!(sum_check_rejects(&outcome), "{outcome:?}");
@@ -6151,6 +6173,7 @@ mod tests {
             let io = PublicIo {
                 input: wide(&f.x),
                 output: other.public_io().output,
+                length: None,
             };
             let outcome = f.attempt(&io, &traces);
             assert!(sum_check_rejects(&outcome), "{outcome:?}");
@@ -6370,6 +6393,7 @@ mod tests {
             let io = PublicIo {
                 input: wide(&f.x),
                 output: forged.public_io().output,
+                length: None,
             };
             let outcome = f.attempt(&io, &traces);
             assert!(sum_check_rejects(&outcome), "{outcome:?}");
@@ -6398,6 +6422,7 @@ mod tests {
             let io = PublicIo {
                 input: wide(&f.x),
                 output: forged.public_io().output,
+                length: None,
             };
             let outcome = f.attempt(&io, &traces);
             assert!(sum_check_rejects(&outcome), "{outcome:?}");
@@ -6415,6 +6440,7 @@ mod tests {
         let io = PublicIo {
             input: wide(&f.x),
             output: intermediate,
+            length: None,
         };
         let outcome = f.attempt(&io, &f.traces);
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
@@ -6868,6 +6894,7 @@ mod tests {
             let io = PublicIo {
                 input: wide(&f.x),
                 output: forged.public_io().output,
+                length: None,
             };
             assert_ne!(io.output, f.io.output, "{what}: the claim must be false");
             let outcome = f.attempt(&io, &traces);
@@ -7441,6 +7468,7 @@ mod tests {
             let io = PublicIo {
                 input: wide(&f.x),
                 output: forged.public_io().output,
+                length: None,
             };
             assert_ne!(io.output, f.io.output, "{what}: the claim must be false");
             let outcome = f.attempt(&io, &traces);
@@ -12720,6 +12748,54 @@ mod tests {
             dot.into(),
             softmax.into(),
         ]
+    }
+
+    #[test]
+    fn a_part_of_a_padded_text_is_given_a_length_inside_its_positions() {
+        // The attention without its embedding: a segment of a chain, given
+        // the text's length.
+        let ops = padded_ops(26, TEXT, None, true)[1..].to_vec();
+        let model = Model::part_of_text(ops.clone(), INT8_BITS).unwrap();
+        assert_eq!(model.text_tokens(), Some(TEXT));
+        assert!(Model::reading(ops, INT8_BITS).is_err());
+        let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
+        assert_eq!(commitment.public_input.tokens, Some(TEXT));
+        let mut rng = Lcg(5);
+        let x: Vec<i64> = (0..4 * TEXT).map(|_| rng.int8() as i64).collect();
+        let f = |length| ModelWitness::honest_from_text(&model, x.clone(), 0, &[], Some(length));
+        let prover = |witness: &ModelWitness, length, io: &PublicIo| {
+            let traces = build_traces_at(&model, witness, 1, Some(length)).unwrap();
+            let proof = prove(&model, commitment.config, io, &traces).unwrap();
+            verify(&commitment, io, proof)
+        };
+        let honest = f(3);
+        assert!(prover(&honest, 3, &honest.public_io()).is_ok());
+        assert!(build_traces(
+            &model,
+            &ModelWitness {
+                length: None,
+                ..honest.clone()
+            }
+        )
+        .is_err());
+        // Every bit 1, as for the whole text, claimed as a text longer than
+        // it: the verifier refuses the length before the bits.
+        let whole = f(TEXT);
+        for length in [TEXT + 1, 0] {
+            let io = PublicIo {
+                length: Some(length),
+                ..whole.public_io()
+            };
+            let result = prover(&whole, TEXT, &io);
+            assert!(
+                matches!(result, Err(VerifyError::PublicValueRange)),
+                "{result:?}"
+            );
+        }
+        // A part that reads the ids, or has no padded softmax, is not one.
+        assert!(Model::part_of_text(padded_ops(26, TEXT, None, true), INT8_BITS).is_err());
+        let plain = padded_ops(26, TEXT, None, false)[1..].to_vec();
+        assert!(Model::part_of_text(plain, INT8_BITS).is_err());
     }
 
     #[test]

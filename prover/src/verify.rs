@@ -332,6 +332,12 @@ pub fn mix_statement(
         &serde_json::to_string(tables).expect("a table list serializes"),
     );
     mix_input(channel, &io.input, widths);
+    // A part of a padded model's statement gives the text's length.
+    if let Some(tokens) = widths.tokens {
+        mix_text(channel, "length");
+        channel.mix_u64(tokens as u64);
+        channel.mix_u64(io.length.unwrap_or(0) as u64);
+    }
     mix_values(channel, &io.output, widths.output_bits);
 }
 
@@ -347,9 +353,9 @@ pub fn tables_have_length(tables: &[TableSpec]) -> bool {
 
 /// The LogUp terms the verifier contributes. It produces every public input
 /// element once, for the Input table to read, and reads every public output
-/// element once. For a padded model with a length table, whose text is
-/// `length` tokens, it also produces each position's bit once, for the length
-/// table to read: 1 before the length and 0 from it on.
+/// element once. For a padded model with a length table, whose text has
+/// `text`'s positions and length, it also produces each position's bit once,
+/// for the length table to read: 1 before the length and 0 from it on.
 ///
 /// Returns `None` if a denominator is zero, which happens with negligible
 /// probability and is treated as a rejection.
@@ -357,7 +363,7 @@ pub fn public_logup_sum(
     relation: &Bus,
     io: &PublicIo,
     n_ops: u32,
-    length: Option<usize>,
+    text: Option<(usize, usize)>,
 ) -> Option<SecureField> {
     let combine = |id: u32, index: usize, value: i64| -> SecureField {
         <Bus as Relation<M31, SecureField>>::combine(
@@ -372,8 +378,8 @@ pub fn public_logup_sum(
     for (index, &value) in io.output.iter().enumerate() {
         sum += checked_inverse(combine(output_tensor_id(n_ops), index, value as i64))?;
     }
-    if let Some(length) = length {
-        for position in 0..io.input.len() {
+    if let Some((positions, length)) = text {
+        for position in 0..positions {
             sum -= checked_inverse(combine(bus::LENGTH, position, (position < length) as i64))?;
         }
     }
@@ -413,12 +419,21 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
         return Err(VerifyError::PublicValueRange);
     }
     // A padded model's ids are a text then its padding token: the length is
-    // where the padding begins, and gives each position's bit.
-    let length = match widths.pad {
-        Some(pad) => Some(input_length(&io.input, pad).ok_or(VerifyError::PublicValueRange)?),
-        None => None,
+    // where the padding begins, and gives each position's bit. A part of a
+    // padded model that does not read the ids is given the length, and no
+    // other statement has one.
+    let text = match (widths.pad, widths.tokens, io.length) {
+        (Some(pad), _, None) => Some((
+            io.input.len(),
+            input_length(&io.input, pad).ok_or(VerifyError::PublicValueRange)?,
+        )),
+        (None, Some(tokens), Some(length)) if (1..=tokens).contains(&length) => {
+            Some((tokens, length))
+        }
+        (None, None, None) => None,
+        _ => return Err(VerifyError::PublicValueRange),
     };
-    let length = length.filter(|_| tables_have_length(&commitment.tables));
+    let text = text.filter(|_| tables_have_length(&commitment.tables));
     // The proof carries its own parameters; they must be the commitment's.
     if proof.stark_proof.config != commitment.config {
         return Err(VerifyError::ConfigMismatch);
@@ -458,7 +473,7 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
     // verifier's own terms for the public values, is checked here.
     let n_ops = n_ops(tables).map_err(VerifyError::Commitment)? as u32;
     let public_sum =
-        public_logup_sum(relation, io, n_ops, length).ok_or(VerifyError::LogupSumNonZero)?;
+        public_logup_sum(relation, io, n_ops, text).ok_or(VerifyError::LogupSumNonZero)?;
     let total = proof
         .claimed_sums
         .iter()

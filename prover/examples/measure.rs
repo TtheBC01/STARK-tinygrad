@@ -1644,6 +1644,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         let io = stark_tinygrad_prover::model::PublicIo {
             input: first_input.iter().map(|&v| v as i32).collect(),
             output: input.iter().map(|&v| v as i32).collect(),
+            length: None,
         };
         let start = Instant::now();
         verify_chain(&commitment, &io, &decoded)

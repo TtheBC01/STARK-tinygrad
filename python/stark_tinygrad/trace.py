@@ -108,7 +108,7 @@ class RecordedOp:
 class Recorder:
     """Records the layers a model applies to one input."""
 
-    def __init__(self, x: Tensor, input_bits: int = 8) -> None:
+    def __init__(self, x: Tensor, input_bits: int = 8, length: int | None = None) -> None:
         self.input = x
         self.ops: list[RecordedOp] = []
         #: The width of each tensor: 0 is the model's input, ``k + 1`` the
@@ -124,8 +124,9 @@ class Recorder:
         #: Whether the input is token ids, which an embedding alone reads.
         self.ids = x.dtype == dtypes.int32
         #: The text's length, in a padded model: found from the ids by the
-        #: embedding, which has the padding token. None in another.
-        self.length: int | None = None
+        #: embedding, which has the padding token, or given to a part of one
+        #: that does not read them. None in another.
+        self.length: int | None = length
         #: What the model returned: its last layer's output, as the model
         #: shaped it.
         self.result: Tensor | None = None
@@ -294,6 +295,8 @@ class Recorder:
         if self.ops:
             raise QuantError("an embedding of the token ids is the model's first layer")
         if layer.pad is not None:
+            if self.length is not None:
+                raise QuantError("a model that reads the ids finds the text's length from them")
             self.length = quant.text_length(ids.numpy(), layer.pad)
         return self._append_moved(EMBEDDING, layer, (0,), (ids,), quant.embedding(ids, layer))
 
@@ -601,9 +604,15 @@ def flatten(x: Tensor) -> Tensor:
     return recorder.flatten(x)
 
 
-def record(model: Callable[[Tensor], Tensor], x: Tensor, input_bits: int = 8) -> Recorder:
+def record(
+    model: Callable[[Tensor], Tensor],
+    x: Tensor,
+    input_bits: int = 8,
+    length: int | None = None,
+) -> Recorder:
     """Runs ``model`` on ``x`` and returns what it did. ``input_bits`` is the
-    width of ``x``, which is int16 where it is wide."""
+    width of ``x``, which is int16 where it is wide. ``length`` is the text's,
+    for a part of a padded model that does not read the ids."""
     input_bits = quant.check_bits(input_bits, "the input's width")
     ids = isinstance(x, Tensor) and x.dtype == dtypes.int32 and len(x.shape) == 1
     held = isinstance(x, Tensor) and x.dtype == quant.tensor_dtype(input_bits)
@@ -615,7 +624,7 @@ def record(model: Callable[[Tensor], Tensor], x: Tensor, input_bits: int = 8) ->
         )
     if _active.get() is not None:
         raise QuantError("a model is already being recorded")
-    recorder = Recorder(x, input_bits)
+    recorder = Recorder(x, input_bits, length)
     token = _active.set(recorder)
     try:
         result = model(x)

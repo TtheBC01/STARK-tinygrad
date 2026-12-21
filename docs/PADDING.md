@@ -3,7 +3,8 @@
 Written on 2026-12-20, from a reading of the prover and of Laya's code that day. The owner started
 it the same day and chose that the ids say a text's length (decision 2). Step 1 is
 [built](#step-1-built), step 2 [wrote the constraints down](#the-padded-softmaxs-constraints), and
-step 3 [built them](#step-3-built). Where they differ from the plan below, their reports say so.
+step 3 [built them](#step-3-built), and step 4 [made chains of padded models](#step-4-built).
+Where they differ from the plan below, their reports say so.
 Figures marked as estimates are estimates. It is one of four plans for what Laya still lacks: this
 one, [the second head](SECOND_HEAD.md), [wider attention](WIDER_ATTENTION.md) and
 [long texts](LONG_TEXTS.md).
@@ -202,8 +203,71 @@ has layer normalizations, found it; the Rust tests' model has none.
 features too. The full Rust suite passes: 425 tests, one ignored as before. The full Python suite
 passes: 1,616 tests, 29 skipped as before.
 
-**Not yet**: a chain of a padded model, which is step 4, and what padding costs, which step 5
-measures.
+**Not yet** at step 3: a chain of a padded model, which is step 4, and what padding costs, which
+step 5 measures.
+
+## Step 4, built
+
+On 2026-12-20: a padded model is cut into a chain, set up, run, proved and verified.
+
+**How a segment gets the length.** A segment after the first has no ids, so it cannot count the
+length itself.
+- **Which segments are given it**: those with a padded softmax. They are parts of the padded text:
+  - their `model.json` says so on its input;
+  - their `io.npz` holds `length`;
+  - their commitment holds `tokens`, the text's number of positions.
+- **A segment with no padded softmax** is an ordinary model, and is given nothing.
+- **The statement** of a part of the text is the segment on its input and a text of that length,
+  producing its output. The length is bound to the transcript with the input.
+- **The verifier refuses**:
+  - a length outside 1 to `tokens`;
+  - a length given to a segment that does not take one;
+  - a segment that takes one and is given none.
+- **The chain's verifier** finds the length from the chain's ids and the first segment's padding
+  token, refusing ids that are not a padded text, and gives it to each part of the text.
+- **The chain's commitment is refused** where a part's `tokens` is not the number of the chain's ids,
+  or the first segment has no padding token.
+- **`proof.bin` does not change**: the length is not in it.
+
+**In Python**:
+- `st.segment` marks those segments;
+- `st.run_chain` finds the length from the ids and gives it to them;
+- `st.run` and `st.evaluate_ref` take `length`, for a part of a text alone;
+- the witness writes it to `io.npz`.
+
+**Tests.**
+- **In `chain.rs`**: a padded chain of three segments, the embedding, the attention and a
+  convolution after it.
+  - At lengths 1, 3 and 6 it verifies, and gives the whole model's output.
+  - The attention proved for a text of 4, on the ids of a text of 2, is rejected in the chain.
+  - Alone, the attention verifies for its own length, and not for another, none, 0 or 7.
+  - The first segment given a length is rejected.
+  - Ids that are not a padded text are refused by the chain.
+  - Chain commitments with another number of positions, or no padding token, or a length given to
+    a segment with no padded softmax, are refused.
+- **In `prove.rs`**: a part of a text is given a length inside its positions.
+  - Every bit 1, as for the whole text, claimed as a text of 7 or of 0, is refused.
+  - A part that reads ids, or has no padded softmax, is not one.
+- **In Python**: the small Laya, padded, cut into four segments, is proved and verified as a chain
+  at lengths 7 and 1.
+  - The segments given the length are exactly those with a padded softmax, and their `io.npz` holds
+    it.
+  - The verifier refuses a longer text, a token after the padding, and another output.
+  - A part of a text is written and read back. It is refused when run, or evaluated, without a
+    length.
+
+**Each condition removed in turn: 7 of 8 caught.** The one not caught is the length in the
+transcript. No test can see it: two lengths inside the text's positions give different bits, so
+the lookup sum already refuses a proof of one length checked as another. It is kept so that the
+statement is bound, as the padding token is.
+
+**On the way**: the script that removes conditions in turn did not restore `chain.rs` at first,
+so three of its removals stayed in and spoiled the runs after them. It was found and rerun; the
+results above are of the rerun.
+
+**Checks**: `cargo fmt` and `cargo clippy -D warnings` are clean, and so is the build without
+default features. The full Rust suite passes: 430 tests, one ignored as before. The full Python
+suite passes: 1,617 tests, 29 skipped as before.
 
 ## The padded softmax's constraints
 

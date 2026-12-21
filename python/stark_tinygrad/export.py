@@ -293,6 +293,10 @@ class ModelDescription:
     #: The width of the model's input: 8 for int8, more for a wide tensor,
     #: as a segment of a chain may read. Token ids have none, and keep 8.
     input_bits: int = 8
+    #: Whether it is a part of a padded model that does not read the ids: a
+    #: segment of a chain after the first, with a padded softmax. Its
+    #: statement gives the text's length, which its runs are given.
+    padded: bool = False
     #: The shape of every tensor, by name, in the order they are produced.
     shapes: dict[str, tuple[int, ...]] = field(init=False, compare=False)
     #: The width of every tensor, by name.
@@ -372,10 +376,16 @@ class ModelDescription:
         model gives for the text alone. A model that is not padded has no
         padded softmax."""
         softmaxes = [op for op in self.ops if op.kind == SOFTMAX_AVERAGE]
-        if self.pad is None:
+        if self.padded and (self.vocab is not None or not any(op.params.padded for op in softmaxes)):
+            raise QuantError(
+                "a part of a padded model that is given the text's length reads no ids and has a "
+                "padded softmax"
+            )
+        if self.pad is None and not self.padded:
             if any(op.params.padded for op in softmaxes):
                 raise QuantError(
-                    "a softmax is padded only in a model whose embedding has a padding token"
+                    "a softmax is padded only in a model whose embedding has a padding token, or "
+                    "in a part of a padded model"
                 )
             return
         if not all(op.params.padded for op in softmaxes):
@@ -535,6 +545,7 @@ class ModelDescription:
             "tensors": [
                 {"name": name, "shape": list(shape), "scale": 0}
                 | ({"vocab": self.vocab} if self.vocab is not None and k == 0 else {})
+                | ({"padded": True} if self.padded and k == 0 else {})
                 | ({"bits": self.bits[name]} if self.bits[name] > 8 else {})
                 for k, (name, shape) in enumerate(self.shapes.items())
             ],
@@ -550,6 +561,10 @@ class ModelDescription:
         input_shape, entries = read_layers(model_dir)
         vocab = read_vocab(model_dir)
         input_bits = read_bits(model_dir)[0]
+        tensors = json.loads((model_dir / "model.json").read_text())["tensors"]
+        padded = tensors[0].get("padded", False)
+        if padded is not True and padded is not False or any("padded" in t for t in tensors[1:]):
+            raise QuantError("only a model's input says, as true, that it is a part of a padded text")
         with np.load(model_dir / "wiring.npz") as wiring:
             ops = tuple(
                 OpDescription(
@@ -561,7 +576,9 @@ class ModelDescription:
                 )
                 for entry in entries
             )
-        return cls(ops=ops, input_shape=input_shape, vocab=vocab, input_bits=input_bits)
+        return cls(
+            ops=ops, input_shape=input_shape, vocab=vocab, input_bits=input_bits, padded=padded
+        )
 
 
 def read_bits(model_dir: Path) -> list[int]:
@@ -1048,7 +1065,7 @@ def pool_values(op: OpDescription, x: np.ndarray, input_shape: tuple[int, ...]) 
 
 
 def evaluate_ref(
-    description: ModelDescription, x: np.ndarray
+    description: ModelDescription, x: np.ndarray, length: int | None = None
 ) -> list[
     LayerValues
     | AddValues
@@ -1077,7 +1094,10 @@ def evaluate_ref(
         if x.size != description.n_in:
             raise QuantError(f"x must be an array of {description.n_in} elements")
     tensors = {description.input_name: x.reshape(-1)}
-    length = None if description.pad is None else quant.text_length(x.reshape(-1), description.pad)
+    if description.pad is not None:
+        length = quant.text_length(x.reshape(-1), description.pad)
+    elif description.padded != (length is not None):
+        raise QuantError("a part of a padded model, and it alone, is given the text's length")
     values = []
     for op in description.ops:
         inputs = [tensors[name] for name in op.inputs]

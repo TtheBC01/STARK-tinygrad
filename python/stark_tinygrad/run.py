@@ -65,6 +65,9 @@ class Witness:
         | NormValues
         | MovedValues
     ]
+    #: The text's length, for a part of a padded model that does not read the
+    #: ids, whose statement gives it. None for another.
+    length: int | None = None
 
     @property
     def output(self) -> np.ndarray:
@@ -100,10 +103,12 @@ class Witness:
             if array.ndim != 1:
                 raise QuantError(f"witness array {key} must have one dimension")
         np.savez(run_dir / "witness.npz", **arrays)
-        np.savez(
-            run_dir / "io.npz",
-            **{description.input_name: x, description.output_name: self.output},
-        )
+        public = {description.input_name: x, description.output_name: self.output}
+        if description.padded != (self.length is not None):
+            raise QuantError("a part of a padded model's run, and it alone, has the text's length")
+        if description.padded:
+            public["length"] = np.array([self.length], dtype=np.int32)
+        np.savez(run_dir / "io.npz", **public)
 
 
 def _same_params(a, b, kind: str) -> bool:
@@ -148,19 +153,26 @@ def _same_layer(recorded, op, tensor_index: dict[str, int], shape: tuple[int, ..
 
 
 def run(
-    model: Callable[[Tensor], Tensor], x: Tensor, description: ModelDescription
+    model: Callable[[Tensor], Tensor],
+    x: Tensor,
+    description: ModelDescription,
+    length: int | None = None,
 ) -> tuple[Tensor, Witness]:
     """Runs ``model`` on ``x`` with tinygrad, on whatever backend ``x`` lives
     on, and returns its output and the witness for a proof.
 
-    The run must apply the layers the description was exported from.
+    The run must apply the layers the description was exported from. A part
+    of a padded model that does not read the ids, a segment of a chain, is
+    given the text's ``length``.
     """
+    if description.padded != (length is not None):
+        raise QuantError("a part of a padded model, and it alone, is given the text's length")
     if tuple(x.shape) != description.input_shape:
         raise QuantError(
             f"the model was exported for an input of shape {description.input_shape}, "
             f"not {tuple(x.shape)}"
         )
-    recorded = record(model, x, description.input_bits)
+    recorded = record(model, x, description.input_bits, length)
     if len(recorded.ops) != len(description.ops):
         raise QuantError("the model applied a different number of layers than its description has")
     tensor_index = {name: i for i, name in enumerate(description.shapes)}
@@ -209,4 +221,4 @@ def run(
         values.pre = got.pre.numpy().reshape(-1)
         values.y = got.output.numpy().reshape(-1)
         layers.append(values)
-    return recorded.result, Witness(x=x.numpy(), layers=layers)
+    return recorded.result, Witness(x=x.numpy(), layers=layers, length=length)

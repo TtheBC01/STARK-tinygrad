@@ -2762,6 +2762,10 @@ pub struct Model {
     vocab: Option<usize>,
     /// For a padded model, its padding token. None for another.
     pad: Option<usize>,
+    /// For a part of a padded model that does not read the ids, a segment of
+    /// a chain: the number of the text's positions. Its statement then gives
+    /// the text's length. None for another.
+    tokens: Option<usize>,
 }
 
 impl Model {
@@ -2775,6 +2779,21 @@ impl Model {
     /// bits wide: 8, or 9 to 16 for a segment of a chain that begins at a
     /// wide tensor.
     pub fn reading<T: Into<Op>>(ops: Vec<T>, input_bits: u32) -> Result<Self, ModelError> {
+        Self::checked(ops, input_bits, false)
+    }
+
+    /// [`Self::reading`] for a part of a padded model that does not read its
+    /// ids: a segment of a chain after the first, with a padded softmax. Its
+    /// statement gives the text's length.
+    pub fn part_of_text<T: Into<Op>>(ops: Vec<T>, input_bits: u32) -> Result<Self, ModelError> {
+        Self::checked(ops, input_bits, true)
+    }
+
+    fn checked<T: Into<Op>>(
+        ops: Vec<T>,
+        input_bits: u32,
+        part_of_text: bool,
+    ) -> Result<Self, ModelError> {
         check_bits("the model's input", input_bits)?;
         let ops: Vec<Op> = ops.into_iter().map(Into::into).collect();
         if ops.is_empty() || ops.len() > MAX_OPS {
@@ -2906,7 +2925,7 @@ impl Model {
                 }
             }
         }
-        let pad = check_padding(&ops, &inputs, &tensor_lens)?;
+        let (pad, tokens) = check_padding(&ops, &inputs, &tensor_lens, part_of_text)?;
         let input_name = input_name.to_string();
         Ok(Self {
             ops,
@@ -2916,7 +2935,24 @@ impl Model {
             input_name,
             vocab,
             pad,
+            tokens: tokens.filter(|_| part_of_text),
         })
+    }
+
+    /// For a part of a padded model that does not read the ids, the number of
+    /// the text's positions; its statement gives the text's length. None for
+    /// another model.
+    pub fn text_tokens(&self) -> Option<usize> {
+        self.tokens
+    }
+
+    /// The number of a padded model's positions, or of a part of one's: what
+    /// its length table has a row for. None for a model that is not padded.
+    pub fn text_positions(&self) -> Option<usize> {
+        match (self.pad, self.tokens) {
+            (Some(_), _) => Some(self.n_in()),
+            (None, tokens) => tokens,
+        }
     }
 
     /// For a padded model, its padding token. None for another.
@@ -2936,7 +2972,7 @@ impl Model {
     /// softmax tables read the position's bit: every score whose key it is
     /// and whose mask keeps it, in every group.
     pub fn length_reads(&self) -> Vec<u32> {
-        let mut reads = vec![0u32; self.n_in()];
+        let mut reads = vec![0u32; self.text_positions().unwrap_or(0)];
         for op in &self.ops {
             let Op::Softmax(softmax) = op else { continue };
             for query in 0..softmax.queries {
@@ -3021,6 +3057,7 @@ impl Model {
         crate::commitment::PublicWidths {
             vocab: self.vocab,
             pad: self.pad,
+            tokens: self.tokens,
             input_bits: self.input_bits(),
             output_bits: self.output_bits(),
         }
@@ -3128,7 +3165,8 @@ fn check_padding(
     ops: &[Op],
     inputs: &[Vec<usize>],
     tensor_lens: &[usize],
-) -> Result<Option<usize>, ModelError> {
+    part_of_text: bool,
+) -> Result<(Option<usize>, Option<usize>), ModelError> {
     let mut pad = None;
     let mut tokens = 0;
     for op in ops {
@@ -3140,18 +3178,31 @@ fn check_padding(
             tokens = embedding.tokens;
         }
     }
-    let Some(pad) = pad else {
-        if let Some(op) = ops
-            .iter()
-            .find(|op| matches!(op, Op::Softmax(s) if s.padded))
-        {
+    let padded_softmax = ops
+        .iter()
+        .find(|op| matches!(op, Op::Softmax(s) if s.padded));
+    if part_of_text {
+        // A segment after the first: no ids, and the text's positions are
+        // its padded softmaxes' keys.
+        let Some(Op::Softmax(first)) = padded_softmax else {
+            return err(
+                "a part of a padded model that is given the text's length has a padded softmax",
+            );
+        };
+        if ops.iter().any(|op| matches!(op, Op::Embedding(_))) {
+            return err("a part of a padded model that reads the ids finds the length from them");
+        }
+        tokens = first.keys;
+    } else if pad.is_none() {
+        if let Some(op) = padded_softmax {
             return err(format!(
-                "{}: a softmax is padded only in a model whose embedding has a padding token",
+                "{}: a softmax is padded only in a model whose embedding has a padding token, \
+                 or in a part of a padded model",
                 op.name()
             ));
         }
-        return Ok(None);
-    };
+        return Ok((None, None));
+    }
     for (k, op) in ops.iter().enumerate() {
         let name = op.name();
         let mixes = |why: &str| {
@@ -3206,7 +3257,7 @@ fn check_padding(
             _ => {}
         }
     }
-    Ok(Some(pad))
+    Ok((pad, Some(tokens)))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3234,6 +3285,10 @@ struct TensorJson {
     /// ids, and only there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vocab: Option<usize>,
+    /// On the input of a part of a padded model that does not read the ids,
+    /// and only there: its statement gives the text's length.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    padded: bool,
 }
 
 /// One operation of `model.json`. `table` is 256 int8 values: entry
@@ -4084,7 +4139,13 @@ impl Model {
         }
         // A segment of a chain may begin at a wide tensor, and says so.
         let input_bits = input_of(&ops).map_or(INT8_BITS, |(name, _)| bits_of(name));
-        let model = Self::reading(ops, input_bits)?;
+        if json.tensors.iter().skip(1).any(|tensor| tensor.padded) {
+            return err("only a model's input says it is a part of a padded text");
+        }
+        let model = match json.tensors.first().is_some_and(|tensor| tensor.padded) {
+            true => Self::part_of_text(ops, input_bits)?,
+            false => Self::reading(ops, input_bits)?,
+        };
 
         // The tensor list must declare exactly the model's tensors, each
         // with the shape its operation gives it.
@@ -4159,6 +4220,10 @@ impl Model {
 pub struct PublicIo {
     pub input: Vec<i32>,
     pub output: Vec<i32>,
+    /// For a part of a padded model that does not read the ids, the text's
+    /// length, which its statement gives. None for every other model: one
+    /// that reads ids finds the length from them.
+    pub length: Option<usize>,
 }
 
 impl PublicIo {
@@ -4168,11 +4233,41 @@ impl PublicIo {
     /// each id at least 0 and below `vocab`. Both must have the given lengths.
     pub fn load(
         path: &Path,
+        input: (&str, usize, Option<usize>, u32),
+        output: (&str, usize, u32),
+    ) -> Result<Self, ModelError> {
+        Self::load_text(path, input, output, None)
+    }
+
+    /// [`Self::load`] for a part of a padded model of `tokens` positions,
+    /// whose statement gives the text's length: `io.npz` then also holds
+    /// `length`, int32 of shape (1,), from 1 to `tokens`.
+    pub fn load_text(
+        path: &Path,
         (input, input_len, vocab, input_bits): (&str, usize, Option<usize>, u32),
         (output, output_len, output_bits): (&str, usize, u32),
+        tokens: Option<usize>,
     ) -> Result<Self, ModelError> {
         let mut io = Npz::open(path)?;
-        io.require_keys(&[input.to_string(), output.to_string()])?;
+        let mut keys = vec![input.to_string(), output.to_string()];
+        if tokens.is_some() {
+            keys.push(LENGTH_KEY.to_string());
+        }
+        io.require_keys(&keys)?;
+        let length = match tokens {
+            None => None,
+            Some(tokens) => {
+                let array = io.array(LENGTH_KEY, DType::I32)?;
+                match (array.shape.as_slice(), array.data.as_slice()) {
+                    ([1], &[n]) if (1..=tokens as i64).contains(&n) => Some(n as usize),
+                    _ => {
+                        return err(format!(
+                            "{LENGTH_KEY} is the text's length, one int32 from 1 to {tokens}"
+                        ))
+                    }
+                }
+            }
+        };
         let mut read = |name: &str, len: usize, dtype| -> Result<Vec<i64>, ModelError> {
             let array = io.array(name, dtype)?;
             if array.shape != [len] {
@@ -4222,6 +4317,7 @@ impl PublicIo {
         Ok(Self {
             input: narrow(input),
             output: narrow(output),
+            length,
         })
     }
 }
@@ -4510,7 +4606,13 @@ pub struct ModelWitness {
     /// The model's input tensor.
     pub x: Vec<i64>,
     pub layers: Vec<LayerWitness>,
+    /// For a part of a padded model that does not read the ids, the text's
+    /// length. None for every other model.
+    pub length: Option<usize>,
 }
+
+/// The key of a text's length in the `io.npz` of a part of a padded model.
+pub const LENGTH_KEY: &str = "length";
 
 impl ModelWitness {
     /// The witness the quantization spec defines for input `x`.
@@ -4538,8 +4640,20 @@ impl ModelWitness {
         from: usize,
         given: &[LayerWitness],
     ) -> Self {
+        Self::honest_from_text(model, x, from, given, None)
+    }
+
+    /// [`Self::honest_from_input`] for a part of a padded model that does
+    /// not read the ids, given the text's `length`.
+    pub fn honest_from_text(
+        model: &Model,
+        x: Vec<i64>,
+        from: usize,
+        given: &[LayerWitness],
+        given_length: Option<usize>,
+    ) -> Self {
         assert_eq!(given.len(), from);
-        let length = model.text_length(&x);
+        let length = model.text_length(&x).or(given_length);
         let mut tensors: Vec<Vec<i64>> = vec![x.clone()];
         let mut layers = given.to_vec();
         tensors.extend(given.iter().map(|layer| layer.y.clone()));
@@ -4561,7 +4675,11 @@ impl ModelWitness {
             tensors.push(layer.y.clone());
             layers.push(layer);
         }
-        Self { x, layers }
+        Self {
+            x,
+            layers,
+            length: given_length,
+        }
     }
 
     /// Tensor `t` as this witness has it: the model input, or the output of
@@ -4579,6 +4697,7 @@ impl ModelWitness {
         PublicIo {
             input: self.x.iter().map(|&v| v as i32).collect(),
             output: last.y.iter().map(|&v| v as i32).collect(),
+            length: self.length,
         }
     }
 
@@ -4675,7 +4794,11 @@ impl ModelWitness {
                 root,
             });
         }
-        Ok(Self { x, layers })
+        Ok(Self {
+            x,
+            layers,
+            length: None,
+        })
     }
 }
 
