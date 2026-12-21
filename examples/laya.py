@@ -15,8 +15,24 @@ Here the head's scorer runs on every token, and the model's output is every
 token's score. Which tokens are the markers is in the ids; taking their
 scores and the softmax is left to the reader (`decide`), so that nothing in
 the model reads at places the input chooses. The question's type is part of
-the model: its learned vector is added to every token as a constant. The
-second head, which says whether to act, is left out.
+the model: its learned vector is added to every token as a constant.
+
+Laya's confidence in a decision (`confidence`) is a function of the
+decision, so it too is the reader's.
+
+The second head, which says whether to act, reads the first token's hidden
+state and four numbers made from the options' scores (`docs/SECOND_HEAD.md`).
+It is off unless `Config.second_head`: its act probability was 1 on every
+question measured, and Laya's README says to use the confidence instead.
+Its first layer is split: the part that reads the hidden state is in the
+model, as a 1 x 1 convolution on every token joined to the scores along the
+channels, so that the output is (1 + 256, 1, tokens). The rest is `act`, on
+numbers the model states, as `decide` is. `split` takes the output apart.
+
+The join has one scale, and Laya's first layer at token 0 is in the
+thousands where its scores are below 10. So the model states that layer
+times `Config.act_scale`, a power of two that brings it to the scores' range,
+and `split` divides it back.
 
 A commitment is for one length, `Config.tokens`. With `Config.pad`, the
 padding token, a shorter text is its ids then the padding token to the end,
@@ -31,6 +47,7 @@ is the plan it belongs to.
 from __future__ import annotations
 
 import json
+import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,6 +85,17 @@ class Config:
     #: The padding token, for a padded model; ModernBERT's is 50283. None:
     #: every text has exactly `tokens` tokens.
     pad: int | None = None
+    #: The second head's part in the model, and its width. Without it the
+    #: output is the scores alone, as in milestones 24 and 25. Off: Laya's
+    #: act probability is 1 on every question measured, and Laya's README
+    #: says not to use it (`docs/SECOND_HEAD.md`); `confidence` is what it
+    #: says to use, and needs nothing in the model.
+    second_head: bool = False
+    act_hidden: int = 256
+    #: What the model states of the second head's first layer is that layer
+    #: times this: a power of two, so that the scores keep their scale in the
+    #: join (`docs/SECOND_HEAD.md`, step 1).
+    act_scale: float = 2.0**-10
 
     @property
     def head_channels(self) -> int:
@@ -161,7 +189,9 @@ class HeadLayer:
 
 class Laya:
     """The decision model for questions of one type, on (n, tokens) token ids.
-    Gives (n, 1, 1, tokens): every token's score."""
+    Gives (n, 1, 1, tokens), every token's score; with the second head,
+    (n, 1 + 256, 1, tokens), the scores then the second head's first layer at
+    every token, of which `act` reads token 0's."""
 
     def __init__(self, config: Config, question_type: str = "choice") -> None:
         if question_type not in QUESTION_TYPES:
@@ -178,6 +208,7 @@ class Laya:
         self.scorer_norm = norm(c, 1e-5)
         self.scorer_dense = conv(c, c, True)
         self.scorer_out = conv(c, 1, True)
+        self.act_in = conv(c, config.act_hidden, True) if config.second_head else None
 
     def __call__(self, ids: Tensor) -> Tensor:
         pad = self.config.pad
@@ -189,8 +220,11 @@ class Laya:
         h = real.add(h, real.constant(self.type_vector, h))
         for layer in self.head:
             h = layer(h, lengths)
-        h = real.activation(real.conv2d(real.layer_norm(h, self.scorer_norm), self.scorer_dense), gelu)
-        return real.conv2d(h, self.scorer_out)
+        g = real.activation(real.conv2d(real.layer_norm(h, self.scorer_norm), self.scorer_dense), gelu)
+        scores = real.conv2d(g, self.scorer_out)
+        if self.act_in is None:
+            return scores
+        return real.concat([scores, real.conv2d(h, self.act_in)], axis="channels")
 
 
 # --------------------------------------------------------------------------
@@ -221,8 +255,9 @@ def read_safetensors(path: Path) -> dict[str, np.ndarray]:
 
 def load_weights(model: Laya, arrays: dict[str, np.ndarray]) -> None:
     """Puts Laya's arrays, by their published names, into ``model``. Every
-    array the model uses must be there with its shape. The second head and
-    the temperatures are not part of the model and are left."""
+    array the model uses must be there with its shape. The second head's part
+    outside the model (`ActHead`) and the temperatures are left; without the
+    second head, all of it is."""
     config, c = model.config, model.config.channels
     given = dict(arrays)
 
@@ -285,6 +320,12 @@ def load_weights(model: Laya, arrays: dict[str, np.ndarray]) -> None:
     put(model.scorer_dense, "bias", take("scorer.1.bias", c))
     put(model.scorer_out, "weight", take("scorer.3.weight", 1, c))
     put(model.scorer_out, "bias", take("scorer.3.bias", 1))
+    if model.act_in is not None:
+        first = given.pop("act_head.0.weight")
+        if first.shape != (config.act_hidden, c + 4):
+            raise ValueError(f"act_head.0.weight has shape {first.shape}, not {(config.act_hidden, c + 4)}")
+        put(model.act_in, "weight", first[:, :c] * config.act_scale)
+        put(model.act_in, "bias", take("act_head.0.bias", config.act_hidden) * config.act_scale)
     left = sorted(name for name in given if not name.startswith(("act_head.", "temperature")))
     if left:
         raise ValueError(f"arrays the model does not use: {left[:5]}")
@@ -297,3 +338,75 @@ def decide(scores: np.ndarray, markers: list[int], temperature: float) -> np.nda
     logits = np.asarray(scores, dtype=np.float64).reshape(-1)[markers] / temperature
     e = np.exp(logits - logits.max())
     return e / e.sum()
+
+
+def confidence(p: np.ndarray) -> float:
+    """Laya's confidence in a decision ``p`` (`decide`): 1 minus its entropy
+    over the logarithm of the number of options, as `confidence_from_probs`
+    in Laya's `rl_common.py`; 1 for one option. Outside the proof, on numbers
+    it states."""
+    p = np.asarray(p, dtype=np.float64).reshape(-1)
+    if len(p) < 2:
+        return 1.0
+    entropy = -(p * np.log(np.clip(p, 1e-12, 1.0))).sum()
+    return float(1.0 - entropy / math.log(len(p)))
+
+
+def split(output: np.ndarray, config: Config) -> tuple[np.ndarray, np.ndarray | None]:
+    """The model's output, (n, 1 + 256, 1, tokens) or (n, 1, 1, tokens), as
+    every token's score, (n, tokens), and the second head's first layer at
+    token 0, (n, 256), divided back by `Config.act_scale`, or None without
+    the second head."""
+    output = np.asarray(output).reshape(-1, 1 + config.act_hidden * config.second_head, config.tokens)
+    return output[:, 0], output[:, 1:, 0] / config.act_scale if config.second_head else None
+
+
+@dataclass(frozen=True)
+class ActHead:
+    """The second head's numbers that are outside the model: the first
+    layer's weights for the four statistics, (256, 4), and the last layer,
+    (2, 256) and (2,)."""
+
+    statistics: np.ndarray
+    weight: np.ndarray
+    bias: np.ndarray
+
+    @classmethod
+    def from_arrays(cls, arrays: dict[str, np.ndarray], channels: int) -> "ActHead":
+        first, weight, bias = (np.asarray(arrays[f"act_head.{k}"], dtype=np.float64) for k in ("0.weight", "2.weight", "2.bias"))
+        if first.shape[1] != channels + 4 or weight.shape != (2, first.shape[0]) or bias.shape != (2,):
+            raise ValueError("act_head's arrays are not of a second head for these channels")
+        return cls(first[:, channels:], weight, bias)
+
+
+def statistics(scores: np.ndarray, markers: list[int]) -> np.ndarray:
+    """The four numbers the second head reads besides the hidden state, as
+    Laya's `DecisionModel.forward` makes them: from the softmax of the
+    markers' scores, without the temperature, its largest value, how far it
+    is from the second, its entropy over the logarithm of the number of
+    options, and the number of options over 255. Fewer than 2 options count
+    as 2, as Laya's code has it."""
+    logits = np.asarray(scores, dtype=np.float64).reshape(-1)[markers]
+    e = np.exp(logits - logits.max())
+    p = e / e.sum()
+    k = max(len(markers), 2)
+    entropy = -(p * np.log(np.maximum(p, 1e-9))).sum() / np.log(k)
+    first, second = np.sort(np.concatenate([p, [0.0]]))[::-1][:2]
+    return np.array([first, first - second, entropy, k / 255.0])
+
+
+def act_logits(scores: np.ndarray, first: np.ndarray, markers: list[int], head: ActHead) -> np.ndarray:
+    """The second head's two outputs, from a question's scores and its first
+    layer at token 0 (`split`)."""
+    z = np.asarray(first, dtype=np.float64) + head.statistics @ statistics(scores, markers)
+    hidden = 0.5 * z * (1.0 + np.vectorize(math.erf)(z / math.sqrt(2.0)))
+    return head.weight @ hidden + head.bias
+
+
+def act(scores: np.ndarray, first: np.ndarray, markers: list[int], head: ActHead) -> float:
+    """The act probability, as Laya's API returns it: the first of the
+    softmax of the second head's outputs. Outside the proof, on numbers it
+    states and the numbers of `ActHead`."""
+    logits = act_logits(scores, first, markers, head)
+    e = np.exp(logits - logits.max())
+    return float(e[0] / e.sum())

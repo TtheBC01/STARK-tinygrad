@@ -1,5 +1,6 @@
 """Writes `tests/data/laya_reference.npz`: a small Laya, with random weights,
-and the scores its reference implementation gives on one input.
+and the scores and the act probability its reference implementation gives
+on one input.
 
 The reference is ModernBERT as Hugging Face `transformers` has it, and
 Laya's head as Laya's code has it (`DecisionModel` in its `rl_common.py`),
@@ -19,7 +20,8 @@ step 2 of milestone 24:
 
 `LAYA_DIR` holds Laya's `model.safetensors` and `encoder/config.json`, and
 `QUESTIONS.npz` is from `tools/laya_questions.py`. `OUT.npz` has `scores`,
-every token's score for each question, and `hidden`, the encoder's output for
+every token's score for each question, `act_logits` and `act`, the second
+head's outputs and act probability, and `hidden`, the encoder's output for
 the first few. Questions of their own lengths (`--natural`) are each scored
 alone, at their length, with no padding; their scores past it are 0.
 """
@@ -62,26 +64,42 @@ CONFIG = dict(
     sep_token_id=2,
 )
 TOKENS, QUESTION_TYPE, SEED = 12, 1, 20261217
+#: The options' markers in the small input.
+MARKERS = [3, 6, 8]
 QUERY_KEY_GAIN = 25.0
 
 
 class Head(nn.Module):
-    """Laya's head as `DecisionModel` builds it, but for the second head."""
+    """Laya's head as `DecisionModel` builds it."""
 
-    def __init__(self, d: int, layers: int = 2) -> None:
+    def __init__(self, d: int, layers: int = 2, n_act: int = 2) -> None:
         super().__init__()
         layer = nn.TransformerEncoderLayer(d, max(1, d // 64), 4 * d, 0.0, batch_first=True, norm_first=True)
         self.head = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.type_emb = nn.Embedding(3, d)
         self.scorer = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        self.act_head = nn.Sequential(nn.Linear(d + 4, 256), nn.GELU(), nn.Linear(256, n_act))
 
-    def forward(self, h: torch.Tensor, qtype: torch.Tensor) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, qtype: torch.Tensor, markers: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Every token's score, and the second head's outputs for the
+        options at ``markers``, (n, options), of which -1 is none."""
         h = h + self.type_emb(qtype)[:, None, :]
         pad = torch.zeros(h.shape[:2], dtype=torch.bool)
         for layer in self.head.layers:
             h = layer(h, src_key_padding_mask=pad)
         # On every token: the reference gathers the markers first.
-        return self.scorer(h).squeeze(-1)
+        scores = self.scorer(h).squeeze(-1)
+        # From here as `DecisionModel.forward`, on the markers' scores.
+        marker_mask = markers >= 0
+        logits = torch.gather(scores, 1, markers.clamp(min=0)).float()
+        logits = logits.masked_fill(~marker_mask, -1e4)
+        p = torch.softmax(logits.detach(), -1)
+        k = marker_mask.sum(-1).clamp(min=2).float()
+        ent = -(p * torch.log(p.clamp_min(1e-9))).sum(-1) / torch.log(k)
+        top2 = p.topk(2, -1).values
+        feats = torch.stack([top2[:, 0], top2[:, 0] - top2[:, 1], ent, k / 255.0], -1)
+        pooled = h[:, 0].float()
+        return scores, self.act_head(torch.cat([pooled, feats], -1))
 
 
 def main(path: str) -> None:
@@ -106,7 +124,7 @@ def main(path: str) -> None:
     ids = torch.randint(3, config.vocab_size, (1, TOKENS))
     with torch.no_grad():
         hidden = encoder(input_ids=ids, attention_mask=torch.ones_like(ids)).last_hidden_state
-        scores = head(hidden, torch.tensor([QUESTION_TYPE]))
+        scores, act_logits = head(hidden, torch.tensor([QUESTION_TYPE]), torch.tensor([MARKERS]))
     arrays = {f"encoder.{k}": v for k, v in encoder.state_dict().items()}
     arrays |= {k: v for k, v in head.state_dict().items()}
     weights = {f"weight/{k}": v.numpy().astype(np.float32) for k, v in arrays.items()}
@@ -116,6 +134,9 @@ def main(path: str) -> None:
         question_type=np.int64(QUESTION_TYPE),
         hidden=hidden.numpy().astype(np.float32),
         scores=scores.numpy().astype(np.float32),
+        markers=np.array(MARKERS, dtype=np.int32),
+        act_logits=act_logits.numpy().astype(np.float32),
+        act=torch.softmax(act_logits, -1)[:, 0].numpy().astype(np.float32),
         versions=np.array([torch.__version__, transformers.__version__]),
         **weights,
     )
@@ -137,21 +158,22 @@ def score_questions(laya: str, questions: str, out: str, batch: int = 16, keep_h
     head = Head(config.hidden_size).eval()
     weights = {k: v.float() for k, v in load_file(str(Path(laya) / "model.safetensors")).items()}
     left = encoder.load_state_dict({k[8:]: v for k, v in weights.items() if k.startswith("encoder.")}, strict=True)
-    mine = {k: v for k, v in weights.items() if k.split(".")[0] in ("head", "type_emb", "scorer")}
+    mine = {k: v for k, v in weights.items() if k.split(".")[0] in ("head", "type_emb", "scorer", "act_head")}
     head.load_state_dict(mine, strict=True)
     print("loaded", left)
     with np.load(questions) as z:
-        ids, types = z["ids"], z["question_type"]
+        ids, types, markers = z["ids"], z["question_type"], z["markers"].astype(np.int64)
         lengths = z["length"] if "length" in z.files else None
-    scores, hidden = [], []
+    scores, hidden, acts = [], [], []
     if lengths is not None and (lengths < ids.shape[1]).any():
         for k, (row, n) in enumerate(zip(ids, lengths)):
             x = torch.from_numpy(row[None, :n].astype(np.int64))
             h = encoder(input_ids=x, attention_mask=torch.ones_like(x)).last_hidden_state
             if k < keep_hidden:
                 hidden.append(np.pad(h.numpy(), ((0, 0), (0, ids.shape[1] - n), (0, 0))))
-            row_scores = head(h, torch.from_numpy(types[k : k + 1].astype(np.int64))).numpy()
-            scores.append(np.pad(row_scores, ((0, 0), (0, ids.shape[1] - n))))
+            row_scores, act_logits = head(h, torch.from_numpy(types[k : k + 1].astype(np.int64)), torch.from_numpy(markers[k : k + 1]))
+            scores.append(np.pad(row_scores.numpy(), ((0, 0), (0, ids.shape[1] - n))))
+            acts.append(act_logits.numpy())
             if (k + 1) % 16 == 0:
                 print(f"{k + 1} of {len(ids)}", flush=True)
         batch = len(ids)
@@ -160,11 +182,17 @@ def score_questions(laya: str, questions: str, out: str, batch: int = 16, keep_h
         h = encoder(input_ids=x, attention_mask=torch.ones_like(x)).last_hidden_state
         if len(hidden) * batch < keep_hidden:
             hidden.append(h.numpy())
-        scores.append(head(h, torch.from_numpy(types[start : start + batch].astype(np.int64))).numpy())
+        row_scores, act_logits = head(
+            h, torch.from_numpy(types[start : start + batch].astype(np.int64)), torch.from_numpy(markers[start : start + batch])
+        )
+        scores.append(row_scores.numpy())
+        acts.append(act_logits.numpy())
         print(f"{start + len(x)} of {len(ids)}", flush=True)
     np.savez(
         out,
         scores=np.concatenate(scores).astype(np.float32),
+        act_logits=np.concatenate(acts).astype(np.float32),
+        act=torch.softmax(torch.from_numpy(np.concatenate(acts)), -1)[:, 0].numpy().astype(np.float32),
         hidden=np.concatenate(hidden)[:keep_hidden].astype(np.float32),
         versions=np.array([torch.__version__, transformers.__version__]),
     )

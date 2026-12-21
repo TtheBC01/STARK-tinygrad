@@ -1,9 +1,113 @@
 # Laya's second head: a plan
 
-Written on 2026-12-20, from Laya's code and weights at revision `ed6524f5`. Not yet agreed. Figures
-marked as estimates are estimates. It is one of four plans for what Laya still lacks:
-[padding](PADDING.md), this one, [wider attention](WIDER_ATTENTION.md) and
+Written on 2026-12-20, from Laya's code and weights at revision `ed6524f5`. The owner started it on
+2026-12-21. Step 1 is [built and measured](#step-1-built-and-measured). It found that the act
+probability is 1 on every question, as Laya's README says, so the owner **stopped the plan there**
+the same day. The second head stays in `examples/laya.py`, off by default, and Laya's confidence
+is computed outside the proof instead. See [the outcome](#the-outcome). Figures marked as estimates are estimates. It is one of four plans for
+what Laya still lacks: [padding](PADDING.md), this one, [wider attention](WIDER_ATTENTION.md) and
 [long texts](LONG_TEXTS.md).
+
+## Step 1, built and measured
+
+**What was built**, all in Python and outside the package:
+- **`examples/laya.py`**:
+  - the second head's first layer for the hidden state, a 1 x 1 convolution with its bias, joined to
+    the scores along the channels, so the output is (257, 1, tokens);
+  - `split`, which takes the output apart;
+  - `ActHead`, the 1,538 numbers outside the model;
+  - `statistics`, `act_logits` and `act`, as Laya's `DecisionModel.forward` and API have them.
+  - `Config.second_head` turns it off, which gives milestone 25's model. `tools/prove_laya.py` and
+    `tools/simulate_widths.py` use that until step 2.
+- **`tools/laya_reference.py`**: the second head, as Laya's code computes it from the markers. The
+  fixture `tests/data/laya_reference.npz` was made again, with the same PyTorch and `transformers`
+  as in milestone 24.
+- **`tools/measure_laya.py`**: the act probability beside the decision.
+
+Laya's code confirms that `act_probability` is the first of the two outputs.
+
+**Tests.** In `tests/test_laya.py`:
+- the small Laya gives the reference's two act outputs within 1e-5, as the scores do;
+- each of six misreadings is seen: the second output, another token, the factor below not divided
+  back, the statistics in another order, the temperature on the scores, and the entropy not
+  normalized;
+- without the second head the output is the scores alone;
+- the quantized small model follows the real one in both parts.
+
+**What differs from the plan: a factor on the stated layer.** Laya's first layer at token 0 is about
+2,000 to 3,000, and its scores are below 10. The join has one scale. As planned, that scale is one
+step of 32, and every score rounds to 0:
+
+| Choice questions, 130 | The plan as written | With the factor |
+| --- | ---: | ---: |
+| Picks the real model's option | 24.6% | **96.2%** |
+| Error of the scores | 100% | 34% |
+
+So the model states the layer times 2^-10, which brings it into the scores' range, and `split`
+divides it back. It needs no change to the spec or a format. Its cost is the layer's resolution: an
+error of 4% to 12% at token 0. The run without the factor was stopped after its first type, since it
+had shown the cost.
+
+**The measurement.** Laya's weights, padded at 128 tokens, quantized as in padding step 5, on the
+same 460 questions. The real model in PyTorch, scoring each question alone, gave the act
+probabilities; the real model in tinygrad gives the same, to the last digit.
+
+| Type | Questions | Picks the real model's option | Padding step 5 | Real act probability | Integer model's |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Yes or no | 190 | 93.2% | 93.2% | 1.000 on all | 1.000 on all |
+| Choice | 130 | 96.2% | 96.2% | 1.000 on all | 1.000 on all |
+| Score | 140 | 86.4% | 86.4% | 1.000 on all | 1.000 on all |
+
+- **The decision did not move.** Every type picks the same options as in padding step 5.
+- **The act probability is 1 on every question, in every model.** The second head's two outputs
+  are 3,000 to 9,000 apart on these questions. The integer model's act probability equals the real
+  one's on all 460, so it is on the same side of 0.5 on all of them. But that says nothing: a
+  constant would do as well.
+- **Laya's own README says the same.** Its known limits say `act_probability` "carries no usable
+  signal yet" (its issue #185). It reads 1.0 for almost every input, and its logits run against
+  correctness. It tells callers to gate on `confidence` instead.
+- **`confidence` needs no proof.** In Laya's code it is 1 minus the entropy of the decision's
+  probabilities, divided by the logarithm of the number of options. Those probabilities are the
+  ones `decide` already computes from the stated scores and the temperature.
+
+The figures are in `docs/measurements/second_head.jsonl`.
+
+**What this means for the plan.** The exit test can pass: it asks for the same side of 0.5 at 90%,
+and it is 100%. But it would prove a number that Laya's authors say not to use, and that is 1 on
+every question measured. The owner's choice:
+- **stop here**: keep the second head off by default, and add `confidence` beside `decide`, outside
+  the proof;
+- or **go on to step 2** as planned, with the factor.
+
+## The outcome
+
+The owner chose to stop here, on 2026-12-21.
+- **`Config.second_head` is off by default.** The model is then milestone 25's, padded, and
+  everything that proves Laya proves that. With it on, the model is step 1's, with the factor.
+- **`confidence`** in `examples/laya.py` is Laya's confidence in a decision, as its
+  `confidence_from_probs` computes it, from `decide`'s probabilities. Like the decision, it is a
+  stated function of the scores a proof states and of the temperature, so it needs nothing in the
+  proof. `tools/measure_laya.py` measures how far the integer model's is from the real one's.
+- **`tools/measure_laya.py --second-head`** measures the act probability as step 1 did.
+- **Step 2 is not done**, and decisions 3 and 4 below are left open. If Laya's act head is trained
+  again and gains a signal, step 1's measurement is the place to start.
+
+**The measurement with the second head off**, as in step 1, with Laya's confidence:
+
+| Type | Questions | Picks the real model's option | Confidence's difference, mean | Largest |
+| --- | ---: | ---: | ---: | ---: |
+| Yes or no | 190 | 93.2% | 0.107 | 0.969 |
+| Choice | 130 | 96.2% | 0.054 | 0.393 |
+| Score | 140 | 86.4% | 0.112 | 0.553 |
+
+- **The decision is padding step 5's**, as it should be: the model is the same.
+- **The confidence moves more than the probabilities do.** The mean differences of the largest
+  probability are 0.072, 0.046 and 0.144. The entropy is steep near a certain decision: between
+  probabilities of 0.99 and 0.9, a yes-or-no question's confidence falls from 0.92 to 0.53. The
+  largest differences are on questions where one model is nearly sure and the other is less so.
+- These differences are the integer model's, not the proof's: a proof states the integer model's
+  scores exactly. A caller who gates on the confidence should set the gate with these differences
+  in mind, and Laya's README also says to fit the temperatures again on one's own data first.
 
 ## The short version
 

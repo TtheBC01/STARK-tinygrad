@@ -5,7 +5,8 @@ Here a small one, with random weights, is held to its reference
 implementation, ModernBERT as Hugging Face `transformers` has it and Laya's
 head as Laya's code has it, whose outputs `tools/laya_reference.py` stored in
 `tests/data/laya_reference.npz`. That checks the pairing of the rotary, the
-window, the gated layer and the head. Then the same model is quantized and
+window, the gated layer and the head, and the second head's act probability
+(`docs/SECOND_HEAD.md`). Then the same model is quantized and
 goes through everything but the prover, which does not have these
 operations yet.
 """
@@ -28,7 +29,7 @@ TOLERANCE = 1e-5
 #: The reference's configuration, as `tools/laya_reference.py` makes it.
 SMALL = dict(
     channels=32, heads=2, layers=4, intermediate=16, vocab=50, reach=2, head_layers=2,
-    head_hidden=128, tokens=12,
+    head_hidden=128, tokens=12, act_scale=2.0**-4,
 )  # fmt: skip
 
 
@@ -45,11 +46,48 @@ def small(reference, **change):
     return model
 
 
+def scores_of(model, ids) -> np.ndarray:
+    return laya.split(model(Tensor(ids)).numpy(), model.config)[0].reshape(-1)
+
+
+def with_head(reference, **change):
+    return small(reference, second_head=True, **change)
+
+
+def act_of(reference, model) -> float:
+    """The act probability of a small Laya on the reference's input."""
+    scores, first = laya.split(model(Tensor(reference["ids"])).numpy(), model.config)
+    head = laya.ActHead.from_arrays(weights(reference), model.config.channels)
+    return laya.act(scores[0], first[0], reference["markers"].tolist(), head)
+
+
+def weights(reference) -> dict:
+    return {k[7:]: v for k, v in reference.items() if k.startswith("weight/")}
+
+
 def test_the_example_is_the_reference(reference):
     """The reference was made with the versions it records."""
-    got = small(reference)(Tensor(reference["ids"])).numpy().reshape(-1)
+    got = scores_of(small(reference), reference["ids"])
     want = reference["scores"].reshape(-1)
     assert np.abs(got - want).max() < TOLERANCE, reference["versions"]
+
+
+def test_the_second_head_is_the_reference(reference):
+    model = with_head(reference)
+    scores, first = laya.split(model(Tensor(reference["ids"])).numpy(), model.config)
+    head = laya.ActHead.from_arrays(weights(reference), model.config.channels)
+    logits = laya.act_logits(scores[0], first[0], reference["markers"].tolist(), head)
+    assert np.abs(logits - reference["act_logits"][0]).max() < TOLERANCE, reference["versions"]
+    assert abs(act_of(reference, model) - float(reference["act"][0])) < TOLERANCE
+
+
+def test_without_the_second_head_the_output_is_the_scores(reference):
+    model = small(reference)
+    out = model(Tensor(reference["ids"])).numpy()
+    assert out.shape == (1, 1, 1, 12)
+    assert np.abs(out.reshape(-1) - reference["scores"].reshape(-1)).max() < TOLERANCE
+    assert laya.split(out, model.config)[1] is None
+    assert with_head(reference)(Tensor(reference["ids"])).numpy().shape == (1, 257, 1, 12)
 
 
 @pytest.mark.parametrize(
@@ -64,8 +102,41 @@ def test_the_example_is_the_reference(reference):
     ids=["wider window", "narrower window", "other global layers", "local base", "global base"],
 )
 def test_the_comparison_would_see_a_mistake(reference, change):
-    got = small(reference, **change)(Tensor(reference["ids"])).numpy().reshape(-1)
+    got = scores_of(small(reference, **change), reference["ids"])
     assert np.abs(got - reference["scores"].reshape(-1)).max() > 5 * TOLERANCE
+
+
+def test_the_act_comparison_would_see_a_mistake(reference, monkeypatch):
+    """Each is a way to read Laya's code wrongly, or the output: the second
+    output, the hidden state at another token, the stated layer not divided
+    back by its factor, the statistics in another order, the decision's
+    temperature on the scores, and the entropy not divided by the logarithm
+    of the number of options."""
+    want = float(reference["act"][0])
+    model = with_head(reference)
+    out = model(Tensor(reference["ids"])).numpy()
+    scores, first = laya.split(out, model.config)
+    head = laya.ActHead.from_arrays(weights(reference), model.config.channels)
+    markers = reference["markers"].tolist()
+    statistics = laya.statistics
+    wrong = {
+        "second output": 1 - laya.act(scores[0], first[0], markers, head),
+        "token 1": laya.act(scores[0], out[0, 1:, 0, 1] / model.config.act_scale, markers, head),
+        "not divided back": laya.act(scores[0], first[0] * model.config.act_scale, markers, head),
+        "order": laya.act(scores[0], first[0], markers, laya.ActHead(head.statistics[:, ::-1], head.weight, head.bias)),
+        "temperature": laya.act(scores[0] / 1.6, first[0], markers, head),
+    }
+    monkeypatch.setattr(laya, "statistics", lambda s, m: statistics(s, m) * [1, 1, np.log(max(len(m), 2)), 1])
+    wrong["entropy"] = laya.act(scores[0], first[0], markers, head)
+    for name, got in wrong.items():
+        assert abs(got - want) > 5 * TOLERANCE, name
+
+
+def test_the_statistics_for_one_option_are_layas():
+    """Fewer than two options count as two, and the second largest is 0,
+    as with Laya's padded marker slots."""
+    got = laya.statistics(np.array([0.0, 3.0]), [1])
+    assert np.allclose(got, [1.0, 1.0, 0.0, 2 / 255])
 
 
 def test_the_comparison_would_see_another_pairing(reference, monkeypatch):
@@ -84,8 +155,21 @@ def test_the_comparison_would_see_another_pairing(reference, monkeypatch):
     # And the pairs themselves: each channel with its neighbour.
     for layer in model.layers:
         layer.cos, layer.sin = interleaved(32, 12, head=16, base=10000.0)
-    got = model(Tensor(reference["ids"])).numpy().reshape(-1)
+    got = scores_of(model, reference["ids"])
     assert np.abs(got - reference["scores"].reshape(-1)).max() > 5 * TOLERANCE
+
+
+def test_a_confidence_is_one_minus_the_normalized_entropy():
+    """As Laya's `confidence_from_probs`: 0 for an even decision, 1 for a
+    certain one or a single option."""
+    assert laya.confidence([0.25] * 4) == pytest.approx(0.0, abs=1e-12)
+    assert laya.confidence([1.0, 0.0, 0.0]) == pytest.approx(1.0)
+    assert laya.confidence([1.0]) == 1.0
+    p = np.array([0.7, 0.2, 0.1])
+    want = 1 + (p * np.log(p)).sum() / np.log(3)
+    assert laya.confidence(p) == pytest.approx(want)
+    # Not divided by the logarithm of the number of options, it would differ.
+    assert laya.confidence(p) != pytest.approx(1 + (p * np.log(p)).sum(), abs=0.01)
 
 
 def test_a_decision_is_the_softmax_of_the_markers_scores():
@@ -95,7 +179,8 @@ def test_a_decision_is_the_softmax_of_the_markers_scores():
 
 
 def test_a_small_laya_is_quantized_and_runs_as_int8(reference, tmp_path):
-    model = small(reference)
+    """With the second head, whose output is joined to the scores."""
+    model = with_head(reference)
     rng = np.random.default_rng(8)
     samples = rng.integers(3, 50, (48, 12))
     quantized = st.quantize(model, samples, percentile="least error", channel_numbers=4, batch=24)
@@ -109,12 +194,13 @@ def test_a_small_laya_is_quantized_and_runs_as_int8(reference, tmp_path):
 
     ids = quantized.to_input(samples[:16])
     ints = quantized.evaluate(ids)
-    reals = model(Tensor(samples[:16].astype(np.int32))).numpy().reshape(16, -1)
-    got = quantized.to_real(ints).reshape(16, -1)
+    reals, real_first = laya.split(model(Tensor(samples[:16].astype(np.int32))).numpy(), model.config)
+    got, first = laya.split(quantized.to_real(ints), model.config)
     # That the int8 model follows the real one, not how well: random weights
-    # with attention made sharp, and a dozen close scores. 12 of 16 agreed
+    # with attention made sharp, and a dozen close scores. 13 of 16 agreed
     # when this was written. Accuracy is measured on Laya's own weights.
     assert np.corrcoef(got.ravel(), reals.ravel())[0, 1] > 0.98
+    assert np.corrcoef(first.ravel(), real_first.ravel())[0, 1] > 0.98
     assert (got.argmax(axis=1) == reals.argmax(axis=1)).mean() >= 0.6
 
     # The run a proof would take, the files and a chain all agree.
@@ -151,7 +237,7 @@ def test_a_small_laya_is_quantized_with_a_wide_stream(reference):
     ints = quantized.evaluate(ids)
     reals = model(Tensor(samples[:16].astype(np.int32))).numpy().reshape(16, -1)
     got = quantized.to_real(ints).reshape(16, -1)
-    # 13 of 16 agreed when this was written.
+    # 14 of 16 agreed when this was written.
     assert np.corrcoef(got.ravel(), reals.ravel())[0, 1] > 0.99
     assert (got.argmax(axis=1) == reals.argmax(axis=1)).mean() >= 0.75
 

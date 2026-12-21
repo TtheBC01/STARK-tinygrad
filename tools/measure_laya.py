@@ -10,6 +10,8 @@ residual stream up to 1, 4, 16 and 64, or with wide tensors of up to
 - how often the int8 model picks the option the real one picks;
 - how often each is right;
 - how far its probabilities are from the real ones, with Laya's temperature;
+- with `--second-head`, how far its act probability is from the real one
+  (`docs/SECOND_HEAD.md`), and how often both are on the same side of 0.5;
 - how close each block's output is, from the quantizer's report.
 
     python tools/measure_laya.py LAYA_DIR CALIBRATION.npz QUESTIONS.npz TORCH.npz OUT.json
@@ -57,9 +59,33 @@ def load_laya():
 laya = load_laya()
 
 
-def real_scores(model, ids: np.ndarray, batch: int) -> np.ndarray:
-    out = [model(Tensor(ids[s : s + batch])).numpy().reshape(len(ids[s : s + batch]), -1) for s in range(0, len(ids), batch)]
-    return np.concatenate(out)
+def real_outputs(model, ids: np.ndarray, batch: int) -> tuple[np.ndarray, np.ndarray]:
+    out = np.concatenate([model(Tensor(ids[s : s + batch])).numpy() for s in range(0, len(ids), batch)])
+    return laya.split(out, model.config)
+
+
+def acts(scores: np.ndarray, first: np.ndarray, markers: np.ndarray, head) -> np.ndarray:
+    return np.array([laya.act(s, f, list(m[m >= 0]), head) for s, f, m in zip(scores, first, markers)])
+
+
+def confidence_entry(p: list[np.ndarray], want: list[np.ndarray]) -> dict:
+    """How far Laya's confidence in the decisions ``p`` is from its
+    confidence in ``want``."""
+    difference = np.abs([laya.confidence(a) - laya.confidence(b) for a, b in zip(p, want)])
+    return {"confidence difference, mean": float(difference.mean()), "confidence difference, largest": float(difference.max())}
+
+
+def act_entry(p: np.ndarray, want: np.ndarray) -> dict:
+    """How far the act probabilities ``p`` are from ``want``."""
+    difference = np.abs(p - want)
+    return {
+        "act difference, mean": float(difference.mean()),
+        "act difference, median": float(np.median(difference)),
+        "act difference, 90th percentile": float(np.percentile(difference, 90)),
+        "act difference, largest": float(difference.max()),
+        "act same side of 0.5": float(np.mean((p >= 0.5) == (want >= 0.5))),
+        "act correlation": float(np.corrcoef(p, want)[0, 1]),
+    }
 
 
 def decisions(scores: np.ndarray, markers: np.ndarray, temperature: float) -> list[np.ndarray]:
@@ -80,6 +106,8 @@ def main() -> None:
     parser.add_argument("--calibration-count", type=int, default=32)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--padded", action="store_true", help="a padded model, on questions of their own lengths")
+    parser.add_argument("--second-head", action="store_true", help="with the second head's act probability")
+    parser.add_argument("--act-scale", type=float, default=laya.Config.act_scale, help="the second head's factor in the model")
     args = parser.parse_args()
 
     weights = laya.read_safetensors(Path(args.laya) / "model.safetensors")
@@ -90,9 +118,11 @@ def main() -> None:
         calibration = {k: z[k] for k in z.files}
     with np.load(args.torch) as z:
         torch_scores = z["scores"]
+        torch_acts = z["act"] if "act" in z.files else None
+    head = laya.ActHead.from_arrays(weights, laya.Config().channels)
     pad = int(questions["pad"]) if args.padded else None
-    config = laya.Config(tokens=args.tokens, pad=pad)
-    results = {"tokens": args.tokens, "padded": args.padded, "types": {}}
+    config = laya.Config(tokens=args.tokens, pad=pad, second_head=args.second_head, act_scale=args.act_scale)
+    results = {"tokens": args.tokens, "padded": args.padded, "act scale": args.act_scale, "types": {}}
 
     for name in args.types.split(","):
         t = laya.QUESTION_TYPES.index(name)
@@ -104,8 +134,9 @@ def main() -> None:
         laya.load_weights(model, weights)
 
         start = time.time()
-        reals = real_scores(model, ids, args.batch)
+        reals, real_first = real_outputs(model, ids, args.batch)
         want = torch_scores[pick]
+        act_real = acts(reals, real_first, markers, head) if args.second_head else None
         at = [(i, m) for i, row in enumerate(markers) for m in row if m >= 0]
         # The scores at padded positions mean nothing, and PyTorch's are 0.
         lengths = questions["length"][pick] if args.padded else np.full(len(ids), ids.shape[1])
@@ -116,6 +147,8 @@ def main() -> None:
             "markers": float(max(abs(reals[i, m] - want[i, m]) for i, m in at)),
             "scale": float(np.abs(want).max()),
         }
+        if torch_acts is not None and args.second_head:
+            to_torch["act, largest difference"] = float(np.abs(act_real - torch_acts[pick]).max())
         p_real = decisions(reals, markers, float(temperatures[t]))
         p_torch = decisions(want, markers, float(temperatures[t]))
         choice_real = np.array([p.argmax() for p in p_real])
@@ -129,6 +162,13 @@ def main() -> None:
             "real right by family": {
                 f: float(np.mean(choice_real[families == f] == answers[families == f])) for f in sorted(set(families))
             },
+            "real act": {
+                "mean": float(act_real.mean()),
+                "at least 0.5": float(np.mean(act_real >= 0.5)),
+                "quartiles": [float(np.percentile(act_real, q)) for q in (25, 50, 75)],
+            }
+            if args.second_head
+            else None,
             "real seconds": time.time() - start,
             "int8": {},
         }
@@ -149,7 +189,8 @@ def main() -> None:
                 continue
             seconds = time.time() - start
             ints = quantized.evaluate(quantized.to_input(ids), batch=args.batch)
-            got = quantized.to_real(ints).reshape(len(ids), -1)
+            got, first = laya.split(quantized.to_real(ints), model.config)
+            act_int8 = acts(got, first, markers, head) if args.second_head else None
             p_int8 = decisions(got, markers, float(temperatures[t]))
             choice_int8 = np.array([p.argmax() for p in p_int8])
             report = quantized.report
@@ -166,6 +207,23 @@ def main() -> None:
                 },
                 "probability difference, mean": float(np.mean([np.abs(a - b).max() for a, b in zip(p_int8, p_real)])),
                 "probability difference, largest": float(max(np.abs(a - b).max() for a, b in zip(p_int8, p_real))),
+                **confidence_entry(p_int8, p_real),
+                **(
+                    act_entry(act_int8, act_real)
+                    | {
+                        "act same side of 0.5, when the choice is the same": float(
+                            np.mean(((act_int8 >= 0.5) == (act_real >= 0.5))[choice_int8 == choice_real])
+                        ),
+                        "first layer error at token 0": float(
+                            np.sqrt(np.mean((first - real_first) ** 2) / np.mean(real_first**2))
+                        ),
+                    }
+                    if args.second_head
+                    else {}
+                ),
+                "scores error": float(
+                    np.sqrt(np.mean(np.where(text, got - reals, 0) ** 2) / np.mean(np.where(text, reals, 0) ** 2))
+                ),
                 "score correlation at markers": float(
                     np.corrcoef([got[i, m] for i, m in at], [reals[i, m] for i, m in at])[0, 1]
                 ),
