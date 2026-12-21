@@ -1191,6 +1191,7 @@ fn ms(d: Duration) -> f64 {
 fn kind(spec: &TableSpec) -> &'static str {
     match spec {
         TableSpec::Input { .. } => "input",
+        TableSpec::Length { .. } => "length",
         TableSpec::Mac { .. } => "mac",
         TableSpec::MatmulCheck { .. } => "matmul_check",
         TableSpec::DotCheck { .. } => "dot_check",

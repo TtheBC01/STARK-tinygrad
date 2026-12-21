@@ -2,8 +2,8 @@
 
 Written on 2026-12-20, from a reading of the prover and of Laya's code that day. The owner started
 it the same day and chose that the ids say a text's length (decision 2). Step 1 is
-[built](#step-1-built), and step 2 [wrote the constraints down](#the-padded-softmaxs-constraints).
-Where they differ from the plan below, their reports say so.
+[built](#step-1-built), step 2 [wrote the constraints down](#the-padded-softmaxs-constraints), and
+step 3 [built them](#step-3-built). Where they differ from the plan below, their reports say so.
 Figures marked as estimates are estimates. It is one of four plans for what Laya still lacks: this
 one, [the second head](SECOND_HEAD.md), [wider attention](WIDER_ATTENTION.md) and
 [long texts](LONG_TEXTS.md).
@@ -131,6 +131,79 @@ does this on 400 runs, with the following chosen at random:
   within 255 of the largest score and weigh 0. So `on` there is for completeness.
 - **Without a query's own key**, a query past the text has no key on 47 runs, and takes other keys
   than the spec's on 33. That is the rule of the spec, and what keeps a query from having no key.
+
+## Step 3, built
+
+On 2026-12-20: the prover proves a padded model, with the constraints
+[below](#the-padded-softmaxs-constraints) as written in step 2. They are built as written. Beside
+them:
+
+- **Setup's checks**, in `Model::new`:
+  - a padded model's embeddings have the padding token, and every softmax is padded over the
+    text's positions, with a mask that keeps each query's own key;
+  - a model with no padding token has no padded softmax;
+  - nothing else mixes positions: no dense layer or pooling, only 1 × 1 convolutions of a stride
+    of 1, and a channel dot's scores are read by softmaxes alone.
+  - **One difference from the Python**: the prover accepts a join or part that keeps every element
+    at a copy of its position, as a join of whole tensors along the positions does. The Python
+    refuses every join or part along the positions, so it is the stricter of the two.
+- **The commitment**: `public_input` has `pad`. The length table comes second in the table list.
+  The commitment is refused unless it has the length table exactly where it has a padded softmax
+  table, and a padding token with them.
+- **The verifier**:
+  - refuses ids that are not a text then the padding token, before anything else;
+  - mixes the padding token into the transcript with the ids;
+  - adds each position's bit to the lookup sum.
+- **The arithmetizer's name** moved to `m26`, and the stored models with it.
+
+**Tests**, in `prove.rs`, on attention over a padded text of six tokens, with a window and
+without:
+
+- **An honest proof verifies at every length from 1 to 6.** Its output at the text's positions is
+  exactly that of the same model, unpadded, run on the text alone.
+- **These are refused or rejected:**
+  - a key past the text given a weight;
+  - a key of the text given none;
+  - a query past the text without its own key;
+  - cells that take part against their keys' bits, with `on` set as the prover likes;
+  - a largest score taken from a key past the text;
+  - a proof of another length, with the length table's bits its own, or the verifier's;
+  - one bit of the length table changed;
+  - ids that are not a padded text, at the verifier and at the prover;
+  - commitments edited: no padding token, another one, no length table, a softmax table not
+    padded, a length table too short;
+  - a commitment of a whole text checked with another padding token.
+- **Setup refuses**:
+  - an unpadded softmax in a padded model, and a padded one without a padding token;
+  - a convolution three positions wide, a pooling, a dense layer;
+  - a part that moves positions;
+  - scores read by no softmax;
+  - a padded mask without the query's own key.
+- **In Python** (`tests/test_padding.py`), the small Laya, padded, is set up, run, proved and
+  verified at lengths of 5, 12 and 1. The verifier refuses:
+  - another output;
+  - the ids of a longer text, and of a shorter one;
+  - a token after the padding.
+
+**Every new condition removed in turn: 20 of 20 caught.** Three were not caught at first, and each
+got a sharper test:
+- **`on`'s equation.** The attacks had let the trace builder set `on` honestly. A test now sets it
+  as a cheating prover would.
+- **`on` in the choice of the largest score.** No test had taken the largest from a key past the
+  text. One now does.
+- **The commitment's rules on the length table.** A commitment that breaks them is rejected
+  anyway, by the lookup sum or the constraints. A test now holds `validate` to them directly.
+
+**Found on the way**: the check of a table list took a layer normalization's tables to be one
+place later than they are once a length table is second. The Python test of the small Laya, which
+has layer normalizations, found it; the Rust tests' model has none.
+
+**Checks**: `cargo fmt` and `cargo clippy -D warnings` are clean, and the build without default
+features too. The full Rust suite passes: 425 tests, one ignored as before. The full Python suite
+passes: 1,616 tests, 29 skipped as before.
+
+**Not yet**: a chain of a padded model, which is step 4, and what padding costs, which step 5
+measures.
 
 ## The padded softmax's constraints
 

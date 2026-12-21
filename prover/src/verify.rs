@@ -271,10 +271,24 @@ fn mix_input(channel: &mut Blake2sChannel, values: &[i32], widths: PublicWidths)
         Some(vocab) => {
             mix_text(channel, "ids");
             channel.mix_u64(vocab as u64);
+            // A padded model's padding token, which says the text's length.
+            if let Some(pad) = widths.pad {
+                mix_text(channel, "pad");
+                channel.mix_u64(pad as u64);
+            }
             channel.mix_u64(values.len() as u64);
             channel.mix_u32s(&values.iter().map(|&v| v as u32).collect::<Vec<_>>());
         }
     }
+}
+
+/// The length of the text a padded model's public input holds: the ids
+/// before the first padding token. None for ids that are not a padded text,
+/// which the verifier refuses: a padding token first, or another token after
+/// one.
+pub fn input_length(values: &[i32], pad: usize) -> Option<usize> {
+    let ids: Vec<i64> = values.iter().map(|&v| v as i64).collect();
+    crate::model::text_length(&ids, pad)
 }
 
 /// Whether each public input value is in its range: inside its width, an
@@ -326,13 +340,25 @@ pub const fn output_tensor_id(n_ops: u32) -> u32 {
     bus::tensor(n_ops)
 }
 
+/// Whether a table list has a length table, which a padded model's does.
+pub fn tables_have_length(tables: &[TableSpec]) -> bool {
+    tables.get(1).is_some_and(TableSpec::is_length)
+}
+
 /// The LogUp terms the verifier contributes. It produces every public input
 /// element once, for the Input table to read, and reads every public output
-/// element once.
+/// element once. For a padded model with a length table, whose text is
+/// `length` tokens, it also produces each position's bit once, for the length
+/// table to read: 1 before the length and 0 from it on.
 ///
 /// Returns `None` if a denominator is zero, which happens with negligible
 /// probability and is treated as a rejection.
-pub fn public_logup_sum(relation: &Bus, io: &PublicIo, n_ops: u32) -> Option<SecureField> {
+pub fn public_logup_sum(
+    relation: &Bus,
+    io: &PublicIo,
+    n_ops: u32,
+    length: Option<usize>,
+) -> Option<SecureField> {
     let combine = |id: u32, index: usize, value: i64| -> SecureField {
         <Bus as Relation<M31, SecureField>>::combine(
             relation,
@@ -345,6 +371,11 @@ pub fn public_logup_sum(relation: &Bus, io: &PublicIo, n_ops: u32) -> Option<Sec
     }
     for (index, &value) in io.output.iter().enumerate() {
         sum += checked_inverse(combine(output_tensor_id(n_ops), index, value as i64))?;
+    }
+    if let Some(length) = length {
+        for position in 0..io.input.len() {
+            sum -= checked_inverse(combine(bus::LENGTH, position, (position < length) as i64))?;
+        }
     }
     Some(sum)
 }
@@ -381,6 +412,13 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
     {
         return Err(VerifyError::PublicValueRange);
     }
+    // A padded model's ids are a text then its padding token: the length is
+    // where the padding begins, and gives each position's bit.
+    let length = match widths.pad {
+        Some(pad) => Some(input_length(&io.input, pad).ok_or(VerifyError::PublicValueRange)?),
+        None => None,
+    };
+    let length = length.filter(|_| tables_have_length(&commitment.tables));
     // The proof carries its own parameters; they must be the commitment's.
     if proof.stark_proof.config != commitment.config {
         return Err(VerifyError::ConfigMismatch);
@@ -419,7 +457,8 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
     // Stwo checks each table's sum. That the sums cancel, together with the
     // verifier's own terms for the public values, is checked here.
     let n_ops = n_ops(tables).map_err(VerifyError::Commitment)? as u32;
-    let public_sum = public_logup_sum(relation, io, n_ops).ok_or(VerifyError::LogupSumNonZero)?;
+    let public_sum =
+        public_logup_sum(relation, io, n_ops, length).ok_or(VerifyError::LogupSumNonZero)?;
     let total = proof
         .claimed_sums
         .iter()

@@ -110,7 +110,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
 
 /// A commitment of either schema: a model's, or a chain's.
 enum AnyCommitment {
-    Model(Commitment),
+    Model(Box<Commitment>),
     Chain(ChainCommitment),
 }
 
@@ -126,7 +126,9 @@ impl AnyCommitment {
         if schema == Some(CHAIN_SCHEMA_VERSION as u64) {
             serde_json::from_value(value).map(Self::Chain).map_err(read)
         } else {
-            serde_json::from_value(value).map(Self::Model).map_err(read)
+            serde_json::from_value(value)
+                .map(|c| Self::Model(Box::new(c)))
+                .map_err(read)
         }
     }
 

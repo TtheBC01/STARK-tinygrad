@@ -4,7 +4,7 @@ A padded model of text has a padding token. A text is its ids, then the
 padding token to the end, and every softmax leaves out the keys at or after
 the text's length but each query's own. Nothing else mixes positions, so the
 outputs at the text's positions are what the model gives for the text alone.
-The prover does not take a padded model yet.
+The prover proves one since step 3; a chain of one is step 4.
 """
 
 import json
@@ -314,8 +314,36 @@ def test_a_padded_model_is_not_cut_into_a_chain_yet(quantized):
         st.segment(quantized.description, cuts=[])
 
 
-def test_the_prover_refuses_a_padded_model(quantized, prover_binary, tmp_path):
-    """Until the prover proves the padded softmax, it must not take one as a
-    softmax over every key."""
-    with pytest.raises(st.ProverError):
-        st.setup(quantized.description, tmp_path, parameters="insecure-test", prover=st.Prover(prover_binary))
+def test_a_padded_model_is_proved_and_verified(quantized, prover_binary, tmp_path):
+    """Step 3: the prover proves a padded model, and the verifier finds the
+    text's length from the ids."""
+    prover = st.Prover(prover_binary)
+    description = quantized.description
+    commitment = st.setup(description, tmp_path / "model", parameters="insecure-test", prover=prover)
+    held = json.loads(commitment.read_text())
+    assert held["public_input"]["pad"] == PAD
+    assert held["tables"][1] == {"kind": "length", "log_size": 4}
+    for n in (5, TOKENS, 1):
+        (ids,) = padded_ids(np.random.default_rng(n), [n])
+        y, witness = st.run(quantized.model, Tensor(ids), description)
+        y = y.numpy()
+        assert np.array_equal(y, quantized.evaluate(ids[None])[0])
+        proof = st.prove(description, witness, tmp_path / "model", tmp_path / f"run{n}", prover=prover)
+        assert st.verify(commitment, public_input=ids, public_output=y, proof=proof, prover=prover)
+        wrong = y.copy()
+        wrong.flat[0] = wrong.flat[0] ^ 1
+        assert not st.verify(commitment, public_input=ids, public_output=wrong, proof=proof, prover=prover)
+        others = []
+        if n < TOKENS:
+            longer = ids.copy()
+            longer[n] = 7
+            others.append(longer)
+            broken = ids.copy()
+            broken[-1] = 7
+            others.append(broken)
+        if n > 1:
+            shorter = ids.copy()
+            shorter[n - 1] = PAD
+            others.append(shorter)
+        for other in others:
+            assert not st.verify(commitment, public_input=other, public_output=y, proof=proof, prover=prover)

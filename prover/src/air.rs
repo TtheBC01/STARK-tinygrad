@@ -213,6 +213,13 @@ pub mod bus {
     /// the matmul check table to the rescale table. The key is the bus id of
     /// the layer's output tensor.
     pub const CLAIM: u32 = 2;
+    /// `(LENGTH, position, bit)`: produced by the verifier for each position
+    /// of a padded model's text, 1 before the text's length and 0 from it on;
+    /// read by the length table.
+    pub const LENGTH: u32 = 3;
+    /// `(LIVE, position, bit)`: the same bit, emitted by the length table for
+    /// the cells of padded softmax tables to read.
+    pub const LIVE: u32 = 4;
 
     // Each id below is for one tensor, operation or table. They are kept
     // apart by their remainder modulo `KINDS`.
@@ -360,6 +367,17 @@ pub enum TableSpec {
         log_size: u32,
         /// Scores held by one row of the table.
         cols: u32,
+        /// Whether its softmaxes are padded: a cell takes part only where
+        /// its key is before the text's length or is its query's own. Left
+        /// out where not.
+        #[serde(default, skip_serializing_if = "is_false")]
+        padded: bool,
+    },
+    /// A padded model's: a row for each position of its text, which reads
+    /// the position's bit from the verifier and hands it to the padded
+    /// softmax tables.
+    Length {
+        log_size: u32,
     },
     /// The divisions of softmaxes whose remainders have this many byte
     /// limbs, each with its activation. The dividends come from a dot check.
@@ -501,6 +519,11 @@ pub enum TableSpec {
 }
 
 pub const INPUT_PREPROCESSED: [&str; 3] = ["idx", "is_real", "read_count"];
+/// A length table's: a row's position, whether it is one of the text's, and
+/// how many cells of the padded softmax tables read its bit.
+pub const LENGTH_PREPROCESSED: [&str; 3] = ["position", "is_real", "reads"];
+/// A padded softmax table's, after the others: the key of a row's first cell.
+pub const PADDED_SOFTMAX_PREPROCESSED: [&str; 1] = ["key"];
 pub const MAC_PREPROCESSED: [&str; 7] = [
     "w", "init", "keep", "is_last", "out_idx", "in_idx", "is_real",
 ];
@@ -737,6 +760,7 @@ impl TableSpec {
     pub const fn log_size(&self) -> u32 {
         match *self {
             TableSpec::Input { log_size }
+            | TableSpec::Length { log_size }
             | TableSpec::Mac { log_size, .. }
             | TableSpec::MatmulCheck { log_size, .. }
             | TableSpec::DotCheck { log_size, .. }
@@ -775,6 +799,16 @@ impl TableSpec {
         }
     }
 
+    /// Whether the table is a length table.
+    pub const fn is_length(&self) -> bool {
+        matches!(self, TableSpec::Length { .. })
+    }
+
+    /// Whether the table is a padded softmax table.
+    pub const fn is_padded(&self) -> bool {
+        matches!(self, TableSpec::Softmax { padded: true, .. })
+    }
+
     /// Whether the table is of a layer normalization of wide tensors, whose
     /// width it does not need to know.
     pub const fn reads_wide(&self) -> bool {
@@ -805,6 +839,7 @@ impl TableSpec {
             | TableSpec::Copy { ops, .. }
             | TableSpec::Constant { ops, .. } => ops,
             TableSpec::Input { .. }
+            | TableSpec::Length { .. }
             | TableSpec::Activation { .. }
             | TableSpec::Exponential { .. }
             | TableSpec::Range {} => &[],
@@ -852,6 +887,7 @@ impl TableSpec {
     pub fn preprocessed_names(&self) -> Vec<String> {
         let fixed: &[&str] = match self {
             TableSpec::Input { .. } => &INPUT_PREPROCESSED,
+            TableSpec::Length { .. } => &LENGTH_PREPROCESSED,
             TableSpec::Mac { .. } => &MAC_PREPROCESSED,
             TableSpec::MatmulCheck { .. } | TableSpec::DotCheck { .. } => &[],
             TableSpec::Softmax { .. } => &SOFTMAX_PREPROCESSED,
@@ -894,8 +930,12 @@ impl TableSpec {
             }
             names.extend(DOT_CHECK_LINK_PREPROCESSED.map(String::from));
         }
-        if let TableSpec::Softmax { cols, .. } = *self {
+        if let TableSpec::Softmax { cols, padded, .. } = *self {
             names.extend((0..cols).map(real_column_name));
+            if padded {
+                names.extend(PADDED_SOFTMAX_PREPROCESSED.map(String::from));
+                names.extend((0..cols).map(own_column_name));
+            }
         }
         if let TableSpec::MaxPool { window, .. } = *self {
             names.extend((0..window).map(index_column_name));
@@ -911,6 +951,7 @@ impl TableSpec {
         let first = || self.ops()[0];
         match self {
             TableSpec::Input { .. } => "input".into(),
+            TableSpec::Length { .. } => "length".into(),
             TableSpec::Mac { .. } => format!("op{}/mac", first()),
             TableSpec::MatmulCheck { .. } => format!("op{}/matmul", first()),
             TableSpec::DotCheck { .. } => format!("op{}/dot", first()),
@@ -964,6 +1005,12 @@ pub fn index_column_name(t: u32) -> String {
 /// 0 for padding and for a spare slot.
 pub fn real_column_name(t: u32) -> String {
     format!("real{t}")
+}
+
+/// The column saying whether cell `t` of a padded softmax table holds its
+/// query's own key.
+pub fn own_column_name(t: u32) -> String {
+    format!("own{t}")
 }
 
 /// One of the two tensors a dot check table reads.
@@ -1185,6 +1232,53 @@ impl FrameworkEval for InputEval {
             idx,
             value,
         );
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Length
+// ---------------------------------------------------------------------------
+
+/// A padded model's positions: on each of the text's rows, the position's bit
+/// `L`, read from the verifier's `(LENGTH, p, L)` and emitted as
+/// `(LIVE, p, L)` once for each cell of the padded softmax tables whose key
+/// is `p`. There is no constraint: the verifier gives each position one
+/// tuple, so the read balances for its bit and no other value.
+#[derive(Clone)]
+pub struct LengthEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+}
+
+impl FrameworkEval for LengthEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let position = pre(&mut eval, "position");
+        let is_real = pre(&mut eval, "is_real");
+        let reads = pre(&mut eval, "reads");
+        let bit = eval.next_trace_mask();
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.add(
+            E::EF::from(is_real),
+            bus_id::<E>(bus::LENGTH),
+            position.clone(),
+            bit.clone(),
+        );
+        entries.add(-E::EF::from(reads), bus_id::<E>(bus::LIVE), position, bit);
         eval.finalize_logup_in_pairs();
         eval
     }
@@ -1590,7 +1684,7 @@ impl FrameworkEval for SoftmaxEval {
     }
 
     fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
-        let TableSpec::Softmax { cols, .. } = self.spec else {
+        let TableSpec::Softmax { cols, padded, .. } = self.spec else {
             unreachable!("a SoftmaxEval is built from a Softmax spec")
         };
         let pre =
@@ -1614,6 +1708,14 @@ impl FrameworkEval for SoftmaxEval {
         let [count_prev, count] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
         let [total_prev, total] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
 
+        // In a padded table a cell takes part where `on` says, and not
+        // wherever it is real: see `PaddedCells`.
+        let padding = padded.then(|| PaddedCells::<E>::read(&mut eval, &self.spec, cols));
+        let on: Vec<E::F> = match &padding {
+            Some(cells) => cells.on.clone(),
+            None => real.clone(),
+        };
+
         // Each selector is a bit. Left free, the sums below could be solved
         // for field-valued selectors whatever the largest score is.
         for b in &selector {
@@ -1627,10 +1729,13 @@ impl FrameworkEval for SoftmaxEval {
         let mut distance = E::F::zero();
         let mut weights = E::F::zero();
         for t in 0..cols as usize {
-            let chosen = selector[t].clone() * real[t].clone();
+            let chosen = selector[t].clone() * on[t].clone();
             selected += chosen.clone();
             distance += chosen * (max.clone() - score[t].clone());
             weights += real[t].clone() * weight[t].clone();
+        }
+        if let Some(cells) = &padding {
+            cells.constrain(&mut eval, &real, &weight);
         }
         eval.add_constraint(distance);
         // Over a run the selected scores are counted and the weights added.
@@ -1648,12 +1753,23 @@ impl FrameworkEval for SoftmaxEval {
             let index = idx.clone() + constant::<E>(t as i64);
             let real = E::EF::from(real);
             entries.add(real.clone(), src.clone(), index.clone(), score.clone());
+            // A cell that does not take part looks nothing up: its score
+            // may be anything, and its weight is 0.
             entries.add(
-                real.clone(),
+                E::EF::from(on[t].clone()),
                 exponential.clone(),
                 max.clone() - score,
                 weight.clone(),
             );
+            if let Some(cells) = &padding {
+                // Its key's bit, from the length table.
+                entries.add(
+                    real.clone(),
+                    bus_id::<E>(bus::LIVE),
+                    cells.key.clone() + constant::<E>(t as i64),
+                    cells.live[t].clone(),
+                );
+            }
             // The weight, for the dot check table to read once.
             entries.add(-real, weight_bus.clone(), index, weight);
         }
@@ -1661,6 +1777,51 @@ impl FrameworkEval for SoftmaxEval {
         entries.add(-E::EF::from(uses), total_bus, run, total);
         eval.finalize_logup_in_pairs();
         eval
+    }
+}
+
+/// A padded softmax table's columns beside a softmax table's: the key of a
+/// row's first cell and, for each cell, whether its key is its query's own,
+/// both preprocessed; and the key's bit `live`, read from the length table,
+/// and `on`, both committed. For each cell:
+///
+/// * `on = real * live + own * (1 - live)`: a cell takes part where it is
+///   real and its key is before the text's length, or where it is its query's
+///   own key, which is only ever real;
+/// * `(real - on) * weight = 0`: a cell that does not take part weighs 0, so
+///   the total and the dot check, which read every real cell's weight, add
+///   nothing for it.
+///
+/// `on` takes `real`'s place where a cell is chosen as the largest score and
+/// as the multiplicity of its exponential lookup.
+struct PaddedCells<E: EvalAtRow> {
+    key: E::F,
+    own: Vec<E::F>,
+    live: Vec<E::F>,
+    on: Vec<E::F>,
+}
+
+impl<E: EvalAtRow> PaddedCells<E> {
+    fn read(eval: &mut E, spec: &TableSpec, cols: u32) -> Self {
+        let key = eval.get_preprocessed_column(spec.column_id("key"));
+        let own = (0..cols)
+            .map(|t| eval.get_preprocessed_column(spec.column_id(&own_column_name(t))))
+            .collect();
+        let live = (0..cols).map(|_| eval.next_trace_mask()).collect();
+        let on = (0..cols).map(|_| eval.next_trace_mask()).collect();
+        Self { key, own, live, on }
+    }
+
+    fn constrain(&self, eval: &mut E, real: &[E::F], weight: &[E::F]) {
+        for t in 0..self.on.len() {
+            let (live, own, on) = (&self.live[t], &self.own[t], &self.on[t]);
+            eval.add_constraint(
+                on.clone()
+                    - real[t].clone() * live.clone()
+                    - own.clone() * (constant::<E>(1) - live.clone()),
+            );
+            eval.add_constraint((real[t].clone() - on.clone()) * weight[t].clone());
+        }
     }
 }
 
@@ -3172,6 +3333,7 @@ impl FrameworkEval for RangeEval {
 
 pub enum TableComponent {
     Input(FrameworkComponent<InputEval>),
+    Length(FrameworkComponent<LengthEval>),
     Mac(FrameworkComponent<MacEval>),
     MatmulCheck(FrameworkComponent<MatmulCheckEval>),
     DotCheck(FrameworkComponent<DotCheckEval>),
@@ -3199,6 +3361,7 @@ impl TableComponent {
     fn bus_entries(&self) -> u64 {
         let counts = match self {
             TableComponent::Input(c) => c.logup_counts(),
+            TableComponent::Length(c) => c.logup_counts(),
             TableComponent::Mac(c) => c.logup_counts(),
             TableComponent::MatmulCheck(c) => c.logup_counts(),
             TableComponent::DotCheck(c) => c.logup_counts(),
@@ -3226,6 +3389,7 @@ impl TableComponent {
     pub fn as_component(&self) -> &dyn Component {
         match self {
             TableComponent::Input(c) => c,
+            TableComponent::Length(c) => c,
             TableComponent::Mac(c) => c,
             TableComponent::MatmulCheck(c) => c,
             TableComponent::DotCheck(c) => c,
@@ -3255,6 +3419,7 @@ impl TableComponent {
     ) -> &dyn stwo::prover::ComponentProver<stwo::prover::backend::simd::SimdBackend> {
         match self {
             TableComponent::Input(c) => c,
+            TableComponent::Length(c) => c,
             TableComponent::Mac(c) => c,
             TableComponent::MatmulCheck(c) => c,
             TableComponent::DotCheck(c) => c,
@@ -3300,6 +3465,11 @@ pub fn components(
                 TableSpec::Input { .. } => TableComponent::Input(FrameworkComponent::new(
                     a,
                     InputEval { spec, relation },
+                    sum,
+                )),
+                TableSpec::Length { .. } => TableComponent::Length(FrameworkComponent::new(
+                    a,
+                    LengthEval { spec, relation },
                     sum,
                 )),
                 TableSpec::Mac { .. } => {
@@ -3713,6 +3883,7 @@ mod tests {
                 ops: vec![3],
                 log_size: 6,
                 cols: cols as u32,
+                padded: false,
             };
             // Eight, and a flag for each cell. A score, a weight and a
             // selector for each, and the three that run along a row of
@@ -3746,6 +3917,7 @@ mod tests {
                     ops: vec![3],
                     log_size: 6,
                     cols: 4,
+                    padded: false,
                 },
                 r#"{"kind":"softmax","ops":[3],"log_size":6,"cols":4}"#,
             ),

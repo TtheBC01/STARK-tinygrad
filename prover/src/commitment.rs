@@ -51,6 +51,12 @@ pub struct PublicTensor {
     /// output always is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocab: Option<usize>,
+    /// For a padded model, on its public input of token ids: the padding
+    /// token. The text is the ids before the first one, every id from there
+    /// on must be one, and the verifier gives the length table each
+    /// position's bit from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad: Option<usize>,
     /// Its width: 8, which is left out, or 9 to 16 for the input or output
     /// of a segment of a chain that begins or ends at a wide tensor. The
     /// verifier accepts each value only inside it.
@@ -160,10 +166,29 @@ impl Commitment {
         {
             return Err("the vocabulary's size is outside the spec".into());
         }
-        if self.public_output.vocab.is_some() {
+        if self.public_output.vocab.is_some() || self.public_output.pad.is_some() {
             return Err("a model's output is int8, not token ids".into());
         }
+        if let Some(pad) = self.public_input.pad {
+            if self.public_input.vocab.is_none_or(|vocab| pad >= vocab) {
+                return Err("a padding token is one of the vocabulary's ids".into());
+            }
+        }
         validate_tables(&self.tables)?;
+        // The length table and padded softmax tables are of a padded model,
+        // and its padding token says how to find each position's bit.
+        let length = self.tables.get(1).is_some_and(TableSpec::is_length);
+        let padded = self.tables.iter().any(TableSpec::is_padded);
+        if length != padded || (length && self.public_input.pad.is_none()) {
+            return Err(
+                "a padded softmax table needs the length table, and both a padding token".into(),
+            );
+        }
+        if let Some(TableSpec::Length { log_size }) = self.tables.get(1) {
+            if 1usize << log_size < self.public_input.len {
+                return Err("the length table has a row for each position of the text".into());
+            }
+        }
         let want = statement_quantization(&self.tables, self.widths());
         if self.quantization != want {
             return Err(format!(
@@ -171,7 +196,13 @@ impl Commitment {
                 self.quantization
             ));
         }
-        validate_bus_entries(&self.tables, self.public_input.len + self.public_output.len)
+        // The verifier adds each public value, and a padded model's bit for
+        // each position.
+        let bits = if length { self.public_input.len } else { 0 };
+        validate_bus_entries(
+            &self.tables,
+            self.public_input.len + self.public_output.len + bits,
+        )
     }
 }
 
@@ -180,6 +211,7 @@ impl Commitment {
     pub fn widths(&self) -> PublicWidths {
         PublicWidths {
             vocab: self.public_input.vocab,
+            pad: self.public_input.pad,
             input_bits: self.public_input.bits,
             output_bits: self.public_output.bits,
         }
@@ -191,6 +223,8 @@ impl Commitment {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicWidths {
     pub vocab: Option<usize>,
+    /// For a padded model, its padding token.
+    pub pad: Option<usize>,
     pub input_bits: u32,
     pub output_bits: u32,
 }
@@ -200,6 +234,7 @@ impl PublicWidths {
     pub const fn int8(vocab: Option<usize>) -> Self {
         Self {
             vocab,
+            pad: None,
             input_bits: INT8_BITS,
             output_bits: INT8_BITS,
         }
@@ -310,7 +345,7 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
         TableSpec::Activation { .. } => Some(16),
         TableSpec::Exponential { .. } => Some(17),
         TableSpec::Entries { .. } => Some(18),
-        TableSpec::Input { .. } | TableSpec::Range {} => None,
+        TableSpec::Input { .. } | TableSpec::Length { .. } | TableSpec::Range {} => None,
     }
 }
 
@@ -340,7 +375,7 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     let malformed = |why: &str| {
         Err(format!(
-            "malformed table list ({why}). Tables must be: input; a mac table for each layer \
+            "malformed table list ({why}). Tables must be: input; length, for a padded model; a mac table for each layer \
              proved by rows; the matmul_check tables; the dot_check tables; the scaled_add tables; \
              the product tables; the rotary tables; the softmax tables; the rescale tables; the division tables; the layer_norm \
              tables; the root tables; the add tables; the max_pool tables; the copy tables; the constant \
@@ -351,6 +386,11 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     let [TableSpec::Input { .. }, middle @ .., TableSpec::Range {}] = tables else {
         return malformed("the first table is the input and the last is the range");
     };
+    // A padded model's length table comes second.
+    let (first, middle) = match middle {
+        [TableSpec::Length { .. }, rest @ ..] => (2, rest),
+        _ => (1, middle),
+    };
 
     // Kinds in order, and within a kind, tables in the order of their first
     // operation.
@@ -359,7 +399,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     let mut exponentials = 0u32;
     for table in middle {
         let Some(rank) = kind_rank(table) else {
-            return malformed("an input or range table in the middle");
+            return malformed("an input, length or range table in the middle");
         };
         let ops = table.ops();
         let order = match *table {
@@ -426,8 +466,9 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     let mut entries: Vec<Option<(usize, usize)>> = vec![None; n_ops];
     let mut entries_parts: Vec<u32> = vec![0; n_ops];
     for (index, table) in middle.iter().enumerate() {
-        // The index in the whole list, where the Input table is first.
-        let index = index + 1;
+        // The index in the whole list, where the Input table is first, and a
+        // length table second.
+        let index = index + first;
         for (position, &op) in table.ops().iter().enumerate() {
             let op = op as usize;
             let kind = match *table {
@@ -543,7 +584,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
             // Both of a layer normalization's tables are of one kind: of
             // int8 tensors, or of wide ones.
             (OpKind::LayerNorm, None, None, Some((root, _)))
-                if middle[root - 1].reads_wide() == middle[table - 1].reads_wide() =>
+                if middle[root - first].reads_wide() == middle[table - first].reads_wide() =>
             {
                 (kind, None)
             }
@@ -827,12 +868,14 @@ mod tests {
                 name: "x".into(),
                 len: 8,
                 vocab: None,
+                pad: None,
                 bits: INT8_BITS,
             },
             public_output: PublicTensor {
                 name: "y".into(),
                 len: 8,
                 vocab: None,
+                pad: None,
                 bits: INT8_BITS,
             },
             tables: vec![
@@ -2220,6 +2263,7 @@ mod tests {
                 ops: vec![2],
                 log_size: 5,
                 cols: 4,
+                padded: false,
             },
             rescale_of(&[0, 1], Matmul::Check),
             TableSpec::Division {
@@ -2292,6 +2336,7 @@ mod tests {
                     ops: vec![2],
                     log_size: 5,
                     cols: 0,
+                    padded: false,
                 }
             }),
             // Four limbs are more than the field holds.

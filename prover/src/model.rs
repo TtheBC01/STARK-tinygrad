@@ -38,7 +38,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m25";
+pub const ARITHMETIZER: &str = "stark-tinygrad-air/m26";
 pub const FIELD: &str = "m31";
 /// The spec of a model whose tensors are all int8. Its files are as they
 /// were before spec v1.
@@ -1157,6 +1157,9 @@ pub struct EmbeddingOp {
     pub tokens: usize,
     /// int8, vocabulary by channels, row by row.
     pub rows: Vec<i8>,
+    /// The padding token, in a padded model: the text is the ids before the
+    /// first one, and every id from there on is one. None in another.
+    pub pad: Option<usize>,
 }
 
 impl EmbeddingOp {
@@ -1198,7 +1201,20 @@ impl EmbeddingOp {
             channels,
             tokens,
             rows,
+            pad: None,
         })
+    }
+
+    /// The same embedding in a padded model, whose padding token is `pad`.
+    pub fn with_pad(mut self, pad: usize) -> Result<Self, ModelError> {
+        if pad >= self.vocab {
+            return err(format!(
+                "{}: the padding token {pad} is not in the vocabulary of {}",
+                self.name, self.vocab
+            ));
+        }
+        self.pad = Some(pad);
+        Ok(self)
     }
 
     pub fn n_out(&self) -> usize {
@@ -1543,6 +1559,9 @@ pub struct SoftmaxOp {
     /// None for a softmax over every key. Every query takes at least one.
     /// It is the same for every group.
     pub mask: Option<Vec<u8>>,
+    /// Whether it is padded: it then also leaves out the keys at or after the
+    /// text's length, but each query's own. See [`SoftmaxOp::takes`].
+    pub padded: bool,
 }
 
 /// Entries of a softmax's weight table: one for each distance between two
@@ -1643,7 +1662,49 @@ impl SoftmaxOp {
             layout: DotLayout::for_positions(channels / groups, queries),
             score_cols: keys.min(Self::SCORE_COLS),
             mask: None,
+            padded: false,
         })
+    }
+
+    /// The same softmax, padded. Its queries are its keys, the positions of
+    /// a text, and its mask, if it has one, keeps each query's own key.
+    pub fn with_padding(mut self) -> Result<Self, ModelError> {
+        let name = &self.name;
+        if self.queries != self.keys {
+            return err(format!(
+                "{name}: a padded softmax has a query for each key, not {} for {}",
+                self.queries, self.keys
+            ));
+        }
+        if let Some(query) = (0..self.queries).find(|&q| !self.keeps(q, q)) {
+            return err(format!(
+                "{name}: a padded softmax's mask keeps each query's own key, and not query \
+                 {query}'s"
+            ));
+        }
+        self.padded = true;
+        Ok(self)
+    }
+
+    /// Whether `query` takes `key` in a text of `length` tokens: where the
+    /// mask keeps it, and in a padded softmax where it is before the
+    /// length or is the query's own. A padded softmax must be given the
+    /// length; another ignores it.
+    pub fn takes(&self, query: usize, key: usize, length: Option<usize>) -> bool {
+        if !self.keeps(query, key) {
+            return false;
+        }
+        if !self.padded {
+            return true;
+        }
+        let length = length.expect("a padded softmax is given the text's length");
+        key < length || key == query
+    }
+
+    /// [`Self::takes`] for the score at `index` of the scores tensor.
+    pub fn takes_score(&self, index: usize, length: Option<usize>) -> bool {
+        let (run, key) = (index / self.keys, index % self.keys);
+        self.takes(run % self.queries, key, length)
     }
 
     /// The same softmax over the keys `mask` keeps: queries by keys, row by
@@ -2699,6 +2760,8 @@ pub struct Model {
     /// For a model whose input is token ids, the vocabulary's size. None for
     /// a model whose input is int8.
     vocab: Option<usize>,
+    /// For a padded model, its padding token. None for another.
+    pad: Option<usize>,
 }
 
 impl Model {
@@ -2843,6 +2906,7 @@ impl Model {
                 }
             }
         }
+        let pad = check_padding(&ops, &inputs, &tensor_lens)?;
         let input_name = input_name.to_string();
         Ok(Self {
             ops,
@@ -2851,7 +2915,39 @@ impl Model {
             tensor_bits,
             input_name,
             vocab,
+            pad,
         })
+    }
+
+    /// For a padded model, its padding token. None for another.
+    pub fn pad(&self) -> Option<usize> {
+        self.pad
+    }
+
+    /// The length of the text the input `x` holds, in a padded model: the
+    /// number of ids before the first padding token. None for a model that
+    /// is not padded, and for ids that are not a padded text: a padding
+    /// token first, or another token after one.
+    pub fn text_length(&self, x: &[i64]) -> Option<usize> {
+        text_length(x, self.pad?)
+    }
+
+    /// For each position of a padded model's text, how many cells of its
+    /// softmax tables read the position's bit: every score whose key it is
+    /// and whose mask keeps it, in every group.
+    pub fn length_reads(&self) -> Vec<u32> {
+        let mut reads = vec![0u32; self.n_in()];
+        for op in &self.ops {
+            let Op::Softmax(softmax) = op else { continue };
+            for query in 0..softmax.queries {
+                for (key, count) in reads.iter_mut().enumerate().take(softmax.keys) {
+                    if softmax.keeps(query, key) {
+                        *count += softmax.groups as u32;
+                    }
+                }
+            }
+        }
+        reads
     }
 
     /// The width of tensor `t`: 8 for int8, 9 to 16 for a wide tensor.
@@ -2924,6 +3020,7 @@ impl Model {
     pub fn widths(&self) -> crate::commitment::PublicWidths {
         crate::commitment::PublicWidths {
             vocab: self.vocab,
+            pad: self.pad,
             input_bits: self.input_bits(),
             output_bits: self.output_bits(),
         }
@@ -3013,6 +3110,105 @@ impl Model {
     }
 }
 
+/// The length of a padded text of token ids whose padding token is `pad`:
+/// the number of ids before the first padding token. None where the first id
+/// is the padding token, or another follows one.
+pub fn text_length(ids: &[i64], pad: usize) -> Option<usize> {
+    let pad = pad as i64;
+    let length = ids.iter().position(|&id| id == pad).unwrap_or(ids.len());
+    (length >= 1 && ids[length..].iter().all(|&id| id == pad)).then_some(length)
+}
+
+/// The padding token of a padded model, after checking that the model may
+/// be padded: its embeddings have the token, every softmax is padded over the
+/// text's positions, and nothing else mixes positions, so that the outputs at
+/// the text's positions are what the model gives for the text alone. A model
+/// that is not padded has no padded softmax.
+fn check_padding(
+    ops: &[Op],
+    inputs: &[Vec<usize>],
+    tensor_lens: &[usize],
+) -> Result<Option<usize>, ModelError> {
+    let mut pad = None;
+    let mut tokens = 0;
+    for op in ops {
+        if let Op::Embedding(embedding) = op {
+            if pad.is_some() && pad != embedding.pad {
+                return err("every embedding of a model has the same padding token");
+            }
+            pad = embedding.pad;
+            tokens = embedding.tokens;
+        }
+    }
+    let Some(pad) = pad else {
+        if let Some(op) = ops
+            .iter()
+            .find(|op| matches!(op, Op::Softmax(s) if s.padded))
+        {
+            return err(format!(
+                "{}: a softmax is padded only in a model whose embedding has a padding token",
+                op.name()
+            ));
+        }
+        return Ok(None);
+    };
+    for (k, op) in ops.iter().enumerate() {
+        let name = op.name();
+        let mixes = |why: &str| {
+            err(format!(
+                "{name}: in a padded model positions meet only in attention, and {why}"
+            ))
+        };
+        match op {
+            Op::Softmax(softmax) if !softmax.padded => {
+                return err(format!("{name}: a padded model's softmaxes are all padded"));
+            }
+            Op::Softmax(softmax) if softmax.keys != tokens => {
+                return err(format!(
+                    "{name}: a padded softmax is over the text's {tokens} positions, not {}",
+                    softmax.keys
+                ));
+            }
+            Op::Dot(_) => {
+                // Read by softmaxes alone, as their scores.
+                let read_otherwise = ops.iter().zip(inputs).any(|(reader, read)| {
+                    read.iter().enumerate().any(|(which, &t)| {
+                        t == k + 1 && !(matches!(reader, Op::Softmax(_)) && which == 0)
+                    })
+                });
+                if read_otherwise || k + 1 == ops.len() {
+                    return mixes("a channel dot's scores are read by softmaxes alone");
+                }
+            }
+            Op::Linear(linear) => match &linear.conv {
+                Some(conv)
+                    if conv.kernel == [1, 1]
+                        && conv.stride == [1, 1]
+                        && conv.padding == [0, 0]
+                        && conv.h * conv.w == tokens => {}
+                Some(_) => return mixes("its convolutions are 1 x 1, of a stride of 1"),
+                None => return mixes("a dense layer mixes them"),
+            },
+            Op::MaxPool(_) => return mixes("a pooling mixes them"),
+            Op::Copy(copy) => {
+                // Each element is from one at the same position.
+                let lens = inputs[k].iter().map(|&t| tensor_lens[t]);
+                let whole = lens.chain([op.n_out()]).all(|n| n % tokens == 0);
+                let kept = copy
+                    .sources
+                    .iter()
+                    .enumerate()
+                    .all(|(at, &(_, from))| at % tokens == from % tokens);
+                if !whole || !kept {
+                    return mixes("a join or a part keeps each element's position");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(pad))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelJson {
@@ -3096,6 +3292,9 @@ enum OperationJson {
         name: String,
         input: String,
         output: String,
+        /// The padding token, in a padded model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pad: Option<usize>,
     },
     MaxPool2d {
         name: String,
@@ -3123,6 +3322,9 @@ enum OperationJson {
         /// Whether `weights.npz` holds a mask for it.
         #[serde(default)]
         mask: bool,
+        /// Whether it is padded, in a padded model.
+        #[serde(default)]
+        padded: bool,
     },
     LayerNorm {
         name: String,
@@ -3573,6 +3775,7 @@ impl Model {
                     name,
                     input,
                     output,
+                    pad,
                 } => {
                     let &[tokens] = shape_of(input)? else {
                         return err(format!("{name}: an embedding reads ids of shape (tokens,)"));
@@ -3584,10 +3787,12 @@ impl Model {
                         ));
                     };
                     let rows = rows.data.iter().map(|&v| v as i8).collect();
-                    ops.push(
-                        EmbeddingOp::new(name, input, output, [vocab, channels], tokens, rows)?
-                            .into(),
-                    );
+                    let mut embedding =
+                        EmbeddingOp::new(name, input, output, [vocab, channels], tokens, rows)?;
+                    if let Some(pad) = *pad {
+                        embedding = embedding.with_pad(pad)?;
+                    }
+                    ops.push(embedding.into());
                     output_shapes.push(vec![channels, 1, tokens]);
                 }
                 OperationJson::Rotary {
@@ -3714,6 +3919,7 @@ impl Model {
                     weights: exponential,
                     table,
                     mask,
+                    padded,
                 } => {
                     let sides = [shape_of(scores)?, shape_of(values)?, shape_of(output)?];
                     let [&[groups, queries, keys], &[channels, h, w], &[_, oh, ow]] = sides else {
@@ -3756,6 +3962,9 @@ impl Model {
                         }
                         softmax =
                             softmax.with_mask(mask.data.iter().map(|&m| m as u8).collect())?;
+                    }
+                    if *padded {
+                        softmax = softmax.with_padding()?;
                     }
                     ops.push(softmax.into());
                     output_shapes.push(vec![channels, oh, ow]);
@@ -4194,6 +4403,12 @@ impl LayerWitness {
     /// it reads, in the order it reads them. Each must be of the width the
     /// operation reads.
     pub fn honest<T: Copy + Into<i64>>(op: &Op, inputs: &[&[T]]) -> Self {
+        Self::honest_in(op, inputs, None)
+    }
+
+    /// [`Self::honest`] in a padded model, whose text is `length` tokens: a
+    /// padded softmax needs it.
+    pub fn honest_in<T: Copy + Into<i64>>(op: &Op, inputs: &[&[T]], length: Option<usize>) -> Self {
         let wide: Vec<Vec<i64>> = inputs
             .iter()
             .map(|input| input.iter().map(|&v| v.into()).collect())
@@ -4245,7 +4460,8 @@ impl LayerWitness {
                     .enumerate()
                     .map(|(run, row)| {
                         let query = run % softmax.queries;
-                        let kept = || (0..softmax.keys).filter(move |&j| softmax.keeps(query, j));
+                        let kept =
+                            || (0..softmax.keys).filter(move |&j| softmax.takes(query, j, length));
                         let max = kept().map(|j| row[j]).max().expect("a query keeps a key");
                         let arg = kept().find(|&j| row[j] == max).unwrap();
                         (max as i64, arg as i64)
@@ -4255,7 +4471,7 @@ impl LayerWitness {
                     .iter()
                     .enumerate()
                     .map(|(at, &s)| {
-                        if !softmax.keeps_score(at) {
+                        if !softmax.takes_score(at, length) {
                             return 0;
                         }
                         let distance = max[at / softmax.keys] - s as i64;
@@ -4323,6 +4539,7 @@ impl ModelWitness {
         given: &[LayerWitness],
     ) -> Self {
         assert_eq!(given.len(), from);
+        let length = model.text_length(&x);
         let mut tensors: Vec<Vec<i64>> = vec![x.clone()];
         let mut layers = given.to_vec();
         tensors.extend(given.iter().map(|layer| layer.y.clone()));
@@ -4338,7 +4555,7 @@ impl ModelWitness {
                         .iter()
                         .map(|&t| tensors[t].as_slice())
                         .collect();
-                    LayerWitness::honest(op, &inputs)
+                    LayerWitness::honest_in(op, &inputs, length)
                 }
             };
             tensors.push(layer.y.clone());

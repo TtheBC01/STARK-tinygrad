@@ -25,10 +25,11 @@ use stwo::prover::{
 use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 use crate::air::{
-    add_distance_plan, bus, components, division_limb_plan, index_column_name, real_column_name,
-    rescale_limb_plans, weight_column_name, Bus, Challenges, CheckPowers, CheckShape, LimbPlan,
-    Side, TableSpec, ENTRIES_LOG_PART, LOG_BYTE_TABLE, ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN,
-    ROOT_DISTANCE_PLAN, ROOT_PLAN, ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET, ROOT_SUM_PLAN,
+    add_distance_plan, bus, components, division_limb_plan, index_column_name, own_column_name,
+    real_column_name, rescale_limb_plans, weight_column_name, Bus, Challenges, CheckPowers,
+    CheckShape, LimbPlan, Side, TableSpec, ENTRIES_LOG_PART, LOG_BYTE_TABLE, ROOT_CARRY_OFFSET,
+    ROOT_CARRY_PLAN, ROOT_DISTANCE_PLAN, ROOT_PLAN, ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET,
+    ROOT_SUM_PLAN,
 };
 use crate::commitment::{
     named_parameters, op_places, validate_bus_entries, Commitment, OpInfo, OpPlace, PublicTensor,
@@ -351,7 +352,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut mac = Vec::new();
     let mut checks: Vec<Group<CheckShape>> = Vec::new();
     let mut dots: Vec<Group<CheckShape>> = Vec::new();
-    let mut softmaxes: Vec<Group<u32>> = Vec::new();
+    let mut softmaxes: Vec<Group<(u32, bool)>> = Vec::new();
     let mut norms: Vec<Group<(u32, bool)>> = Vec::new();
     let mut roots: Vec<Group<bool>> = Vec::new();
     let mut divisions: Vec<Group<u32>> = Vec::new();
@@ -425,7 +426,13 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
             }
             Op::Softmax(op) => {
                 let cols = op.score_cols as u32;
-                join(&mut softmaxes, cols, op_id, softmax_rows(op), cap);
+                join(
+                    &mut softmaxes,
+                    (cols, op.padded),
+                    op_id,
+                    softmax_rows(op),
+                    cap,
+                );
                 join(&mut dots, op.shape(), op_id, main_rows, cap);
                 let limbs = softmax_limbs(op.keys);
                 join(&mut divisions, limbs, op_id, rescale_rows, cap);
@@ -443,6 +450,12 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut tables = vec![TableSpec::Input {
         log_size: log_table_size(model.n_in()),
     }];
+    // A padded model's positions, for its padded softmaxes.
+    if softmaxes.iter().any(|group| group.key.1) {
+        tables.push(TableSpec::Length {
+            log_size: log_table_size(model.n_in()),
+        });
+    }
     tables.extend(mac);
     tables.extend(checks.into_iter().map(|group| TableSpec::MatmulCheck {
         ops: group.ops,
@@ -479,7 +492,8 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     tables.extend(softmaxes.into_iter().map(|group| TableSpec::Softmax {
         ops: group.ops,
         log_size: log_table_size(group.rows),
-        cols: group.key,
+        cols: group.key.0,
+        padded: group.key.1,
     }));
     tables.extend(rescales.into_iter().map(|group| {
         let (matmul, shift, q_bits, bits) = group.key;
@@ -994,6 +1008,10 @@ fn softmax_columns(op: &SoftmaxOp, len: usize) -> Vec<(String, Vec<M31>)> {
     let (mut idx, mut keep, mut uses, mut run_number) =
         (zeros(len), zeros(len), zeros(len), zeros(len));
     let mut real = vec![zeros(len); op.score_cols];
+    // A padded table's: the key of a row's first cell, and where a cell's
+    // key is its query's own.
+    let mut first_key = zeros(len);
+    let mut own = vec![zeros(len); op.score_cols];
     for run in 0..op.runs() {
         for c in 0..rows {
             let row = run * rows + c;
@@ -1005,9 +1023,13 @@ fn softmax_columns(op: &SoftmaxOp, len: usize) -> Vec<(String, Vec<M31>)> {
             }
             // A cell holds a score if the run has one there and the mask
             // keeps it.
+            first_key[row] = M31::from(c * op.score_cols);
             for (t, column) in real.iter_mut().enumerate() {
                 let key = c * op.score_cols + t;
-                column[row] = m31((key < op.keys && op.keeps(run % op.queries, key)) as u32);
+                let query = run % op.queries;
+                let kept = key < op.keys && op.keeps(query, key);
+                column[row] = m31(kept as u32);
+                own[t][row] = m31((kept && key == query) as u32);
             }
         }
     }
@@ -1022,6 +1044,14 @@ fn softmax_columns(op: &SoftmaxOp, len: usize) -> Vec<(String, Vec<M31>)> {
             .enumerate()
             .map(|(t, column)| (real_column_name(t as u32), column)),
     );
+    if op.padded {
+        columns.push(named("key", first_key));
+        columns.extend(
+            own.into_iter()
+                .enumerate()
+                .map(|(t, column)| (own_column_name(t as u32), column)),
+        );
+    }
     columns
 }
 
@@ -1170,6 +1200,17 @@ impl Preprocessed {
                     // the operations that read it.
                     TableSpec::Input { log_size } => {
                         element_columns(model.n_in(), 1 << log_size, &model.read_counts(0))
+                    }
+                    // A position's bit is read once for each padded cell
+                    // whose key it is.
+                    TableSpec::Length { log_size } => {
+                        let (n, len) = (model.n_in(), 1 << log_size);
+                        let reads = model.length_reads();
+                        vec![
+                            named("position", padded((0..n).map(M31::from), len)),
+                            named("is_real", padded((0..n).map(|_| m31(1)), len)),
+                            named("reads", padded(reads.iter().map(|&c| m31(c)), len)),
+                        ]
                     }
                     TableSpec::Activation { id, .. } => {
                         let first = &model.ops[layout.activation_first[id as usize]];
@@ -1597,6 +1638,10 @@ pub struct SoftmaxTrace {
     /// The selected scores and the weights of a run so far.
     pub count: Vec<M31>,
     pub total: Vec<M31>,
+    /// A padded softmax's, for each cell: its key's bit, and whether it takes
+    /// part. Empty for another.
+    pub live: Vec<Vec<M31>>,
+    pub on: Vec<Vec<M31>>,
 }
 
 /// The witness columns of a division table, in row order.
@@ -1686,6 +1731,9 @@ pub struct LayerTrace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Traces {
     pub input_value: Vec<M31>,
+    /// A padded model's length table: each position's bit. Empty for
+    /// another model.
+    pub length_bits: Vec<M31>,
     pub layers: Vec<LayerTrace>,
     pub range_mult: Vec<M31>,
 }
@@ -1812,9 +1860,12 @@ impl SoftmaxTrace {
         for row in 0..rows {
             for (t, (score, weight)) in self.score.iter().zip(&self.weight).enumerate() {
                 // A cell with no score, or one the mask drops, looks nothing
-                // up.
+                // up; nor, in a padded softmax, does one that is off.
                 let key = row % run_rows * op.score_cols + t;
                 if key >= op.keys || !op.keeps(row / run_rows % op.queries, key) {
+                    continue;
+                }
+                if op.padded && self.on[t][row] != m31(1) {
                     continue;
                 }
                 let distance = (self.max[row] - score[row]).0 as usize;
@@ -2264,9 +2315,11 @@ fn softmax_trace(
     values: &[i64],
     hints: &crate::model::LayerWitness,
     [softmax_len, dot_len, division_len]: [usize; 3],
+    length: Option<usize>,
 ) -> LayerTrace {
     let rows = op.keys.div_ceil(op.score_cols);
     let blank = || vec![zeros(softmax_len); op.score_cols];
+    let padded_blank = || if op.padded { blank() } else { vec![] };
     let mut softmax = SoftmaxTrace {
         score: blank(),
         weight: blank(),
@@ -2274,6 +2327,8 @@ fn softmax_trace(
         max: zeros(softmax_len),
         count: zeros(softmax_len),
         total: zeros(softmax_len),
+        live: padded_blank(),
+        on: padded_blank(),
     };
     for run in 0..op.runs() {
         let (mut count, mut total) = (M31::zero(), M31::zero());
@@ -2286,10 +2341,19 @@ fn softmax_trace(
                 softmax.score[t][row] = felt(scores[at]);
                 softmax.weight[t][row] = felt(hints.weight[at]);
                 softmax.selector[t][row] = m31(selected as u32);
-                // Added up as the constraints add them: over the keys the
-                // mask keeps.
-                if op.keeps(run % op.queries, key) {
+                let query = run % op.queries;
+                if op.padded {
+                    let length = length.expect("a padded softmax is given the text's length");
+                    softmax.live[t][row] = m31((key < length) as u32);
+                    softmax.on[t][row] = m31(op.takes(query, key, Some(length)) as u32);
+                }
+                // Added up as the constraints add them: the count over the
+                // keys that take part, the total over those the mask keeps,
+                // of which those that do not take part weigh 0.
+                if op.takes(query, key, length.or(Some(op.keys))) {
                     count += m31(selected as u32);
+                }
+                if op.keeps(query, key) {
                     total += felt(hints.weight[at]);
                 }
             }
@@ -2456,6 +2520,26 @@ fn build_traces_on(
     model: &Model,
     witness: &ModelWitness,
     threads: usize,
+) -> Result<Traces, ModelError> {
+    // A padded model's text: its ids before the padding token.
+    let length = model.text_length(&witness.x);
+    if model.pad().is_some() && length.is_none() {
+        return Err(ModelError(
+            "a padded model's input is a text of at least one token, then its padding token to \
+             the end"
+                .into(),
+        ));
+    }
+    build_traces_at(model, witness, threads, length)
+}
+
+/// [`build_traces_on`] for a text of `length` tokens, whatever the input's
+/// ids say: a test's way to a proof of another length.
+fn build_traces_at(
+    model: &Model,
+    witness: &ModelWitness,
+    threads: usize,
+    length: Option<usize>,
 ) -> Result<Traces, ModelError> {
     let mismatch = |what: String, len: usize, want: usize| {
         ModelError(format!(
@@ -2646,16 +2730,25 @@ fn build_traces_on(
                         layout.main(k).len,
                         layout.rescale(k).len,
                     ],
+                    length,
                 ),
             }
         },
     );
 
+    let length_bits = match (tables.get(1), length) {
+        (Some(TableSpec::Length { log_size }), Some(length)) => padded(
+            (0..model.n_in()).map(|p| m31((p < length) as u32)),
+            1 << log_size,
+        ),
+        _ => vec![],
+    };
     let mut traces = Traces {
         input_value: padded(
             witness.x.iter().map(|&v| felt(v)),
             1 << tables[0].log_size(),
         ),
+        length_bits,
         layers,
         range_mult: zeros(BYTE_TABLE_ROWS),
     };
@@ -3104,6 +3197,7 @@ fn main_columns<'a>(
     let layer = |op: usize| &traces.layers[op];
     match *spec {
         TableSpec::Input { .. } => vec![Cow::Borrowed(traces.input_value.as_slice())],
+        TableSpec::Length { .. } => vec![Cow::Borrowed(traces.length_bits.as_slice())],
         TableSpec::Mac { .. } => vec![
             across(blocks, |op| &layer(op).mac_x),
             across(blocks, |op| &layer(op).mac_acc),
@@ -3116,9 +3210,9 @@ fn main_columns<'a>(
             let b = (0..b_cols as usize).map(|t| across(blocks, move |op| &layer(op).dot_b[t]));
             a.chain(b).collect()
         }
-        TableSpec::Softmax { cols, .. } => {
+        TableSpec::Softmax { cols, padded, .. } => {
             let cols = cols as usize;
-            let mut columns = Vec::with_capacity(3 * cols + 3);
+            let mut columns = Vec::with_capacity(5 * cols + 3);
             columns
                 .extend((0..cols).map(|t| across(blocks, move |op| &layer(op).softmax.score[t])));
             columns
@@ -3129,6 +3223,13 @@ fn main_columns<'a>(
             columns.push(across(blocks, |op| &layer(op).softmax.max));
             columns.push(across(blocks, |op| &layer(op).softmax.count));
             columns.push(across(blocks, |op| &layer(op).softmax.total));
+            if padded {
+                columns.extend(
+                    (0..cols).map(|t| across(blocks, move |op| &layer(op).softmax.live[t])),
+                );
+                columns
+                    .extend((0..cols).map(|t| across(blocks, move |op| &layer(op).softmax.on[t])));
+            }
             columns
         }
         TableSpec::LayerNorm {
@@ -3562,15 +3663,35 @@ fn bus_entries(
             ));
             entries
         }
-        TableSpec::Softmax { cols, .. } => {
+        TableSpec::Length { .. } => vec![
+            Entry::new(
+                read(pre.col("is_real")),
+                konst(bus::LENGTH),
+                pre.col("position"),
+                &main[0],
+            ),
+            Entry::new(
+                emit(pre.col("reads")),
+                konst(bus::LIVE),
+                pre.col("position"),
+                &main[0],
+            ),
+        ],
+        TableSpec::Softmax { cols, padded, .. } => {
             // The order of `main_columns`.
             let cols = cols as usize;
             let (score, weight) = (&main[..cols], &main[cols..2 * cols]);
             let (max, total) = (&main[3 * cols], &main[3 * cols + 2]);
-            assert_eq!(main.len(), 3 * cols + 3);
-            let mut entries = Vec::with_capacity(3 * cols + 1);
+            let (live, on) = match padded {
+                true => (&main[3 * cols + 3..4 * cols + 3], &main[4 * cols + 3..]),
+                false => (&main[..0], &main[..0]),
+            };
+            assert_eq!(main.len(), if padded { 5 * cols + 3 } else { 3 * cols + 3 });
+            let mut entries = Vec::with_capacity(4 * cols + 1);
             for t in 0..cols {
                 let real = pre.col(&real_column_name(t as u32));
+                // A padded cell looks its weight up where it takes part.
+                let looks = if padded { &on[t][..] } else { real };
                 let index: Vec<M31> = pre.col("idx").iter().map(|&i| i + M31::from(t)).collect();
                 let distance: Vec<M31> = max
                     .iter()
@@ -3580,13 +3701,17 @@ fn bus_entries(
                 entries.extend([
                     Entry::new(read(real), col(pre.col("src")), &index, &score[t]),
                     Entry::new(
-                        read(real),
+                        read(looks),
                         col(pre.col("exponential")),
                         &distance,
                         &weight[t],
                     ),
                     Entry::new(emit(real), col(pre.col("weight_bus")), &index, &weight[t]),
                 ]);
+                if padded {
+                    let key: Vec<M31> = pre.col("key").iter().map(|&k| k + M31::from(t)).collect();
+                    entries.push(Entry::new(read(real), konst(bus::LIVE), &key, &live[t]));
+                }
             }
             entries.push(Entry::new(
                 emit(pre.col("uses")),
@@ -3864,7 +3989,11 @@ impl<'a> ModelProver<'a> {
         check_provable(model)?;
         let tables = table_specs(model);
         // Checked again with the commitment. Here it comes before the work.
-        validate_bus_entries(&tables, model.n_in() + model.n_out())?;
+        let bits = match tables.get(1) {
+            Some(TableSpec::Length { .. }) => model.n_in(),
+            _ => 0,
+        };
+        validate_bus_entries(&tables, model.n_in() + model.n_out() + bits)?;
         let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
         let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
         let layout = Layout::new(model, &tables);
@@ -3925,12 +4054,14 @@ impl<'a> ModelProver<'a> {
                 name: self.model.input_name().into(),
                 len: self.model.n_in(),
                 vocab: self.model.vocab(),
+                pad: self.model.pad(),
                 bits: self.model.input_bits(),
             },
             public_output: PublicTensor {
                 name: self.model.output_name().into(),
                 len: self.model.n_out(),
                 vocab: None,
+                pad: None,
                 bits: self.model.output_bits(),
             },
             tables: self.tables.clone(),
@@ -12518,6 +12649,518 @@ mod tests {
         out
     }
 
+    // ---- padding ---------------------------------------------------------------
+
+    /// A padded model's padding token, of the vocabulary of [`VOCAB`].
+    const PAD: usize = 0;
+
+    /// Weights that are all at least 1, so that a key given no weight where
+    /// it takes part cannot pass for one whose distance weighs nothing.
+    fn positive_weights() -> Vec<u8> {
+        (0..256).map(|d| (255 - d).max(1) as u8).collect()
+    }
+
+    /// Attention over a padded text of `tokens` positions: an embedding of
+    /// four channels with a padding token, queries, keys and values by 1 x 1
+    /// convolutions, the scores by a channel dot in two groups, and a padded
+    /// softmax over the keys `mask` keeps. The softmax is operation 5, its
+    /// scores tensor 5 and its values tensor 4. The weights do not depend on
+    /// `tokens`, so the same seed gives the same model for any length.
+    fn padded_model(seed: u64, tokens: usize, mask: Option<Vec<u8>>, padded: bool) -> Model {
+        Model::new(padded_ops(seed, tokens, mask, padded)).unwrap()
+    }
+
+    /// The operations of [`padded_model`].
+    fn padded_ops(seed: u64, tokens: usize, mask: Option<Vec<u8>>, padded: bool) -> Vec<Op> {
+        let mut rng = Lcg(seed);
+        let rows = embedding_rows(&mut rng, VOCAB, 4);
+        let mut embedding =
+            EmbeddingOp::new("embed", "ids", "e", [VOCAB, 4], tokens, rows).unwrap();
+        if padded {
+            embedding = embedding.with_pad(PAD).unwrap();
+        }
+        let shape = conv_shape(4, [1, tokens], 4, [1, 1], [1, 1], [0, 0]);
+        let q = random_conv(&mut rng, "q", ("e", "qs"), shape, 7, identity_table());
+        let k = random_conv(&mut rng, "k", ("e", "ks"), shape, 7, identity_table());
+        let v = random_conv(&mut rng, "v", ("e", "vs"), shape, 7, identity_table());
+        let dot = DotOp::new(
+            "dot",
+            "qs",
+            "ks",
+            "s",
+            4,
+            2,
+            [tokens, tokens],
+            6,
+            identity_table(),
+        )
+        .unwrap();
+        let mut softmax = SoftmaxOp::new(
+            "softmax",
+            ["s", "vs"],
+            "y",
+            4,
+            2,
+            [tokens, tokens],
+            positive_weights(),
+            identity_table(),
+        )
+        .unwrap();
+        if let Some(mask) = mask {
+            softmax = softmax.with_mask(mask).unwrap();
+        }
+        if padded {
+            softmax = softmax.with_padding().unwrap();
+        }
+        vec![
+            embedding.into(),
+            q.into(),
+            k.into(),
+            v.into(),
+            dot.into(),
+            softmax.into(),
+        ]
+    }
+
+    #[test]
+    fn setup_refuses_a_padded_model_that_mixes_positions_otherwise() {
+        let ops = || padded_ops(26, TEXT, None, true);
+        assert!(Model::new(ops()).is_ok());
+        let refused = |ops: Vec<Op>, what: &str| {
+            let result = Model::new(ops);
+            assert!(result.is_err(), "{what} was accepted");
+        };
+        let mut o = ops();
+        if let Op::Softmax(softmax) = &mut o[PADDED_SOFTMAX] {
+            softmax.padded = false;
+        }
+        refused(o, "a softmax that is not padded");
+        let mut o = ops();
+        if let Op::Embedding(embedding) = &mut o[0] {
+            embedding.pad = None;
+        }
+        refused(o, "a padded softmax without a padding token");
+        let mut o = ops();
+        let wider = conv_shape(4, [1, TEXT], 4, [1, 3], [1, 1], [0, 1]);
+        o[1] = random_conv(&mut Lcg(3), "q", ("e", "qs"), wider, 7, identity_table()).into();
+        refused(o, "a convolution three positions wide");
+        let mut o = ops();
+        let window = conv_shape(4, [1, TEXT], 4, [1, 3], [1, 1], [0, 1]);
+        o.push(
+            MaxPoolOp::new("pool", "y", "p", window, identity_table())
+                .unwrap()
+                .into(),
+        );
+        refused(o, "a pooling");
+        let mut o = ops();
+        let mut dense = LinearOp::dense(
+            "fc",
+            4 * TEXT,
+            2,
+            9,
+            vec![1; 8 * TEXT],
+            vec![0; 2],
+            identity_table(),
+        )
+        .unwrap();
+        (dense.input, dense.output) = ("y".into(), "z".into());
+        o.push(dense.into());
+        refused(o, "a dense layer");
+        // A part that moves positions is refused. A join of whole tensors
+        // keeps each element at a copy of its position, which is all the
+        // prover needs; the Python refuses a join along the positions too.
+        let mut o = ops();
+        let take = CopyOp::take("part", "y", [4, TEXT], "p", Axis::Positions, 1..TEXT);
+        o.push(take.unwrap().into());
+        refused(o, "a part that moves the positions");
+        let both = [("y", 4, TEXT), ("y", 4, TEXT)];
+        for axis in [Axis::Channels, Axis::Positions] {
+            let mut o = ops();
+            o.push(CopyOp::concat("join", &both, "j", axis).unwrap().into());
+            assert!(
+                Model::new(o).is_ok(),
+                "a join along {axis:?} keeps each position"
+            );
+        }
+        let mut o = ops();
+        o.truncate(PADDED_SOFTMAX);
+        o.remove(3);
+        refused(o, "a channel dot's scores read by no softmax");
+        // A mask that leaves out a query's own key cannot be padded.
+        let others: Vec<u8> = (0..TEXT * TEXT)
+            .map(|at| (at % TEXT != at / TEXT) as u8)
+            .collect();
+        let Op::Softmax(softmax) = &ops()[PADDED_SOFTMAX] else {
+            unreachable!()
+        };
+        let mut plain = softmax.clone();
+        plain.padded = false;
+        assert!(plain.with_mask(others).unwrap().with_padding().is_err());
+    }
+
+    const TEXT: usize = 6;
+    const PADDED_SOFTMAX: usize = 5;
+
+    /// The first `length` of `TEXT` ids, then the padding token.
+    fn padded_ids(seed: u64, length: usize) -> Vec<i64> {
+        let mut rng = Lcg(seed);
+        (0..TEXT)
+            .map(|p| match p < length {
+                true => 1 + (rng.next() % (VOCAB as u64 - 1)) as i64,
+                false => PAD as i64,
+            })
+            .collect()
+    }
+
+    /// Keys at most two away from each query, of `tokens`.
+    fn window(tokens: usize) -> Vec<u8> {
+        (0..tokens)
+            .flat_map(|q| (0..tokens).map(move |k| (q.abs_diff(k) <= 2) as u8))
+            .collect()
+    }
+
+    fn padded_attention(length: usize, mask: Option<Vec<u8>>) -> Fixture {
+        fixture_of_ids(
+            padded_model(26, TEXT, mask, true),
+            padded_ids(length as u64, length),
+        )
+    }
+
+    /// The witness of the same ids with the padded softmax's rule for a text
+    /// of `length`, and what follows it, as a prover who claims another
+    /// length would have it.
+    fn witness_for_length(f: &Fixture, length: usize) -> ModelWitness {
+        let inputs: Vec<&[i64]> = f
+            .model
+            .inputs(PADDED_SOFTMAX)
+            .iter()
+            .map(|&t| f.witness.tensor(t))
+            .collect();
+        let mut layers = f.witness.layers[..PADDED_SOFTMAX].to_vec();
+        layers.push(LayerWitness::honest_in(
+            &f.model.ops[PADDED_SOFTMAX],
+            &inputs,
+            Some(length),
+        ));
+        ModelWitness::honest_from_input(&f.model, f.witness.x.clone(), layers.len(), &layers)
+    }
+
+    #[test]
+    fn honest_padded_softmaxes_verify_and_give_the_text_alone() {
+        for mask in [None, Some(window(TEXT))] {
+            for length in 1..=TEXT {
+                let f = padded_attention(length, mask.clone());
+                assert_eq!(f.commitment.public_input.pad, Some(PAD));
+                assert!(
+                    f.commitment.tables[1].is_length(),
+                    "{:?}",
+                    f.commitment.tables
+                );
+                let outcome = f.attempt(&f.io, &f.traces);
+                assert!(matches!(outcome, Accepted), "{length}: {outcome:?}");
+                // The text's positions are what the model gives for the text
+                // alone, as a model of `length` tokens that is not padded.
+                let alone_mask = mask.as_ref().map(|_| window(length));
+                let alone = padded_model(26, length, alone_mask, false);
+                let ids = &f.witness.x[..length];
+                let want = ModelWitness::honest_ids(&alone, ids);
+                let (got, want) = (f.witness.tensor(6), want.tensor(6));
+                for channel in 0..4 {
+                    assert_eq!(
+                        got[channel * TEXT..][..length],
+                        want[channel * length..][..length],
+                        "{length}, channel {channel}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_padded_softmax_differs_from_one_over_every_key() {
+        // The padding matters: the softmax over every key gives another
+        // output for a short text.
+        let f = padded_attention(2, None);
+        let every = witness_for_length(&f, TEXT);
+        assert_ne!(
+            every.layers[PADDED_SOFTMAX].y,
+            f.witness.layers[PADDED_SOFTMAX].y
+        );
+    }
+
+    #[test]
+    fn a_key_past_the_text_given_a_weight_is_refused() {
+        let f = padded_attention(3, None);
+        // Every key weighed, as a softmax over the whole text would: the
+        // cells past the text are off and must weigh 0.
+        let witness = witness_for_length(&f, TEXT);
+        let traces = build_traces(&f.model, &witness).unwrap();
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(!matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_key_of_the_text_given_no_weight_is_rejected() {
+        let f = padded_attention(4, None);
+        // Key 3 left out, as a text of three tokens would: the cells of key
+        // 3 are on, and look up a weight of 0, which no distance has.
+        let witness = witness_for_length(&f, 3);
+        let traces = build_traces(&f.model, &witness).unwrap();
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(!matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    /// Traces of `witness` whose cells take part as a text of `claimed`
+    /// tokens' would, while each key's bit, and the length table's, stay
+    /// those of the ids: a prover who sets `on` as it likes.
+    fn traces_with_cells_of(f: &Fixture, witness: &ModelWitness, claimed: usize) -> Traces {
+        let mut traces = build_traces_at(&f.model, witness, 1, Some(claimed)).unwrap();
+        traces.length_bits = f.traces.length_bits.clone();
+        traces.layers[PADDED_SOFTMAX].softmax.live =
+            f.traces.layers[PADDED_SOFTMAX].softmax.live.clone();
+        traces
+    }
+
+    #[test]
+    fn cells_that_take_part_against_their_keys_bits_are_refused() {
+        // Every key weighed, with every cell on: the keys past the text are
+        // on though their bits are 0.
+        let f = padded_attention(3, None);
+        let witness = witness_for_length(&f, TEXT);
+        let traces = traces_with_cells_of(&f, &witness, TEXT);
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+        // Key 3 of a text of four left out, its cells off though its bit
+        // is 1.
+        let f = padded_attention(4, None);
+        let witness = witness_for_length(&f, 3);
+        let traces = traces_with_cells_of(&f, &witness, 3);
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(matches!(outcome, Refused), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_largest_score_past_the_text_is_refused() {
+        // The largest score of every key the mask keeps, a padded one where it
+        // is larger than the text's, with the text's keys weighed from it.
+        let mut tried = 0;
+        for length in 1..TEXT {
+            let f = padded_attention(length, None);
+            let Op::Softmax(op) = &f.model.ops[PADDED_SOFTMAX] else {
+                unreachable!()
+            };
+            let (scores, values) = (f.witness.tensor(5), f.witness.tensor(4));
+            let (max, arg): (Vec<i64>, Vec<i64>) = scores
+                .chunks_exact(op.keys)
+                .map(|row| {
+                    let max = *row.iter().max().unwrap();
+                    (max, row.iter().position(|&s| s == max).unwrap() as i64)
+                })
+                .unzip();
+            if max == f.witness.layers[PADDED_SOFTMAX].max {
+                continue;
+            }
+            let weight: Vec<i64> = scores
+                .iter()
+                .enumerate()
+                .map(|(at, &s)| match op.takes_score(at, Some(length)) {
+                    true => op.weights[(max[at / op.keys] - s) as usize] as i64,
+                    false => 0,
+                })
+                .collect();
+            let values: Vec<i8> = values.iter().map(|&v| v as i8).collect();
+            let cheat = LayerWitness::from_softmax_weights(op, &values, max, arg, weight);
+            let mut layers = f.witness.layers[..PADDED_SOFTMAX].to_vec();
+            layers.push(cheat);
+            let witness = ModelWitness::honest_from_input(
+                &f.model,
+                f.witness.x.clone(),
+                layers.len(),
+                &layers,
+            );
+            let traces = build_traces(&f.model, &witness).unwrap();
+            let outcome = f.attempt(&witness.public_io(), &traces);
+            assert!(matches!(outcome, Refused), "{length}: {outcome:?}");
+            tried += 1;
+        }
+        assert!(tried > 0);
+    }
+
+    #[test]
+    fn a_commitment_has_the_length_table_and_padded_softmaxes_together() {
+        let f = padded_attention(3, None);
+        assert!(f.commitment.validate().is_ok());
+        let at = f
+            .commitment
+            .tables
+            .iter()
+            .position(TableSpec::is_padded)
+            .unwrap();
+        type Edit = fn(&mut Commitment, usize);
+        let edits: [(&str, Edit); 3] = [
+            ("no padding token", |c, _| c.public_input.pad = None),
+            ("no length table", |c, _| drop(c.tables.remove(1))),
+            ("a softmax table not padded", |c, at| {
+                if let TableSpec::Softmax { padded, .. } = &mut c.tables[at] {
+                    *padded = false;
+                }
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment, at);
+            let error = commitment.validate().unwrap_err();
+            assert!(error.contains("length table"), "{what}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_query_past_the_text_without_its_own_key_is_rejected() {
+        let f = padded_attention(2, None);
+        // The text's keys alone, for every query, by a softmax that is not
+        // padded and whose mask keeps keys 0 and 1.
+        let Op::Softmax(padded) = &f.model.ops[PADDED_SOFTMAX] else {
+            unreachable!()
+        };
+        let mut plain = padded.clone();
+        plain.padded = false;
+        let plain = plain
+            .with_mask((0..TEXT * TEXT).map(|at| (at % TEXT < 2) as u8).collect())
+            .unwrap();
+        let inputs: Vec<&[i64]> = f
+            .model
+            .inputs(PADDED_SOFTMAX)
+            .iter()
+            .map(|&t| f.witness.tensor(t))
+            .collect();
+        let mut layers = f.witness.layers[..PADDED_SOFTMAX].to_vec();
+        layers.push(LayerWitness::honest(&plain.into(), &inputs));
+        let witness =
+            ModelWitness::honest_from_input(&f.model, f.witness.x.clone(), layers.len(), &layers);
+        assert_ne!(
+            witness.layers[PADDED_SOFTMAX].y,
+            f.witness.layers[PADDED_SOFTMAX].y
+        );
+        let traces = build_traces(&f.model, &witness).unwrap();
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(!matches!(outcome, Accepted), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_proof_of_another_length_is_rejected() {
+        // Every column of a text of 4, the length table's bits included, for
+        // ids that say 3: the verifier's bits are of 3.
+        let f = padded_attention(3, None);
+        let witness = witness_for_length(&f, 4);
+        let traces = build_traces_at(&f.model, &witness, 1, Some(4)).unwrap();
+        let outcome = f.attempt(&witness.public_io(), &traces);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // The same with the length table's bits the verifier's: then the
+        // cells' bits are not the length table's.
+        let mut honest_bits = traces.clone();
+        honest_bits.length_bits = f.traces.length_bits.clone();
+        let outcome = f.attempt(&witness.public_io(), &honest_bits);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+        // And the honest columns with one bit of the length table changed.
+        let mut flipped = f.traces.clone();
+        flipped.length_bits[3] = m31(1);
+        let outcome = f.attempt(&f.io, &flipped);
+        assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    #[test]
+    fn ids_that_are_not_a_padded_text_are_refused() {
+        let f = padded_attention(3, None);
+        let proof = f.prove_honest();
+        for ids in [
+            // The padding token first: no text.
+            vec![0, 0, 0, 0, 0, 0],
+            // A token after the padding.
+            vec![5, 6, 0, 7, 0, 0],
+            // Another length: the proof is of 3.
+            vec![5, 6, 7, 8, 0, 0],
+        ] {
+            let mut io = f.io.clone();
+            io.input = ids.clone();
+            let result = verify(&f.commitment, &io, proof.clone());
+            assert!(result.is_err(), "{ids:?}");
+            if ids[0] == 0 || ids[3] == 7 {
+                assert!(
+                    matches!(result, Err(VerifyError::PublicValueRange)),
+                    "{result:?}"
+                );
+            }
+            let witness = ModelWitness::honest_ids(&f.model, &f.witness.x);
+            let mut witness = witness.clone();
+            witness.x = ids.iter().map(|&v| v as i64).collect();
+            if ids[0] == 0 || ids[3] == 7 {
+                assert!(build_traces(&f.model, &witness).is_err(), "{ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_padded_commitment_edited_is_refused() {
+        let f = padded_attention(3, Some(window(TEXT)));
+        let softmax_table = f
+            .commitment
+            .tables
+            .iter()
+            .position(TableSpec::is_padded)
+            .unwrap();
+        type Edit = fn(&mut Commitment, usize);
+        let edits: [(&str, Edit); 5] = [
+            ("no padding token", |c, _| c.public_input.pad = None),
+            ("another padding token", |c, _| c.public_input.pad = Some(5)),
+            ("no length table", |c, _| drop(c.tables.remove(1))),
+            ("a softmax table not padded", |c, at| {
+                if let TableSpec::Softmax { padded, .. } = &mut c.tables[at] {
+                    *padded = false;
+                }
+            }),
+            ("a length table too short", |c, _| {
+                c.tables[1] = TableSpec::Length { log_size: 2 };
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut commitment = f.commitment.clone();
+            edit(&mut commitment, softmax_table);
+            assert_ne!(commitment, f.commitment, "{what}");
+            let result = verify(&commitment, &f.io, f.prove_honest());
+            assert!(result.is_err(), "{what} was accepted");
+        }
+        // A whole text, of no padding token, says the same length whatever
+        // the padding token is: the proof is still of its commitment's.
+        let full = fixture_of_ids(padded_model(26, TEXT, None, true), padded_ids(4, TEXT));
+        let mut other = full.commitment.clone();
+        other.public_input.pad = Some(VOCAB - 1);
+        assert!(!full.io.input.contains(&(VOCAB as i32 - 1)));
+        assert!(verify(&other, &full.io, full.prove_honest()).is_err());
+        // A model that is not padded, given a padding token, is refused too.
+        let plain = fixture_of_ids(padded_model(26, TEXT, None, false), padded_ids(9, TEXT));
+        let mut commitment = plain.commitment.clone();
+        commitment.public_input.pad = Some(PAD);
+        let result = verify(&commitment, &plain.io, plain.prove_honest());
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn a_padded_softmax_table_holds_the_padded_columns() {
+        let f = padded_attention(2, Some(window(TEXT)));
+        let table = f.commitment.tables.iter().find(|t| t.is_padded()).unwrap();
+        let names = table.preprocessed_names();
+        assert!(names.contains(&"key".to_string()) && names.contains(&"own0".to_string()));
+        // Each position's bit is read once for each cell whose key it is.
+        let reads = f.model.length_reads();
+        let Op::Softmax(softmax) = &f.model.ops[PADDED_SOFTMAX] else {
+            unreachable!()
+        };
+        for (key, &count) in reads.iter().enumerate() {
+            let kept = (0..TEXT).filter(|&q| softmax.keeps(q, key)).count();
+            assert_eq!(count as usize, 2 * kept);
+        }
+    }
+
     // ---- masked softmax --------------------------------------------------------
 
     /// Which keys each of the attention's 12 queries takes, of its 5: all but
@@ -13302,7 +13945,8 @@ mod tests {
         };
         let scores: Vec<i64> = scores.iter().map(|&s| s as i64).collect();
         let hints = &witness.layers[SOFTMAX];
-        traces.layers[SOFTMAX] = softmax_trace(&op, &scores, f.witness.tensor(3), hints, lens);
+        traces.layers[SOFTMAX] =
+            softmax_trace(&op, &scores, f.witness.tensor(3), hints, lens, None);
         traces.recount_multiplicities(&f.model);
         let outcome = f.attempt(&witness.public_io(), &traces);
         assert!(sum_check_rejects(&outcome), "{outcome:?}");

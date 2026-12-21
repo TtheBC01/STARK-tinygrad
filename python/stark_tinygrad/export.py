@@ -69,7 +69,7 @@ from .trace import (
 )
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "stark-tinygrad-air/m25"
+ARITHMETIZER = "stark-tinygrad-air/m26"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
