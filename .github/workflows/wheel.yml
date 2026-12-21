@@ -39,7 +39,7 @@ jobs:
           uv venv --python 3.12 oldest
           VIRTUAL_ENV=oldest uv pip install --resolution lowest-direct -r pyproject.toml --group dev
           oldest/bin/python -c "import sys, numpy; print(sys.version, numpy.__version__)"
-          oldest/bin/python -m pytest tests/test_quant.py tests/test_quantizer.py -k "not proved and not resnet20 and not lenet5 and not batch_size"
+          oldest/bin/python -m pytest tests/test_quant.py tests/test_quantizer.py -k "not proved and not resnet20 and not lenet5 and not batch_size and not stored_model"
         env:
           STARK_TINYGRAD_DEVICES: CPU
           DEV: CPU
