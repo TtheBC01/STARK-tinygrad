@@ -15,6 +15,11 @@ of the type, how often the integer model picks the real model's option, as
 `tools/measure_laya.py` does. The chain's first cut is after the embedding
 and its normalization, as `measure.rs` cuts ModernBERT's shape: the
 embedding's table of entries is as large as a block.
+
+With ``--padded`` (`docs/PADDING.md`, step 5) the model is padded and the
+questions are of their own lengths, from `tools/laya_questions.py --natural`.
+``--question`` may name several, by index or as ``shortest``, the type's
+shortest question: each is run and proved under the one commitment.
 """
 
 from __future__ import annotations
@@ -81,7 +86,8 @@ def main() -> None:
     parser.add_argument("work")
     parser.add_argument("out")
     parser.add_argument("--type", default="noul", choices=laya.QUESTION_TYPES)
-    parser.add_argument("--question", type=int, default=0, help="which held-out question of the type")
+    parser.add_argument("--question", default="0", help="which held-out questions of the type: indices, or shortest")
+    parser.add_argument("--padded", action="store_true", help="a padded model, on questions of their own lengths")
     parser.add_argument("--segments", type=int, default=8)
     parser.add_argument("--parameters", default="unreviewed-draft-1")
     parser.add_argument("--agreement", action="store_true")
@@ -91,7 +97,7 @@ def main() -> None:
 
     work = Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
-    result: dict = {"type": args.type, "question": args.question, "parameters": args.parameters}
+    result: dict = {"type": args.type, "parameters": args.parameters, "padded": args.padded}
 
     def save():
         Path(args.out).write_text(json.dumps(result, indent=1))
@@ -107,7 +113,11 @@ def main() -> None:
     with np.load(args.questions) as z:
         pick = z["question_type"] == t
         ids, markers, answers = z["ids"][pick], z["markers"][pick], z["answer"][pick]
-    model = laya.Laya(laya.Config(tokens=ids.shape[1]), args.type)
+        lengths = z["length"][pick] if "length" in z.files else np.full(len(ids), ids.shape[1])
+        pad = int(z["pad"]) if args.padded else None
+    model = laya.Laya(laya.Config(tokens=ids.shape[1], pad=pad), args.type)
+    chosen = [int(np.argmin(lengths)) if q == "shortest" else int(q) for q in args.question.split(",")]
+    result["questions"] = [{"index": q, "length": int(lengths[q])} for q in chosen]
     laya.load_weights(model, weights)
 
     saved = work / "quantized"
@@ -137,49 +147,52 @@ def main() -> None:
         result["agreement"] = {"questions": len(ids), "same option": int(sum(same))}
         lap("agreement", start)
 
-    question = ids[args.question]
-    row = markers[args.question]
-    real = options(model(Tensor(question[None])).numpy(), row)
-    ints = quantized.evaluate(quantized.to_input(question[None]))[0]
-    integer = options(quantized.to_real(ints), row)
-    result["options"] = {
-        "answer": int(answers[args.question]),
-        "real": int(real.argmax()),
-        "real probabilities": [round(float(p), 4) for p in real],
-        "integer": int(integer.argmax()),
-        "integer probabilities": [round(float(p), 4) for p in integer],
-    }
-    save()
-
     cuts = choose_cuts(description, args.segments)
     chain = st.segment(description, cuts=cuts)
     result["chain"] = {
         "segments": len(chain.segments),
         "boundary widths": [part.input_bits for part in chain.segments[1:]],
+        "given the length": [part.padded for part in chain.segments],
     }
-    model_dir, run_dir = work / "model", work / "run"
+    model_dir = work / "model"
     prover = st.Prover()
     start = time.time()
     commitment = st.setup(chain, model_dir, parameters=args.parameters, prover=prover)
     lap("setup", start)
-    start = time.time()
-    y = st.run_chain(chain, quantized.to_input(question), run_dir).numpy().reshape(-1)
-    lap("run the chain", start)
-    assert y.tolist() == ints.reshape(-1).tolist(), "the chain's output is not the model's"
-    start = time.time()
-    proof = st.prove_chain(model_dir, run_dir, prover=prover)
-    lap("prove", start)
-    result["proof bytes"] = proof.stat().st_size
-    result["proof version"] = proof.read_bytes()[4]
-    start = time.time()
-    accepted = st.verify(commitment, public_input=question, public_output=y, proof=proof, prover=prover)
-    lap("verify", start)
-    wrong = y.copy()
-    wrong[0] += 1 if wrong[0] < 100 else -1
-    refused = not st.verify(commitment, public_input=question, public_output=wrong, proof=proof, prover=prover)
-    proved = options(quantized.to_real(y), row)
-    result["verified"] = {"accepted": bool(accepted), "another output refused": refused}
-    result["options"]["proved"] = int(proved.argmax())
+    for entry in result["questions"]:
+        q = entry["index"]
+        question, row = ids[q], markers[q]
+        real = options(model(Tensor(question[None])).numpy(), row)
+        ints = quantized.evaluate(quantized.to_input(question[None]))[0]
+        integer = options(quantized.to_real(ints), row)
+        entry["options"] = {
+            "answer": int(answers[q]),
+            "real": int(real.argmax()),
+            "real probabilities": [round(float(p), 4) for p in real],
+            "integer": int(integer.argmax()),
+            "integer probabilities": [round(float(p), 4) for p in integer],
+        }
+        save()
+        run_dir = work / f"run{q}"
+        start = time.time()
+        y = st.run_chain(chain, quantized.to_input(question), run_dir).numpy().reshape(-1)
+        lap(f"run the chain on {q}", start)
+        assert y.tolist() == ints.reshape(-1).tolist(), "the chain's output is not the model's"
+        start = time.time()
+        proof = st.prove_chain(model_dir, run_dir, prover=prover)
+        lap(f"prove {q}", start)
+        entry["proof bytes"] = proof.stat().st_size
+        entry["proof version"] = proof.read_bytes()[4]
+        start = time.time()
+        accepted = st.verify(commitment, public_input=question, public_output=y, proof=proof, prover=prover)
+        lap(f"verify {q}", start)
+        wrong = y.copy()
+        wrong[0] += 1 if wrong[0] < 100 else -1
+        refused = not st.verify(commitment, public_input=question, public_output=wrong, proof=proof, prover=prover)
+        proved = options(quantized.to_real(y), row)
+        entry["verified"] = {"accepted": bool(accepted), "another output refused": refused}
+        entry["options"]["proved"] = int(proved.argmax())
+        save()
     result["peak of a prover process, GB"] = round(peak_children_gb(), 1)
     save()
     print(json.dumps(result, indent=1))

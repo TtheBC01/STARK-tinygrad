@@ -3,8 +3,9 @@
 Written on 2026-12-20, from a reading of the prover and of Laya's code that day. The owner started
 it the same day and chose that the ids say a text's length (decision 2). Step 1 is
 [built](#step-1-built), step 2 [wrote the constraints down](#the-padded-softmaxs-constraints), and
-step 3 [built them](#step-3-built), and step 4 [made chains of padded models](#step-4-built).
-Where they differ from the plan below, their reports say so.
+step 3 [built them](#step-3-built), step 4 [made chains of padded models](#step-4-built), and
+step 5 is [the exit test](#step-5-the-exit-test). Where they differ from the plan below, their
+reports say so.
 Figures marked as estimates are estimates. It is one of four plans for what Laya still lacks: this
 one, [the second head](SECOND_HEAD.md), [wider attention](WIDER_ATTENTION.md) and
 [long texts](LONG_TEXTS.md).
@@ -268,6 +269,69 @@ results above are of the rerun.
 **Checks**: `cargo fmt` and `cargo clippy -D warnings` are clean, and so is the build without
 default features. The full Rust suite passes: 430 tests, one ignored as before. The full Python
 suite passes: 1,617 tests, 29 skipped as before.
+
+## Step 5, the exit test
+
+On 2026-12-20. The four items:
+
+1. **A small padded encoder**, random weights, with a window and a head, goes from `st.quantize`
+   through `st.segment`, setup, proving and verification at several lengths with one commitment,
+   and gives what `st.evaluate_batch` gives:
+   - as one model, at lengths 5, 12 and 1;
+   - as a chain of four segments, at 7 and 1.
+
+   At the text's positions it gives exactly what the same model gives on the text alone, at every
+   length (`tests/test_padding.py`, and in Rust `prove.rs` and `chain.rs`).
+2. **Laya, padded, at 128 tokens**: on questions of their own lengths it picks the real model's
+   option on 93.2%, 96.2% and 86.4% of yes-or-no, choice and score questions. Those are
+   [step 1's](#step-1-built) figures; the model is the one step 1 measured.
+3. **Two questions of different lengths through Laya's real weights**, proved under one commitment.
+
+   - **The model**: Laya padded at 128 tokens, quantized as in step 1 (the same 149 wide tensors),
+     cut into 8 segments; 7 of them are parts of the text, given its length.
+   - **The questions**: the first held-out yes-or-no question, of 95 tokens, and the type's
+     shortest, of 87 (`tools/prove_laya.py --padded --question 0,shortest`). Neither was chosen
+     because it works.
+
+   | Question | Tokens | Answer | Real model's option, its probability | Proved option | Prove | Proof |
+   | --- | ---: | ---: | --- | ---: | ---: | ---: |
+   | First | 95 | 1 | 1, 0.991 | **1** | 127 s | 17.5 MB |
+   | Shortest | 87 | 0 | 0, 0.985 | **0** | 127 s | 17.5 MB |
+
+   - **Both proofs verify against one `commitment.json`**, and another output is refused for each.
+     Setup took 20 s, and setting up again from the same files gives the same commitment, byte for
+     byte.
+   - **The prover's peak** was 21.0 GB.
+   - **A first try was stopped** by the kernel's out-of-memory killer while proving the second
+     question. My scratch files, on a filesystem held in memory, took 22 GB beside the prover's 21.
+     With old ones removed, both proved.
+
+4. **ModernBERT-large's shape, padded**, with Laya's widths and a text of three quarters of the
+   tokens, measured as milestone 25 measured it unpadded (`measure.rs` with
+   `modernbert:...:wide:padded`; `docs/measurements/padding.jsonl`). Its head is a dense layer at
+   every token in place of the mean, which would mix the positions.
+
+| | 128 tokens, 8 proofs | | 512 tokens, 29 proofs | |
+| --- | ---: | ---: | ---: | ---: |
+| | unpadded | **padded** | unpadded | **padded** |
+| Cells | 6.42 billion | **6.45 billion** | 30.87 billion | **31.48 billion** |
+| Prove | 121 s | **126 s** | 810 s | **820 s** |
+| Peak memory | 19.9 GB | **19.9 GB** | 35.3 GB | **36.2 GB** |
+| Chain proof | 14.2 MB | **14.4 MB** | 70.0 MB | **70.6 MB** |
+| Verify the chain | 0.45 s | **0.46 s** | 4.37 s | **4.40 s** |
+
+At 128 tokens the chain's output is the whole model's. At 512 the comparison is not made, as in
+milestone 25.
+
+**What it costs**: 0.5% more cells at 128 tokens and 2.0% at 512, against step 2's estimates of
+0.75% and 3%. The peak at 512 is 0.9 GB more, at 36.2 GB of the 40 allowed. By kind, on four blocks
+at 128 tokens:
+- the softmax tables grow by 38%, against an estimate of 45%;
+- the length table is 1,024 cells;
+- the rest moves only with the head.
+
+**A short text still costs the commitment's length**: decision 3 proposed commitments at 64, 128,
+256 and 512 tokens. That, and Laya at 512 tokens, is [the plan for long texts](LONG_TEXTS.md).
 
 ## The padded softmax's constraints
 

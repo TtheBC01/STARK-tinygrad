@@ -459,6 +459,50 @@ satisfies the equation in bytes with carries in range has not been searched. Ste
 make redundant. Each of the eight stays, as the design has it. The details are in each step's report in
 [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md).
 
+## Padding
+
+Added on 2026-12-20, for what the plan in [`PADDING.md`](PADDING.md) put in the prover
+(arithmetizer `stark-tinygrad-air/m26`): texts shorter than their commitment's length. It was done
+as each step was built, by the same assistant, in the same way, and is no more independent than the
+rest.
+
+### The constraints
+
+| Part | Why its output is the only one |
+| --- | --- |
+| A position's bit | The verifier finds the length from the public ids, and refuses ids that are not a text then the padding token, before anything else. It gives each position one tuple `(LENGTH, p, L)`, which the length table reads once. So the table's `L` is the verifier's bit, and no constraint is needed. |
+| A cell's bit | Each real cell of a padded softmax table reads `(LIVE, key, l)`, which only the length table emits, as many times as setup counted cells with that key. So `l` is the key's bit. |
+| Whether a cell takes part | `on = real · l + own · (1 − l)`, with `own` preprocessed and set only on a query's own key. With `l` a bit, `on` is the spec's: a key before the text's end, or the query's own. |
+| A cell that does not take part | `(real − on) · weight = 0`: it weighs 0. The total and the dot check, which add every real cell's weight, then add the cells that take part and nothing else. |
+| The largest score | `on` takes `real`'s place where a cell is chosen and as the multiplicity of the exponential lookup, so the largest is of a cell that takes part, and every such cell is within the table's distances of it. |
+| A chain | A segment after the first with a padded softmax states the text's length, which the verifier holds to 1 to the text's positions and binds to the transcript. The chain's verifier finds it from the chain's ids and gives it; a chain's commitment is refused where such a segment's positions are not the ids' number. |
+
+**The statement.** For a padded model: the committed model, on these ids, whose text is the ids
+before the first padding token, gives this output, whose positions past the text mean nothing. Setup
+refuses a padded model in which anything but attention mixes positions, so the outputs at the text's
+positions are the model's on the text alone; a test holds that, exactly, at every length.
+
+### The search for second answers
+
+`tests/test_second_answers.py` gained the padded softmax, before it was built. On 400 runs of a few
+keys, with windows, lengths and queries at random, it writes a run's equations over the field again
+and tries every largest score. None has a second answer with every check in place. Without the
+weight's check, second answers get in on 145 runs. Without `on` as the lookup's multiplicity, or
+without a query's own key, honest runs have no answer, or another than the spec's.
+
+### Removal checks
+
+Each new condition was removed or altered in turn, in the working tree, with the files restored
+after each.
+- **Step 3**: 20 of 20 caught. Three needed sharper tests first: a prover who sets `on` as it likes,
+  a largest score from a key past the text, and the commitment's rules on the length table, which
+  other checks also refuse.
+- **Step 4**: 7 of 8 caught. The one not caught is the length in a segment's transcript. Two lengths
+  inside the text's positions give different bits, so the lookup sum refuses a proof of one checked
+  as another without it. It stays, so that the statement is bound.
+
+The details are in each step's report in [`PADDING.md`](PADDING.md).
+
 ## What was not checked
 
 - **Stwo's cryptography**: FRI over circle codes, its lifting of short columns, and its field

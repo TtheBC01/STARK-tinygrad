@@ -107,6 +107,11 @@
 //!                         convolution that reads a product has random
 //!                         weights of at most 8 in size, so that it fits its
 //!                         bound at that width, as Laya's trained weights do.
+//! modernbert:...:padded, modernbert:...:wide:padded  the same, padded: a
+//!                         text of three quarters of TOKENS, then the padding
+//!                         token, and every softmax padded. Its head is a
+//!                         dense layer to 3 at every token in place of the
+//!                         mean, which would mix the positions.
 //! ```
 //!
 //! The weights are random. Nothing here is a trained model. The `resnet`
@@ -176,6 +181,8 @@ struct Builder {
     ops: Vec<Op>,
     multiplies: u64,
     parameters: u64,
+    /// Whether softmaxes are padded, in a padded model of text.
+    padded: bool,
 }
 
 impl Builder {
@@ -185,6 +192,7 @@ impl Builder {
             ops: Vec::new(),
             multiplies: 0,
             parameters: 0,
+            padded: false,
         }
     }
 
@@ -662,6 +670,10 @@ impl Builder {
                     .expect("a window keeps each query's own key")
             }
         };
+        let op = match self.padded {
+            true => op.with_padding().expect("a softmax of a text over itself"),
+            false => op,
+        };
         self.multiplies += (channels * tokens * tokens) as u64;
         self.ops.push(op.into());
         output
@@ -1124,22 +1136,43 @@ fn build(spec: &str) -> Result<Built, String> {
                      channels each, and the tokens be a power of two"
                 ));
             }
-            let wide = match parts.get(7) {
-                None => false,
-                Some(&"wide") => true,
-                Some(other) => return Err(format!("{spec:?}: {other:?} is not \"wide\"")),
-            };
+            let flags = &parts[7.min(parts.len())..];
+            if flags.iter().any(|flag| !matches!(*flag, "wide" | "padded")) {
+                return Err(format!(
+                    "{spec:?}: {flags:?} are not \"wide\" or \"padded\""
+                ));
+            }
+            let (wide, padded) = (flags.contains(&"wide"), flags.contains(&"padded"));
+            b.padded = padded;
             let at = b.embedding(vocab, width, tokens);
+            if padded {
+                let Some(Op::Embedding(embedding)) = b.ops.pop() else {
+                    unreachable!("the embedding was the last operation")
+                };
+                let embedding = embedding.with_pad(PAD).map_err(|e| format!("{e:?}"))?;
+                b.ops.push(embedding.into());
+            }
             let mut at = b.norm(at, width, tokens);
             for layer in 0..depth {
                 at = b.modern_block(at, layer, width, heads, tokens, inter, wide);
             }
             let stream = if wide && depth > 0 { 16 } else { INT8_BITS };
             at = b.norm_of(at, width, tokens, stream);
-            at = b.mean(at, width, tokens);
-            b.dense(at, width, 3, false);
+            if padded {
+                // A score for each token, as Laya's head has: the mean would
+                // mix the positions.
+                b.per_token(at, (width, 3), tokens, false);
+            } else {
+                at = b.mean(at, width, tokens);
+                b.dense(at, width, 3, false);
+            }
+            let length = tokens * 3 / 4;
             let ids = (0..tokens)
-                .map(|_| (b.rng.next() % vocab as u64) as i64)
+                .map(|p| match (padded, p < length) {
+                    (true, false) => PAD as i64,
+                    (true, true) => 1 + (b.rng.next() % (vocab as u64 - 1)) as i64,
+                    (false, _) => (b.rng.next() % vocab as u64) as i64,
+                })
                 .collect();
             let model = Model::new(b.ops).map_err(|e| format!("{spec:?}: {e:?}"))?;
             return Ok(Built {
@@ -1149,8 +1182,13 @@ fn build(spec: &str) -> Result<Built, String> {
                 parameters: b.parameters,
                 describe: format!(
                     "text encoder of ModernBERT's shape, {depth} blocks, {width} channels, \
-                     {heads} heads, {tokens} tokens, a vocabulary of {vocab}{}",
-                    if wide { ", wide" } else { "" }
+                     {heads} heads, {tokens} tokens, a vocabulary of {vocab}{}{}",
+                    if wide { ", wide" } else { "" },
+                    if padded {
+                        format!(", padded, a text of {length}")
+                    } else {
+                        String::new()
+                    }
                 ),
             });
         }
@@ -1535,6 +1573,9 @@ fn shares(model: &Model, segments: usize, from: usize) -> Result<Vec<usize>, Str
 /// checked against the whole model's, whose witness that holds at once.
 const CHECK_LIMIT: usize = 100_000_000;
 
+/// The padding token of a padded model of text.
+const PAD: usize = 0;
+
 /// The model of `spec` proved as a chain of `segments`: each segment set up,
 /// proved and verified in turn, on the previous one's output. Memory is
 /// measured for each segment from its start. The whole model's weights are
@@ -1550,6 +1591,8 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
     let (n_ops, n_places) = (built.model.ops.len(), places(&built.model).len());
     let activations: usize = (0..=n_ops).map(|t| built.model.tensor_len(t)).sum();
     let cuts = choose_cuts(&built.model, segments)?;
+    // A padded model's text: its ids before the padding token.
+    let text_length = built.model.text_length(&built.input);
     let mut parts: Vec<Vec<Op>> = Vec::new();
     let mut ops = built.model.ops;
     for &end in cuts.iter().rev() {
@@ -1568,11 +1611,21 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         let count = ops.len();
         reset_peak();
         let resident = status_kb("VmRSS:").map(|kb| kb as f64 / 1024.0);
-        // A segment after a wide boundary reads it as wide.
-        let model = Model::reading(ops, input_bits).map_err(|e| format!("a segment: {e:?}"))?;
+        // A segment after a wide boundary reads it as wide. One of a padded
+        // text after the first, with a padded softmax, is given its length.
+        let part_of_text = !ops.iter().any(|op| matches!(op, Op::Embedding(_)))
+            && ops
+                .iter()
+                .any(|op| matches!(op, Op::Softmax(s) if s.padded));
+        let model = match part_of_text {
+            true => Model::part_of_text(ops, input_bits),
+            false => Model::reading(ops, input_bits),
+        }
+        .map_err(|e| format!("a segment: {e:?}"))?;
         input_bits = model.output_bits();
         let start = Instant::now();
-        let witness = ModelWitness::honest_from_input(&model, input.clone(), 0, &[]);
+        let length = model.text_tokens().and(text_length);
+        let witness = ModelWitness::honest_from_text(&model, input.clone(), 0, &[], length);
         let io = witness.public_io();
         let witness_time = start.elapsed();
         let start = Instant::now();
