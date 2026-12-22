@@ -25,9 +25,9 @@ from test_cnn_proof import (
 )
 from tinygrad import Tensor, dtypes
 
-import stark_tinygrad as st
-from stark_tinygrad import quant as Q
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+import tinystark as st
+from tinystark import quant as Q
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
 
 POOL_CASES = [
     # (input shape, kernel, stride, padding)
@@ -454,7 +454,7 @@ def test_the_proved_tensors_are_the_maxima(maxpooled):
 def test_what_setup_writes_for_a_max_pooling(maxpooled):
     p = maxpooled
     commitment = json.loads(p.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m26"
+    assert commitment["arithmetizer"] == "tinystark-air/m26"
     assert [info["kind"] for info in commitment["info"]] == [
         "conv2d",
         "max_pool2d",
@@ -475,7 +475,7 @@ def test_what_setup_writes_for_a_max_pooling(maxpooled):
     assert kinds.index("max_pool") < kinds.index("activation")
     # The description: a type of its own, with its shape and no shift.
     model = json.loads((p.model_dir / "model.json").read_text())
-    assert model["arithmetizer"] == "stark-tinygrad-air/m26"
+    assert model["arithmetizer"] == "tinystark-air/m26"
     described = model["operations"][3]
     assert described == {
         "name": "op3",
@@ -875,7 +875,7 @@ def test_the_layers_of_lenet5_are_proved_from_a_script(
     """The milestone 11 exit test: the layers of LeNet-5, with its two max
     poolings, on a 1 x 32 x 32 image, with nothing hand-written. It runs on
     tinygrad's default backend, as the other example scripts do."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     result = load_lenet5().main(tmp_path, parameters=parameters)
     assert result["accepted"] is True
     description = result["description"]

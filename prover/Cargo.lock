@@ -824,20 +824,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
-name = "stark-tinygrad-prover"
-version = "0.0.0"
-dependencies = [
- "itertools 0.12.1",
- "num-traits",
- "postcard",
- "serde",
- "serde_json",
- "stwo",
- "stwo-constraint-framework",
- "zip",
-]
-
-[[package]]
 name = "starknet-crypto"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -999,6 +985,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tinystark-prover"
+version = "0.0.0"
+dependencies = [
+ "itertools 0.12.1",
+ "num-traits",
+ "postcard",
+ "serde",
+ "serde_json",
+ "stwo",
+ "stwo-constraint-framework",
+ "zip",
 ]
 
 [[package]]

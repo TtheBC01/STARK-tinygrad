@@ -1,4 +1,4 @@
-"""Laya's decision model in real numbers, written with `stark_tinygrad.real`.
+"""Laya's decision model in real numbers, written with `tinystark.real`.
 
 Laya (https://huggingface.co/convaiinnovations/laya, Apache 2.0) is a "System
 1" decision model: given a question with options and a state, it gives a
@@ -55,7 +55,7 @@ from pathlib import Path
 import numpy as np
 from tinygrad import Tensor, nn
 
-from stark_tinygrad import real
+from tinystark import real
 
 #: The three kinds of question, in the order of Laya's type embedding.
 QUESTION_TYPES = ("choice", "score", "noul")

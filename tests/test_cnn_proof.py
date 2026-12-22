@@ -13,11 +13,11 @@ import pytest
 from conftest import SLOW_DEVICES
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import quant as Q
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+import tinystark as st
+from tinystark import quant as Q
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
 
-export_mod = importlib.import_module("stark_tinygrad.export")
+export_mod = importlib.import_module("tinystark.export")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -289,7 +289,7 @@ def test_residual_cnn_is_proved_from_a_script(prover_binary, tmp_path, monkeypat
     """The milestone 6 exit test. The example script builds a CNN with a
     residual connection, and everything the prover reads is produced by the
     package."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     example = load_example()
     result = example.main(tmp_path, matmul=matmul)
     assert result["accepted"] is True

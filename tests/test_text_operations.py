@@ -13,8 +13,8 @@ import pytest
 from test_independent_reader import evaluate
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import quant
+import tinystark as st
+from tinystark import quant
 
 
 def int8(rng, *shape):

@@ -13,8 +13,8 @@ Today every new model needs conversion code of its own. `examples/train_resnet20
 The network is written once, with layer functions that take tinygrad's own `nn` layers:
 
 ```python
-import stark_tinygrad as st
-from stark_tinygrad import real
+import tinystark as st
+from tinystark import real
 
 def model(x):                              # real numbers, a batch at a time
     h = real.relu(real.batch_norm(real.conv2d(x, net.conv), net.bn))
@@ -100,7 +100,7 @@ Choosing without labels, by how close the outputs come to the real model's, was 
 ## Decisions for the owner
 
 1. **One new file on disk.** `quantized.save(dir)` would write the three model files `st.setup` already writes, and beside them `quantized.json` with the scales, which those files do not record. The prover never reads it and the commitment does not cover it. *Recommended.* Without it, a saved model loses what its inputs and outputs mean in real numbers.
-2. **A separate module for the real-valued functions**, `stark_tinygrad.real`. *Recommended* over letting `st.conv2d` take both kinds of layer, because the int8 functions now refuse anything that is not int8, and that is worth keeping.
+2. **A separate module for the real-valued functions**, `tinystark.real`. *Recommended* over letting `st.conv2d` take both kinds of layer, because the int8 functions now refuse anything that is not int8, and that is worth keeping.
 3. **A trained MobileNet as a third example**, with its weights in the repository (about 0.3 MB), trained on the CIFAR-10 already on this machine. *Recommended*: it would be the first trained depthwise network proved.
 
 ## Building it

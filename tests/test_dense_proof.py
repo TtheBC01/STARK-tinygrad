@@ -15,10 +15,10 @@ import pytest
 from conftest import SLOW_DEVICES
 from tinygrad import Tensor
 
-from stark_tinygrad import bridge
-from stark_tinygrad import quant as Q
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, USAGE_ERROR, Prover
-from stark_tinygrad.quant import DenseLayer, LinearParams
+from tinystark import bridge
+from tinystark import quant as Q
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, USAGE_ERROR, Prover
+from tinystark.quant import DenseLayer, LinearParams
 
 # --------------------------------------------------------------------------
 # Helpers
@@ -736,7 +736,7 @@ def test_altered_commitments_are_rejected(case):
         "parameters": lambda c: c.__setitem__("parameters", "production"),
         "config": lambda c: c["config"].__setitem__("pow_bits", 0),
         "statement": lambda c: c.__setitem__("statement", "partial-m2"),
-        "arithmetizer": lambda c: c.__setitem__("arithmetizer", "stark-tinygrad-air/m2"),
+        "arithmetizer": lambda c: c.__setitem__("arithmetizer", "tinystark-air/m2"),
         "input height": lambda c: c["tables"][0].__setitem__("log_size", 5),
         "mac height": lambda c: c["tables"][1].__setitem__("log_size", 7),
         "rescale height": lambda c: c["tables"][2].__setitem__("log_size", 5),

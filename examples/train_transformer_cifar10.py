@@ -10,7 +10,7 @@ normalization. All else is the same.
    training set less its last 5,000 images, which are kept aside. Random
    crops, flips and blanked squares.
 2. Quantize it with `st.quantize`. The network is written with
-   `stark_tinygrad.real`, so the script has no conversion code of its own:
+   `tinystark.real`, so the script has no conversion code of its own:
    the quantizer folds each batch normalization into the layers beside it,
    runs the network on 1,000 training images, and lets how large each tensor
    gets choose the scales.
@@ -49,8 +49,8 @@ import resnet20_cifar10 as resnet  # noqa: E402
 import train_resnet20_cifar10 as resnet_trainer  # noqa: E402
 import transformer_cifar10 as transformer  # noqa: E402
 
-import stark_tinygrad as st  # noqa: E402
-from stark_tinygrad import real  # noqa: E402
+import tinystark as st  # noqa: E402
+from tinystark import real  # noqa: E402
 
 CHANNELS, HEADS, HIDDEN = transformer.CHANNELS, transformer.HEADS, transformer.HIDDEN
 GRID = transformer.GRID

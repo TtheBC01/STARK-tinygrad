@@ -1,4 +1,4 @@
-The prover in this package, stark-tinygrad-prover, is compiled from its own
+The prover in this package, tinystark-prover, is compiled from its own
 source and from the libraries below. Each is used under the license named
 here. Where a library offers a choice of licenses, one has been chosen.
 

@@ -15362,7 +15362,7 @@ mod tests {
                 .map(|t| f.model.tensor_bits(t))
                 .collect();
             assert_eq!(widths, [8, 12, 12, 12, 13, 16, 16, 8]);
-            assert_eq!(f.commitment.quantization, "stark-tinygrad-quant-v1");
+            assert_eq!(f.commitment.quantization, "tinystark-quant-v1");
             let tables = &f.commitment.tables;
             let rescale_bits: Vec<u32> = tables
                 .iter()
@@ -15408,7 +15408,7 @@ mod tests {
     #[test]
     fn a_model_of_int8_tensors_is_of_v0_and_its_tables_say_no_width() {
         let f = residual(Matmul::Rows);
-        assert_eq!(f.commitment.quantization, "stark-tinygrad-quant-v0");
+        assert_eq!(f.commitment.quantization, "tinystark-quant-v0");
         let json = serde_json::to_string(&f.commitment.tables).unwrap();
         for key in ["bits", "distance_bits", "bits_a", "bits_b"] {
             assert!(!json.contains(&format!("\"{key}\"")), "{json}");
@@ -15743,7 +15743,7 @@ mod tests {
         }
         // And the spec it names must be the tables'.
         let mut commitment = f.commitment.clone();
-        commitment.quantization = "stark-tinygrad-quant-v0".into();
+        commitment.quantization = "tinystark-quant-v0".into();
         let refused = verify(&commitment, &f.io, proof).unwrap_err();
         assert!(matches!(refused, VerifyError::Commitment(_)), "{refused}");
     }
@@ -15869,7 +15869,7 @@ mod tests {
             // The small fixture saturates on both sides.
             assert!(shifts.len() == 2 || (pre.contains(&127) && pre.contains(&-128)));
             assert!(pre.iter().any(|&q| (-100..100).contains(&q) && q != 0));
-            assert_eq!(f.commitment.quantization, "stark-tinygrad-quant-v1");
+            assert_eq!(f.commitment.quantization, "tinystark-quant-v1");
             assert!(f
                 .commitment
                 .tables

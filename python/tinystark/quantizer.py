@@ -2,7 +2,7 @@
 
     quantized = st.quantize(model, samples)
 
-``model`` is written with `stark_tinygrad.real`, and ``samples`` are some of
+``model`` is written with `tinystark.real`, and ``samples`` are some of
 the inputs it will see. The steps:
 
 1. Record the model's layers on one batch of the samples, with batch
@@ -1068,7 +1068,7 @@ def quantize(
     batch: int = 100,
     device: str | None = None,
 ) -> Quantized:
-    """Quantizes a trained model written with `stark_tinygrad.real`.
+    """Quantizes a trained model written with `tinystark.real`.
 
     ``samples`` is a batch of real inputs like those the model will see; a
     few hundred is usual. They decide the scales, and no label is needed.

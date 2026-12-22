@@ -115,7 +115,12 @@ wheels = [
 ]
 
 [[package]]
-name = "stark-tinygrad"
+name = "tinygrad"
+version = "0.14.0"
+source = { git = "https://github.com/tinygrad/tinygrad?rev=6f87158d77f66a36d5f8bbe915170b24e2acabe8#6f87158d77f66a36d5f8bbe915170b24e2acabe8" }
+
+[[package]]
+name = "tinystark"
 version = "0.1.0a1"
 source = { virtual = "." }
 dependencies = [
@@ -136,8 +141,3 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = "==9.2.0" }]
-
-[[package]]
-name = "tinygrad"
-version = "0.14.0"
-source = { git = "https://github.com/tinygrad/tinygrad?rev=6f87158d77f66a36d5f8bbe915170b24e2acabe8#6f87158d77f66a36d5f8bbe915170b24e2acabe8" }

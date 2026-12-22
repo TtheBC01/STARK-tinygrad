@@ -30,7 +30,7 @@ CHOICES = (
 )
 
 HEADER = """\
-The prover in this package, stark-tinygrad-prover, is compiled from its own
+The prover in this package, tinystark-prover, is compiled from its own
 source and from the libraries below. Each is used under the license named
 here. Where a library offers a choice of licenses, one has been chosen.
 
@@ -60,7 +60,7 @@ def linked_crates(cargo: str) -> list[tuple[str, str, Path]]:
     for line in result.stdout.splitlines():
         package, license = line.removesuffix(" (*)").split("|")
         name, version = package.split()[:2]
-        if name == "stark-tinygrad-prover":
+        if name == "tinystark-prover":
             continue
         folder = f"{name}-{version.removeprefix('v')}"
         sources = sorted(registry.glob(f"*/{folder}"))

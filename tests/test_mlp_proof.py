@@ -18,16 +18,16 @@ import pytest
 from conftest import SLOW_DEVICES
 from tinygrad import Tensor, dtypes
 
-import stark_tinygrad as st
-from stark_tinygrad import bridge, trace
-from stark_tinygrad import quant as Q
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+import tinystark as st
+from tinystark import bridge, trace
+from tinystark import quant as Q
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # `st.export` is the function; the module of the same name has to be fetched
 # by its full name.
-export_mod = importlib.import_module("stark_tinygrad.export")
+export_mod = importlib.import_module("tinystark.export")
 
 # --------------------------------------------------------------------------
 # Helpers
@@ -145,7 +145,7 @@ def test_mnist_scale_mlp_is_proved_from_a_script(prover_binary, tmp_path, monkey
     """The milestone 4 exit test. The example script builds a 784-128-64-10
     model, and everything the prover reads is produced by the package. Since
     milestone 5 it is proved both ways."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     example = load_example()
     result = example.main(tmp_path, matmul=matmul)
     assert result["matmul"] == matmul
@@ -268,7 +268,7 @@ def test_description_round_trips_through_its_files(tmp_path):
         for part in export_mod.WIRING_PARTS:
             assert np.array_equal(a.wiring[part], b.wiring[part])
     written = json.loads((tmp_path / "model.json").read_text())
-    assert written["arithmetizer"] == "stark-tinygrad-air/m26"
+    assert written["arithmetizer"] == "tinystark-air/m26"
     assert [t["name"] for t in written["tensors"]] == ["t0", "t1", "t2", "t3"]
     assert [t["shape"] for t in written["tensors"]] == [[12], [10], [10], [5]]
 

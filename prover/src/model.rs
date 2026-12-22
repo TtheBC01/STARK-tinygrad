@@ -38,13 +38,13 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "stark-tinygrad-air/m26";
+pub const ARITHMETIZER: &str = "tinystark-air/m26";
 pub const FIELD: &str = "m31";
 /// The spec of a model whose tensors are all int8. Its files are as they
 /// were before spec v1.
-pub const QUANTIZATION: &str = "stark-tinygrad-quant-v0";
+pub const QUANTIZATION: &str = "tinystark-quant-v0";
 /// The spec of a model with a wide tensor.
-pub const QUANTIZATION_V1: &str = "stark-tinygrad-quant-v1";
+pub const QUANTIZATION_V1: &str = "tinystark-quant-v1";
 
 /// The width of an int8 tensor, and the narrowest a tensor may have.
 pub const INT8_BITS: u32 = 8;
@@ -6341,7 +6341,7 @@ mod tests {
     #[test]
     fn public_values_are_read_at_their_widths() {
         use crate::npy::testing::{encode_ints, encode_npz};
-        let dir = std::env::temp_dir().join(format!("stark-tinygrad-io-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tinystark-io-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("io.npz");
         let write = |x: (DType, &[i64]), y: (DType, &[i64])| {

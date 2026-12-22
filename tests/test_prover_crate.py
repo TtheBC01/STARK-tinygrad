@@ -1,7 +1,7 @@
 """Drives the Rust side from pytest, so that `pytest` runs every test.
 
 Continuous integration runs the crate's tests and its lint in a job of its
-own, and sets STARK_TINYGRAD_RUST_TESTED_ELSEWHERE so that the Python job
+own, and sets TINYSTARK_RUST_TESTED_ELSEWHERE so that the Python job
 does not run them a second time.
 """
 
@@ -12,7 +12,7 @@ import subprocess
 import pytest
 
 rust_job_runs_it = pytest.mark.skipif(
-    bool(os.environ.get("STARK_TINYGRAD_RUST_TESTED_ELSEWHERE")),
+    bool(os.environ.get("TINYSTARK_RUST_TESTED_ELSEWHERE")),
     reason="the Rust job of continuous integration runs this",
 )
 

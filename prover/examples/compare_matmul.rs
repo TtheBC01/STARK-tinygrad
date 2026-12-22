@@ -18,14 +18,14 @@
 
 use std::time::{Duration, Instant};
 
-use stark_tinygrad_prover::air::size;
-use stark_tinygrad_prover::commitment::PARAMETERS_INSECURE_TEST;
-use stark_tinygrad_prover::model::{
+use tinystark_prover::air::size;
+use tinystark_prover::commitment::PARAMETERS_INSECURE_TEST;
+use tinystark_prover::model::{
     identity_table, relu_table, AddOp, ConvShape, LinearOp, MacWiring, Matmul, Model, ModelWitness,
     Op,
 };
-use stark_tinygrad_prover::prove::{build_traces, prove, setup};
-use stark_tinygrad_prover::verify::verify;
+use tinystark_prover::prove::{build_traces, prove, setup};
+use tinystark_prover::verify::verify;
 
 struct Lcg(u64);
 
@@ -251,7 +251,7 @@ fn measure_cnn(size: usize, width: usize, runs: usize) {
     let bytes = proof.to_bytes().len();
     let (verdict, verify_time) = best_of(runs, || verify(&commitment, &io, proof.clone()).is_ok());
     assert!(verdict, "the proof was not accepted");
-    let size_of = stark_tinygrad_prover::air::size(&commitment.tables);
+    let size_of = tinystark_prover::air::size(&commitment.tables);
     println!("\nresidual CNN: 1x{size}x{size} image, {width} channels, {multiplies} multiplies");
     println!(
         "  {:<6} {:>12} {:>10} {:>12} {:>9} {:>9} {:>9} {:>9} {:>10}",

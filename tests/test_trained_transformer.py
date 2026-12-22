@@ -20,8 +20,8 @@ import numpy as np
 import pytest
 from test_trained_mobilenet import load_example, made_up_images, resnet
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq
+import tinystark as st
+from tinystark import ptq
 
 transformer = load_example("transformer_cifar10")
 
@@ -155,7 +155,7 @@ def test_inferences_of_the_trained_transformer_on_made_up_images_are_proved(
     prover_binary, tmp_path, monkeypatch, model_path
 ):
     """Needs no dataset: the trained model, on images that are noise."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images = made_up_images(19, 2)
     result = transformer.main(tmp_path, images=images, path=model_path)
     check_proved(result, images)
@@ -167,7 +167,7 @@ def test_the_trained_transformer_is_proved_on_real_images(
     prover_binary, tmp_path, monkeypatch, cifar, model_path, parameters
 ):
     """The exit tests of milestones 19 and 20, on images of the test set."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images, labels = cifar["test_images"][:4], cifar["test_labels"][:4]
     result = transformer.main(
         tmp_path, images=images, labels=labels, path=model_path, parameters=parameters

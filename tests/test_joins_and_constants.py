@@ -15,10 +15,10 @@ from conftest import SLOW_DEVICES
 from test_cnn_proof import export_mod, load_npz, random_conv, random_image, rewrite_npz
 from tinygrad import Tensor, dtypes
 
-import stark_tinygrad as st
-from stark_tinygrad import quant as Q
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
-from stark_tinygrad.evaluate import evaluate_steps, model_from_steps, steps_of
+import tinystark as st
+from tinystark import quant as Q
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+from tinystark.evaluate import evaluate_steps, model_from_steps, steps_of
 
 
 def int8(values):

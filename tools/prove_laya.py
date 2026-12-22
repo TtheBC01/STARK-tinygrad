@@ -38,7 +38,7 @@ from pathlib import Path
 import numpy as np
 from tinygrad import Tensor
 
-import stark_tinygrad as st
+import tinystark as st
 
 ROOT = Path(__file__).resolve().parent.parent
 

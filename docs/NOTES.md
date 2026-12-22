@@ -1,5 +1,7 @@
 # Notes from reading and running the pinned sources
 
+The project was called stark-tinygrad until 2026-12-22, and entries from before then use that name: `stark_tinygrad` is now `tinystark`, and `STARK_TINYGRAD_` begins `TINYSTARK_` ([the plan](RENAME.md)).
+
 Findings go here as they are made. Each entry says whether it was **run** (a test in this repository exercises it) or only **read** (seen in source, not exercised).
 
 ## Pins
@@ -2453,7 +2455,7 @@ Every rule DESIGN.md took from reading master holds at the pin. Nothing had to c
 - **Working:** `NV` (tinygrad's own NVIDIA driver interface, and the default) and `PYTHON`.
 - **`CPU` does not work:** it shells out to `clang`, which is not installed. `DEV=CPU:LLVM` also needs clang. `CC=gcc` fails too; the backend passes clang-style flags such as `--target`, and the exact cause was not looked into. Installing clang would add a third backend to every differential test; that needs `sudo` and is the owner's call.
 - `CUDA` and `CL` fail to initialise. `nvidia-smi` reports a driver and library version mismatch, which is probably why; `NV` is unaffected because it does not use those libraries.
-- Tests discover working backends at collection time (`tests/conftest.py`). Set `STARK_TINYGRAD_DEVICES=NV,PYTHON` to choose explicitly; a named backend that does not work is then an error.
+- Tests discover working backends at collection time (`tests/conftest.py`). Set `TINYSTARK_DEVICES=NV,PYTHON` to choose explicitly; a named backend that does not work is then an error.
 - tinygrad caches compiled kernels under `~/.cache/tinygrad`.
 
 ### What milestone 1 built

@@ -3,7 +3,7 @@
 A model is written once, as a function of a batch, with these functions and
 tinygrad's own ``nn`` layers:
 
-    from stark_tinygrad import real
+    from tinystark import real
 
     def model(x):                                   # (n, 3, 32, 32)
         h = real.relu(real.batch_norm(real.conv2d(x, net.conv), net.bn))
@@ -156,7 +156,7 @@ class RealRecorder:
         if index is None:
             raise QuantError(
                 f"{what} must read the model's input or a tensor produced by a "
-                "stark_tinygrad.real layer, unchanged. A tensor that went through any other "
+                "tinystark.real layer, unchanged. A tensor that went through any other "
                 "operation is not one the int8 model could follow."
             )
         return index
@@ -201,7 +201,7 @@ class RealRecorder:
 
     def finish(self, result: Tensor) -> None:
         if not self.ops:
-            raise QuantError("the model applied no stark_tinygrad.real layer")
+            raise QuantError("the model applied no tinystark.real layer")
         last = len(self.ops)
         if not isinstance(result, Tensor) or self._known.get(id(result)) != last:
             raise QuantError("the model must return the tensor its last layer produced, unchanged")
@@ -218,7 +218,7 @@ class RealRecorder:
 
 
 _active: contextvars.ContextVar[RealRecorder | None] = contextvars.ContextVar(
-    "stark_tinygrad_real_recorder", default=None
+    "tinystark_real_recorder", default=None
 )
 
 

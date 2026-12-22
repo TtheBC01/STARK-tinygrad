@@ -53,9 +53,9 @@ def cargo():
 @pytest.fixture(scope="session")
 def prover_binary() -> Path:
     """Builds the prover in release mode once per session and returns its path."""
-    result = run_cargo("build", "--release", "--bin", "stark-tinygrad-prover")
+    result = run_cargo("build", "--release", "--bin", "tinystark-prover")
     assert result.returncode == 0, result.stderr[-4000:]
-    binary = PROVER_DIR / "target" / "release" / "stark-tinygrad-prover"
+    binary = PROVER_DIR / "target" / "release" / "tinystark-prover"
     assert binary.exists()
     return binary
 
@@ -85,15 +85,15 @@ def _device_works(name: str) -> bool:
 def available_devices() -> list[str]:
     """tinygrad backends that work on this machine.
 
-    Set STARK_TINYGRAD_DEVICES to a comma-separated list to choose explicitly;
+    Set TINYSTARK_DEVICES to a comma-separated list to choose explicitly;
     a backend named there that does not work is an error, not a skip.
     """
-    chosen = os.environ.get("STARK_TINYGRAD_DEVICES")
+    chosen = os.environ.get("TINYSTARK_DEVICES")
     if chosen:
         names = [n.strip().upper() for n in chosen.split(",") if n.strip()]
         broken = [n for n in names if not _device_works(n)]
         if broken:
-            raise RuntimeError(f"STARK_TINYGRAD_DEVICES names backends that do not work: {broken}")
+            raise RuntimeError(f"TINYSTARK_DEVICES names backends that do not work: {broken}")
         return names
     return [n for n in _CANDIDATE_DEVICES if _device_works(n)]
 

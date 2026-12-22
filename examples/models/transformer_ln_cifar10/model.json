@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "arithmetizer": "stark-tinygrad-air/m26",
+  "arithmetizer": "tinystark-air/m26",
   "field": "m31",
-  "quantization": "stark-tinygrad-quant-v0",
+  "quantization": "tinystark-quant-v0",
   "tensors": [
     {
       "name": "t0",

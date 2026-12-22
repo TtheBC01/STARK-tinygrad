@@ -1,6 +1,6 @@
 """Command line.
 
-    python -m stark_tinygrad check-commitment <commitment.json> <model dir>
+    python -m tinystark check-commitment <commitment.json> <model dir>
 
 Computes the commitment of the model in a directory again, from its
 ``model.json``, ``weights.npz`` and ``wiring.npz``, and compares it with a
@@ -18,7 +18,7 @@ from .bridge import ProverError, commitment_differences
 
 
 def main(arguments: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m stark_tinygrad")
+    parser = argparse.ArgumentParser(prog="python -m tinystark")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser(
         "check-commitment", help="check that a commitment is the one of a model"

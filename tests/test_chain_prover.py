@@ -15,8 +15,8 @@ import pytest
 from test_chain import random_stack
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad.chain import segment_dir
+import tinystark as st
+from tinystark.chain import segment_dir
 
 
 @pytest.fixture(scope="module")

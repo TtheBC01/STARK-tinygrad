@@ -10,15 +10,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use stark_tinygrad_prover::chain::{ChainCommitment, ChainProof, Link};
-use stark_tinygrad_prover::commitment::{Commitment, PARAMETERS_INSECURE_TEST};
-use stark_tinygrad_prover::model::{
+use tinystark_prover::chain::{ChainCommitment, ChainProof, Link};
+use tinystark_prover::commitment::{Commitment, PARAMETERS_INSECURE_TEST};
+use tinystark_prover::model::{
     identity_table, relu_table, LinearOp, MacWiring, Matmul, Model, ModelWitness, PublicIo,
 };
-use stark_tinygrad_prover::prove::{build_traces, prove, setup};
-use stark_tinygrad_prover::verify::Proof;
+use tinystark_prover::prove::{build_traces, prove, setup};
+use tinystark_prover::verify::Proof;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_stark-tinygrad-prover");
+const BINARY: &str = env!("CARGO_BIN_EXE_tinystark-prover");
 
 struct Fixture {
     dir: PathBuf,
@@ -40,7 +40,7 @@ impl Fixture {
         let proof = prove(&model, commitment.config, &io, &traces).unwrap();
 
         let dir = std::env::temp_dir().join(format!(
-            "stark-tinygrad-cli-{}-{name}-{}",
+            "tinystark-cli-{}-{name}-{}",
             std::process::id(),
             matmul.name()
         ));
@@ -267,10 +267,8 @@ impl ChainFixture {
             commitments.push(commitment);
             input = io.output.iter().map(|&v| v as i8).collect();
         }
-        let dir = std::env::temp_dir().join(format!(
-            "stark-tinygrad-cli-chain-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tinystark-cli-chain-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let x: Vec<i8> = vec![5, -6, 7, -128, 127, 0, 33, 9];
         let first = commitments[0].clone();
@@ -357,8 +355,8 @@ fn a_chain_is_verified_by_the_same_command() {
 /// read. The files are sparse, so they take no room.
 #[test]
 fn a_proof_file_too_large_is_refused_unread() {
-    use stark_tinygrad_prover::chain::MAX_CHAIN_PROOF_BYTES;
-    use stark_tinygrad_prover::verify::MAX_PROOF_BYTES;
+    use tinystark_prover::chain::MAX_CHAIN_PROOF_BYTES;
+    use tinystark_prover::verify::MAX_PROOF_BYTES;
     let f = ChainFixture::new("large");
     for (commitment, io, limit) in [
         ("commitment.json", "io.npz", MAX_CHAIN_PROOF_BYTES),

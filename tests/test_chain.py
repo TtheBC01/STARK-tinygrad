@@ -16,9 +16,9 @@ from conftest import REPO_ROOT
 from test_independent_reader import random_model
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad.chain import MAX_SEGMENT_OPS, part_dir, segment_dir
-from stark_tinygrad.export import ModelDescription, OpDescription, read_layers
+import tinystark as st
+from tinystark.chain import MAX_SEGMENT_OPS, part_dir, segment_dir
+from tinystark.export import ModelDescription, OpDescription, read_layers
 
 STORED = ["deit_tiny", "mobilenet_cifar10", "transformer_cifar10", "transformer_ln_cifar10"]
 
@@ -376,7 +376,7 @@ def test_a_budget_leaves_no_last_segment_with_nothing_to_compute():
 
 
 def test_no_segment_has_more_operations_than_the_prover_takes(monkeypatch):
-    from stark_tinygrad import chain as module
+    from tinystark import chain as module
 
     monkeypatch.setattr(module, "MAX_SEGMENT_OPS", 20)
     description = stored("deit_tiny")

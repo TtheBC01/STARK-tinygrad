@@ -19,8 +19,8 @@ from pathlib import Path
 import numpy as np
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq
+import tinystark as st
+from tinystark import ptq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import lenet5_mnist as lenet  # noqa: E402

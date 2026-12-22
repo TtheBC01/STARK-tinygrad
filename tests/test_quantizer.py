@@ -1,6 +1,6 @@
 """Milestone 16: the quantizer.
 
-A model written once in real numbers, with `stark_tinygrad.real`, becomes an
+A model written once in real numbers, with `tinystark.real`, becomes an
 int8 model that can be proved. These tests check that the functions refuse
 what the int8 model could not follow, that the record is the model, that the
 quantizer gives exactly what the two hand-written conversions gave, that the
@@ -18,10 +18,10 @@ from conftest import REPO_ROOT, SLOW_DEVICES
 from tinygrad import Tensor, dtypes, nn
 from tinygrad.helpers import Context
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq, quantizer, real
-from stark_tinygrad import quant as Q
-from stark_tinygrad.quant import QuantError
+import tinystark as st
+from tinystark import ptq, quantizer, real
+from tinystark import quant as Q
+from tinystark.quant import QuantError
 
 
 def normal(seed, *shape):
@@ -138,7 +138,7 @@ def test_a_tensor_that_went_through_anything_else_is_refused():
         return h
 
     refused(an_earlier_one, "last layer")
-    refused(lambda x: x, "no stark_tinygrad.real layer")
+    refused(lambda x: x, "no tinystark.real layer")
 
 
 def test_an_activation_directly_follows_a_layer():
@@ -783,7 +783,7 @@ def test_a_file_that_is_not_a_quantized_model_is_refused(small, tmp_path):
 @pytest.mark.parametrize("parameters", ["insecure-test", "unreviewed-draft-1"])
 def test_a_quantized_model_is_proved(prover_binary, tmp_path, monkeypatch, small, parameters):
     """The model with every kind of layer, from real numbers to a proof."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     _, samples, quantized = small
     commitment = st.setup(quantized.description, tmp_path / "model", parameters=parameters)
     x = quantized.to_input(samples[0])
@@ -801,7 +801,7 @@ def test_a_quantized_model_is_proved(prover_binary, tmp_path, monkeypatch, small
 
 def test_a_dense_network_is_quantized_and_proved(prover_binary, tmp_path, monkeypatch, device):
     """Inputs of one dimension, on each backend."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     if device in SLOW_DEVICES:
         n, hidden = 6, 8
     else:
@@ -823,8 +823,8 @@ def test_a_dense_network_is_quantized_and_proved(prover_binary, tmp_path, monkey
 def test_the_quantizer_makes_models_of_v0_unless_asked(small, tmp_path):
     """Without max_bits the quantizer makes models of the spec there was,
     and writes them as of v0: spec v1 is asked for."""
-    assert (Q.SPEC_ID_V0, Q.SPEC_ID) == ("stark-tinygrad-quant-v0", "stark-tinygrad-quant-v1")
-    assert st.export.__module__ == "stark_tinygrad.export"
+    assert (Q.SPEC_ID_V0, Q.SPEC_ID) == ("tinystark-quant-v0", "tinystark-quant-v1")
+    assert st.export.__module__ == "tinystark.export"
     _, _, quantized = small
     description = quantized.description
     assert description.spec_id == Q.SPEC_ID_V0 and set(description.bits.values()) == {8}
@@ -844,7 +844,7 @@ def test_the_quantizer_makes_models_of_v0_unless_asked(small, tmp_path):
 def test_a_stored_model_is_written_again_as_it_is(name, tmp_path):
     """Spec v1 changes nothing in the files of a model of v0: each stored
     model, read and written again, is the same bytes, and is of v0."""
-    from stark_tinygrad.export import OpDescription, read_bits, read_layers, read_vocab
+    from tinystark.export import OpDescription, read_bits, read_layers, read_vocab
 
     directory = REPO_ROOT / "examples" / "models" / name
     input_shape, entries = read_layers(directory)

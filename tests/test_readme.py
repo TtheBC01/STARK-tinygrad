@@ -12,7 +12,7 @@ def test_the_readmes_example_runs_as_written(prover_binary, tmp_path, monkeypatc
     and is not accepted for another output."""
     example, _, _ = re.findall(r"```python\n(.*?)```", README, re.DOTALL)
     assert example.count("assert ") == 2
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     monkeypatch.chdir(tmp_path)
     exec(compile(example, "README.md", "exec"), {"__name__": "readme"})
     assert (tmp_path / "work" / "run" / "proof.bin").is_file()
@@ -30,7 +30,7 @@ def test_the_readmes_quantizing_example_runs_as_written(capsys):
 def test_the_readmes_chain_example_runs_after_the_first(prover_binary, tmp_path, monkeypatch):
     """The chain example takes the first example's model and input."""
     first, _, chained = re.findall(r"```python\n(.*?)```", README, re.DOTALL)
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     monkeypatch.chdir(tmp_path)
     names = {"__name__": "readme"}
     exec(compile(first, "README.md", "exec"), names)
@@ -47,7 +47,7 @@ def test_the_readmes_links_into_the_repository_exist():
 
 
 def test_every_layer_function_the_readme_names_exists():
-    import stark_tinygrad as st
+    import tinystark as st
 
     names = set(re.findall(r"\bst\.(\w+)", README))
     assert {"linear", "conv2d", "max_pool2d", "verify", "quantize"} <= names

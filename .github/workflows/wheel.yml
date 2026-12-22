@@ -41,7 +41,7 @@ jobs:
           oldest/bin/python -c "import sys, numpy; print(sys.version, numpy.__version__)"
           oldest/bin/python -m pytest tests/test_quant.py tests/test_quantizer.py -k "not proved and not resnet20 and not lenet5 and not batch_size and not stored_model"
         env:
-          STARK_TINYGRAD_DEVICES: CPU
+          TINYSTARK_DEVICES: CPU
           DEV: CPU
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -91,10 +91,10 @@ jobs:
           import re
           from importlib import metadata
 
-          import stark_tinygrad as st
+          import tinystark as st
 
           # The README is the wheel's own description.
-          readme = metadata.metadata("stark-tinygrad").get_payload()
+          readme = metadata.metadata("tinystark").get_payload()
           examples = re.findall(r"```python\n(.*?)```", readme, re.DOTALL)
           assert len(examples) == 3 and "assert st.verify(" in examples[0]
           print(st.__version__, st.Prover().binary)
@@ -104,7 +104,7 @@ jobs:
           exec(compile(first, "README.md", "exec"), names)
           exec(compile(chained, "README.md", "exec"), names)
           exec(compile(quantizing, "README.md", "exec"), {"__name__": "readme"})
-          files = [str(f) for f in metadata.files("stark-tinygrad")]
+          files = [str(f) for f in metadata.files("tinystark")]
           assert any(f.endswith("licenses/LICENSES-THIRD-PARTY") for f in files)
           PYTHON
           test -s work/run/proof.bin

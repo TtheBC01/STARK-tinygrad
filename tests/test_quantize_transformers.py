@@ -17,9 +17,9 @@ from test_quantizer import normal, refused, set_bn
 from test_trained_mobilenet import load_example, made_up_images, resnet
 from tinygrad import Tensor, nn
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq, quantizer, real
-from stark_tinygrad.quant import QuantError
+import tinystark as st
+from tinystark import ptq, quantizer, real
+from tinystark.quant import QuantError
 
 
 def kinds(ops):
@@ -325,7 +325,7 @@ def test_the_report_of_a_transformer(tokens):
 
 
 def test_a_quantized_transformer_is_saved_and_proved(tokens, prover_binary, tmp_path, monkeypatch):
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     net, samples, quantized = tokens
     quantized.save(tmp_path / "saved")
     again = st.load_quantized(tmp_path / "saved")
@@ -563,7 +563,7 @@ def large_channels(net, channels, factor):
 def test_whole_numbers_keep_the_precision_a_few_large_channels_cost(prover_binary, tmp_path, monkeypatch):
     """What they are for. Two channels sixteen times the rest, and the int8
     model with numbers follows the real one more closely. It is proved."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     net = large_channels(Tokens(), [2, 9], 16)
     samples, fresh = normal(5, 64, 3, 8, 8), normal(6, 200, 3, 8, 8)
     want, error, models = net(Tensor(fresh)).numpy(), {}, {}

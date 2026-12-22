@@ -1,5 +1,5 @@
 [package]
-name = "stark-tinygrad-prover"
+name = "tinystark-prover"
 version = "0.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
@@ -7,11 +7,11 @@ description = "STARK prover and verifier for quantized tinygrad inference"
 publish = false
 
 [lib]
-name = "stark_tinygrad_prover"
+name = "tinystark_prover"
 path = "src/lib.rs"
 
 [[bin]]
-name = "stark-tinygrad-prover"
+name = "tinystark-prover"
 path = "src/main.rs"
 
 [features]

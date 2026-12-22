@@ -17,8 +17,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq
+import tinystark as st
+from tinystark import ptq
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -145,7 +145,7 @@ def test_inferences_of_the_trained_model_on_made_up_images_are_proved(
     prover_binary, tmp_path, monkeypatch
 ):
     """Needs no dataset: the trained model, on images that are noise."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images = made_up_images(9, 2)
     result = mobilenet.main(tmp_path, images=images)
     check_proved(result, images)
@@ -158,7 +158,7 @@ def test_the_trained_model_is_proved_on_real_images(
 ):
     """The milestone 16 exit test: a trained MobileNet, converted by the
     quantizer alone, on images of the test set."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images, labels = cifar["test_images"][:4], cifar["test_labels"][:4]
     result = mobilenet.main(tmp_path, images=images, labels=labels, parameters=parameters)
     check_proved(result, images)

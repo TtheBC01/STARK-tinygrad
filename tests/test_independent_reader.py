@@ -3,7 +3,7 @@ with the package.
 
 `evaluate` below takes `model.json` and `weights.npz` and an input, and works
 the model out in Python integers from the prose of the spec in
-docs/DESIGN.md. It imports nothing from `stark_tinygrad`: the export's own
+docs/DESIGN.md. It imports nothing from `tinystark`: the export's own
 check uses the package's numpy reference, so a mistake the two had in common
 would pass it.
 
@@ -18,8 +18,8 @@ import numpy as np
 import pytest
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad.chain import part_dir
+import tinystark as st
+from tinystark.chain import part_dir
 
 
 def evaluate(model_dir, x):
@@ -414,10 +414,10 @@ def wide_pair():
 def test_the_prover_proves_a_model_with_wide_tensors(prover_binary, tmp_path):
     model = wide_pair()
     description = st.export(model, (2, 2, 2))
-    assert description.spec_id == "stark-tinygrad-quant-v1"
+    assert description.spec_id == "tinystark-quant-v1"
     prover = st.Prover(prover_binary)
     commitment = st.setup(description, tmp_path / "model", parameters="insecure-test", prover=prover)
-    assert json.loads(commitment.read_text())["quantization"] == "stark-tinygrad-quant-v1"
+    assert json.loads(commitment.read_text())["quantization"] == "tinystark-quant-v1"
     x = np.array([[[127, -128], [100, -3]], [[90, 127], [-128, 5]]], dtype=np.int8)
     y, witness = st.run(model, Tensor(x), description)
     proof = st.prove(description, witness, tmp_path / "model", tmp_path / "run", prover=prover)
@@ -478,7 +478,7 @@ def test_a_chain_with_wide_boundaries_is_set_up_proved_and_verified(prover_binar
     stated = json.loads(commitment.read_text())
     widths = [[s["public_input"].get("bits", 8), s["public_output"].get("bits", 8)] for s in stated["segments"]]
     assert widths == [[8, 12], [12, 16], [16, 8]]
-    assert stated["quantization"] == "stark-tinygrad-quant-v1"
+    assert stated["quantization"] == "tinystark-quant-v1"
     assert st.check_commitment(commitment, model_dir, prover=prover)
     x = rng.integers(-128, 128, size=(6, 3, 3)).astype(np.int8)
     y = st.run_chain(chain, Tensor(x), run_dir).numpy().reshape(-1)
@@ -522,8 +522,8 @@ def test_a_chain_with_wide_boundaries_is_set_up_proved_and_verified(prover_binar
         (lambda c: c["tensors"][2].update(bits=12), "no activation, and no table"),
         (lambda c: c["operations"][0].update(table=list(range(-128, 128))), "no activation, and no table"),
         (lambda c: c["operations"][1].pop("table"), "has an activation table"),
-        (lambda c: c.update(quantization="stark-tinygrad-quant-v0"), "a model of \"stark-tinygrad-quant-v0\" has none"),
-        (lambda c: c.update(quantization="stark-tinygrad-quant-v2"), "this prover reads"),
+        (lambda c: c.update(quantization="tinystark-quant-v0"), "a model of \"tinystark-quant-v0\" has none"),
+        (lambda c: c.update(quantization="tinystark-quant-v2"), "this prover reads"),
         (lambda c: c["tensors"][1].update(scale=-25), "below the spec's -24"),
     ],
 )
@@ -542,7 +542,7 @@ def test_the_prover_holds_a_model_of_int8_tensors_to_v0(prover_binary, tmp_path)
     st.export(lambda x: st.conv2d(x, conv), (2, 2, 2)).write(tmp_path)
     path = tmp_path / "model.json"
     for change, message in [
-        (lambda c: c.update(quantization="stark-tinygrad-quant-v1"), "without wide tensors"),
+        (lambda c: c.update(quantization="tinystark-quant-v1"), "without wide tensors"),
         (lambda c: c["tensors"][1].update(scale=-1), "below the spec's 0"),
     ]:
         contents = json.loads(path.read_text())
@@ -552,6 +552,39 @@ def test_the_prover_holds_a_model_of_int8_tensors_to_v0(prover_binary, tmp_path)
         result = st.Prover(prover_binary).setup(tmp_path)
         assert result.returncode != 0 and message in result.stderr, result.stderr
         path.write_text(original)
+
+
+@pytest.mark.parametrize(
+    "field, old",
+    [("arithmetizer", "stark-tinygrad-air/m26"), ("quantization", "stark-tinygrad-quant-v1")],
+)
+def test_files_from_before_the_project_was_renamed_are_refused(field, old, prover_binary, tmp_path):
+    """The names in the files are bound into every proof, so a file with the
+    old ones is another format, by the prover's setup, by the verifier and
+    by the package's reader."""
+    prover, x = st.Prover(prover_binary), Tensor(np.ones((2, 2, 2), dtype=np.int8))
+    description = st.export(wide_pair(), (2, 2, 2))
+    commitment = st.setup(description, tmp_path / "model", parameters="insecure-test", prover=prover)
+    y, witness = st.run(wide_pair(), x, description)
+    proof = st.prove(description, witness, tmp_path / "model", tmp_path / "run", prover=prover)
+    public = {"public_input": x.numpy(), "public_output": y.numpy(), "proof": proof, "prover": prover}
+    assert st.verify(commitment, **public)
+
+    stated = json.loads(commitment.read_text())
+    assert stated[field] == old.replace("stark-tinygrad", "tinystark")
+    renamed = tmp_path / "commitment.json"
+    renamed.write_text(json.dumps({**stated, field: old}))
+    assert not st.verify(renamed, **public)
+
+    path = tmp_path / "model" / "model.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), field: old}))
+    result = prover.setup(tmp_path / "model")
+    assert result.returncode != 0 and f'model.json has {field} "{old}"' in result.stderr, result.stderr
+    if field == "quantization":
+        from tinystark.export import read_layers
+
+        with pytest.raises(st.QuantError, match="is of quantization"):
+            read_layers(tmp_path / "model")
 
 
 @pytest.mark.parametrize("seed", range(2))

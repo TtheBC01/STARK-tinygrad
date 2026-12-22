@@ -25,9 +25,9 @@ import pytest
 from conftest import SLOW_DEVICES
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq
-from stark_tinygrad import quant as Q
+import tinystark as st
+from tinystark import ptq
+from tinystark import quant as Q
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -418,7 +418,7 @@ def test_inferences_of_the_trained_model_on_made_up_images_are_proved(
     prover_binary, tmp_path, monkeypatch, layers
 ):
     """Needs no dataset: the trained model, on images that are noise."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images = made_up_images(9, 2)
     result = resnet.main(tmp_path, images=images)
     check_proved(result, layers, images)
@@ -432,7 +432,7 @@ def test_the_trained_model_is_proved_on_real_images(
     """The milestone 15 exit test: a ResNet-20 trained on CIFAR-10, on
     images of the test set. The proofs verify, and what each proved output
     names is what the model names."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images, labels = cifar["test_images"][:4], cifar["test_labels"][:4]
     result = resnet.main(tmp_path, images=images, labels=labels, parameters=parameters)
     check_proved(result, layers, images)
@@ -448,7 +448,7 @@ def test_an_image_the_model_gets_wrong_is_proved_like_any_other(
     prover_binary, tmp_path, monkeypatch, layers, cifar
 ):
     """A proof says what the model computed, not that it was right."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     scores = hand.resnet_forward_batch(layers, resnet.preprocess(cifar["test_images"][:200]))
     wrong = np.flatnonzero(scores.argmax(axis=1) != cifar["test_labels"][:200])
     assert len(wrong) > 0

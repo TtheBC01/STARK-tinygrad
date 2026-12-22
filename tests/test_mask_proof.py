@@ -17,8 +17,8 @@ from test_cnn_proof import load_npz, random_image, rewrite_npz
 from test_softmax import FALLING, INPUT, SOFTMAX, attention_layers
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+import tinystark as st
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
 
 QUERIES, KEYS = 20, 4
 

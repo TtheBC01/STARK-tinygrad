@@ -5,7 +5,7 @@
 
 1. Read the weights Facebook AI published (Apache-2.0), as the timm project
    keeps them, into the network below. It is written with
-   `stark_tinygrad.real` and is not trained here.
+   `tinystark.real` and is not trained here.
 2. Quantize it with `st.quantize`, with each tensor's scale the one of least
    error, and whole numbers of up to 4 for the channels of its residual
    stream. 100 of Imagenette's training photographs decide the scales.
@@ -39,8 +39,8 @@ from tinygrad import Device, Tensor, nn
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deit_tiny as deit  # noqa: E402
 
-import stark_tinygrad as st  # noqa: E402  (deit_tiny has put it on the path)
-from stark_tinygrad import real  # noqa: E402
+import tinystark as st  # noqa: E402  (deit_tiny has put it on the path)
+from tinystark import real  # noqa: E402
 
 REVISION = "80e968688553f219e4a86f940ed945a23709c16f"
 WEIGHTS_URL = (

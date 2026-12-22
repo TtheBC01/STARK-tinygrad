@@ -172,7 +172,7 @@ class Recorder:
         index = self._known.get(id(x)) if isinstance(x, Tensor) else None
         if index is None:
             raise QuantError(
-                f"{what} must read the model's input or a tensor produced by a stark_tinygrad "
+                f"{what} must read the model's input or a tensor produced by a tinystark "
                 "layer, unchanged. A tensor that went through any other operation is not one "
                 "the proof can account for."
             )
@@ -360,7 +360,7 @@ class Recorder:
 
 
 _active: contextvars.ContextVar[Recorder | None] = contextvars.ContextVar(
-    "stark_tinygrad_recorder", default=None
+    "tinystark_recorder", default=None
 )
 
 
@@ -661,7 +661,7 @@ def record(
     finally:
         _active.reset(token)
     if not recorder.ops:
-        raise QuantError("the model applied no stark_tinygrad layer")
+        raise QuantError("the model applied no tinystark layer")
     if not isinstance(result, Tensor) or recorder.tensor_index(result) != len(recorder.ops):
         raise QuantError("the model must return the tensor its last layer produced, unchanged")
     recorder.result = result

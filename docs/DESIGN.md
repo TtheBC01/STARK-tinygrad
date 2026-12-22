@@ -1,10 +1,10 @@
-# stark-tinygrad: Provable Inference for tinygrad (Project Concept)
+# tinystark: Provable Inference for tinygrad (Project Concept)
 
 Dec 7, 2026 · @Todd · revised Dec 13, 2026 after a review against current library source, and again after milestones 0 to 4
 
 ## Summary
 
-stark-tinygrad is a Python package and a Rust prover that together prove a quantized tinygrad model's inference was computed correctly. The Python side provides quantized layer functions that execute on tinygrad, records the model description as they are called, and runs the model to produce the witness. The Rust side turns those two into a STARK proof using StarkWare's Stwo library. tinygrad is an unmodified dependency pinned to an exact commit.
+tinystark is a Python package and a Rust prover that together prove a quantized tinygrad model's inference was computed correctly. The Python side provides quantized layer functions that execute on tinygrad, records the model description as they are called, and runs the model to produce the witness. The Rust side turns those two into a STARK proof using StarkWare's Stwo library. tinygrad is an unmodified dependency pinned to an exact commit.
 
 The statement proved is:
 
@@ -96,7 +96,7 @@ Three properties of Stwo's `verify` were confirmed by test, and the project's ve
 ### Repository layout
 
 ```
-stark-tinygrad/
+tinystark/
   README.md           # what this is, an example, how to run it; a test runs the example
   rust-toolchain.toml
   .cargo/config.toml  # builds for the host CPU; says how to build without
@@ -104,7 +104,7 @@ stark-tinygrad/
     ci.yml            # the Rust and Python suites on a runner with no GPU
     wheel.yml         # builds the wheel and installs it on clean machines
     release.yml       # started by hand: puts the wheel on a GitHub release
-  python/stark_tinygrad/
+  python/tinystark/
     quant.py          # quantization spec v0: numpy reference and tinygrad ops
     trace.py          # the layer functions a model is written with, and the recorder
     export.py         # recorded layer calls -> model description and wiring; self-check
@@ -215,7 +215,7 @@ flowchart TB
   MODEL(["Quantized model and input"])
   TG["tinygrad<br/>pinned dependency, unmodified"]
 
-  subgraph PY["Python: stark_tinygrad package"]
+  subgraph PY["Python: tinystark package"]
     QUANT["quant.py<br/>quantization spec, quantized layer functions"]
     EXPORT["export.py<br/>record layer calls, derive wiring"]
     RUN["run.py<br/>forward pass, keep intermediates, compute hints"]
@@ -251,7 +251,7 @@ flowchart TB
   VERIFY --> RESULT
 ```
 
-Solid arrows are data moving between steps; dotted arrows are calls into tinygrad. The three Rust steps all call the STARK library, which is not drawn. stark-tinygrad is a separate package that imports tinygrad at a pinned commit and does not modify it, and the only things crossing from Python to Rust are the model description and the witness.
+Solid arrows are data moving between steps; dotted arrows are calls into tinygrad. The three Rust steps all call the STARK library, which is not drawn. tinystark is a separate package that imports tinygrad at a pinned commit and does not modify it, and the only things crossing from Python to Rust are the model description and the witness.
 
 ### Two artifacts with different lifetimes
 
@@ -329,7 +329,7 @@ As built at milestone 4, with the `matmul` argument of milestone 5:
 
 ```python
 from tinygrad import Tensor
-import stark_tinygrad as st
+import tinystark as st
 
 def model(x):                      # built from st's layer functions
     x = st.activation(st.linear(x, layer0), st.relu_table())
@@ -678,7 +678,7 @@ Measured on the development machine with the draft parameters, milestone 8 again
 
 This is the exact integer semantics that both the tinygrad run and the constraints implement. The pure-numpy reference in `quant.py` is normative: where prose and reference disagree, fix the prose.
 
-**v1 and v0.** Spec v1 came with milestone 25, under the owner's approval of the plan in [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md). It adds two things to v0: a tensor may be 9 to 16 bits wide, and a scale may be below zero. Every model of v0 is a model of v1 that computes the same. A model that uses neither is still written as `stark-tinygrad-quant-v0`, so its files are as they were. The prover proves v1 since milestone 25's step 3, a layer normalization of a wide tensor since step 4, and a chain whose boundary is wide since step 5.
+**v1 and v0.** Spec v1 came with milestone 25, under the owner's approval of the plan in [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md). It adds two things to v0: a tensor may be 9 to 16 bits wide, and a scale may be below zero. Every model of v0 is a model of v1 that computes the same. A model that uses neither is still written as `tinystark-quant-v0`, so its files are as they were. The prover proves v1 since milestone 25's step 3, a layer normalization of a wide tensor since step 4, and a chain whose boundary is wide since step 5.
 
 ### Values
 
@@ -935,7 +935,7 @@ Points that tests settled:
 
 ## File formats v0
 
-The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `stark-tinygrad-air/m26`. Each file carries a `schema_version` so the prover can reject a mismatch.
+The formats were free to change until milestone 4. Since then a format change needs the owner's agreement, as the working rules say. The current formats are schema version 1, proof format version 3 and arithmetizer `tinystark-air/m26`. Until 2026-12-22, when the project was renamed, the arithmetizer and the quantization specs were named `stark-tinygrad-air/…` and `stark-tinygrad-quant-…`, and files with those names are refused. Each file carries a `schema_version` so the prover can reject a mismatch.
 
 Thirteen changes have been agreed since the freeze:
 
@@ -962,7 +962,7 @@ Thirteen changes have been agreed since the freeze:
 
 - **Milestone 24, text encoders, under way.** Step 3, the product: `model.json` gained the operation type `product`, with `inputs`, two tensor names of one shape, `output`, `shift` and `table`. It has no weights and no wiring. `witness.npz` holds for it what it holds for a layer. The commitment's table list gained the `product` table, with `ops` and `log_size`, between the `scaled_add` and the `softmax` tables; a product is also in a `rescale` table whose `matmul` is `rows`; and its entry of `info` has the kind `product`, a `shift` and `q_bits`. The arithmetizer name moved from `m21` to `m24`, once for the whole milestone. Step 4, the mask: a `softmax_average` operation may have `mask`, `true` when `weights.npz` holds `<operation>.mask`, uint8 of shape (queries, keys), 1 for a key a query takes; it is left out, or `false`, for a softmax over every key. A mask is in the preprocessed columns, so it changes the commitment's root and nothing in its table list. `witness.npz` gives a key the mask drops a weight of 0; the proof does not read it. Step 5, the rotary: `model.json` gained the operation type `rotary`, with `input`, `output`, `shift`, `half` and `table`; `weights.npz` holds for it `<operation>.cos` and `<operation>.sin`, int32 of the input's shape, at most 2^15 − 1 in size. `witness.npz` holds for it what it holds for a layer. The commitment's table list gained the `rotary` table, with `ops` and `log_size`, between the `product` and the `softmax` tables; a rotary is also in a `rescale` table whose `matmul` is `rows`, and its entry of `info` has the kind `rotary`. Step 6, embeddings and token ids: `model.json` gained the operation type `embedding`, with `input` and `output`, and `weights.npz` holds its `<operation>.rows`, int8 of (vocabulary, channels). A model's first tensor may have `vocab`, the vocabulary's size, when its input is token ids; only embeddings may read it, and they read nothing else. `io.npz` and `witness.npz` then hold the ids as int32. The commitment's `public_input` has `vocab` for such a model, and the table list gained the `embedding` table, with `ops` and `log_size`, between the `constant` and the `activation` tables, and `entries` tables for each embedding, with `op`, `part` and `log_size`, after the `exponential` tables: part p holds the keys from p · 2^22, no part has more than 2^22 rows, and an embedding's parts are numbered from 0 in order; an entry of `info` may have the kind `embedding`. The statement is then the committed model, on these token ids, producing this output; the verifier checks each id against the vocabulary's size, and binds the ids and the size to the transcript. `wiring.npz` and `proof.bin` are unchanged. A commitment made before does not verify.
 
-- **Milestone 25, wider numbers.** Step 1 wrote quantization spec v1 in the Python package; step 3 proves it. A model with a wide tensor has `quantization` `stark-tinygrad-quant-v1` in `model.json` and in its commitment, and one without has `stark-tinygrad-quant-v0`, so its files are as they were. In `model.json` a tensor may have `bits`, from 9 to 16, and is int8 without it; its `scale` may be as low as −24 under v1. A dense layer, a convolution, an add or a product that writes a wide tensor has no `table`. `witness.npz` holds a wide tensor and its writer's `pre` as int16. In the commitment's table list a `rescale` and an `add` table may have `bits`, the width they saturate at, an `add` table `distance_bits`, the width its saturation distance is checked to, a `scaled_add` table `bits_a` and `bits_b`, the widths of the tensors it reads, and an `activation` table `bits`, with 2^bits rows; each is left out where it is 8. The arithmetizer name moved from `m24` to `m25`, once for the whole milestone. A layer normalization of a wide tensor has `<operation>.gain` in `weights.npz` and no `scale`, and the `layer_norm` and `root` tables that hold it have `wide: true`, left out where it is false. A segment of a chain may begin or end at a wide tensor: its commitment's `public_input` or `public_output` has `bits`, left out where it is 8, and its `io.npz` holds that tensor as int16. A chain's `proof.bin` with a wide boundary is of format version 2, and its link for that boundary is `Wide`, the elements as 16-bit values; a chain whose boundaries are all int8 keeps version 1. `weights.npz`, `wiring.npz` and a single model's `proof.bin` are unchanged. A commitment made before does not verify.
+- **Milestone 25, wider numbers.** Step 1 wrote quantization spec v1 in the Python package; step 3 proves it. A model with a wide tensor has `quantization` `tinystark-quant-v1` in `model.json` and in its commitment, and one without has `tinystark-quant-v0`, so its files are as they were. In `model.json` a tensor may have `bits`, from 9 to 16, and is int8 without it; its `scale` may be as low as −24 under v1. A dense layer, a convolution, an add or a product that writes a wide tensor has no `table`. `witness.npz` holds a wide tensor and its writer's `pre` as int16. In the commitment's table list a `rescale` and an `add` table may have `bits`, the width they saturate at, an `add` table `distance_bits`, the width its saturation distance is checked to, a `scaled_add` table `bits_a` and `bits_b`, the widths of the tensors it reads, and an `activation` table `bits`, with 2^bits rows; each is left out where it is 8. The arithmetizer name moved from `m24` to `m25`, once for the whole milestone. A layer normalization of a wide tensor has `<operation>.gain` in `weights.npz` and no `scale`, and the `layer_norm` and `root` tables that hold it have `wide: true`, left out where it is false. A segment of a chain may begin or end at a wide tensor: its commitment's `public_input` or `public_output` has `bits`, left out where it is 8, and its `io.npz` holds that tensor as int16. A chain's `proof.bin` with a wide boundary is of format version 2, and its link for that boundary is `Wide`, the elements as 16-bit values; a chain whose boundaries are all int8 keeps version 1. `weights.npz`, `wiring.npz` and a single model's `proof.bin` are unchanged. A commitment made before does not verify.
 - **Wider attention ([`WIDER_ATTENTION.md`](WIDER_ATTENTION.md)), under way, additions only.** Step 1, the spec in the Python package: in `model.json` a `product`, a `rotary` or a `softmax_average` may read a tensor with `bits`, and a softmax's output has its values' `bits`. A `linear` or `conv2d` that writes a wide tensor may have a `table`, of 2^bits integers of that width. Nothing else in the files changes. The prover refuses such a model until steps 2 and 3.
 - **Padding ([`PADDING.md`](PADDING.md)), additions only.** Step 1, the spec: in `model.json` an `embedding` may have `pad`, the padding token's id, and a `softmax_average` may have `padded`, `true`, left out where it is not padded. A model has both or neither: an embedding with `pad`, and every softmax `padded`. `io.npz` is unchanged: the ids say the text's length. Step 3, the prover: the commitment's `public_input` may have `pad`, the padding token, beside `vocab`. The table list may have a `length` table, with `log_size`, second, after the `input` table; a `softmax` table may have `padded`, `true`, left out where false. A commitment has the length table exactly where it has a padded softmax table, and both only with a padding token. Bus tuples of fixed ids 3 and 4 are new: `(LENGTH, position, bit)` and `(LIVE, position, bit)`. The verifier checks that the ids are a text then the padding token, binds the padding token to the transcript with the ids, and supplies each position's bit. The arithmetizer name moved from `m25` to `m26`, once for the padding work. `weights.npz`, `wiring.npz`, `witness.npz` and `proof.bin` are unchanged. A commitment made before does not verify. Step 4, chains: a segment of a padded model after the first that has a padded softmax is a part of the padded text, and its `model.json`'s first tensor has `padded`, `true`; its `io.npz` holds `length`, int32 of shape (1,), the text's length; its commitment's `public_input` has `tokens`, the text's number of positions, and its statement is then the committed segment, on this input and a text of this length, producing this output. The length is bound to the transcript with the input. A chain's verifier finds the length from the chain's ids and the first segment's padding token, and gives it to each such segment; a chain's commitment is refused where such a segment's `tokens` is not the number of the chain's ids, or the first segment has no padding token. The chain's `proof.bin` is unchanged.
 
@@ -991,9 +991,9 @@ Explicit index arrays in `wiring.npz` are large but leave nothing to interpret. 
 The prover is a command-line binary with three subcommands, each taking a directory of the files above:
 
 ```
-stark-tinygrad-prover setup   <model dir>              -> commitment.json
-stark-tinygrad-prover prove   <model dir> <run dir>    -> proof.bin
-stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>   -> exit code 0 or 1
+tinystark-prover setup   <model dir>              -> commitment.json
+tinystark-prover prove   <model dir> <run dir>    -> proof.bin
+tinystark-prover verify  <commitment.json> <io.npz> <proof.bin>   -> exit code 0 or 1
 ```
 
 Verify takes only the commitment, the public input and output, and the proof. It must not read the weights or the witness. It exits 1 for any proof it does not accept, including one it cannot parse and one that makes the library panic. Exit status 2 is reserved for a command line it does not understand, so a usage error can never be read as a verdict.
@@ -1001,9 +1001,9 @@ Verify takes only the commitment, the public input and output, and the proof. It
 As built:
 
 ```
-stark-tinygrad-prover setup   <model dir> --params <name> [--matmul rows|check]
-stark-tinygrad-prover prove   <model dir> <run dir>... [--allow-commitment-mismatch]
-stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
+tinystark-prover setup   <model dir> --params <name> [--matmul rows|check]
+tinystark-prover prove   <model dir> <run dir>... [--allow-commitment-mismatch]
+tinystark-prover verify  <commitment.json> <io.npz> <proof.bin>
 ```
 
 - **How a dense layer's products are proved is chosen at setup.** `check` is the randomized matmul check and the default; `rows` is one row per multiply. A convolution is always proved with the check. The choice is recorded in the commitment's table list and `prove` reads it from there. It is not in `model.json`: the two choices are two commitments to the same model, and a proof made under one is not accepted under the other.
@@ -1115,7 +1115,7 @@ The cost is that a new input shape needs a new root. The mitigation is that setu
 
 ### Reproducibility
 
-Setup is deterministic and uses no secret, so the project ships a command that recomputes a model's commitment from its files and compares it with a published one: `python -m stark_tinygrad check-commitment <commitment.json> <model dir>`, or `st.check_commitment`. This makes trust in the publisher optional. It matters most for commitments published by someone other than the model's author, which carry no endorsement and are credible only because anyone can check them.
+Setup is deterministic and uses no secret, so the project ships a command that recomputes a model's commitment from its files and compares it with a published one: `python -m tinystark check-commitment <commitment.json> <model dir>`, or `st.check_commitment`. This makes trust in the publisher optional. It matters most for commitments published by someone other than the model's author, which carry no endorsement and are credible only because anyone can check them.
 
 ### Which models
 

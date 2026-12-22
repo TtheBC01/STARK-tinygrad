@@ -13,10 +13,10 @@ import numpy as np
 import pytest
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq, quantizer
-from stark_tinygrad import quant as Q
-from stark_tinygrad.real import RealOp
+import tinystark as st
+from tinystark import ptq, quantizer
+from tinystark import quant as Q
+from tinystark.real import RealOp
 
 WIDTHS = [8, 9, 12, 13, 15, 16]
 
@@ -301,7 +301,7 @@ def written(tmp_path):
 def test_a_model_with_a_wide_tensor_is_of_v1_and_says_its_widths(written):
     description, directory = written
     contents = json.loads((directory / "model.json").read_text())
-    assert contents["quantization"] == "stark-tinygrad-quant-v1"
+    assert contents["quantization"] == "tinystark-quant-v1"
     assert [t.get("bits") for t in contents["tensors"]] == [None, 12, None]
     conv, norm = contents["operations"]
     assert "table" not in conv and "table" in norm
@@ -332,8 +332,8 @@ def test_a_model_with_a_wide_tensor_is_of_v1_and_says_its_widths(written):
         (lambda c: c["tensors"][2].update(bits=12), "table"),
         (lambda c: c["operations"][0].update(table=[0] * 256), "table"),
         (lambda c: c["operations"][1].pop("table"), "table"),
-        (lambda c: c.update(quantization="stark-tinygrad-quant-v0"), "v0"),
-        (lambda c: c.update(quantization="stark-tinygrad-quant-v2"), "quantization"),
+        (lambda c: c.update(quantization="tinystark-quant-v0"), "v0"),
+        (lambda c: c.update(quantization="tinystark-quant-v2"), "quantization"),
     ],
 )
 def test_a_files_widths_must_be_what_its_operations_read(written, change, message):
@@ -422,7 +422,7 @@ def test_wide_tensors_are_asked_for_one_way():
 def test_a_transformer_quantized_with_a_wide_stream_is_saved_and_cut(tmp_path):
     from test_quantize_transformers import Tokens, normal
 
-    from stark_tinygrad.chain import part_dir
+    from tinystark.chain import part_dir
 
     net, samples = Tokens(class_size=40.0), normal(5, 32, 3, 8, 8)
     quantized = st.quantize(net, samples, percentile=100, max_bits=16, batch=32)

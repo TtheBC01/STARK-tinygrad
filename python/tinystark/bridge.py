@@ -187,14 +187,14 @@ class InsecureParametersWarning(UserWarning):
     naming them, or a proof made with them was accepted."""
 
 
-PROVER_NAME = "stark-tinygrad-prover"
+PROVER_NAME = "tinystark-prover"
 
 
 def default_prover_path() -> Path:
-    """Where the prover is: ``STARK_TINYGRAD_PROVER`` if it is set; in a copy
+    """Where the prover is: ``TINYSTARK_PROVER`` if it is set; in a copy
     of the repository, the release binary built there; and otherwise the one
     installed with this package."""
-    override = os.environ.get("STARK_TINYGRAD_PROVER")
+    override = os.environ.get("TINYSTARK_PROVER")
     if override:
         return Path(override)
     package = Path(__file__).resolve().parent
@@ -214,7 +214,7 @@ def _installed_prover(package: Path) -> Path:
     is depends on how the package was installed, so it is looked for first by
     where the package itself is."""
     places = [
-        # <prefix>/lib/pythonX.Y/site-packages/stark_tinygrad
+        # <prefix>/lib/pythonX.Y/site-packages/tinystark
         *[parent / "bin" for parent in package.parents[3:4]],
         # pip install --target <directory>
         package.parent / "bin",
@@ -226,7 +226,7 @@ def _installed_prover(package: Path) -> Path:
     raise ProverError(
         f"the prover, {PROVER_NAME}, is not installed with this package. Looked in "
         + ", ".join(dict.fromkeys(map(str, places)))
-        + ". STARK_TINYGRAD_PROVER can name it."
+        + ". TINYSTARK_PROVER can name it."
     )
 
 
@@ -247,7 +247,7 @@ class Prover:
                 f"this processor cannot run {self.binary}: it uses instructions the processor "
                 "does not have. The installed prover needs x86-64-v3, which includes AVX2. "
                 "Build it on this machine from the repository, and name it in "
-                "STARK_TINYGRAD_PROVER."
+                "TINYSTARK_PROVER."
             )
         return result
 
@@ -315,7 +315,7 @@ def setup(
     prove the same statement; they give different commitments, and a proof
     made under one is not a proof under the other.
 
-    Given a :class:`~stark_tinygrad.Chain`, it writes each segment's files
+    Given a :class:`~tinystark.Chain`, it writes each segment's files
     under ``model_dir/segments/``, sets each up, and writes the chain's
     commitment: a list of the segments' commitments.
     """
@@ -339,7 +339,7 @@ def setup(
 
 
 def prove_chain(model_dir: Path, run_dir: Path, *, prover: Prover | None = None) -> Path:
-    """Proves a chain on the run that :func:`~stark_tinygrad.run_chain` wrote
+    """Proves a chain on the run that :func:`~tinystark.run_chain` wrote
     to ``run_dir``, against the chain set up in ``model_dir``, and returns
     the path of the chain's ``proof.bin``.
 
@@ -521,7 +521,7 @@ def check_commitment(
     it needs the model's files (``model.json``, ``weights.npz`` and
     ``wiring.npz``, or for a chain those of each segment) and no secret, so
     anyone can run it. On the command line it is
-    ``python -m stark_tinygrad check-commitment``.
+    ``python -m tinystark check-commitment``.
 
     It says nothing of where the model files themselves come from.
     """

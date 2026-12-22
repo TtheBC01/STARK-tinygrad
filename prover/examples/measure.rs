@@ -136,18 +136,18 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use stark_tinygrad_prover::air::{column_log_sizes, constraint_count, size, TableSpec};
-use stark_tinygrad_prover::chain::{verify_chain, ChainCommitment, ChainProof, Link};
-use stark_tinygrad_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
-use stark_tinygrad_prover::model::{
+use stwo::core::fri::FriConfig;
+use stwo::core::pcs::PcsConfig;
+use tinystark_prover::air::{column_log_sizes, constraint_count, size, TableSpec};
+use tinystark_prover::chain::{verify_chain, ChainCommitment, ChainProof, Link};
+use tinystark_prover::commitment::{named_parameters, PARAMETERS_INSECURE_TEST};
+use tinystark_prover::model::{
     identity_table, relu_table, AddOp, Axis, ConstantOp, ConvShape, CopyOp, DotOp, EmbeddingOp,
     LinearOp, MacWiring, Matmul, MaxPoolOp, Model, ModelWitness, NormOp, Op, ProductOp, RotaryOp,
     SoftmaxOp, INT8_BITS,
 };
-use stark_tinygrad_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
-use stark_tinygrad_prover::verify::verify;
-use stwo::core::fri::FriConfig;
-use stwo::core::pcs::PcsConfig;
+use tinystark_prover::prove::{build_traces, prove_timed, setup, ModelProver, ProveTimings};
+use tinystark_prover::verify::verify;
 
 struct Lcg(u64);
 
@@ -1694,7 +1694,7 @@ fn chain(spec: &str, parameters: &str, segments: usize) -> Result<Value, String>
         let proof = ChainProof { links, proofs };
         let bytes = proof.to_bytes();
         let decoded = ChainProof::from_bytes(&bytes).map_err(|e| e.to_string())?;
-        let io = stark_tinygrad_prover::model::PublicIo {
+        let io = tinystark_prover::model::PublicIo {
             input: first_input.iter().map(|&v| v as i32).collect(),
             output: input.iter().map(|&v| v as i32).collect(),
             length: None,

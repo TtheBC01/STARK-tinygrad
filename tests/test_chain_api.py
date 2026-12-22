@@ -14,10 +14,10 @@ import pytest
 from test_chain import random_stack
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import bridge
-from stark_tinygrad.__main__ import main
-from stark_tinygrad.chain import segment_dir
+import tinystark as st
+from tinystark import bridge
+from tinystark.__main__ import main
+from tinystark.chain import segment_dir
 
 
 def chained(tmp_path, prover, seed=7, matmul=st.MATMUL_CHECK):

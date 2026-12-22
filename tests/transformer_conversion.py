@@ -9,7 +9,7 @@ The code is kept here, unchanged but for how it is called, as the answer that
 the general code is checked against. It shares the rules of `ptq` with the
 quantizer, and nothing else. The real-valued network is written out again in
 plain tinygrad, so that what is measured here does not come from
-`stark_tinygrad.real` either.
+`tinystark.real` either.
 """
 
 from __future__ import annotations
@@ -21,9 +21,9 @@ from pathlib import Path
 import numpy as np
 from tinygrad import Tensor, nn
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq
-from stark_tinygrad.evaluate import Step
+import tinystark as st
+from tinystark import ptq
+from tinystark.evaluate import Step
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import resnet20_cifar10 as resnet  # noqa: E402

@@ -19,7 +19,7 @@ Today that takes cloning the repository, installing rustup, building the prover 
 | Today | Change |
 | --- | --- |
 | No build tool is set up, so there is nothing to install | Add one: decision 1 |
-| The package looks for the prover in this repository's `prover/target/release` | Look beside the installed package as well. `STARK_TINYGRAD_PROVER` still comes first, and a checkout still uses its own build |
+| The package looks for the prover in this repository's `prover/target/release` | Look beside the installed package as well. `TINYSTARK_PROVER` still comes first, and a checkout still uses its own build |
 | The prover builds only from inside `prover/`, where its toolchain and flags are found | Move `rust-toolchain.toml` and `.cargo/config.toml` to the repository's root. Building from `prover/` goes on working |
 | The prover is built for the processor it is built on | Build the released one for x86-64-v3, which processors from about 2015 on have. On an older one, say so clearly and don't crash |
 | tinygrad is pinned to a Git commit, which PyPI does not accept | Pin `tinygrad==0.14.0`, which is the same code |
@@ -50,7 +50,7 @@ On December 15, 2026, in a scratch copy, with nothing added to the project:
    - *hatchling* or *uv's own build tool* know nothing of Rust. We would write and maintain the part that builds the prover and labels the wheel for its platform.
    - *setuptools-rust* would work, and needs more setup for the same result.
 2. **Python 3.12 to 3.14, and a range of numpy versions** in place of one. *Recommended.* An exact numpy pin makes the package hard to install beside anything else. The numpy we use needs Python 3.12. CI would test the oldest and newest of each, and that decides the range. tinygrad stays at exactly 0.14.0, because the package relies on its internals in one place.
-3. **Publish on GitHub first, and on PyPI later.** *Recommended.* A GitHub release holds the wheel, and people install it from its link. PyPI gives the short `pip install stark-tinygrad`, but a version published there can never be replaced, and it invites people who have not read the README. The name was free on December 15, 2026. It would need a PyPI account of the owner's, and approval of its own.
+3. **Publish on GitHub first, and on PyPI later.** *Recommended.* A GitHub release holds the wheel, and people install it from its link. PyPI gives the short `pip install stark-tinygrad`, but a version published there can never be replaced, and it invites people who have not read the README. The name was free on December 15, 2026, and so was `tinystark`, the project's name now, on December 22. It would need a PyPI account of the owner's, and approval of its own.
 4. **A warning when proofs are made with the default parameters.** *Recommended.* The default, `insecure-test`, makes proofs that can be forged. In this repository that is hard to miss. In an installed package it is not. `st.setup` would warn unless the parameters are named.
 
 ## What it would not change
@@ -83,7 +83,7 @@ This adds one CI job on the standard runners. It needs no long test runs: the pr
 
 ## How to release
 
-1. Set the version in `pyproject.toml` and in `python/stark_tinygrad/__init__.py`, which a test keeps alike, and in the README's install command. Merge that.
+1. Set the version in `pyproject.toml` and in `python/tinystark/__init__.py`, which a test keeps alike, and in the README's install command. Merge that.
 2. On GitHub, under Actions, run the workflow "Release" on `main`. It builds the wheel, tests it as CI does, and makes a pre-release with the wheel attached. It refuses a version that is released already.
 
 Never attach a wheel built on your own machine: the prover in it contains the paths it was built in, your user name among them.

@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from test_text_operations import random_text_model
 
-import stark_tinygrad as st
+import tinystark as st
 
 
 def chained(rng, tmp_path, prover):

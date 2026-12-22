@@ -2,11 +2,11 @@
 //! between the Python package and the proof system:
 //!
 //! ```text
-//! stark-tinygrad-prover setup   <model dir> --params <name> [--matmul rows|check]
+//! tinystark-prover setup   <model dir> --params <name> [--matmul rows|check]
 //!     writes <model dir>/commitment.json
-//! stark-tinygrad-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
+//! tinystark-prover prove   <model dir> <run dir> [--allow-commitment-mismatch]
 //!     reads <run dir>/witness.npz and <run dir>/io.npz, writes <run dir>/proof.bin
-//! stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
+//! tinystark-prover verify  <commitment.json> <io.npz> <proof.bin>
 //!     exit status 0: accepted.  1: not accepted.  2: usage error.
 //! ```
 //!
@@ -28,13 +28,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[cfg(feature = "prover")]
-use stark_tinygrad_prover::chain::Link;
-use stark_tinygrad_prover::chain::{
+use tinystark_prover::chain::Link;
+use tinystark_prover::chain::{
     verify_chain, ChainCommitment, ChainProof, CHAIN_SCHEMA_VERSION, MAX_CHAIN_PROOF_BYTES,
 };
-use stark_tinygrad_prover::commitment::{Commitment, PublicTensor, PARAMETERS_INSECURE_TEST};
-use stark_tinygrad_prover::model::PublicIo;
-use stark_tinygrad_prover::verify::{verify, Proof, MAX_PROOF_BYTES};
+use tinystark_prover::commitment::{Commitment, PublicTensor, PARAMETERS_INSECURE_TEST};
+use tinystark_prover::model::PublicIo;
+use tinystark_prover::verify::{verify, Proof, MAX_PROOF_BYTES};
 
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
@@ -42,9 +42,9 @@ const EXIT_USAGE: u8 = 2;
 
 const USAGE: &str = "\
 usage:
-  stark-tinygrad-prover setup   <model dir> --params <name> [--matmul rows|check]
-  stark-tinygrad-prover prove   <model dir> <run dir>... [--allow-commitment-mismatch]
-  stark-tinygrad-prover verify  <commitment.json> <io.npz> <proof.bin>
+  tinystark-prover setup   <model dir> --params <name> [--matmul rows|check]
+  tinystark-prover prove   <model dir> <run dir>... [--allow-commitment-mismatch]
+  tinystark-prover verify  <commitment.json> <io.npz> <proof.bin>
 
 proof parameters:
   insecure-test        for tests only; provides no meaningful security
@@ -73,7 +73,7 @@ fn usage() -> ExitCode {
 }
 
 fn fail(message: impl std::fmt::Display) -> ExitCode {
-    eprintln!("stark-tinygrad-prover: {message}");
+    eprintln!("tinystark-prover: {message}");
     ExitCode::from(EXIT_FAILED)
 }
 
@@ -227,11 +227,11 @@ fn segment_dirs(model_dir: &Path) -> Result<Option<Vec<PathBuf>>, String> {
 fn setup_model(
     model_dir: &Path,
     params: &str,
-    matmul: stark_tinygrad_prover::model::Matmul,
+    matmul: tinystark_prover::model::Matmul,
     segment: bool,
 ) -> Result<Commitment, String> {
-    use stark_tinygrad_prover::model::{Model, INT8_BITS};
-    use stark_tinygrad_prover::prove::setup;
+    use tinystark_prover::model::{Model, INT8_BITS};
+    use tinystark_prover::prove::setup;
 
     let model = Model::load(model_dir)
         .map_err(|e| e.to_string())?
@@ -262,8 +262,8 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
 
 #[cfg(feature = "prover")]
 fn cmd_setup(args: &Args) -> ExitCode {
-    use stark_tinygrad_prover::air::size;
-    use stark_tinygrad_prover::model::Matmul;
+    use tinystark_prover::air::size;
+    use tinystark_prover::model::Matmul;
 
     let ([model_dir], Some(params), true) = (
         args.positional.as_slice(),
@@ -325,9 +325,9 @@ fn prove_model(
     allow_mismatch: bool,
     resume: bool,
 ) -> Result<(), String> {
-    use stark_tinygrad_prover::commitment::matmul_choices;
-    use stark_tinygrad_prover::model::{Matmul, Model, ModelWitness};
-    use stark_tinygrad_prover::prove::{build_traces, ModelProver};
+    use tinystark_prover::commitment::matmul_choices;
+    use tinystark_prover::model::{Matmul, Model, ModelWitness};
+    use tinystark_prover::prove::{build_traces, ModelProver};
 
     let mut model = Model::load(model_dir).map_err(|e| e.to_string())?;
     // How each layer's products are proved was chosen at setup and is read

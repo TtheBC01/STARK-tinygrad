@@ -21,9 +21,9 @@ import pytest
 from conftest import SLOW_DEVICES
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq
-from stark_tinygrad import quant as Q
+import tinystark as st
+from tinystark import ptq
+from tinystark import quant as Q
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -451,7 +451,7 @@ def test_inferences_of_the_trained_model_on_made_up_images_are_proved(
     prover_binary, tmp_path, monkeypatch, layers
 ):
     """Needs no dataset: the trained model, on images that are not digits."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images = made_up_images(9, 2)
     result = lenet.main(tmp_path, images=images)
     check_proved(result, layers, images)
@@ -465,7 +465,7 @@ def test_the_trained_model_is_proved_on_real_digits(
     """The milestone 13 exit test: a LeNet-5 trained on MNIST, on digits of
     the test set. The proofs verify, and the digit each proved output names
     is the image's label."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images, labels = mnist["test_images"][:5], mnist["test_labels"][:5]
     result = lenet.main(tmp_path, images=images, labels=labels, parameters=parameters)
     check_proved(result, layers, images)
@@ -484,7 +484,7 @@ def test_a_digit_the_model_gets_wrong_is_proved_like_any_other(
     """A proof says what the model computed, not that it was right. The
     first test digit the model misnames is proved, and the proved scores
     name the wrong digit."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     scores = hand.lenet_forward_batch(layers, lenet.preprocess(mnist["test_images"][:2000]))
     wrong = np.flatnonzero(scores.argmax(axis=1) != mnist["test_labels"][:2000])
     assert len(wrong) > 0

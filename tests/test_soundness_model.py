@@ -18,7 +18,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 import soundness_model as sm  # noqa: E402
 
-from stark_tinygrad.bridge import UNREVIEWED_DRAFT_1_PARAMETERS  # noqa: E402
+from tinystark.bridge import UNREVIEWED_DRAFT_1_PARAMETERS  # noqa: E402
 
 UNIQUE, JOHNSON = sm.REGIMES
 

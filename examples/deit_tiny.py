@@ -35,8 +35,8 @@ from tinygrad import Tensor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
-import stark_tinygrad as st  # noqa: E402
-from stark_tinygrad.bridge import INSECURE_TEST_PARAMETERS, Prover  # noqa: E402
+import tinystark as st  # noqa: E402
+from tinystark.bridge import INSECURE_TEST_PARAMETERS, Prover  # noqa: E402
 
 #: A model as `Quantized.save` writes it.
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "deit_tiny"

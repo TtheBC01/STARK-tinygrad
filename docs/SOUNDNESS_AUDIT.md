@@ -139,7 +139,7 @@ commitment and compares it with a published one. It does not. That comparison is
 ties a proof to a particular model, for anyone who did not make the commitment. Running `st.setup` on
 the model's files and comparing the two `commitment.json` files by hand does the same.
 
-**Fixed.** `python -m stark_tinygrad check-commitment <commitment.json> <model dir>`, or
+**Fixed.** `python -m tinystark check-commitment <commitment.json> <model dir>`, or
 `st.check_commitment`, runs setup on a copy of the model's files and compares. It is in the Python
 package, so the prover still has three entry points.
 

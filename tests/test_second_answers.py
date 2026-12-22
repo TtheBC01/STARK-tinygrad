@@ -16,7 +16,7 @@ from math import isqrt
 import numpy as np
 import pytest
 
-from stark_tinygrad import quant
+from tinystark import quant
 
 P = 2**31 - 1
 INT8 = np.arange(-128, 128, dtype=object)

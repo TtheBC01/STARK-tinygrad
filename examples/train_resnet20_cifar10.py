@@ -46,8 +46,8 @@ from tinygrad.helpers import Context
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resnet20_cifar10 as resnet  # noqa: E402
 
-import stark_tinygrad as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
-from stark_tinygrad import ptq, real  # noqa: E402
+import tinystark as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
+from tinystark import ptq, real  # noqa: E402
 
 SEED = 0
 EPOCHS = 40

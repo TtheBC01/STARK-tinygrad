@@ -6,7 +6,7 @@ int8 spec, and writes the model `examples/mobilenet_cifar10.py` proves.
 It is `examples/train_resnet20_cifar10.py` with another network: the data,
 the augmentation and the learning rate's course are that script's. What is
 not here is any code to convert the network. It is written once, in real
-numbers, with the functions of `stark_tinygrad.real`, and `st.quantize`
+numbers, with the functions of `tinystark.real`, and `st.quantize`
 does the rest.
 
 Most of its convolutions are depthwise or 1 x 1. Folding a normalization
@@ -41,8 +41,8 @@ import mobilenet_cifar10 as mobilenet  # noqa: E402
 import resnet20_cifar10 as resnet  # noqa: E402
 import train_resnet20_cifar10 as trainer  # noqa: E402
 
-import stark_tinygrad as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
-from stark_tinygrad import real  # noqa: E402
+import tinystark as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
+from tinystark import real  # noqa: E402
 
 SEED = 0
 EPOCHS = 30

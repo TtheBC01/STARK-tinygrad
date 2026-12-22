@@ -16,7 +16,7 @@ proof, numpy must read from the file exactly the values that were proved.
 Each test runs twice: on a model whose input is int8, and on one whose input
 is token ids, an int32 array.
 
-``STARK_TINYGRAD_NPZ_CASES`` sets how many files are tried. The audit of
+``TINYSTARK_NPZ_CASES`` sets how many files are tried. The audit of
 December 2026 ran 750,000 against the reader as it is now and found none;
 the same generator found 137 that numpy read differently in 30,000 against
 the reader as it was before. See docs/SOUNDNESS_AUDIT.md.
@@ -37,9 +37,9 @@ import numpy as np
 import pytest
 from tinygrad import Tensor
 
-import stark_tinygrad as st
+import tinystark as st
 
-CASES = int(os.environ.get("STARK_TINYGRAD_NPZ_CASES", "4000"))
+CASES = int(os.environ.get("TINYSTARK_NPZ_CASES", "4000"))
 NUMBERS = [0, 1, 2, 8, 20, 45, 0x7F, 0x80, 0xFF, 0x100, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF, 0x10000,
            0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF]  # fmt: skip
 

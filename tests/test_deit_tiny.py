@@ -24,7 +24,7 @@ import pytest
 from test_trained_mobilenet import load_example
 from tinygrad import Tensor
 
-import stark_tinygrad as st
+import tinystark as st
 
 deit = load_example("deit_tiny")
 source = load_example("quantize_deit_tiny")
@@ -285,7 +285,7 @@ def check_proved(result, images):
 
 def test_an_inference_on_a_made_up_image_is_proved(prover_binary, tmp_path, monkeypatch, enough_memory):
     """Needs nothing that is not in the repository."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images = np.random.default_rng(22).integers(0, 256, (1, *deit.INPUT_SHAPE)).astype(np.uint8)
     check_proved(deit.main(tmp_path, images=images), images)
 
@@ -295,7 +295,7 @@ def test_inferences_on_photographs_are_proved(
 ):
     """The exit test: pre-trained weights, real images, the draft
     parameters."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     images, labels = photographs["validation"]
     # The first of each of four classes.
     pick = [int(np.argmax(labels == label)) for label in (482, 497, 566, 574)]

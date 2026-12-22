@@ -110,9 +110,9 @@ from typing import ClassVar
 import numpy as np
 from tinygrad import Tensor, dtypes
 
-SPEC_ID = "stark-tinygrad-quant-v1"
+SPEC_ID = "tinystark-quant-v1"
 #: What a model that uses nothing of v1 is described as.
-SPEC_ID_V0 = "stark-tinygrad-quant-v0"
+SPEC_ID_V0 = "tinystark-quant-v0"
 
 INT8_MIN = -128
 INT8_MAX = 127

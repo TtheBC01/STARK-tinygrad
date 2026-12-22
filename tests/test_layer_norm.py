@@ -20,10 +20,10 @@ from conftest import SLOW_DEVICES
 from test_cnn_proof import export_mod, load_npz, random_conv, random_image, rewrite_npz
 from tinygrad import Tensor, dtypes
 
-import stark_tinygrad as st
-from stark_tinygrad import ptq
-from stark_tinygrad import quant as Q
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+import tinystark as st
+from tinystark import ptq
+from tinystark import quant as Q
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
 
 
 def int32(values):
@@ -426,7 +426,7 @@ def test_the_proved_tensor_is_normalized(normalized):
 def test_what_setup_writes_for_a_layer_normalization(normalized):
     s = normalized
     commitment = json.loads(s.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m26"
+    assert commitment["arithmetizer"] == "tinystark-air/m26"
     tables = commitment["tables"]
     bits = [s.description.ops[k].params.bound.bits for k in (1, 4)]
     norms = [(t["ops"], t["bits"]) for t in tables if t["kind"] == "layer_norm"]
@@ -604,7 +604,7 @@ def test_evaluate_batch_takes_a_layer_normalization():
     want = [export_mod.evaluate_ref(description, one)[-1].y for one in x]
     assert np.array_equal(got, np.stack(want))
     # And the description can be turned back into a model.
-    from stark_tinygrad.evaluate import model_from_steps, steps_of
+    from tinystark.evaluate import model_from_steps, steps_of
 
     again = model_from_steps(steps_of(description.ops, description.input_name))
     assert np.array_equal(again(Tensor(x[0])).numpy(), want[0])

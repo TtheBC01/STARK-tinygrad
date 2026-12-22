@@ -15,8 +15,8 @@ import warnings
 import numpy as np
 from test_laya import reference, small  # noqa: F401  (a fixture)
 
-import stark_tinygrad as st
-from stark_tinygrad.chain import part_dir
+import tinystark as st
+from tinystark.chain import part_dir
 
 
 def test_a_small_laya_with_wide_tensors_is_proved_as_a_chain(prover_binary, reference, tmp_path):  # noqa: F811
@@ -27,7 +27,7 @@ def test_a_small_laya_with_wide_tensors_is_proved_as_a_chain(prover_binary, refe
     quantized = st.quantize(model, samples[:24], percentile=100.0, max_bits=16, batch=24)
     description = quantized.description
     bits = description.bits
-    assert description.spec_id == "stark-tinygrad-quant-v1"
+    assert description.spec_id == "tinystark-quant-v1"
     written_wide = {op.kind for op in description.ops if bits[op.output] > 8}
     read_wide = {op.kind for op in description.ops if any(bits[t] > 8 for t in op.inputs)}
     assert written_wide == {"add", "conv2d", "product"}

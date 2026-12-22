@@ -16,9 +16,9 @@ from conftest import SLOW_DEVICES
 from test_cnn_proof import export_mod, load_npz, random_conv, random_image, rewrite_npz
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import quant as Q
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+import tinystark as st
+from tinystark import quant as Q
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
 
 DOT_CASES = [
     # (channels, groups, shape of a position grid of a, of b, shift)
@@ -295,7 +295,7 @@ def test_the_proved_tensor_is_the_attention_scores(scores):
 def test_what_setup_writes_for_a_channel_dot(scores):
     s = scores
     commitment = json.loads(s.commitment.read_text())
-    assert commitment["arithmetizer"] == "stark-tinygrad-air/m26"
+    assert commitment["arithmetizer"] == "tinystark-air/m26"
     tables = commitment["tables"]
     assert [table for table in tables if table["kind"] == "dot_check"] == [
         {
@@ -476,7 +476,7 @@ def test_evaluate_batch_takes_a_channel_dot():
     want = [export_mod.evaluate_ref(description, one)[-1].y for one in x]
     assert np.array_equal(got, np.stack(want))
     # And the description can be turned back into a model.
-    from stark_tinygrad.evaluate import model_from_steps, steps_of
+    from tinystark.evaluate import model_from_steps, steps_of
 
     again = model_from_steps(steps_of(description.ops, description.input_name))
     assert np.array_equal(again(Tensor(x[0])).numpy(), want[0])

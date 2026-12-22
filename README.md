@@ -1,6 +1,8 @@
-# stark-tinygrad
+# tinystark
 
-[![CI](https://github.com/TtheBC01/STARK-tinygrad/actions/workflows/ci.yml/badge.svg)](https://github.com/TtheBC01/STARK-tinygrad/actions/workflows/ci.yml)
+*Called stark-tinygrad until December 22, 2026.*
+
+[![CI](https://github.com/TtheBC01/tinystark/actions/workflows/ci.yml/badge.svg)](https://github.com/TtheBC01/tinystark/actions/workflows/ci.yml)
 
 Proofs that a quantized [tinygrad](https://github.com/tinygrad/tinygrad) model was run correctly. A proof states:
 
@@ -18,7 +20,7 @@ You write the model with this package's int8 layer functions. They run on tinygr
 ```python
 import numpy as np
 from tinygrad import Tensor
-import stark_tinygrad as st
+import tinystark as st
 
 rng = np.random.default_rng(0)
 
@@ -55,18 +57,18 @@ assert not st.verify(commitment, public_input=x.numpy(), public_output=wrong, pr
 A proof is about a commitment, and a commitment is a hash of a model. Anyone with the model's files can check that the two belong together, with `st.check_commitment(commitment, "work/model")` or:
 
 ```bash
-python -m stark_tinygrad check-commitment commitment.json work/model
+python -m tinystark check-commitment commitment.json work/model
 ```
 
 ### From a trained model
 
-`st.quantize` turns a trained model in real numbers into an int8 one like the model above. Write the network once, with the functions of `stark_tinygrad.real` around tinygrad's own `nn` layers, and train it as usual:
+`st.quantize` turns a trained model in real numbers into an int8 one like the model above. Write the network once, with the functions of `tinystark.real` around tinygrad's own `nn` layers, and train it as usual:
 
 ```python
 import numpy as np
 from tinygrad import Tensor, nn
-import stark_tinygrad as st
-from stark_tinygrad import real
+import tinystark as st
+from tinystark import real
 
 conv, norm, last = nn.Conv2d(3, 8, 3, bias=False), nn.BatchNorm(8), nn.Linear(8, 10)
 
@@ -113,7 +115,9 @@ On Linux, x86-64, with Python 3.12 to 3.14:
 pip install https://github.com/TtheBC01/STARK-tinygrad/releases/download/v0.1.0a1/stark_tinygrad-0.1.0a1-py3-none-manylinux_2_34_x86_64.whl
 ```
 
-That includes the prover, ready to run. You also need:
+That release is from before the project was renamed: it installs as `stark_tinygrad`, so write `import stark_tinygrad as st` with it. It also lacks what this page marks as not in it. To use what is described here, work in the repository, as the next section says.
+
+The wheel includes the prover, ready to run. You also need:
 
 - A processor with AVX2, which is most since 2015, and glibc 2.34 or later: Ubuntu 22.04, Debian 12 or newer.
 - A backend for tinygrad: a GPU it supports, or `clang` for its CPU backend.
@@ -165,7 +169,7 @@ Feed-forward int8 models with public weights, some of whose tensors may be up to
 
 \* Not in the 0.1.0a1 release.
 
-`st.quantize` takes all of these, written with the functions of `stark_tinygrad.real`. A transformer needs nothing more: [the script that trains one](examples/train_transformer_cifar10.py) is a model and a call to `st.quantize`.
+`st.quantize` takes all of these, written with the functions of `tinystark.real`. A transformer needs nothing more: [the script that trains one](examples/train_transformer_cifar10.py) is a model and a call to `st.quantize`.
 
 Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers.
 
@@ -204,7 +208,7 @@ Much of the suite is negative tests: each plays a dishonest prover and checks th
 
 | Path | Contents |
 | --- | --- |
-| [`python/stark_tinygrad/`](python/stark_tinygrad) | The package: layers, quantization, export, and the calls to the prover |
+| [`python/tinystark/`](python/tinystark) | The package: layers, quantization, export, and the calls to the prover |
 | [`prover/`](prover) | The Rust prover and verifier |
 | [`examples/`](examples) | Models proved end to end, and the trained weights |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | The design: what is proved, the constraints, the file formats, open questions |

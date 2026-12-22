@@ -1,6 +1,6 @@
 """Milestone 24, step 1: Laya's decision model, written with the package.
 
-`examples/laya.py` writes Laya in real numbers with `stark_tinygrad.real`.
+`examples/laya.py` writes Laya in real numbers with `tinystark.real`.
 Here a small one, with random weights, is held to its reference
 implementation, ModernBERT as Hugging Face `transformers` has it and Laya's
 head as Laya's code has it, whose outputs `tools/laya_reference.py` stored in
@@ -19,7 +19,7 @@ from conftest import REPO_ROOT
 from test_trained_mobilenet import load_example
 from tinygrad import Tensor
 
-import stark_tinygrad as st
+import tinystark as st
 
 laya = load_example("laya")
 REFERENCE = REPO_ROOT / "tests" / "data" / "laya_reference.npz"
@@ -223,7 +223,7 @@ def test_a_small_laya_is_quantized_with_a_wide_stream(reference):
     samples = rng.integers(3, 50, (48, 12))
     quantized = st.quantize(model, samples[:24], percentile=100.0, max_bits=16, batch=24)
     description = quantized.description
-    assert description.spec_id == "stark-tinygrad-quant-v1"
+    assert description.spec_id == "tinystark-quant-v1"
     wide = [(op.kind, description.bits[op.output]) for op in description.ops if description.bits[op.output] > 8]
     # Four layers of the encoder and two of the head: an add after attention
     # and one after the feed-forward layer in each, and what writes into them.
@@ -288,7 +288,7 @@ def test_the_real_embedding_is_the_first_layer():
 def test_an_embeddings_scale_holds_its_whole_table():
     """A row the samples never read may be the largest. Its scale is from
     the whole table, so that row is not cut."""
-    from stark_tinygrad import quantizer
+    from tinystark import quantizer
 
     table = np.random.default_rng(10).normal(size=(20, 4)).astype(np.float32)
     table[0] = 8.0

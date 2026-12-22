@@ -1,6 +1,6 @@
 """Provable inference for quantized tinygrad models.
 
-    import stark_tinygrad as st
+    import tinystark as st
 
     def model(x):
         x = st.activation(st.linear(x, layer0), st.relu_table())

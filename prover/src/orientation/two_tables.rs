@@ -754,7 +754,7 @@ mod tests {
     fn proof_round_trips_through_a_file() {
         let h = honest();
         let path = std::env::temp_dir().join(format!(
-            "stark-tinygrad-m0-{}-{:?}.proof.json",
+            "tinystark-m0-{}-{:?}.proof.json",
             std::process::id(),
             std::thread::current().id()
         ));

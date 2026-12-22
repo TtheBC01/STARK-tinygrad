@@ -1,6 +1,6 @@
 # Decisions and deviations
 
-One dated line each. "Owner" is the project owner. Entries marked **needs owner confirmation** were made by the implementer to keep work moving and should be confirmed or reversed. Entries marked **confirmed** were first made that way and have since been confirmed.
+The project was called stark-tinygrad until 2026-12-22, and earlier entries use that name. One dated line each. "Owner" is the project owner. Entries marked **needs owner confirmation** were made by the implementer to keep work moving and should be confirmed or reversed. Entries marked **confirmed** were first made that way and have since been confirmed.
 
 - 2026-12-13. Prover library is Stwo 2.3.0 from crates.io, not Plonky3. Owner, after the design review. Reasons in DESIGN.md, "Why Stwo".
 - 2026-12-13. tinygrad is pinned to the v0.14.0 release commit `6f87158d77f66a36d5f8bbe915170b24e2acabe8`, not a recent master commit. Owner.
@@ -340,3 +340,5 @@ One dated line each. "Owner" is the project owner. Entries marked **needs owner 
 - 2026-12-22. Laya's weights, at the same revision, were downloaded again with the owner's approval after a restart cleared the first copy, and are kept outside the repository.
 - 2026-12-22. Laya at 512 tokens, step 3: two questions are proved under the one commitment, where the plan asked for one: the first held-out yes-or-no question of its own length, 95 tokens, and the first filled to 512, chosen before either was proved. The peak was 29.5 GB, so no block is cut in two.
 - 2026-12-22. Laya at 512 tokens: the owner went on past step 1 with the bar missed for score questions filled to 256 and 512 tokens (74% and 70%, against 81%), and the plan is closed with that written down. Its reports stay in LONG_TEXTS.md; NOTES.md has only what is worth knowing beyond it.
+- 2026-12-22. The project is renamed from stark-tinygrad to tinystark, **approved** by the owner with the plan in `RENAME.md`. The name was free on PyPI and crates.io that day. The old names do not keep working: there is one pre-release, and a second way in would have to be tested and later removed.
+- 2026-12-22. Rename, **confirmed** by the owner before the change was made: a file format change. The arithmetizer is `tinystark-air/m26` and the quantization specs `tinystark-quant-v0` and `-v1`, in `model.json` and `commitment.json`. They are bound into every proof, so commitments and proofs made before are refused. No constraint changes, so the number stays at m26. Entries above keep the names of their day.

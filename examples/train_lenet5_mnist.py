@@ -38,8 +38,8 @@ from tinygrad.helpers import Context
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lenet5_mnist as lenet  # noqa: E402
 
-import stark_tinygrad as st  # noqa: E402  (lenet5_mnist has put it on the path)
-from stark_tinygrad import ptq, real  # noqa: E402
+import tinystark as st  # noqa: E402  (lenet5_mnist has put it on the path)
+from tinystark import ptq, real  # noqa: E402
 
 SEED = 0
 STEPS = 3000

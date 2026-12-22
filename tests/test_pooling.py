@@ -17,9 +17,9 @@ from conftest import SLOW_DEVICES
 from test_cnn_proof import load_npz, random_conv, random_image, rewrite_npz
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import quant as Q
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+import tinystark as st
+from tinystark import quant as Q
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
 
 # --------------------------------------------------------------------------
 # The scale of an average
@@ -456,7 +456,7 @@ def check_resnet(result, *, blocks, width, size):
 def test_a_small_network_of_the_resnet_shape_is_proved_from_a_script(
     prover_binary, tmp_path, monkeypatch
 ):
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     example = load_resnet20()
     result = example.main(tmp_path, blocks=1, width=4, size=8)
     check_resnet(result, blocks=1, width=4, size=8)
@@ -467,7 +467,7 @@ def test_the_layers_of_resnet20_are_proved_from_a_script(prover_binary, tmp_path
     image, 32 operations and 41 million multiplies, under the draft
     parameters, with nothing hand-written. It runs on tinygrad's default
     backend, as the other example scripts do."""
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     example = load_resnet20()
     result = example.main(tmp_path, parameters="unreviewed-draft-1")
     check_resnet(result, blocks=3, width=16, size=32)

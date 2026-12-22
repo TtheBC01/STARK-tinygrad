@@ -3,7 +3,7 @@ requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [project]
-name = "stark-tinygrad"
+name = "tinystark"
 version = "0.1.0a1"
 description = "Provable inference for quantized tinygrad models. A research prototype with no security claim."
 readme = "README.md"
@@ -28,7 +28,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/TtheBC01/STARK-tinygrad"
+Repository = "https://github.com/TtheBC01/tinystark"
 
 [dependency-groups]
 dev = ["pytest==9.2.0"]
@@ -38,7 +38,7 @@ dev = ["pytest==9.2.0"]
 bindings = "bin"
 manifest-path = "prover/Cargo.toml"
 python-source = "python"
-module-name = "stark_tinygrad"
+module-name = "tinystark"
 locked = true
 strip = true
 

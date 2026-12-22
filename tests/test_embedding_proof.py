@@ -18,8 +18,8 @@ from conftest import SLOW_DEVICES
 from test_cnn_proof import load_npz, random_conv, rewrite_npz
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, Prover
+import tinystark as st
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, Prover
 
 VOCAB, CHANNELS, TOKENS = 500, 8, 6
 

@@ -17,12 +17,12 @@ from test_independent_reader import evaluate
 from test_laya import REFERENCE, small
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import quant
-from stark_tinygrad.chain import part_dir
-from stark_tinygrad.evaluate import model_from_steps, steps_of
-from stark_tinygrad.export import OpDescription
-from stark_tinygrad.quant import (
+import tinystark as st
+from tinystark import quant
+from tinystark.chain import part_dir
+from tinystark.evaluate import model_from_steps, steps_of
+from tinystark.export import OpDescription
+from tinystark.quant import (
     ConstantLayer,
     ConvParams,
     EmbeddingLayer,

@@ -28,8 +28,8 @@ def test_tinygrad_is_installed_from_the_pinned_commit():
 def test_package_imports():
     import tomllib
 
-    import stark_tinygrad
+    import tinystark
     from conftest import REPO_ROOT
 
     project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]
-    assert stark_tinygrad.__version__ == project["version"]
+    assert tinystark.__version__ == project["version"]

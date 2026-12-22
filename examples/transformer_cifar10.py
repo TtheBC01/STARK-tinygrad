@@ -56,8 +56,8 @@ from tinygrad import Tensor
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resnet20_cifar10 as resnet  # noqa: E402
 
-import stark_tinygrad as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
-from stark_tinygrad.bridge import INSECURE_TEST_PARAMETERS, Prover  # noqa: E402
+import tinystark as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
+from tinystark.bridge import INSECURE_TEST_PARAMETERS, Prover  # noqa: E402
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "transformer_cifar10"
 FACTS_PATH = MODEL_PATH.with_suffix(".json")

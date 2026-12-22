@@ -12,8 +12,8 @@ import pytest
 from test_cnn_proof import Cnn, rewrite_npz
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad.bridge import (
+import tinystark as st
+from tinystark.bridge import (
     ACCEPTED,
     INSECURE_TEST_PARAMETERS,
     NOT_ACCEPTED,

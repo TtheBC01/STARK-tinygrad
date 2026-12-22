@@ -30,12 +30,12 @@ import numpy as np
 from tinygrad import Tensor
 
 try:
-    import stark_tinygrad as st
+    import tinystark as st
 except ModuleNotFoundError:
     # The package is not installed into the environment yet: it is imported
     # straight from the repository's python/ directory.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-    import stark_tinygrad as st
+    import tinystark as st
 
 INPUT_SHAPE = (1, 16, 16)
 CLASSES = 10

@@ -19,9 +19,9 @@ import pytest
 from conftest import REPO_ROOT
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import bridge
-from stark_tinygrad.__main__ import main
+import tinystark as st
+from tinystark import bridge
+from tinystark.__main__ import main
 
 
 def program(path, script="exit 0"):
@@ -35,7 +35,7 @@ def program(path, script="exit 0"):
 def installed(monkeypatch, tmp_path):
     """Makes the package believe it is somewhere else, with no prover in
     this Python's own scripts."""
-    monkeypatch.delenv("STARK_TINYGRAD_PROVER", raising=False)
+    monkeypatch.delenv("TINYSTARK_PROVER", raising=False)
     scripts = tmp_path / "scripts"
     monkeypatch.setattr(bridge.sysconfig, "get_path", lambda name: str(scripts))
 
@@ -45,7 +45,7 @@ def installed(monkeypatch, tmp_path):
     return at
 
 
-SITE = "env/lib/python3.12/site-packages/stark_tinygrad"
+SITE = "env/lib/python3.12/site-packages/tinystark"
 
 
 def test_an_installed_prover_is_found_wherever_an_installer_puts_it(installed, tmp_path):
@@ -53,29 +53,29 @@ def test_an_installed_prover_is_found_wherever_an_installer_puts_it(installed, t
     with pytest.raises(st.ProverError, match="not installed with this package"):
         st.Prover()
     # This Python's scripts, then the environment the package itself is in.
-    scripts = program(tmp_path / "scripts" / "stark-tinygrad-prover")
+    scripts = program(tmp_path / "scripts" / "tinystark-prover")
     assert st.Prover().binary == scripts
-    beside = program(tmp_path / "env/bin/stark-tinygrad-prover")
+    beside = program(tmp_path / "env/bin/tinystark-prover")
     assert st.Prover().binary == beside
     # pip install --target.
-    installed("target/stark_tinygrad")
+    installed("target/tinystark")
     assert st.Prover().binary == scripts
-    target = program(tmp_path / "target/bin/stark-tinygrad-prover")
+    target = program(tmp_path / "target/bin/tinystark-prover")
     assert st.Prover().binary == target
 
 
 def test_a_copy_of_the_repository_uses_its_own_build(installed, tmp_path, monkeypatch):
-    program(tmp_path / "scripts" / "stark-tinygrad-prover")
-    installed("repo/python/stark_tinygrad")
+    program(tmp_path / "scripts" / "tinystark-prover")
+    installed("repo/python/tinystark")
     crate = tmp_path / "repo" / "prover"
     crate.mkdir(parents=True)
     (crate / "Cargo.toml").touch()
     # It does not fall back to an installed one, which may be of another version.
     with pytest.raises(st.ProverError, match="cargo build --release"):
         st.Prover()
-    built = program(crate / "target/release/stark-tinygrad-prover")
+    built = program(crate / "target/release/tinystark-prover")
     assert st.Prover().binary == built
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", "/somewhere/else")
+    monkeypatch.setenv("TINYSTARK_PROVER", "/somewhere/else")
     assert str(st.Prover().binary) == "/somewhere/else"
 
 
@@ -150,7 +150,7 @@ def test_accepting_a_proof_that_anyone_could_forge_warns(proved):
 def test_a_commitment_is_checked_against_a_models_files(
     prover_binary, tmp_path, monkeypatch, capsys, matmul, parameters
 ):
-    monkeypatch.setenv("STARK_TINYGRAD_PROVER", str(prover_binary))
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
 
     def files(name, corner=1, shift=1):
         weight = np.ones((2, 3), dtype=np.int8)

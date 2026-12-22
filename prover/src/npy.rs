@@ -1316,15 +1316,15 @@ mod tests {
     /// ```text
     /// a = np.zeros(n, np.int64); a[-1] = 7
     /// np.savez(path, a=a, b=np.array([1, 2, 3], np.int8))
-    /// STARK_TINYGRAD_BIG_NPZ=path cargo test --release -- --ignored real_archive
+    /// TINYSTARK_BIG_NPZ=path cargo test --release -- --ignored real_archive
     /// ```
     ///
     /// With `n` of 300 million the end record still holds the directory's
     /// place, and with 600 million it does not.
     #[test]
-    #[ignore = "needs an archive of several gigabytes, named in STARK_TINYGRAD_BIG_NPZ"]
+    #[ignore = "needs an archive of several gigabytes, named in TINYSTARK_BIG_NPZ"]
     fn reads_a_real_archive_too_large_for_the_short_fields() {
-        let path = std::env::var("STARK_TINYGRAD_BIG_NPZ").expect("STARK_TINYGRAD_BIG_NPZ");
+        let path = std::env::var("TINYSTARK_BIG_NPZ").expect("TINYSTARK_BIG_NPZ");
         let mut npz = Npz::open(Path::new(&path)).unwrap();
         npz.require_keys(&["a".to_string(), "b".to_string()])
             .unwrap();

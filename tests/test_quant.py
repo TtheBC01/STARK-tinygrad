@@ -16,8 +16,8 @@ import pytest
 from conftest import SLOW_DEVICES
 from tinygrad import Tensor, dtypes
 
-from stark_tinygrad import quant as Q
-from stark_tinygrad.quant import DenseLayer, LinearParams, QuantError
+from tinystark import quant as Q
+from tinystark.quant import DenseLayer, LinearParams, QuantError
 
 # --------------------------------------------------------------------------
 # The scalar oracle: the spec, in Python integers

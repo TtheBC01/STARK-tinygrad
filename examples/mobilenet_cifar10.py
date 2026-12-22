@@ -46,8 +46,8 @@ from tinygrad import Tensor
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resnet20_cifar10 as resnet  # noqa: E402  (the data, and how an image is read)
 
-import stark_tinygrad as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
-from stark_tinygrad.bridge import INSECURE_TEST_PARAMETERS, Prover  # noqa: E402
+import tinystark as st  # noqa: E402  (resnet20_cifar10 has put it on the path)
+from tinystark.bridge import INSECURE_TEST_PARAMETERS, Prover  # noqa: E402
 
 #: A model as `Quantized.save` writes it.
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "mobilenet_cifar10"

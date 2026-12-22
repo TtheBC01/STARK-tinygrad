@@ -16,8 +16,8 @@ from test_laya import REFERENCE, small
 from test_wide_tensors import values
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad import quant as Q
+import tinystark as st
+from tinystark import quant as Q
 
 READS = [9, 12, 13]
 
@@ -260,7 +260,7 @@ def test_the_files_of_a_model_with_wide_reads_say_what_it_computes(wide_files):
 def test_the_reference_evaluates_a_model_with_wide_reads(wide_files):
     import importlib
 
-    export = importlib.import_module("stark_tinygrad.export")
+    export = importlib.import_module("tinystark.export")
     description, _ = wide_files
     x = np.random.default_rng(3).integers(-128, 128, size=(4, 1, 6)).astype(np.int8)
     got = export.evaluate_ref(description, x)

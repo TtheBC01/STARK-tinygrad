@@ -13,8 +13,8 @@ import pytest
 from test_cnn_proof import CNN_INPUT, Cnn, random_image, rewrite_npz
 from tinygrad import Tensor
 
-import stark_tinygrad as st
-from stark_tinygrad.bridge import ACCEPTED, NOT_ACCEPTED, USAGE_ERROR, Prover
+import tinystark as st
+from tinystark.bridge import ACCEPTED, NOT_ACCEPTED, USAGE_ERROR, Prover
 
 
 @pytest.fixture
@@ -149,4 +149,4 @@ def test_prove_needs_a_run(runs):
     (broken / "witness.npz").unlink()
     result = runs.prover.prove(runs.model_dir, broken)
     assert result.returncode == 1
-    assert not result.stderr.startswith(f"stark-tinygrad-prover: {broken}: ")
+    assert not result.stderr.startswith(f"tinystark-prover: {broken}: ")

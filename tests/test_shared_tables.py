@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from test_mlp_proof import Mlp, load_npz, rewrite_npz
 
-from stark_tinygrad.bridge import NOT_ACCEPTED, Prover
+from tinystark.bridge import NOT_ACCEPTED, Prover
 
 #: Ten layers of one shape. The shifts are equal; the quotient widths, which
 #: come from the weights, are whatever they are.
