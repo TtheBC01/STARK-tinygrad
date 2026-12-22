@@ -1041,20 +1041,30 @@ def run_ops(
     """Every layer of the recorded model on the batch ``x``: its value before
     its activation and after. Uses the recorded weights alone, with the batch
     normalizations folded in. A padded model needs the texts' ``lengths``."""
-    values, out = [x.realize()], []
+    return list(each_op(ops, x, lengths))
+
+
+def each_op(ops: list[RealOp], x: Tensor, lengths: Tensor | None = None):
+    """`run_ops` a layer at a time: yields each layer's value before its
+    activation and after, and lets go of a value once no later layer reads
+    it, so that a caller that does the same holds only what is still to be
+    read."""
+    last = {t: k for k, op in enumerate(ops) for t in op.inputs}
+    values = {0: x.realize()}
 
     def float32(a: np.ndarray) -> Tensor:
         return Tensor(a.astype(np.float32), device=x.device)
 
-    for op in ops:
+    for k, op in enumerate(ops):
         if op.kind == EMBEDDING:
             # In numpy, unless it was done already: then ``x`` is its output.
             if dtypes.is_float(x.dtype):
                 pre = x
             else:
                 pre = Tensor(embed(op.value, x.numpy()), device=x.device).realize()
-            out.append((pre, pre))
-            values.append(pre)
+            values[k + 1] = pre
+            _let_go(values, last, op, k)
+            yield pre, pre
             continue
         h = values[op.inputs[0]] if op.inputs else x
         if op.kind == CONV2D:
@@ -1099,9 +1109,17 @@ def run_ops(
             pre = h.avg_pool2d(op.kernel, op.stride, padding=op.padding)
         pre = pre.realize()
         post = pre if op.activation is None else op.activation(pre).realize()
-        out.append((pre, post))
-        values.append(post)
-    return out
+        values[k + 1] = post
+        _let_go(values, last, op, k)
+        yield pre, post
+
+
+def _let_go(values: dict, last: dict, op, k: int) -> None:
+    """Drops the tensors that layer ``k``, which read them, was the last to
+    read."""
+    for t in set(op.inputs):
+        if last.get(t) == k:
+            values.pop(t, None)
 
 
 __all__ = [

@@ -264,18 +264,34 @@ def evaluate_steps(
     """Every operation on the int8 batch ``x``: the value it saturates, and
     its output. For one that computes nothing the two are the same. A padded
     model needs the texts' ``lengths``, int32 of (n,): see `lengths_of`."""
-    values, out, first = [x], [], 0
+    return list(each_step(steps, x, lengths))
+
+
+def each_step(steps: Sequence[Step], x: Tensor, lengths: Tensor | None = None):
+    """`evaluate_steps` an operation at a time: yields each one's value
+    before saturation and its output, and lets go of an output once no later
+    operation reads it."""
+    last = {t: k for k, (_, inputs) in enumerate(steps) for t in inputs}
+    values, first = {0: x}, 0
+
+    def let_go(k: int) -> None:
+        for t in set(steps[k][1]):
+            if last.get(t) == k:
+                values.pop(t, None)
+
     if steps and isinstance(steps[0][0], EmbeddingLayer) and x.dtype == dtypes.int8:
         # The embedding was taken outside, in numpy, and ``x`` is its output.
-        out.append((x, x))
-        values.append(x)
+        values[1] = x
+        let_go(0)
         first = 1
-    for layer, inputs in steps[first:]:
+        yield x, x
+    for k, (layer, inputs) in enumerate(steps[first:], start=first):
         moved = _move(layer, [values[i] for i in inputs], x)
         if moved is not None:
             moved = moved.realize()
-            out.append((moved, moved))
-            values.append(moved)
+            values[k + 1] = moved
+            let_go(k)
+            yield moved, moved
             continue
         q = _accumulate(layer, [values[i] for i in inputs], lengths)
         shift = _shift(layer)
@@ -287,9 +303,9 @@ def evaluate_steps(
         y = y.realize()
         if y.dtype != quant.tensor_dtype(bits):
             raise QuantError(f"a layer gave {y.dtype} where {quant.tensor_dtype(bits)} was expected")
-        out.append((q, y))
-        values.append(y)
-    return out
+        values[k + 1] = y
+        let_go(k)
+        yield q, y
 
 
 def embedder(layer: EmbeddingLayer) -> Callable[[np.ndarray], np.ndarray]:

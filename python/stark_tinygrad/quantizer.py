@@ -38,6 +38,7 @@ from . import ptq, quant, real
 from .evaluate import (
     Batched,
     Step,
+    each_step,
     embedder,
     evaluate_batch,
     evaluate_steps,
@@ -929,24 +930,33 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
 def _compare(ops, run, converted, sizes, samples, device, lengths=None) -> tuple[TensorReport, ...]:
     """Runs both models on the samples and compares them, tensor by tensor:
     in a padded model, whose ``lengths`` give the texts' lengths, at the
-    texts' positions alone."""
+    texts' positions alone.
+
+    The two run side by side a layer at a time, and each layer's values are
+    let go once compared and read: a text of 512 tokens has more of them
+    than a GPU holds at once."""
     choices, input_scale = converted.choices, converted.scales[0]
     first = converted.steps[0][0]
     ids = isinstance(first, EmbeddingLayer)
-
-    def held(x: Tensor, *given: Tensor) -> list[tuple[Tensor, Tensor]]:
-        values = evaluate_steps(converted.steps, x, *given)
-        return [values[choice.tensor - 1] for choice in choices]
-
-    run_int8 = Batched(held, run.batch, embedder(first) if ids else None, run.lengths)
+    to_int8 = embedder(first) if ids else None
     counts = np.zeros(len(ops))
     saturated, squares, magnitudes = (np.zeros(len(ops)) for _ in range(3))
     for start in range(0, len(samples), run.batch):
         part = samples[start : start + run.batch]
-        reals = run(part, device)
-        integers = run_int8(part if ids else ptq.quantize_values(part, input_scale), device)
+        given = []
+        if run.lengths is not None:
+            given.append(Tensor(run.lengths(part), device=device).realize())
+        x = Tensor(part if run.before is None else run.before(part), device=device)
+        x_int = part if ids else ptq.quantize_values(part, input_scale)
+        x_int = Tensor(x_int if to_int8 is None else to_int8(x_int), device=device).realize()
+        reals = real.each_op(ops, x, *given)
+        integers = each_step(converted.steps, x_int, *given)
         found = None if lengths is None else lengths[start : start + run.batch]
-        for k, ((_, want), (q, got), choice, op) in enumerate(zip(reals, integers, choices, ops)):
+        at = 0
+        for k, ((_, want), choice, op) in enumerate(zip(reals, choices, ops)):
+            while at < choice.tensor:
+                q, got = next(integers)
+                at += 1
             q = q.numpy()
             want = want.numpy().astype(np.float64)
             got = ptq.dequantize(got.numpy(), choice.scale).reshape(want.shape)
@@ -959,6 +969,7 @@ def _compare(ops, run, converted, sizes, samples, device, lengths=None) -> tuple
             saturated[k] += np.count_nonzero((q < low) | (q > high))
             squares[k] += np.square(got - want).sum()
             magnitudes[k] += np.square(want).sum()
+            del q, got, want
     for k, choice in enumerate(choices):
         if choice.rows:
             # Its rows have no one scale to compare at; the normalization

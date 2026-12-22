@@ -331,7 +331,8 @@ at 128 tokens:
 - the rest moves only with the head.
 
 **A short text still costs the commitment's length**: decision 3 proposed commitments at 64, 128,
-256 and 512 tokens. That, and Laya at 512 tokens, is [the plan for long texts](LONG_TEXTS.md).
+256 and 512 tokens. Laya at 512 tokens has since been [measured and proved](LONG_TEXTS.md): a question of
+95 tokens took as long there as one of 512.
 
 ## The padded softmax's constraints
 

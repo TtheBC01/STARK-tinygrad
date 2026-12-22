@@ -1619,6 +1619,19 @@ def channel_dot_accumulate_ref(a: np.ndarray, b: np.ndarray, params: DotParams) 
     return acc
 
 
+def channel_dot_sums(a: np.ndarray, b: np.ndarray, params: DotParams) -> np.ndarray:
+    """What `channel_dot_accumulate_ref` gives, without its loops: for the
+    self-check of a long text, whose scores are millions. It is not the
+    reference: a test holds it to that. In int64, which numpy multiplies
+    exactly."""
+    _check_int8_array(a, "a")
+    _check_int8_array(b, "b")
+    groups, pa, pb = params.output_shape(a.shape, b.shape)
+    terms = params.channels // groups
+    left = a.astype(np.int64).reshape(groups, terms, pa).transpose(0, 2, 1)
+    return left @ b.astype(np.int64).reshape(groups, terms, pb)
+
+
 def channel_dot_ref(a: np.ndarray, b: np.ndarray, params: DotParams) -> np.ndarray:
     """Channel dot, rescale and saturate."""
     return saturate_ref(rescale_ref(channel_dot_accumulate_ref(a, b, params), params.shift))

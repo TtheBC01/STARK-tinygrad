@@ -705,7 +705,8 @@ in turn.
 
 Four of these items have plans of their own, written on 2026-12-20: [padding](PADDING.md),
 [Laya's second head](SECOND_HEAD.md), [wider attention](WIDER_ATTENTION.md) for the last few
-points, and [Laya at 512 tokens](LONG_TEXTS.md). Padding is built. The second head and wider
+points, and [Laya at 512 tokens](LONG_TEXTS.md). Padding is built, and two of Laya's questions are
+proved at 512 tokens. The second head and wider
 attention were stopped after their first steps: the act probability carries no signal, and the
 wider tensors did not move the integer model's decisions.
 

@@ -116,6 +116,16 @@ def test_the_reference_is_the_einsum_of_the_groups(case):
     assert got[0, 0, 0] == np.abs(got).max() == params.bound.abs_acc
 
 
+@pytest.mark.parametrize("case", DOT_CASES)
+def test_the_form_without_loops_is_the_reference(case):
+    """What the export's self-check uses, for texts of millions of scores."""
+    for seed in range(3):
+        a, b, params = random_sides(case, seed)
+        assert np.array_equal(Q.channel_dot_sums(a, b, params), Q.channel_dot_accumulate_ref(a, b, params))
+    with pytest.raises(Q.QuantError):
+        Q.channel_dot_sums(a.astype(np.int16), b, params)
+
+
 # --------------------------------------------------------------------------
 # tinygrad
 # --------------------------------------------------------------------------

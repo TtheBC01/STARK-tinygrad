@@ -2350,6 +2350,32 @@ second answer. See the audit's section on this milestone.
 **Not done.** One text through Laya's real weights, proved, was the exit test's third item if step 2
 passed. It did not: int8 is not enough for Laya, and that waits for wider numbers.
 
+## Laya at 512 tokens
+
+From 2026-12-21 to 2026-12-22. The reports are in [`LONG_TEXTS.md`](LONG_TEXTS.md), as those of
+milestone 25, padding, the second head and wider attention are in their own plans. What is worth
+knowing beyond that work:
+
+- **The largest segment decides the peak, so cut for it.** Cutting at the places nearest to equal
+  shares let the cuts drift, and left one segment 29% larger than a block. `tools/prove_laya.py` now
+  makes the largest segment as small as it can be.
+- **A child process's peak memory starts at its parent's** on Linux, as `ru_maxrss` reports it. A
+  prover started from a Python that has held 14.7 GB never reports less. Setup alone peaks at 13.1.
+- **`measure.rs` reports a higher peak than the command line reached.** For ModernBERT-large's shape at
+  512 tokens, padded, it reports 36.2 GB, and the command line proved Laya's chain, with the head on
+  top of that shape, at 29.5. In `measure.rs` the memory in use before a segment grows along the
+  chain, from 1 to 17 GB. That this is the whole difference was not checked.
+- **The self-check needs no loop over scores.** Export compares every layer with the spec's reference.
+  At 512 tokens that was the slow and large part, until the channel dot got a form without loops, held
+  equal to the reference by a test, and each layer was compared and let go in turn.
+- **Quantizing two question types in one process ran out of GPU memory**, from what the first left
+  behind. One process for each type avoids it. What held the memory was not found.
+- **Agreement with the real model depends on how sure the real model is.** On filler the integer
+  model's error was no larger, but score questions agreed 70% of the time against 86%, because the
+  real model's own choices were closer.
+- **tinygrad's `CUDA` backend works on this machine now.** The list of backends under milestone 1 says
+  it did not. All of this was measured with it.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

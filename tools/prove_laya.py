@@ -20,6 +20,9 @@ With ``--padded`` (`docs/PADDING.md`, step 5) the model is padded and the
 questions are of their own lengths, from `tools/laya_questions.py --natural`.
 ``--question`` may name several, by index or as ``shortest``, the type's
 shortest question: each is run and proved under the one commitment.
+
+``--setup-only`` stops after the chain is set up, before anything is run or
+proved (`docs/LONG_TEXTS.md`, step 2).
 """
 
 from __future__ import annotations
@@ -51,30 +54,54 @@ def load_laya():
 laya = load_laya()
 
 
+def balanced(shares: list[int], parts: int) -> list[int]:
+    """Where to end each part but the last, so that ``shares`` fall into
+    ``parts`` runs whose largest is as small as it can be, and of those ways
+    the most even one."""
+    if not 1 <= parts <= len(shares):
+        raise ValueError(f"{len(shares)} places do not make {parts} segments")
+    total = [0]
+    for share in shares:
+        total.append(total[-1] + share)
+    # For each number of shares taken: (the largest run, the sum of squares, where the runs end).
+    best = {0: (0, 0, ())}
+    for _ in range(parts):
+        step = {}
+        for end in range(1, len(shares) + 1):
+            options = [
+                (max(big, total[end] - total[at]), squares + (total[end] - total[at]) ** 2, ends + (end - 1,))
+                for at, (big, squares, ends) in best.items()
+                if at < end
+            ]
+            if options:
+                step[end] = min(options)
+        best = step
+    return list(best[len(shares)][2][:-1])
+
+
 def choose_cuts(description, segments: int) -> list[str]:
-    """The embedding's normalization, then the places nearest to equal shares
-    of the rest's tensor elements."""
+    """The embedding's normalization, then those that make the largest
+    segment of the rest the smallest, in tensor elements. The largest sets
+    the prover's peak memory."""
     places = st.cuts(description)
     ops = description.ops
     assert ops[0].kind == "embedding" and ops[1].kind == "layer_norm", [op.kind for op in ops[:2]]
     first = ops[1].output
-    sizes = {op.output: int(np.prod(description.shapes[op.output])) for op in ops}
-    cumulative, total = {}, 0
-    for op in ops:
-        total += sizes[op.output]
-        cumulative[op.output] = total
-    later = places[places.index(first) + 1 : -1]
-    base = cumulative[first]
-    cuts = [first]
-    for j in range(1, segments - 1):
-        target = base + (total - base) * j // (segments - 1)
-        options = [p for p in later if places.index(p) > places.index(cuts[-1])]
-        cuts.append(min(options, key=lambda p: abs(cumulative[p] - target)))
-    return cuts
+    later = places[places.index(first) + 1 :]
+    shares, ends, share = [], [], 0
+    for op in ops[2:]:
+        share += int(np.prod(description.shapes[op.output]))
+        if op.output in later or op is ops[-1]:
+            shares.append(share)
+            ends.append(op.output)
+            share = 0
+    return [first] + [ends[k] for k in balanced(shares, segments - 1)]
 
 
 def peak_children_gb() -> float:
-    """The largest resident memory of any process this one has waited for."""
+    """The largest resident memory of any process this one has waited for. A
+    process starts with the peak of the one that started it, so where this is
+    no more than this process's own peak it is only an upper bound."""
     return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
 
 
@@ -91,6 +118,7 @@ def main() -> None:
     parser.add_argument("--segments", type=int, default=8)
     parser.add_argument("--parameters", default="unreviewed-draft-1")
     parser.add_argument("--agreement", action="store_true")
+    parser.add_argument("--setup-only", action="store_true", help="stop once the chain is set up")
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--calibration-count", type=int, default=32)
     args = parser.parse_args()
@@ -159,6 +187,11 @@ def main() -> None:
     start = time.time()
     commitment = st.setup(chain, model_dir, parameters=args.parameters, prover=prover)
     lap("setup", start)
+    if args.setup_only:
+        result["peak of the setup process, GB"] = round(peak_children_gb(), 1)
+        save()
+        print(json.dumps(result, indent=1))
+        return
     for entry in result["questions"]:
         q = entry["index"]
         question, row = ids[q], markers[q]

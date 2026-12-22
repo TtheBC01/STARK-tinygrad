@@ -91,18 +91,37 @@ class RecordedOp:
     input_tensors: tuple[Tensor, ...]
     #: The accumulators. None for a max pooling, a layer normalization and
     #: an add that does not shift; for an add that does, the sum of its shifted inputs, and
-    #: for a softmax the weighted sums that it divides.
-    acc: Tensor | None
+    #: for a softmax the weighted sums that it divides. Held in the host's
+    #: memory once its layer has run, as is ``q``.
+    acc: Held | Tensor | None
     #: The value that is saturated: the rescaled accumulator, or for an add
     #: the sum of its inputs. For a max pooling it is the maximum, and for a
     #: softmax the average, which are int8 already. For a layer
     #: normalization it is the rounded quotient. For a layer that computes
     #: nothing this, and the next, are its output.
-    q: Tensor
+    q: Held | Tensor
     #: The saturated value, before any activation.
     pre: Tensor
     #: The layer's output: ``pre``, or the activation of it.
     output: Tensor
+
+
+class Held:
+    """A recorded value kept in the host's memory: what is read of an
+    accumulator or a quotient once its layer has run, ``numpy()`` and
+    ``shape``. A model of hundreds of layers would otherwise hold all of them
+    on the device at once, more than a GPU has for a text of 512 tokens."""
+
+    def __init__(self, value: Tensor) -> None:
+        self._array = value.numpy()
+        self.dtype = value.dtype
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._array.shape
+
+    def numpy(self) -> np.ndarray:
+        return self._array
 
 
 class Recorder:
@@ -175,8 +194,8 @@ class Recorder:
                 table=None,
                 inputs=inputs,
                 input_tensors=tensors,
-                acc=acc,
-                q=q,
+                acc=None if acc is None else Held(acc),
+                q=Held(q),
                 pre=pre,
                 output=pre,
             )

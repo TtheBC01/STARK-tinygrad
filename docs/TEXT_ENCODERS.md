@@ -237,6 +237,9 @@ moves to `m24`, and a commitment made before does not verify.
 
 ## One length
 
+*This was so when it was written. Since then [padding](PADDING.md) lets one commitment prove every
+length up to its own, with the padding left out of the attention.*
+
 A commitment made for 512 tokens proves texts of exactly 512 tokens. The rotary constants, the masks
 and every tensor's shape are for that length.
 

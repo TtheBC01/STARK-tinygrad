@@ -374,12 +374,19 @@ def build(
     room = tokens - len(ids) - 1
     if room < 16:
         raise ValueError(f"the question leaves {room} tokens for the state")
-    extra = [f for f in filler if f not in serialize(state)]
+    neutral = [f for f in filler if f not in serialize(state)]
+    extra = list(neutral)
     rng.shuffle(extra)
     state_ids = encode(serialize(state))
     while len(state_ids) < room and not natural:
         if not extra:
-            raise ValueError("a state too short to fill")
+            # Past about 128 tokens a pool is used up: its sentences again,
+            # in another order. They are the ones known not to change the
+            # answer.
+            if not neutral:
+                raise ValueError("a state too short to fill")
+            extra = list(neutral)
+            rng.shuffle(extra)
         if isinstance(state, dict):
             key = "email" if "email" in state else "text"
             state = dict(state, **{key: state[key] + " " + extra.pop()})

@@ -1088,13 +1088,24 @@ def evaluate_ref(
     | NormValues
     | MovedValues
 ]:
-    """Evaluates a description in numpy, from its exported arrays alone.
+    """Evaluates a description in numpy, from its exported arrays alone: the
+    values of every operation, in order. See `each_ref`."""
+    return list(each_ref(description, x, length))
+
+
+def each_ref(description: ModelDescription, x: np.ndarray, length: int | None = None):
+    """The values of each operation of `evaluate_ref`, one at a time, so that
+    what has been read can be let go: all of a long text's values at once
+    are more than memory holds.
 
     The accumulators are gathered through the wiring: nothing here knows what
     a dense layer or a convolution is, only which input element each multiply
     reads, and for a max pooling which elements each window holds. A channel
     dot, a softmax, a layer normalization, a join and a part have no wiring,
-    and are the spec's reference on tensors of the declared shapes. This is
+    and are the spec's reference on tensors of the declared shapes; the
+    channel dot and the softmax in their forms without loops
+    (`quant.channel_dot_sums`, `quant.softmax_hints`), which tests hold to
+    the reference, since a text of 512 tokens has millions of scores. This is
     the independent re-evaluation that an exported model is checked against.
     """
     if description.vocab is not None:
@@ -1110,7 +1121,6 @@ def evaluate_ref(
         length = quant.text_length(x.reshape(-1), description.pad)
     elif description.padded != (length is not None):
         raise QuantError("a part of a padded model, and it alone, is given the text's length")
-    values = []
     for op in description.ops:
         inputs = [tensors[name] for name in op.inputs]
         if op.kind == ADD:
@@ -1127,11 +1137,11 @@ def evaluate_ref(
             layer = pool_values(op, inputs[0], description.shapes[op.input])
         elif op.kind == CHANNEL_DOT:
             a, b = (x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs))
-            acc = quant.channel_dot_accumulate_ref(a, b, op.params)
+            acc = quant.channel_dot_sums(a, b, op.params)
             layer = dot_values(op, a, b, acc, quant.rescale_ref(acc, op.params.shift))
         elif op.kind == SOFTMAX_AVERAGE:
             a, b = (x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs))
-            layer = softmax_values(op, a, b, length=length)
+            layer = softmax_values(op, a, b, quant.softmax_hints, length)
         elif op.kind == CONCAT:
             shaped = [x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs)]
             layer = MovedValues(quant.concat_ref(shaped, op.layer).reshape(-1))
@@ -1169,12 +1179,15 @@ def evaluate_ref(
                 index = op.wiring["unfold_index"].reshape(groups, window, -1)
                 # An index of -1 is padding: the multiply reads zero.
                 unfolded = np.where(index >= 0, x64[np.maximum(index, 0)], 0)
-                products = (matrix @ unfolded).reshape(c_out, -1)
+                # In float64, where numpy has a fast product: every partial
+                # sum is at most the layer's accumulator bound, below 2**30,
+                # so each is an exact integer whatever the order of the sums.
+                floats = matrix.astype(np.float64) @ unfolded.astype(np.float64)
+                products = floats.astype(np.int64).reshape(c_out, -1)
                 acc = (products + op.params.bias.astype(np.int64)[:, None]).reshape(-1)
             layer = layer_values(op, inputs[0], acc, quant.rescale_ref(acc, op.params.shift))
-        values.append(layer)
         tensors[op.output] = layer.y
-    return values
+        yield layer
 
 
 def _probe_input(
@@ -1279,7 +1292,7 @@ def export(
         ops=tuple(ops), input_shape=shape, vocab=vocab, input_bits=input_bits
     )
 
-    for k, (got, want) in enumerate(zip(recorded.ops, evaluate_ref(description, probe))):
+    for k, (got, want) in enumerate(zip(recorded.ops, each_ref(description, probe))):
         checks = [("output", got.output.numpy(), want.y)]
         if got.kind not in MOVING_KINDS:
             checks += [
