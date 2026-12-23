@@ -10,7 +10,7 @@ Proofs that a quantized [tinygrad](https://github.com/tinygrad/tinygrad) model w
 
 Anyone can check that from the commitment, the input, the output and the proof, without the weights and without running the model.
 
-You write the model with this package's int8 layer functions. They run on tinygrad, on whatever backend it has, and the values it computes are what the proof is about. A Rust prover turns them into a STARK proof with StarkWare's [Stwo](https://github.com/starkware-libs/stwo).
+You write the model with this package's int8 layer functions. They run on tinygrad, on whatever backend it has, and the values it computes are what the proof is about. A Rust prover turns them into a STARK proof with StarkWare's [Stwo](https://github.com/starkware-libs/stwo). tinystark is an independent project, not affiliated with tinygrad's makers or with StarkWare.
 
 > [!WARNING]
 > **This is a research prototype and makes no security claim.** Nobody has independently reviewed the constraints or the proof parameters. The default parameters, `insecure-test`, are for tests: proofs made with them can be forged. `unreviewed-draft-1` is a first draft of real parameters, and is named for what it is. Do not rely on a proof from this code.
@@ -89,7 +89,7 @@ y, witness = st.run(quantized.model, x, description)
 
 `samples` are inputs like those the model will see; they decide the scales, and need no labels. `quantized.evaluate` gives the int8 outputs of a whole batch, to measure accuracy with. A proof is about the int8 model. How closely that follows the original is measured, not proved.
 
-`st.quantize(..., max_bits=16)` makes some tensors wider than int8, up to 16 bits: a residual stream, what writes into it, and a gated product, each as wide as what reads it allows. Weights stay int8. A trained text encoder needs this; a model quantized without it is as it was. *Not in the 0.1.0a1 release.*
+`st.quantize(..., max_bits=16)` makes some tensors wider than int8, up to 16 bits: a residual stream, what writes into it, and a gated product, each as wide as what reads it allows. Weights stay int8. A trained text encoder needs this; a model quantized without it is as it was.
 
 ### A model too large for one proof
 
@@ -112,10 +112,10 @@ The command line's `setup`, `prove` and `verify` take a chain's directories as t
 On Linux, x86-64, with Python 3.12 to 3.14:
 
 ```bash
-pip install https://github.com/TtheBC01/STARK-tinygrad/releases/download/v0.1.0a1/stark_tinygrad-0.1.0a1-py3-none-manylinux_2_34_x86_64.whl
+pip install https://github.com/TtheBC01/tinystark/releases/download/v0.1.0a2/tinystark-0.1.0a2-py3-none-manylinux_2_34_x86_64.whl
 ```
 
-That release is from before the project was renamed: it installs as `stark_tinygrad`, so write `import stark_tinygrad as st` with it. It also lacks what this page marks as not in it. To use what is described here, work in the repository, as the next section says.
+The release before it, `v0.1.0a1`, installed as `stark_tinygrad`. If you have that one, run `pip uninstall stark-tinygrad`. Its commitments and proofs are not accepted by this one, so export your models and set them up again.
 
 The wheel includes the prover, ready to run. You also need:
 
@@ -156,24 +156,22 @@ Feed-forward int8 models with public weights, some of whose tensors may be up to
 | Convolution, with stride, padding and groups | `st.conv2d` |
 | Add, of tensors at one scale or two | `st.add` |
 | Max and average pooling | `st.max_pool2d`, `st.avg_pool2d` |
-| Attention scores: dot products of two computed tensors | `st.channel_dot` * |
-| Softmax, and the average of values it weights | `st.softmax_average` * |
-| Layer normalization | `st.layer_norm` * |
+| Attention scores: dot products of two computed tensors | `st.channel_dot` |
+| Softmax, and the average of values it weights | `st.softmax_average` |
+| Layer normalization | `st.layer_norm` |
 | Any activation of one value, as a table of 256 entries | `st.activation` |
-| Joining tensors, and taking part of one | `st.concat`, `st.take` * |
-| A tensor that is the same for every input | `st.constant` * |
-| The product of two tensors, as a gated feed-forward layer has it | `st.product` * |
-| Rotary position encoding | `st.rotary` * |
-| Attention to the keys a mask keeps, such as a window | `st.softmax_average(..., mask=)` * |
-| The rows of a table that token ids name: a model's input may be ids | `st.embedding` * |
-
-\* Not in the 0.1.0a1 release.
+| Joining tensors, and taking part of one | `st.concat`, `st.take` |
+| A tensor that is the same for every input | `st.constant` |
+| The product of two tensors, as a gated feed-forward layer has it | `st.product` |
+| Rotary position encoding | `st.rotary` |
+| Attention to the keys a mask keeps, such as a window | `st.softmax_average(..., mask=)` |
+| The rows of a table that token ids name: a model's input may be ids | `st.embedding` |
 
 `st.quantize` takes all of these, written with the functions of `tinystark.real`. A transformer needs nothing more: [the script that trains one](examples/train_transformer_cifar10.py) is a model and a call to `st.quantize`.
 
 Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers.
 
-Text encoders can be proved, as chains: a text is token ids, and a proof says what the committed model gives for those ids. The shape of ModernBERT-large, 28 blocks and 395 million weights with random values, proves at 128 tokens in 2 minutes and 17 GB as 8 proofs, and at 512 tokens in 12.4 minutes and 31 GB as 29, on a 16-thread desktop processor. A trained encoder does not keep its accuracy in int8, and needs some tensors at 16 bits: with them [Laya's decision model](docs/WIDER_NUMBERS.md) picks the real-number model's option on 84 to 94% of questions, where int8 alone gave 36 to 75%. One question through Laya's real weights, 8 proofs at 128 tokens, proves in 2.2 minutes and 21 GB, with the option the real model picks. With those widths ModernBERT-large's shape proves at 512 tokens in 13.5 minutes and 35 GB. A shorter text may be padded: with a padding token on the embedding, one commitment proves every length up to its own, at the cost of its own length, and at the text's positions gives exactly what the model gives for the text alone ([padding](docs/PADDING.md)). Two of Laya's questions, of 95 and 87 tokens, prove under one commitment of 128, each in 2.1 minutes and 21 GB, with the real model's option. [At 512 tokens](docs/LONG_TEXTS.md), the longest text Laya reads, two of its yes-or-no questions, of 95 and 512 tokens, prove under one commitment, each as 31 proofs in under 16 minutes and 30 GB, again with the real model's option. Questions of their own lengths, padded to 512, agree with the real model on 86 to 94%; made longer with filler to all 512 tokens, yes-or-no and choice questions keep to 93 and 94%, but score questions fall to 70%. *Padding is not in the 0.1.0a1 release.* Decoders have not been tried.
+Text encoders can be proved, as chains: a text is token ids, and a proof says what the committed model gives for those ids. The shape of ModernBERT-large, 28 blocks and 395 million weights with random values, proves at 128 tokens in 2 minutes and 17 GB as 8 proofs, and at 512 tokens in 12.4 minutes and 31 GB as 29, on a 16-thread desktop processor. A trained encoder does not keep its accuracy in int8, and needs some tensors at 16 bits: with them [Laya's decision model](docs/WIDER_NUMBERS.md) picks the real-number model's option on 84 to 94% of questions, where int8 alone gave 36 to 75%. One question through Laya's real weights, 8 proofs at 128 tokens, proves in 2.2 minutes and 21 GB, with the option the real model picks. With those widths ModernBERT-large's shape proves at 512 tokens in 13.5 minutes and 35 GB. A shorter text may be padded: with a padding token on the embedding, one commitment proves every length up to its own, at the cost of its own length, and at the text's positions gives exactly what the model gives for the text alone ([padding](docs/PADDING.md)). Two of Laya's questions, of 95 and 87 tokens, prove under one commitment of 128, each in 2.1 minutes and 21 GB, with the real model's option. [At 512 tokens](docs/LONG_TEXTS.md), the longest text Laya reads, two of its yes-or-no questions, of 95 and 512 tokens, prove under one commitment, each as 31 proofs in under 16 minutes and 30 GB, again with the real model's option. Questions of their own lengths, padded to 512, agree with the real model on 86 to 94%; made longer with filler to all 512 tokens, yes-or-no and choice questions keep to 93 and 94%, but score questions fall to 70%. Decoders have not been tried.
 
 Six models are in the repository, with the scripts that made them. Five were trained for this project. DeiT-Tiny was not: it is a [vision transformer](https://github.com/facebookresearch/deit) of 5.7 million weights that Facebook AI published, and reads photographs of 224 × 224 pixels.
 
