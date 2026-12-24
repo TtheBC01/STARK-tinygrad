@@ -248,6 +248,7 @@ def test_what_quantize_is_given_is_checked():
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_the_record_with_normalizations_folded_is_the_model(small):
     net, samples, _ = small
     x = Tensor(samples)
@@ -344,6 +345,7 @@ def test_a_record_that_is_not_the_model_is_caught(monkeypatch):
         broken(change)
 
 
+@pytest.mark.slow
 def test_a_model_that_is_not_one_function_of_its_input_is_caught():
     """The layers are noted on the first batch. What the model does to the
     other samples is compared with them too."""
@@ -412,6 +414,7 @@ def test_percentiles_of_a_stream_are_exact():
     assert len(largest.values) <= 102
 
 
+@pytest.mark.slow
 def test_the_batch_size_changes_nothing(small):
     net, samples, quantized = small
     for batch in (7, 48, 1000):
@@ -433,6 +436,7 @@ def test_rows_stacked_in_groups_are_the_rows_stacked(count):
     assert np.array_equal(got.numpy(), rows * 2)
 
 
+@pytest.mark.slow
 def test_stacking_in_groups_changes_no_scale(small, monkeypatch):
     """The scales of least error, with every tensor's row in a group of two
     and with all in one."""
@@ -544,6 +548,7 @@ def same_layer(a, b):
     return same
 
 
+@pytest.mark.slow
 def test_lenet5_comes_out_as_the_hand_written_conversion_has_it():
     import train_lenet5_mnist as trainer
 
@@ -559,6 +564,7 @@ def test_lenet5_comes_out_as_the_hand_written_conversion_has_it():
     assert np.array_equal(quantized.evaluate(x), hand.lenet_forward_batch(want, x))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("percentile", [100.0, 99.9])
 def test_resnet20_comes_out_as_the_hand_written_conversion_has_it(percentile):
     import train_resnet20_cifar10 as trainer
@@ -617,6 +623,7 @@ def loud_model(seed):
     return model, (4, 7, 6)
 
 
+@pytest.mark.slow
 def test_the_batch_evaluation_is_the_spec(device):
     """Each kind of operation, held to the numpy reference, which reads the
     exported wiring and knows nothing of batches."""
@@ -642,6 +649,7 @@ def test_the_batch_evaluation_is_the_spec(device):
         assert np.array_equal(outputs, layers[-1][1].numpy())
 
 
+@pytest.mark.slow
 def test_the_batch_evaluation_compiles_once_and_stays_right():
     """tinygrad compiles a function on its second call and replays it from
     the third, so a mistake there shows only over several batches."""
@@ -668,6 +676,7 @@ def test_the_batch_evaluation_refuses_what_is_not_a_batch(small):
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_the_int8_model_follows_the_real_one(small):
     net, samples, quantized = small
     fresh = normal(12, 64, 3, 8, 8)

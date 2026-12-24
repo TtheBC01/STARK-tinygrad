@@ -56,9 +56,12 @@ testpaths = ["tests"]
 pythonpath = ["python"]
 addopts = "-ra"
 markers = [
-    # Runs a whole training script, if briefly. Continuous integration
-    # leaves these out; a full run of the tests here takes them.
-    "slow: minutes on a hosted runner; left out of continuous integration",
+    # Trains, calibrates a network of real numbers at length, proves a model
+    # of millions of weights, or just takes long on a CPU backend.
+    # Continuous integration leaves these out; a full run of the tests on a
+    # development machine takes them. tests/conftest.py holds every other
+    # test to that: none may backpropagate, or pass a time limit.
+    "slow: not a light regression test; left out of continuous integration",
 ]
 # The tests use the insecure parameters on purpose. Two tests check the warnings.
 filterwarnings = [

@@ -79,6 +79,7 @@ def test_the_functions_compute_what_they_say():
     assert np.array_equal(c.numpy(), np.stack([normal(8, 3, 1, 1)] * 2))
 
 
+@pytest.mark.slow
 def test_gradients_reach_what_is_trained():
     norm, token = nn.LayerNorm(4), Tensor(normal(1, 4, 1, 1)).is_param_(True)
     query = nn.Conv2d(4, 4, 1)
@@ -130,6 +131,7 @@ def batch_norm(channels, seed=0):
     return bn
 
 
+@pytest.mark.slow
 def test_a_normalization_is_folded_into_whatever_can_take_it():
     conv, other, deep = nn.Conv2d(4, 4, 3, padding=1), nn.Conv2d(4, 4, 1), nn.Conv2d(4, 8, 1, groups=2)
     fc, wide, bn = nn.Linear(4, 3), nn.Linear(4 * 36, 3), batch_norm(4)
@@ -172,6 +174,7 @@ def test_a_normalization_is_folded_into_whatever_can_take_it():
         assert real.AFFINE not in kinds(ops)
 
 
+@pytest.mark.slow
 def test_a_normalization_is_folded_back_only_where_nothing_else_reads_the_layer():
     conv, other, bn = nn.Conv2d(3, 3, 3, padding=1), nn.Conv2d(3, 3, 1), batch_norm(3)
     x = normal(2, 2, 3, 4, 4)
@@ -214,6 +217,7 @@ def layer_norm(channels, seed=0):
     return norm
 
 
+@pytest.mark.slow
 def test_the_offset_of_a_layer_normalization_is_folded_and_its_gain_is_not():
     other, norm, x = nn.Conv2d(4, 4, 1), layer_norm(4), normal(3, 2, 4, 3, 3)
 
@@ -273,6 +277,7 @@ def tokens():
     return net, samples, st.quantize(net, samples, percentile=100)
 
 
+@pytest.mark.slow
 def test_a_transformer_with_a_class_token_is_quantized(tokens):
     net, samples, quantized = tokens
     ops, scales = quantized.description.ops, quantized.scales
@@ -307,6 +312,7 @@ def test_a_transformer_with_a_class_token_is_quantized(tokens):
     assert np.sqrt(np.mean((got - want) ** 2)) < 0.25 * want.std()
 
 
+@pytest.mark.slow
 def test_the_report_of_a_transformer(tokens):
     net, samples, quantized = tokens
     report = quantized.report
@@ -324,6 +330,7 @@ def test_the_report_of_a_transformer(tokens):
     assert "softmax_average" in str(report)
 
 
+@pytest.mark.slow
 def test_a_quantized_transformer_is_saved_and_proved(tokens, prover_binary, tmp_path, monkeypatch):
     monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
     net, samples, quantized = tokens
@@ -340,6 +347,7 @@ def test_a_quantized_transformer_is_saved_and_proved(tokens, prover_binary, tmp_
     assert not st.verify(commitment, public_input=x, public_output=wrong, proof=proof)
 
 
+@pytest.mark.slow
 def test_what_is_joined_is_brought_to_one_scale():
     """A constant that only the join reads is rounded again. Anything else
     gets a layer that rescales it, and whatever else reads it sees the value
@@ -430,6 +438,7 @@ def squared_error(values, f):
     return np.square(ptq.dequantize(ptq.quantize_values(values, f), f) - values).sum()
 
 
+@pytest.mark.slow
 def test_least_error_is_the_scale_that_costs_least():
     """Against every scale tried one by one, on tensors with and without
     values far larger than the rest."""
@@ -453,6 +462,7 @@ def test_least_error_is_the_scale_that_costs_least():
     assert 3 < below < len(ops)
 
 
+@pytest.mark.slow
 def test_least_error_is_one_of_the_ways_that_are_tried():
     net, samples = Tokens(), normal(10, 30, 3, 8, 8)
     seen = []
@@ -560,6 +570,7 @@ def large_channels(net, channels, factor):
     return net
 
 
+@pytest.mark.slow
 def test_whole_numbers_keep_the_precision_a_few_large_channels_cost(prover_binary, tmp_path, monkeypatch):
     """What they are for. Two channels sixteen times the rest, and the int8
     model with numbers follows the real one more closely. It is proved."""
@@ -611,6 +622,7 @@ def test_whole_numbers_are_asked_for(tokens):
 BATCH, LAYER = "batch normalization", "layer normalization"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("normalization", [BATCH, LAYER])
 @pytest.mark.parametrize("percentile", [100.0, 99.9])
 def test_a_transformer_comes_out_as_the_hand_written_conversion_has_it(

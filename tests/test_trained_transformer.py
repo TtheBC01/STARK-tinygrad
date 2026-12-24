@@ -118,6 +118,7 @@ def test_the_record_says_quantizing_cost_at_most_a_point(facts):
     assert tried[str(facts["quantization"]["percentile"])] == max(tried.values())
 
 
+@pytest.mark.slow
 def test_the_stored_model_has_the_accuracy_recorded_for_it(stored, facts, cifar):
     """The whole test set, in the integer arithmetic the proofs are about.
     This is exact: the model and the data are fixed."""
@@ -162,6 +163,7 @@ def test_inferences_of_the_trained_transformer_on_made_up_images_are_proved(
     assert result["labels"] is None
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("parameters", ["insecure-test", "unreviewed-draft-1"])
 def test_the_trained_transformer_is_proved_on_real_images(
     prover_binary, tmp_path, monkeypatch, cifar, model_path, parameters

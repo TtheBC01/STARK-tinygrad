@@ -389,6 +389,7 @@ def test_the_cached_data_is_mnist(mnist, facts):
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_the_stored_model_has_the_accuracy_recorded_for_it(layers, facts, mnist):
     """The whole test set, in the integer arithmetic the proofs are about.
     This is exact: the model and the data are fixed, so the count of right

@@ -358,6 +358,7 @@ def test_the_cached_data_is_cifar10(cifar, facts):
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_the_stored_model_has_the_accuracy_recorded_for_it(layers, facts, cifar):
     """The whole test set, in the integer arithmetic the proofs are about.
     This is exact: the model and the data are fixed, so the count of right
@@ -425,6 +426,7 @@ def test_inferences_of_the_trained_model_on_made_up_images_are_proved(
     assert result["labels"] is None
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("parameters", ["insecure-test", "unreviewed-draft-1"])
 def test_the_trained_model_is_proved_on_real_images(
     prover_binary, tmp_path, monkeypatch, layers, cifar, parameters
@@ -543,6 +545,7 @@ def test_the_learning_rate_rises_then_falls(trainer):
     assert rates[0] > 0 and rates[-1] < 1e-4
 
 
+@pytest.mark.slow
 def test_an_untrained_network_quantizes_to_a_model_the_spec_accepts(trainer):
     """The quantizer on a network nobody trained: every layer it makes is a
     layer the spec accepts, the scales follow from one another, and the

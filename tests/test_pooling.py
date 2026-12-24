@@ -462,6 +462,7 @@ def test_a_small_network_of_the_resnet_shape_is_proved_from_a_script(
     check_resnet(result, blocks=1, width=4, size=8)
 
 
+@pytest.mark.slow
 def test_the_layers_of_resnet20_are_proved_from_a_script(prover_binary, tmp_path, monkeypatch):
     """The milestone 10 exit test: the layers of ResNet-20 on a 3 x 32 x 32
     image, 32 operations and 41 million multiplies, under the draft

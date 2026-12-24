@@ -178,6 +178,7 @@ def test_a_decision_is_the_softmax_of_the_markers_scores():
     assert np.allclose(p, np.exp([1.0, 0.5]) / np.exp([1.0, 0.5]).sum())
 
 
+@pytest.mark.slow
 def test_a_small_laya_is_quantized_and_runs_as_int8(reference, tmp_path):
     """With the second head, whose output is joined to the scores."""
     model = with_head(reference)
@@ -216,6 +217,7 @@ def test_a_small_laya_is_quantized_and_runs_as_int8(reference, tmp_path):
     assert np.array_equal(out.numpy().reshape(-1), ints[1].reshape(-1))
 
 
+@pytest.mark.slow
 def test_a_small_laya_is_quantized_with_a_wide_stream(reference):
     """Spec v1: the stream, what writes into it and the gates at 16 bits."""
     model = small(reference)
@@ -247,6 +249,7 @@ def test_a_small_laya_is_quantized_with_a_wide_stream(reference):
     assert np.array_equal(y.numpy().reshape(-1), ints[0].reshape(-1))
 
 
+@pytest.mark.slow
 def test_the_encoders_stream_begins_at_a_layer_normalization(reference):
     """The embedding is normalized, and that is the first tensor of the
     residual stream. A layer normalization writing into a stream has its gains

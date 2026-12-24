@@ -26,6 +26,10 @@ from tinygrad import Tensor
 
 import tinystark as st
 
+# DeiT-Tiny has 5.7 million weights: reading the stored model alone takes
+# longer than a test of continuous integration may. A full run takes these.
+pytestmark = pytest.mark.slow
+
 deit = load_example("deit_tiny")
 source = load_example("quantize_deit_tiny")
 

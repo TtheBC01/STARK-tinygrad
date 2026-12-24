@@ -20,6 +20,11 @@ import pytest
 import tinystark as st
 from tinystark import ptq
 
+# The stored MobileNet takes longer to read and check than a test of
+# continuous integration may. Grouped convolutions are proved, on small
+# models, in test_grouped_conv.py. A full run takes these.
+pytestmark = pytest.mark.slow
+
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 

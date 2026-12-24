@@ -313,6 +313,7 @@ def reference():
         return {k: z[k] for k in z.files}
 
 
+@pytest.mark.slow
 def test_a_small_laya_is_quantized_with_wide_reads(reference):
     model = small(reference)
     samples = np.random.default_rng(8).integers(3, 50, (48, 12))
@@ -346,6 +347,7 @@ def test_a_small_laya_is_quantized_with_wide_reads(reference):
     assert np.array_equal(y.numpy().reshape(-1), ints[0].reshape(-1))
 
 
+@pytest.mark.slow
 def test_wide_reads_are_for_a_model_of_wide_tensors(reference):
     model = small(reference)
     samples = np.random.default_rng(8).integers(3, 50, (4, 12))

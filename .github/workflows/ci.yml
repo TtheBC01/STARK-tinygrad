@@ -71,6 +71,10 @@ jobs:
       # The Rust job runs the crate's tests and lint; this job does not run
       # them again.
       TINYSTARK_RUST_TESTED_ELSEWHERE: "1"
+      # The most seconds a test's setup or body may take here. The tests
+      # that run are regression tests of small integer models, each a few
+      # seconds; tests/conftest.py fails one that passes this.
+      TINYSTARK_TEST_SECONDS: "30"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,9 +98,15 @@ jobs:
       - name: The compiler tinygrad's CPU backend uses
         run: clang --version
       - run: uv sync --locked
-      # The tests marked slow run whole training scripts, for minutes; they
-      # are left to a full run of the tests on a development machine.
-      - run: uv run --locked pytest -m "not slow" --durations=15
+      # Built here, and not inside the first test that asks for it, so that
+      # the build is not counted as that test's time.
+      - name: Build the prover
+        working-directory: prover
+        run: cargo build --locked --release --bin tinystark-prover
+      # The tests marked slow train, calibrate networks of real numbers, or
+      # prove large models. They are left to a full run of the tests on a
+      # development machine. What runs here is light: see tests/conftest.py.
+      - run: uv run --locked pytest -m "not slow" --durations=25
 
   wheel:
     name: Wheel

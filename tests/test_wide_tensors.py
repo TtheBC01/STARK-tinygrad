@@ -421,6 +421,7 @@ def test_wide_tensors_are_asked_for_one_way():
         st.quantize(model, samples, max_bits=17)
 
 
+@pytest.mark.slow
 def test_a_transformer_quantized_with_a_wide_stream_is_saved_and_cut(tmp_path):
     from test_quantize_transformers import Tokens, normal
 

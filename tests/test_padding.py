@@ -136,6 +136,7 @@ def test_the_padded_softmaxs_references_agree_and_give_the_text_alone(length):
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_a_padded_laya_in_real_numbers_gives_what_it_gives_for_the_text_alone(reference):
     lengths = [12, 9, 5, 1]
     ids = padded_ids(np.random.default_rng(1), lengths)
@@ -166,6 +167,7 @@ def truncated(description, n):
     return st.export(model_from_steps(steps), n, vocab=description.vocab)
 
 
+@pytest.mark.slow
 def test_a_padded_integer_model_gives_exactly_what_it_gives_for_the_text_alone(quantized):
     description = quantized.description
     assert description.pad == PAD
@@ -177,6 +179,7 @@ def test_a_padded_integer_model_gives_exactly_what_it_gives_for_the_text_alone(q
         assert np.array_equal(row[:n], alone), n
 
 
+@pytest.mark.slow
 def test_the_ways_of_evaluating_a_padded_model_agree(quantized, tmp_path):
     description = quantized.description
     ids = padded_ids(np.random.default_rng(3), [12, 7, 1])
@@ -189,6 +192,7 @@ def test_the_ways_of_evaluating_a_padded_model_agree(quantized, tmp_path):
         assert evaluate(tmp_path, ids_of.tolist()) == row.reshape(-1).tolist()
 
 
+@pytest.mark.slow
 def test_a_padded_model_is_written_and_read_back(quantized, tmp_path):
     quantized.description.write(tmp_path)
     model = json.loads((tmp_path / "model.json").read_text())
@@ -207,6 +211,7 @@ def test_a_padded_model_is_written_and_read_back(quantized, tmp_path):
     assert np.array_equal(loaded.evaluate(ids), want)
 
 
+@pytest.mark.slow
 def test_calibration_reads_the_texts_positions_alone(reference):
     """The padding token's row changes the values at padded positions and at
     nothing else, so it must not change a scale."""
@@ -312,6 +317,7 @@ def test_a_padded_real_model_gives_every_softmax_its_input_lengths(reference):
         st.quantize(model, ids, max_bits=16)
 
 
+@pytest.mark.slow
 def test_a_padded_model_is_proved_as_a_chain(quantized, prover_binary, tmp_path):
     """Step 4: the segments after the first that have a padded softmax are
     given the text's length, which the chain's verifier finds from its ids."""
@@ -352,6 +358,7 @@ def test_a_padded_model_is_proved_as_a_chain(quantized, prover_binary, tmp_path)
             assert not st.verify(commitment, public_input=ids, public_output=wrong, proof=proof, prover=prover)
 
 
+@pytest.mark.slow
 def test_a_segment_of_a_padded_text_is_written_read_and_given_its_length(quantized, tmp_path):
     description = quantized.description
     chain = st.segment(description, cuts=[st.cuts(description)[1]])
@@ -372,6 +379,7 @@ def test_a_segment_of_a_padded_text_is_written_read_and_given_its_length(quantiz
     # A segment that reads the ids, or has no padded softmax, is not given one.
     with pytest.raises(st.QuantError):
         dataclasses.replace(chain.segments[0], padded=True)
+@pytest.mark.slow
 def test_a_padded_model_is_proved_and_verified(quantized, prover_binary, tmp_path):
     """Step 3: the prover proves a padded model, and the verifier finds the
     text's length from the ids."""

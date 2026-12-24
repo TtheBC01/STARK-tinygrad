@@ -159,6 +159,7 @@ def test_deit_tiny_is_cut_between_its_blocks_and_nowhere_inside_them():
     assert [after[name] for name in st.cuts(description)] == [0, 2, 4, *blocks, 149, 150, 151]
 
 
+@pytest.mark.slow
 def test_the_places_to_cut_random_models_are_their_single_crossings():
     for description, _, _ in descriptions(1, 30):
         assert st.cuts(description) == single_crossings(description)
@@ -167,6 +168,7 @@ def test_the_places_to_cut_random_models_are_their_single_crossings():
 # ----------------------------------------------------------------- running
 
 
+@pytest.mark.slow
 def test_a_chain_computes_what_the_model_does(tmp_path):
     """Every way of cutting a random model into segments that each compute
     something gives the whole model's output, and each segment's input in its

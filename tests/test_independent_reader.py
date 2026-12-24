@@ -363,6 +363,7 @@ KINDS = {
 }  # fmt: skip
 
 
+@pytest.mark.slow
 def test_the_files_of_a_model_with_wide_tensors_say_what_it_computes(prover_binary, tmp_path):
     rng, seed = np.random.default_rng(100), 100
     seen, proved, norms_proved, prover = set(), 0, 0, st.Prover(prover_binary)
@@ -589,7 +590,8 @@ def test_files_from_before_the_project_was_renamed_are_refused(field, old, prove
             read_layers(tmp_path / "model")
 
 
-@pytest.mark.parametrize("seed", range(2))
+# Ten random graphs to a seed. One seed is of continuous integration.
+@pytest.mark.parametrize("seed", [0, pytest.param(1, marks=pytest.mark.slow)])
 def test_the_files_say_what_the_model_computes(seed, prover_binary, tmp_path):
     rng = np.random.default_rng(seed)
     prover, seen = st.Prover(prover_binary), set()

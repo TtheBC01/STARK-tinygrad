@@ -13,12 +13,14 @@ gives.
 import warnings
 
 import numpy as np
+import pytest
 from test_laya import reference, small  # noqa: F401  (a fixture)
 
 import tinystark as st
 from tinystark.chain import part_dir
 
 
+@pytest.mark.slow
 def test_a_small_laya_with_wide_tensors_is_proved_as_a_chain(prover_binary, reference, tmp_path):  # noqa: F811
     prover = st.Prover(prover_binary)
     model = small(reference)

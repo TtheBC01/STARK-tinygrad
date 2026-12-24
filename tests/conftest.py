@@ -1,4 +1,21 @@
-"""Shared fixtures: locating cargo and building the Rust prover."""
+"""Shared fixtures: locating cargo and building the Rust prover; and what a
+test of continuous integration may do.
+
+Continuous integration runs the tests that are not marked ``slow``. Those are
+the regression tests of the package and the prover: the integer functions
+against their reference, the files, and proofs of small integer models, made
+by hand or stored in the repository. They are meant to be light. So a test
+that is not marked ``slow``
+
+* does not backpropagate: nothing in continuous integration trains a model;
+* takes no longer, in its setup or in its body, than
+  ``TINYSTARK_TEST_SECONDS``, where that is set, as continuous integration
+  sets it.
+
+Both are enforced below. A test that trains, that calibrates a network of real
+numbers at length, or that proves a model of millions of weights is marked
+``slow``, and a full run of the tests on a development machine takes it.
+"""
 
 import os
 import shutil
@@ -48,6 +65,57 @@ def run_cargo(*args: str, timeout: int = 1800) -> subprocess.CompletedProcess:
 @pytest.fixture(scope="session")
 def cargo():
     return run_cargo
+
+
+# ---------------------------------------------------------------------------
+# What a test that is not marked slow may do
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _no_backpropagation_unless_slow(request, monkeypatch):
+    """Continuous integration trains nothing. A test that calls
+    ``Tensor.backward`` and is not marked ``slow`` fails here, on any
+    machine, and not only when someone notices how long it takes."""
+    if "slow" in request.keywords:
+        return
+    from tinygrad import Tensor
+
+    def refused(*args, **kwargs):
+        pytest.fail(
+            f"{request.node.nodeid} backpropagates and is not marked slow: tests of continuous "
+            "integration train nothing. Mark it slow, or test what it tests without training."
+        )
+
+    monkeypatch.setattr(Tensor, "backward", refused)
+
+
+def _seconds_allowed() -> float | None:
+    limit = os.environ.get("TINYSTARK_TEST_SECONDS")
+    return float(limit) if limit else None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Fails a test that is not marked ``slow`` and whose setup or body took
+    longer than ``TINYSTARK_TEST_SECONDS``. A fixture's time counts for the
+    first test that asks for it."""
+    outcome = yield
+    report = outcome.get_result()
+    limit = _seconds_allowed()
+    if (
+        limit is not None
+        and report.when in ("setup", "call")
+        and report.passed
+        and "slow" not in item.keywords
+        and call.duration > limit
+    ):
+        report.outcome = "failed"
+        report.longrepr = (
+            f"{item.nodeid} took {call.duration:.0f} s in its {report.when}, and a test that is not "
+            f"marked slow may take {limit:.0f} s (TINYSTARK_TEST_SECONDS). Make it lighter, "
+            "or mark it slow."
+        )
 
 
 @pytest.fixture(scope="session")
