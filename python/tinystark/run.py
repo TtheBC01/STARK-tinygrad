@@ -14,6 +14,7 @@ from . import quant
 from .export import (
     ALL_HINT_PARTS,
     AddValues,
+    ArgmaxValues,
     DotValues,
     LayerValues,
     ModelDescription,
@@ -44,6 +45,7 @@ from .trace import (
     ROTARY,
     SOFTMAX_AVERAGE,
     TAKE,
+    ARGMAX,
     record,
 )
 
@@ -63,6 +65,7 @@ class Witness:
         | DotValues
         | SoftmaxValues
         | NormValues
+        | ArgmaxValues
         | MovedValues
     ]
     #: The text's length, for a part of a padded model that does not read the
@@ -88,7 +91,11 @@ class Witness:
         held = {name: quant.numpy_dtype(bits) for name, bits in description.bits.items()}
         for op, layer in zip(description.ops, self.layers):
             arrays[op.output] = layer.y
-            if op.kind not in MOVING_KINDS:
+            if op.kind == ARGMAX:
+                # Ids, as the ids a model reads: int32, and nothing before them
+                # that is saturated.
+                held[op.output] = np.int32
+            elif op.kind not in MOVING_KINDS:
                 arrays[f"{op.name}.pre"] = layer.pre
                 held[f"{op.name}.pre"] = held[op.output]
             for part in hint_parts(op):
@@ -114,7 +121,7 @@ class Witness:
 def _same_params(a, b, kind: str) -> bool:
     if a is b:
         return True
-    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM, PRODUCT, ROTARY, *MOVING_KINDS):
+    if kind in (CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM, PRODUCT, ROTARY, ARGMAX, *MOVING_KINDS):
         return a == b
     if kind == MAX_POOL2D:
         return (a.kernel, a.stride, a.padding) == (b.kernel, b.stride, b.padding)
@@ -145,7 +152,7 @@ def _same_layer(recorded, op, tensor_index: dict[str, int], shape: tuple[int, ..
             return False
     elif not _same_params(recorded.params, op.params, op.kind):
         return False
-    if op.kind in MOVING_KINDS:
+    if op.kind in MOVING_KINDS or op.kind == ARGMAX:
         return True
     # No activation is the identity table: the files know only that.
     table = quant.identity_table() if recorded.table is None else recorded.table
@@ -209,6 +216,16 @@ def run(
             values = norm_values(op, inputs[0])
             if not np.array_equal(values.q, q.reshape(-1)):
                 raise QuantError(f"layer {op.name}: tinygrad's quotients are not the spec's")
+        elif op.kind == ARGMAX:
+            # The accumulators and the ids are tinygrad's. The reference
+            # must find the same ids in those accumulators.
+            acc = got.acc.numpy().astype(np.int64)
+            if not np.array_equal(quant.argmax_of_ref(acc), q.reshape(-1)):
+                raise QuantError(f"layer {op.name}: tinygrad's choices are not the spec's")
+            ids = got.output.numpy().reshape(-1)
+            values = ArgmaxValues(
+                x=inputs[0].reshape(-1), pre=ids, y=ids, q=q.reshape(-1), acc=acc.reshape(-1)
+            )
         elif op.kind == MAX_POOL2D:
             # Which element holds each maximum is found here, through the
             # exported wiring. The maximum itself is tinygrad's.

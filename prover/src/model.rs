@@ -40,7 +40,7 @@ use crate::npy::{self, DType, Npz};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// Identifies the table layout. A verifier implements exactly one.
-pub const ARITHMETIZER: &str = "tinystark-air/m26";
+pub const ARITHMETIZER: &str = "tinystark-air/m27";
 pub const FIELD: &str = "m31";
 /// The spec of a model whose tensors are all int8. Its files are as they
 /// were before spec v1.
@@ -490,6 +490,11 @@ pub struct LinearOp {
     pub matmul: Matmul,
     /// How a matmul check table lays this layer out.
     pub layout: CheckLayout,
+    /// Whether the layer's accumulators are proved in order of position and
+    /// then output, where every other layer's are in order of output and
+    /// then position. True for the layer of an argmax alone: see
+    /// [`ArgmaxOp`].
+    pub by_position: bool,
 }
 
 pub const ACTIVATION_TABLE_SIZE: usize = 256;
@@ -602,6 +607,7 @@ impl LinearOp {
             bits: INT8_BITS,
             matmul: Matmul::Rows,
             layout: CheckLayout::for_layer(n_out, 1),
+            by_position: false,
         })
     }
 
@@ -667,6 +673,27 @@ impl LinearOp {
         bias: Vec<i32>,
         table: Vec<i8>,
     ) -> Result<Self, ModelError> {
+        let mut conv = Self::conv_layer(name, input, output, shape, conv_groups, weight, bias)?;
+        check_table(&table)?;
+        // Padding only removes terms, so the bound over a whole window holds
+        // at the borders too. An output's window is its own group's.
+        conv.bound = accumulator_bound(&conv.weight, &conv.bias, conv.window(), shift)?;
+        (conv.shift, conv.table) = (shift, table);
+        Ok(conv)
+    }
+
+    /// A convolution's weights and wiring, with no rescale: its shift is 0,
+    /// it has no table, and its bound is empty. What makes it a layer, or
+    /// the layer of an argmax, is added by whoever calls this.
+    fn conv_layer(
+        name: &str,
+        input: &str,
+        output: &str,
+        shape: ConvShape,
+        conv_groups: usize,
+        weight: Weights,
+        bias: Vec<i32>,
+    ) -> Result<Self, ModelError> {
         for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
             check_name(what, text)?;
         }
@@ -714,10 +741,6 @@ impl LinearOp {
                 shape.c_out
             ));
         }
-        check_table(&table)?;
-        // Padding only removes terms, so the bound over a whole window holds
-        // at the borders too. An output's window is its own group's.
-        let bound = accumulator_bound(&weight, &bias, window, shift)?;
         Ok(Self {
             name: name.into(),
             input: input.into(),
@@ -728,19 +751,25 @@ impl LinearOp {
             groups,
             positions,
             conv_groups,
-            shift,
+            shift: 0,
             weight,
             weight_bits,
             bias,
             unfold,
             wiring: MacWiring::default(),
             conv: Some(shape),
-            table,
-            bound,
+            table: Vec::new(),
+            bound: AccumulatorBound {
+                abs_acc: 0,
+                abs_shifted: 0,
+                abs_q: 0,
+                q_bits: 0,
+            },
             input_bits: INT8_BITS,
             bits: INT8_BITS,
             matmul: Matmul::Check,
             layout: CheckLayout::for_layer(shape.c_out / conv_groups, positions),
+            by_position: false,
         })
     }
 
@@ -864,6 +893,118 @@ impl LinearOp {
             MacWiring::dense(n_in, n_out),
             table,
         )
+    }
+}
+
+/// A model's last operation, where its output is a choice: a dense layer at
+/// each position of a (channels, height, width) tensor, and for each position
+/// the index of the largest of its accumulators, the lowest among equals.
+///
+/// `acc[o * positions + p] = bias[o] + sum_c weight[o][c] * x[c * positions + p]`
+/// `y[p] = min { o : acc[o][p] >= acc[o'][p] for every o' }`
+///
+/// The accumulators are compared as they are: there is no rescale, no
+/// saturation and no activation. What is written is ids, from 0 to
+/// `choices - 1`, one for each position, which nothing in the model reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArgmaxOp {
+    /// The dense layer: a convolution of one by one. It is never rescaled,
+    /// so its `shift` is 0, its `table` is empty and of its `bound` only
+    /// `abs_acc` is filled. Its accumulators are proved in order of position
+    /// and then output (`by_position`), which is the order of the argmax
+    /// table's rows.
+    pub layer: LinearOp,
+    /// The width a row's difference from its position's largest is checked
+    /// to: the bits of twice the bound on an accumulator.
+    pub d_bits: u32,
+}
+
+impl ArgmaxOp {
+    /// `weight` is row-major, `choices` rows of `channels`. The tensor read
+    /// is (channels, height, width), of `input_bits` bits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: &str,
+        input: &str,
+        output: &str,
+        [channels, h, w]: [usize; 3],
+        choices: usize,
+        weight: Weights,
+        bias: Vec<i32>,
+        input_bits: u32,
+    ) -> Result<Self, ModelError> {
+        check_bits(name, input_bits)?;
+        if choices < 2 {
+            return err(format!(
+                "{name}: an argmax chooses among two outputs or more"
+            ));
+        }
+        let shape = ConvShape {
+            c_in: channels,
+            h,
+            w,
+            c_out: choices,
+            kernel: [1, 1],
+            stride: [1, 1],
+            padding: [0, 0],
+        };
+        let mut layer = LinearOp::conv_layer(name, input, output, shape, 1, weight, bias)?;
+        // The bound every accumulator has, with no rescale's rounding to
+        // leave room for: |acc| stays below 2^29. Two accumulators then
+        // differ by less than 2^30, and their difference is the same number
+        // in the 31-bit field as over the integers.
+        let abs_acc = layer
+            .weight
+            .chunks_exact(channels)
+            .zip(&layer.bias)
+            .map(|(row, &b)| {
+                let sum_abs_w: u64 = row.iter().map(|&w| w.unsigned_abs() as u64).sum();
+                (sum_abs_w << (input_bits - 1)) + b.unsigned_abs() as u64
+            })
+            .max()
+            .unwrap_or(0);
+        if abs_acc >= 1 << (MAX_RESCALE_BITS - 1) {
+            return err(format!(
+                "{name}: an argmax cannot be proved: |acc| can reach {abs_acc}, and it must stay \
+                 below 2^{}",
+                MAX_RESCALE_BITS - 1
+            ));
+        }
+        layer.bound.abs_acc = abs_acc;
+        layer.input_bits = input_bits;
+        layer.by_position = true;
+        let d_bits = (u64::BITS - (2 * abs_acc).leading_zeros()).max(1);
+        Ok(Self { layer, d_bits })
+    }
+
+    /// How many it chooses among at each position.
+    pub fn choices(&self) -> usize {
+        self.layer.c_out
+    }
+
+    pub fn positions(&self) -> usize {
+        self.layer.positions
+    }
+
+    /// Every accumulator, at `o * positions + p`, as the quantization spec
+    /// defines it.
+    pub fn accumulate<T: Copy + Into<i64>>(&self, x: &[T]) -> Vec<i64> {
+        self.layer.accumulate(x)
+    }
+
+    /// For each position, the lowest index among its largest accumulators.
+    pub fn choose(&self, acc: &[i64]) -> Vec<i64> {
+        let (choices, positions) = (self.choices(), self.positions());
+        assert_eq!(acc.len(), choices * positions);
+        (0..positions)
+            .map(|p| {
+                let at = |o: usize| acc[o * positions + p];
+                let largest = (0..choices).map(at).max().expect("two outputs or more");
+                (0..choices)
+                    .find(|&o| at(o) == largest)
+                    .expect("the largest is one of them") as i64
+            })
+            .collect()
     }
 }
 
@@ -2454,6 +2595,14 @@ pub enum Op {
     /// Tensors joined, or a part of one.
     Copy(CopyOp),
     Constant(ConstantOp),
+    /// A model's last operation, where its output is a choice.
+    Argmax(ArgmaxOp),
+}
+
+impl From<ArgmaxOp> for Op {
+    fn from(op: ArgmaxOp) -> Self {
+        Op::Argmax(op)
+    }
 }
 
 impl From<CopyOp> for Op {
@@ -2536,6 +2685,7 @@ impl Op {
             Op::Norm(op) => &op.name,
             Op::Copy(op) => &op.name,
             Op::Constant(op) => &op.name,
+            Op::Argmax(op) => &op.layer.name,
         }
     }
 
@@ -2552,6 +2702,7 @@ impl Op {
             Op::Norm(op) => &op.output,
             Op::Copy(op) => &op.output,
             Op::Constant(op) => &op.output,
+            Op::Argmax(op) => &op.layer.output,
         }
     }
 
@@ -2569,6 +2720,7 @@ impl Op {
             Op::Norm(op) => vec![&op.input],
             Op::Copy(op) => op.inputs.iter().map(String::as_str).collect(),
             Op::Constant(_) => vec![],
+            Op::Argmax(op) => vec![&op.layer.input],
         }
     }
 
@@ -2586,6 +2738,7 @@ impl Op {
             Op::Norm(op) => vec![op.n()],
             Op::Copy(op) => op.input_lens.clone(),
             Op::Constant(_) => vec![],
+            Op::Argmax(op) => vec![op.layer.n_in],
         }
     }
 
@@ -2603,12 +2756,15 @@ impl Op {
             Op::Norm(op) => op.n(),
             Op::Copy(op) => op.sources.len(),
             Op::Constant(op) => op.values.len(),
+            // An id for each position.
+            Op::Argmax(op) => op.positions(),
         }
     }
 
     /// What the operation's saturated values go through: an int8 table, or
     /// for a wide output the identity on its width. None for an operation
-    /// that computes nothing: a join, a part, a constant, or an embedding.
+    /// that computes nothing: a join, a part, a constant, or an embedding;
+    /// and for an argmax, which saturates nothing.
     pub fn activation(&self) -> Option<Activation<'_>> {
         match self {
             Op::Linear(op) => Some(op.activation()),
@@ -2619,7 +2775,7 @@ impl Op {
             Op::Dot(op) => Some(Activation::Table(&op.table)),
             Op::Softmax(op) => Some(Activation::Table(&op.table)),
             Op::Norm(op) => Some(Activation::Table(&op.table)),
-            Op::Copy(_) | Op::Constant(_) | Op::Embedding(_) => None,
+            Op::Copy(_) | Op::Constant(_) | Op::Embedding(_) | Op::Argmax(_) => None,
         }
     }
 
@@ -2641,14 +2797,23 @@ impl Op {
     }
 
     /// The width of the tensor written. None for a join or a part, whose
-    /// output is as wide as what it reads.
+    /// output is as wide as what it reads. An argmax's ids are counted as 8,
+    /// as token ids read are: they are not a tensor of a width, and nothing
+    /// reads them.
     pub fn bits(&self) -> Option<u32> {
         match self {
             Op::Linear(op) => Some(op.bits),
             Op::Add(op) => Some(op.bits),
             Op::Product(op) => Some(op.bits),
             Op::Copy(_) => None,
-            _ => Some(INT8_BITS),
+            Op::Rotary(_)
+            | Op::Embedding(_)
+            | Op::MaxPool(_)
+            | Op::Dot(_)
+            | Op::Softmax(_)
+            | Op::Norm(_)
+            | Op::Constant(_)
+            | Op::Argmax(_) => Some(INT8_BITS),
         }
     }
 
@@ -2660,6 +2825,7 @@ impl Op {
             Op::Linear(op) => vec![Some(op.input_bits)],
             Op::Add(op) => op.input_bits.map(Some).to_vec(),
             Op::Norm(op) => vec![Some(op.input_bits)],
+            Op::Argmax(op) => vec![Some(op.layer.input_bits)],
             Op::Copy(op) => vec![None; op.inputs.len()],
             _ => vec![Some(INT8_BITS); self.input_names().len()],
         }
@@ -2679,7 +2845,8 @@ impl Op {
             | Op::Norm(_)
             | Op::Copy(_)
             | Op::Constant(_)
-            | Op::Embedding(_) => None,
+            | Op::Embedding(_)
+            | Op::Argmax(_) => None,
             Op::Dot(op) => Some((op.shift, op.bound.q_bits)),
         }
     }
@@ -2707,6 +2874,17 @@ impl Op {
     pub fn linear_mut(&mut self) -> &mut LinearOp {
         self.as_linear_mut()
             .expect("a dense layer or a convolution")
+    }
+
+    /// The layer whose products a matmul check table proves: a dense layer
+    /// or a convolution proved that way, or the layer of an argmax. None for
+    /// any other operation.
+    pub fn checked_layer(&self) -> Option<&LinearOp> {
+        match self {
+            Op::Linear(op) if op.matmul == Matmul::Check => Some(op),
+            Op::Argmax(op) => Some(&op.layer),
+            _ => None,
+        }
     }
 }
 
@@ -2926,10 +3104,24 @@ impl Model {
         let Some((input_name, input_len)) = input_of(&ops) else {
             return err("a model must read its input");
         };
-        // Every proof has a table for the activations, and a model that only
-        // moves elements about would have nothing to put in it.
-        if ops.iter().all(|op| op.activation().is_none()) {
+        // A model that only moves elements about proves nothing worth a
+        // proof. An argmax computes something, with no activation.
+        if ops
+            .iter()
+            .all(|op| op.activation().is_none() && !matches!(op, Op::Argmax(_)))
+        {
             return err("a model needs an operation that computes something");
+        }
+        // An argmax writes ids, which nothing in a model reads: it is the
+        // last operation.
+        if let Some(op) = ops[..ops.len() - 1]
+            .iter()
+            .find(|op| matches!(op, Op::Argmax(_)))
+        {
+            return err(format!(
+                "operation {:?} is an argmax, which is a model's last operation",
+                op.name()
+            ));
         }
         let mut names: Vec<&str> = vec![input_name];
         let mut tensor_lens = vec![input_len];
@@ -2970,8 +3162,10 @@ impl Model {
                              made for one of {want}{}",
                             op.name(),
                             match bits > INT8_BITS
-                                && !matches!(op, Op::Linear(_) | Op::Add(_) | Op::Norm(_))
-                            {
+                                && !matches!(
+                                    op,
+                                    Op::Linear(_) | Op::Add(_) | Op::Norm(_) | Op::Argmax(_)
+                                ) {
                                 true => ": it reads int8 alone",
                                 false => "",
                             }
@@ -3123,9 +3317,20 @@ impl Model {
     /// Whether a layer's weights are wider than 8 bits, which makes the
     /// model one of spec v2.
     pub fn has_wide_weights(&self) -> bool {
-        self.ops
-            .iter()
-            .any(|op| matches!(op, Op::Linear(layer) if layer.weight_bits > INT8_BITS))
+        self.ops.iter().any(|op| match op {
+            Op::Linear(layer) => layer.weight_bits > INT8_BITS,
+            Op::Argmax(argmax) => argmax.layer.weight_bits > INT8_BITS,
+            _ => false,
+        })
+    }
+
+    /// For a model that ends in an argmax, how many it chooses among: its
+    /// output is ids below this. None for a model whose output is a tensor.
+    pub fn choices(&self) -> Option<usize> {
+        match &self.ops[self.ops.len() - 1] {
+            Op::Argmax(argmax) => Some(argmax.choices()),
+            _ => None,
+        }
     }
 
     /// The quantization spec the model is of: v2 with a weight wider than 8
@@ -3194,6 +3399,7 @@ impl Model {
             tokens: self.tokens,
             input_bits: self.input_bits(),
             output_bits: self.output_bits(),
+            output_vocab: self.choices(),
         }
     }
 
@@ -3238,8 +3444,12 @@ impl Model {
                             counts[input as usize] += 1;
                         }
                     }
-                    Op::Linear(op) => {
-                        for &input in &op.unfold {
+                    Op::Linear(LinearOp { unfold, .. })
+                    | Op::Argmax(ArgmaxOp {
+                        layer: LinearOp { unfold, .. },
+                        ..
+                    }) => {
+                        for &input in unfold {
                             if let Ok(input) = usize::try_from(input) {
                                 counts[input] += 1;
                             }
@@ -3411,7 +3621,13 @@ struct TensorJson {
     name: String,
     shape: Vec<usize>,
     /// Spec v1 allows a scale down to `MIN_SCALE`, and v0 none below 0.
-    scale: i32,
+    /// Every tensor has one but what an argmax writes, which is ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scale: Option<i32>,
+    /// On what an argmax writes, and only there: how many it chooses among.
+    /// That tensor is ids below this, and has no scale and no width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choices: Option<usize>,
     /// A wide tensor's width, from 9 to 16 bits. An int8 tensor has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bits: Option<u32>,
@@ -3546,6 +3762,16 @@ enum OperationJson {
         name: String,
         output: String,
     },
+    /// A model's last operation: it has weights and a bias as a convolution
+    /// of one by one has, and no shift and no table.
+    Argmax {
+        name: String,
+        input: String,
+        output: String,
+        /// The width of the weights, where they are wider than int8.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight_bits: Option<u32>,
+    },
 }
 
 impl OperationJson {
@@ -3563,7 +3789,8 @@ impl OperationJson {
             | OperationJson::LayerNorm { name, .. }
             | OperationJson::Concat { name, .. }
             | OperationJson::Take { name, .. }
-            | OperationJson::Constant { name, .. } => name,
+            | OperationJson::Constant { name, .. }
+            | OperationJson::Argmax { name, .. } => name,
         }
     }
 }
@@ -3697,11 +3924,22 @@ impl Model {
                 _ => {}
             }
             let lowest = if v1 { MIN_SCALE } else { 0 };
-            if tensor.scale < lowest {
-                return err(format!(
-                    "tensor {name:?} has scale {}, below the spec's {lowest}",
-                    tensor.scale
-                ));
+            match (tensor.scale, tensor.choices) {
+                (Some(scale), None) if scale < lowest => {
+                    return err(format!(
+                        "tensor {name:?} has scale {scale}, below the spec's {lowest}"
+                    ))
+                }
+                (Some(_), None) => {}
+                // Ids, as an argmax writes them: no scale and no width.
+                (None, Some(_)) if tensor.bits.is_none() => {}
+                (None, None) => return err(format!("tensor {name:?} has no scale")),
+                _ => {
+                    return err(format!(
+                        "tensor {name:?}: what an argmax writes has choices, and no scale or \
+                         width"
+                    ))
+                }
             }
         }
         if json.operations.is_empty() || json.operations.len() > MAX_OPS {
@@ -3738,6 +3976,8 @@ impl Model {
             let parts: &[&str] = match op {
                 OperationJson::Linear { .. } => &["weight_index", "input_index", "reset"],
                 OperationJson::Conv2d { .. } => &["unfold_index"],
+                // Weights, and wiring that is its shapes' alone.
+                OperationJson::Argmax { .. } => &[],
                 // None of these has weights, or wiring that is not its
                 // shapes'.
                 OperationJson::Add { .. }
@@ -4298,6 +4538,48 @@ impl Model {
                     ops.push(copy.into());
                     output_shapes.push(shape);
                 }
+                OperationJson::Argmax {
+                    name,
+                    input,
+                    output,
+                    weight_bits,
+                } => {
+                    let [channels, h, w] = shape_of(input)?[..] else {
+                        return err(format!(
+                            "{name}: an argmax reads a (channels, height, width) tensor"
+                        ));
+                    };
+                    let weight_bits = stated_weight_bits(name, *weight_bits)?;
+                    let weight = weights.array(&key("weight"), weight_dtype(weight_bits))?;
+                    let [choices, weight_channels] = weight.shape[..] else {
+                        return err(format!(
+                            "{name}: weight must have shape (choices, channels)"
+                        ));
+                    };
+                    if weight_channels != channels {
+                        return err(format!(
+                            "{name}: the weight's shape does not match the input's channels"
+                        ));
+                    }
+                    let bias = weights.array(&key("bias"), DType::I32)?;
+                    if bias.shape != [choices] {
+                        return err(format!("{name}: bias must have shape (choices,)"));
+                    }
+                    let argmax = ArgmaxOp::new(
+                        name,
+                        input,
+                        output,
+                        [channels, h, w],
+                        choices,
+                        Weights::wide(weight.data.iter().map(|&v| v as i16).collect(), weight_bits),
+                        bias.data.iter().map(|&v| v as i32).collect(),
+                        bits_of(input),
+                    )?;
+                    ops.push(argmax.into());
+                    // An id for each place, in the shape of what it read
+                    // less the channels.
+                    output_shapes.push(vec![h, w]);
+                }
                 OperationJson::Constant { name, output } => {
                     let value = weights.array(&key("value"), DType::I8)?;
                     if value.shape.len() != 3 {
@@ -4374,6 +4656,20 @@ impl Model {
                 model.quantization()
             ));
         }
+        // The output says how many it was chosen among exactly when the model
+        // ends in an argmax, and no other tensor says so.
+        for tensor in &json.tensors {
+            let want = (tensor.name == model.output_name())
+                .then_some(model.choices())
+                .flatten();
+            if tensor.choices != want {
+                return err(format!(
+                    "tensor {:?} must declare choices of {want:?}, as the model's argmax writes \
+                     it, not {:?}",
+                    tensor.name, tensor.choices
+                ));
+            }
+        }
         // The input says it is token ids, and of which vocabulary, exactly
         // when the model's embeddings read it.
         for tensor in &json.tensors {
@@ -4419,14 +4715,45 @@ impl PublicIo {
         Self::load_text(path, input, output, None)
     }
 
+    /// [`Self::load`] for a statement read as `widths` says: its output is
+    /// ids where `widths.output_vocab` says so, and it gives a text's length
+    /// where `widths.tokens` does.
+    pub fn load_as(
+        path: &Path,
+        (input, input_len): (&str, usize),
+        (output, output_len): (&str, usize),
+        widths: crate::commitment::PublicWidths,
+    ) -> Result<Self, ModelError> {
+        Self::load_ids(
+            path,
+            (input, input_len, widths.vocab, widths.input_bits),
+            (output, output_len, widths.output_bits),
+            widths.tokens,
+            widths.output_vocab,
+        )
+    }
+
     /// [`Self::load`] for a part of a padded model of `tokens` positions,
     /// whose statement gives the text's length: `io.npz` then also holds
     /// `length`, int32 of shape (1,), from 1 to `tokens`.
     pub fn load_text(
         path: &Path,
+        input: (&str, usize, Option<usize>, u32),
+        output: (&str, usize, u32),
+        tokens: Option<usize>,
+    ) -> Result<Self, ModelError> {
+        Self::load_ids(path, input, output, tokens, None)
+    }
+
+    /// [`Self::load_text`] for a model that may end in an argmax among
+    /// `choices`: its output is then ids, int32, each at least 0 and below
+    /// `choices`, as an input of token ids is.
+    pub fn load_ids(
+        path: &Path,
         (input, input_len, vocab, input_bits): (&str, usize, Option<usize>, u32),
         (output, output_len, output_bits): (&str, usize, u32),
         tokens: Option<usize>,
+        choices: Option<usize>,
     ) -> Result<Self, ModelError> {
         let mut io = Npz::open(path)?;
         let mut keys = vec![input.to_string(), output.to_string()];
@@ -4488,11 +4815,22 @@ impl PublicIo {
                 read(input, input_len, dtype(input_bits))?,
             )?,
         };
-        let output = within(
-            output,
-            output_bits,
-            read(output, output_len, dtype(output_bits))?,
-        )?;
+        let output = match choices {
+            Some(choices) => {
+                let ids = read(output, output_len, DType::I32)?;
+                if let Some(id) = ids.iter().find(|&&id| !(0..choices as i64).contains(&id)) {
+                    return err(format!(
+                        "id {id} is not one of the {choices} an argmax chooses among"
+                    ));
+                }
+                ids
+            }
+            None => within(
+                output,
+                output_bits,
+                read(output, output_len, dtype(output_bits))?,
+            )?,
+        };
         let narrow = |values: Vec<i64>| values.into_iter().map(|v| v as i32).collect();
         Ok(Self {
             input: narrow(input),
@@ -4775,6 +5113,15 @@ impl LayerWitness {
                 y: constant.values.iter().map(|&v| v as i64).collect(),
                 ..Self::default()
             },
+            // Its accumulators, and the ids it picks: nothing is rescaled.
+            Op::Argmax(argmax) => {
+                let acc = argmax.accumulate(&wide[0]);
+                Self {
+                    y: argmax.choose(&acc),
+                    acc,
+                    ..Self::default()
+                }
+            }
         }
     }
 }
@@ -4887,8 +5234,10 @@ impl ModelWitness {
         const MAX_POOL_HINTS: [&str; 1] = ["arg"];
         const SOFTMAX_HINTS: [&str; 6] = ["acc", "r", "max", "arg", "weight", "total"];
         const NORM_HINTS: [&str; 3] = ["sum", "squares", "root"];
+        const ARGMAX_HINTS: [&str; 1] = ["acc"];
         let hints = |op: &Op| -> &'static [&'static str] {
             match op {
+                Op::Argmax(_) => &ARGMAX_HINTS,
                 Op::Linear(_) | Op::Dot(_) | Op::Product(_) | Op::Rotary(_) => &LINEAR_HINTS,
                 // An add with shifts has an accumulator and a rescale.
                 Op::Add(add) if add.is_scaled() => &LINEAR_HINTS,
@@ -4905,6 +5254,8 @@ impl ModelWitness {
             (Op::Softmax(op), "max" | "arg" | "total") => op.runs(),
             (Op::Softmax(op), "weight") => op.runs() * op.keys,
             (Op::Norm(op), _) => op.positions,
+            // An accumulator for each output at each position.
+            (Op::Argmax(op), _) => op.layer.n_out,
             _ => op.n_out(),
         };
         let mut witness = Npz::open(&dir.join("witness.npz"))?;
@@ -4935,8 +5286,10 @@ impl ModelWitness {
         let mut layers = Vec::with_capacity(model.ops.len());
         for (k, op) in model.ops.iter().enumerate() {
             // A wide tensor is int16, and so is what its writer saturates.
-            let values = match model.tensor_bits(k + 1) {
-                INT8_BITS => DType::I8,
+            // An argmax's ids are int32.
+            let values = match (op, model.tensor_bits(k + 1)) {
+                (Op::Argmax(_), _) => DType::I32,
+                (_, INT8_BITS) => DType::I8,
                 _ => DType::I16,
             };
             let n = op.n_out();
@@ -6665,5 +7018,127 @@ mod tests {
         // A width outside the spec.
         assert!(load(17, 8).unwrap_err().0.contains("bits wide"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- the argmax ---------------------------------------------------------
+
+    fn argmax_of(
+        weight: Vec<i16>,
+        bias: Vec<i32>,
+        channels: usize,
+        bits: [u32; 2],
+    ) -> Result<ArgmaxOp, ModelError> {
+        let choices = bias.len();
+        ArgmaxOp::new(
+            "pick",
+            "x",
+            "ids",
+            [channels, 1, 2],
+            choices,
+            Weights::wide(weight, bits[1]),
+            bias,
+            bits[0],
+        )
+    }
+
+    #[test]
+    fn an_argmaxs_bound_is_its_accumulators_alone() {
+        // The same layer as tests/test_argmax.py::test_the_bound_is_the_accumulators_alone.
+        let small = argmax_of(vec![3, -4, 1, 2], vec![10, -50], 2, [8, 8]).unwrap();
+        assert_eq!(small.layer.bound.abs_acc, 128 * 7 + 10);
+        assert_eq!(small.d_bits, 11);
+        assert_eq!((small.choices(), small.positions()), (2, 2));
+        // Nothing of a rescale: no shift, no table, and its own order.
+        assert_eq!((small.layer.shift, small.layer.table.len()), (0, 0));
+        assert!(small.layer.by_position);
+        // 128 * 127 * 33026 is 2^29 less 256: below 2^29, with no rescale's
+        // rounding to leave room for.
+        let fits = argmax_of(vec![127; 2 * 33026], vec![0, 0], 33026, [8, 8]).unwrap();
+        assert_eq!(fits.layer.bound.abs_acc, (1 << 29) - 256);
+        assert_eq!(fits.d_bits, 30);
+        for refused in [
+            argmax_of(vec![127; 2 * 33027], vec![0, 0], 33027, [8, 8]),
+            // The bias counts, and so do the two widths.
+            argmax_of(vec![1; 8], vec![1 << 29, 0], 4, [8, 8]),
+            argmax_of(vec![127; 2 * 600], vec![0, 0], 600, [16, 8]),
+            argmax_of(vec![2047; 2 * 4096], vec![0, 0], 4096, [8, 12]),
+        ] {
+            let refused = refused.unwrap_err().0;
+            assert!(refused.contains("must stay below 2^29"), "{refused}");
+        }
+        // It chooses among two or more, of weights inside their width.
+        let refused = argmax_of(vec![1, 1], vec![0], 2, [8, 8]).unwrap_err().0;
+        assert!(refused.contains("two outputs or more"), "{refused}");
+        let refused = argmax_of(vec![128, 1, 1, 1], vec![0, 0], 2, [8, 8])
+            .unwrap_err()
+            .0;
+        assert!(refused.contains("outside its width of 8 bits"), "{refused}");
+        assert!(argmax_of(vec![1; 4], vec![0, 0], 2, [7, 8]).is_err());
+    }
+
+    #[test]
+    fn an_argmax_picks_the_lowest_index_among_the_largest() {
+        let op = argmax_of(vec![1, 0, 1, 0, 0, 1], vec![0, 0, 5], 2, [8, 8]).unwrap();
+        // (channels 2, positions 2): x[c * 2 + p].
+        let acc = op.accumulate(&[7i8, -3, 2, 9]);
+        // Output-major: outputs 0 and 1 are alike, output 2 is x[1][p] + 5.
+        assert_eq!(acc, [7, -3, 7, -3, 7, 14]);
+        assert_eq!(op.choose(&acc), [0, 2]);
+        assert_eq!(op.choose(&[1, 1, 1, 1, 1, 1]), [0, 0]);
+        assert_eq!(op.choose(&[1, 3, 2, 3, 2, 3]), [1, 0]);
+        let witness = LayerWitness::honest(&Op::from(op), &[&[7i8, -3, 2, 9][..]]);
+        assert_eq!((witness.acc, witness.y), (acc, vec![0, 2]));
+        assert!(witness.q.is_empty() && witness.pre.is_empty());
+    }
+
+    #[test]
+    fn an_argmax_is_a_models_last_operation() {
+        let argmax = |input: &str, output: &str| {
+            let mut op = argmax_of(vec![3, -4, 1, 2], vec![10, -50], 2, [8, 8]).unwrap();
+            (op.layer.input, op.layer.output) = (input.into(), output.into());
+            Op::from(op)
+        };
+        // Alone it is a model: it computes something, with no activation.
+        let model = Model::new(vec![argmax("x", "ids")]).unwrap();
+        assert_eq!((model.choices(), model.n_out()), (Some(2), 2));
+        assert_eq!(model.widths().output_vocab, Some(2));
+        // Each element is read once: a convolution of one by one.
+        assert_eq!(model.read_counts(0), [1, 1, 1, 1]);
+        assert_eq!(model.quantization(), QUANTIZATION);
+        // Wide weights make it a model of v2, as a layer's do.
+        let wide = argmax_of(vec![3, -4, 1, 2000], vec![10, -50], 2, [8, 12]).unwrap();
+        assert_eq!(
+            Model::new(vec![Op::from(wide)]).unwrap().quantization(),
+            QUANTIZATION_V2
+        );
+        // Nothing comes after it, whatever that reads.
+        let dense = |input: &str, output: &str, n_in: usize| {
+            let op = LinearOp::new(
+                "fc",
+                input,
+                output,
+                n_in,
+                1,
+                3,
+                vec![1; n_in],
+                vec![0],
+                MacWiring::dense(n_in, 1),
+                relu_table(),
+            );
+            Op::from(op.unwrap())
+        };
+        for ops in [
+            vec![argmax("x", "ids"), dense("ids", "y", 2)],
+            vec![argmax("x", "ids"), dense("x", "y", 4)],
+        ] {
+            let refused = Model::new(ops).unwrap_err().0;
+            assert!(
+                refused.contains("which is a model's last operation"),
+                "{refused}"
+            );
+        }
+        // A model with no argmax has no choices.
+        let plain = Model::new(vec![dense("x", "y", 4)]).unwrap();
+        assert_eq!((plain.choices(), plain.widths().output_vocab), (None, None));
     }
 }

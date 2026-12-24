@@ -78,6 +78,14 @@ Operations
   integers ``a_k``, with ``m`` their sum, ``v = n * sum_k (a_k * x_k)**2 -
   m**2`` and ``d = (isqrt(v) + 1) * 2**s``: the quotient of
   ``(n * a_k * x_k - m) * g_k`` by ``d``, rounded half up, then saturate.
+* Argmax: a dense layer at each position of a tensor, with no rescale,
+  and for each position the index of its largest accumulator:
+  ``y[p] = min {o : acc[o][p] >= acc[o'][p] for every o'}``, the lowest index
+  among the largest, which is tinygrad's ``Tensor.argmax`` along the channels
+  of the accumulators. It writes ids, as the model's input may be ids:
+  integers from 0 to the number of its outputs less one, of (height, width).
+  It is a model's last operation, and nothing in the model reads what it
+  writes.
 * Layer normalization of a wide tensor, since v1: as above with every
   ``a_k`` 1, but that where ``sigma = isqrt(v) + 1`` has more than 12 bits,
   it and the numerators are shifted right together by the position's
@@ -1189,6 +1197,101 @@ class RotaryParams:
         return self.cos.shape
 
 
+#: The most ids an argmax may write and scores it may compare, both as a
+#: table's rows: 2**26.
+MAX_ARGMAX_SCORES = 1 << 26
+
+
+@dataclass(frozen=True)
+class ArgmaxParams:
+    """The model's last layer, where its output is a choice: a dense layer
+    applied at each position of a (channels, height, width) tensor, and for
+    each position the index of the largest of its accumulators, the lowest
+    index among equals. In tinygrad, a convolution of one by one and
+    ``Tensor.argmax(axis=0)`` of its sums; `real.argmax` is how a model of
+    real numbers says so.
+
+    The accumulators are compared as they are. There is no rescale, so no
+    shift, and what the layer writes has no scale: it is ids, from 0 to
+    ``choices - 1``, one for each position.
+
+    The bound is the one every accumulator has, with no rescale's rounding
+    added: ``A = 2**(b-1) * sum|w| + |bias|`` over the rows is below 2**29.
+    Two accumulators then differ by less than 2**30, and their difference is
+    the same number in the prover's 31-bit field as over the integers.
+    """
+
+    #: Integers of ``weight_bits`` bits, held as int8 or int16, shape
+    #: (choices, channels).
+    weight: np.ndarray
+    #: int32, shape (choices,), at the accumulators' scale.
+    bias: np.ndarray
+    #: The width of what it reads, and of its weights.
+    input_bits: int = 8
+    weight_bits: int = 8
+    #: The bound on any accumulator's size.
+    abs_acc: int = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "input_bits", check_bits(self.input_bits, "an input's width"))
+        object.__setattr__(self, "weight_bits", check_bits(self.weight_bits, "a weight's width"))
+        _check_weight_bias(self.weight, self.bias, self.weight_bits)
+        if self.weight.shape[0] < 2:
+            raise QuantError("an argmax chooses among two outputs or more")
+        rows = np.abs(self.weight.astype(np.int64)).sum(axis=1)
+        offsets = np.abs(self.bias.astype(np.int64))
+        top = abs_max(self.input_bits)
+        abs_acc = max(top * int(w) + int(b) for w, b in zip(rows, offsets))
+        if abs_acc >= 1 << (MAX_RESCALE_BITS - 1):
+            raise QuantError(
+                f"an argmax cannot be proved: |acc| can reach {abs_acc}, and it must stay below "
+                f"2**{MAX_RESCALE_BITS - 1}. Reduce the fan-in, the weights or the bias."
+            )
+        object.__setattr__(self, "abs_acc", abs_acc)
+
+    @property
+    def choices(self) -> int:
+        """How many outputs it chooses among: a vocabulary's size."""
+        return int(self.weight.shape[0])
+
+    @property
+    def channels(self) -> int:
+        return int(self.weight.shape[1])
+
+    @property
+    def difference_bits(self) -> int:
+        """The width the prover checks a difference of two accumulators to."""
+        return max((2 * self.abs_acc).bit_length(), 1)
+
+    def output_shape(self, input_shape: tuple[int, ...]) -> tuple[int, int]:
+        """One id for each position of an input of (channels, height, width):
+        (height, width), the shape `Tensor.argmax(axis=0)` gives of scores of
+        (choices, height, width)."""
+        if len(input_shape) != 3 or input_shape[0] != self.channels:
+            raise QuantError(
+                f"an argmax of {self.channels} channels cannot read a tensor of shape "
+                f"{tuple(input_shape)}"
+            )
+        positions = int(input_shape[1]) * int(input_shape[2])
+        if positions * self.choices > MAX_ARGMAX_SCORES:
+            raise QuantError(
+                f"an argmax compares at most {MAX_ARGMAX_SCORES} scores, and "
+                f"{self.choices} at each of {positions} positions is more"
+            )
+        return (int(input_shape[1]), int(input_shape[2]))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ArgmaxParams):
+            return NotImplemented
+        return (
+            (self.input_bits, self.weight_bits) == (other.input_bits, other.weight_bits)
+            and np.array_equal(self.weight, other.weight)
+            and np.array_equal(self.bias, other.bias)
+        )
+
+    __hash__ = None
+
+
 #: The most entries an embedding's table may have: as any table, 2**26.
 MAX_EMBEDDING_ENTRIES = 1 << 26
 
@@ -1550,6 +1653,33 @@ def avg_pool2d_ref(
                 # Floor division: Python's // rounds toward minus infinity.
                 out[c, oy, ox] = (multiplier * total + (1 << (shift - 1))) // (1 << shift)
     return np.clip(out, INT8_MIN, INT8_MAX).astype(np.int8)
+
+
+def argmax_accumulate_ref(x: np.ndarray, params: ArgmaxParams) -> np.ndarray:
+    """acc[o][p] = b[o] + sum_c w[o][c] * x[c][p]: every output's accumulator
+    at every position, int64 of (choices, positions). The positions are the
+    input's in row-major order."""
+    _check_int_array(x, params.input_bits, "x")
+    height, width = params.output_shape(x.shape)
+    x64 = x.astype(np.int64).reshape(params.channels, height * width)
+    return params.weight.astype(np.int64) @ x64 + params.bias.astype(np.int64)[:, None]
+
+
+def argmax_of_ref(acc: np.ndarray) -> np.ndarray:
+    """For each column of ``acc``, of (choices, positions), the lowest index
+    among its largest: int32 of (positions,). Written as the definition, the
+    smallest of the indices that hold the largest, and not with a library's
+    argmax, whose choice among equals is its own."""
+    choices = acc.shape[0]
+    index = np.arange(choices, dtype=np.int64)[:, None]
+    held = np.where(acc == acc.max(axis=0, keepdims=True), index, choices)
+    return held.min(axis=0).astype(np.int32)
+
+
+def argmax_ref(x: np.ndarray, params: ArgmaxParams) -> np.ndarray:
+    """For each position, the lowest index among its largest accumulators:
+    int32 of (height, width)."""
+    return argmax_of_ref(argmax_accumulate_ref(x, params)).reshape(x.shape[1:])
 
 
 def max_pool2d_ref(x: np.ndarray, params: MaxPoolParams) -> np.ndarray:
@@ -2068,6 +2198,38 @@ def max_pool_max(x: Tensor, params: MaxPoolParams) -> Tensor:
     return grid.reshape(c, params.window, oh * ow).max(axis=1).reshape(c, oh, ow)
 
 
+def argmax_accumulate(x: Tensor, params: ArgmaxParams) -> Tensor:
+    """Every output's accumulator at every position, int32 of
+    (choices, positions). ``ArgmaxParams`` guarantees they fit."""
+    _require_dtype(x, tensor_dtype(params.input_bits), "x")
+    height, width = params.output_shape(tuple(x.shape))
+    weight = Tensor(params.weight, device=x.device).cast(dtypes.int32)
+    bias = Tensor(params.bias, device=x.device)
+    values = x.cast(dtypes.int32).reshape(1, params.channels, height * width)
+    # (choices, channels, 1) * (1, channels, positions), summed over channels.
+    return (weight.unsqueeze(-1) * values).sum(axis=1) + bias.unsqueeze(-1)
+
+
+def argmax_of(acc: Tensor) -> Tensor:
+    """The lowest index among the largest of each column of ``acc``, int32
+    of (positions,). What ``Tensor.argmax(axis=0)`` gives, at the tinygrad
+    this was written against, and a test holds the two equal. It is written
+    out all the same: which of two equals is taken is the spec's to say."""
+    _require_dtype(acc, dtypes.int32, "acc")
+    choices = int(acc.shape[0])
+    index = Tensor(np.arange(choices, dtype=np.int32), device=acc.device).reshape(choices, 1)
+    largest = acc.max(axis=0, keepdim=True)
+    # An index that is not of a largest counts as past the end.
+    return (acc == largest).where(index, choices).min(axis=0).cast(dtypes.int32)
+
+
+def argmax(x: Tensor, params: ArgmaxParams) -> Tensor:
+    """A dense layer at each position and the index of its largest
+    accumulator, the lowest among equals. Ids out: int32 of (height, width),
+    as ``Tensor.argmax(axis=0)`` of the accumulators would have."""
+    return argmax_of(argmax_accumulate(x, params)).reshape(*x.shape[1:])
+
+
 def max_pool2d(x: Tensor, params: MaxPoolParams) -> Tensor:
     """Max pooling. int8 in, int8 out."""
     return max_pool_max(x, params).cast(dtypes.int8)
@@ -2528,6 +2690,14 @@ class LayerNormLayer:
     def __post_init__(self) -> None:
         if self.table is not None:
             validate_table(self.table)
+
+
+@dataclass(frozen=True)
+class ArgmaxLayer:
+    """An argmax. It has no activation: what it writes is ids."""
+
+    argmax: ArgmaxParams
+    table: ClassVar[None] = None
 
 
 @dataclass(frozen=True)

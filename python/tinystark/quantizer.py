@@ -70,6 +70,8 @@ from .quant import (
     RotaryParams,
     SoftmaxLayer,
     SoftmaxParams,
+    ArgmaxLayer,
+    ArgmaxParams,
 )
 from .real import (
     ADD,
@@ -86,6 +88,7 @@ from .real import (
     ROTARY,
     SOFTMAX_AVERAGE,
     TAKE,
+    ARGMAX,
     RealOp,
 )
 
@@ -237,8 +240,12 @@ class Quantized:
         return ptq.quantize_values(x, self.input_scale)
 
     def to_real(self, y: np.ndarray | Tensor) -> np.ndarray:
-        """int8 outputs, one or a batch, as the real numbers they stand for."""
+        """int8 outputs, one or a batch, as the real numbers they stand for.
+        A model that ends in an argmax gives ids, which stand for
+        themselves: there is nothing to turn them into."""
         y = y.numpy() if isinstance(y, Tensor) else np.asarray(y)
+        if self.description.choices is not None:
+            raise QuantError("this model's outputs are the ids an argmax writes, not numbers")
         if y.dtype != np.int8:
             raise QuantError(f"to_real takes int8 outputs, got {y.dtype}")
         return ptq.dequantize(y, self.output_scale)
@@ -714,7 +721,7 @@ def _reader_bits(
             except QuantError:
                 continue
         return 8
-    if op.kind in (CONV2D, LINEAR):
+    if op.kind in (CONV2D, LINEAR, ARGMAX):
         cache = {} if cache is None else cache
         widest = 8 if weight_bits == 8 or _exact_in_int8(op, cache) else weight_bits
         least = min(max_bits, WIDE_WEIGHT_INPUT_BITS)
@@ -942,6 +949,32 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
         f_w, shift, f_pre = q.f_w, q.shift, q.f_y
         table, f_y = _table(op, f_pre, size_out, lowest, bits)
         layer = DenseLayer(params, table) if op.kind == LINEAR else ConvLayer(params, table)
+    elif op.kind == ARGMAX:
+        # Weights and a bias as a convolution's, and nothing after them: the
+        # sums are compared as they are, so there is no scale to choose for
+        # what it writes, which is ids.
+        weight = np.asarray(op.weight, dtype=np.float64).reshape(len(op.weight), -1)
+        weight_bits = _weight_bits(op, read[0], c.weight_bits, c.rows)
+        while True:
+            try:
+                f_w = ptq.scale_for(np.abs(weight).max(), weight_bits)
+                offsets = np.rint(np.asarray(op.bias, dtype=np.float64) * 2.0 ** (f_w + f_x))
+                if not np.isfinite(offsets).all() or np.abs(offsets).max(initial=0) >= 2**31:
+                    raise QuantError("a bias does not fit int32 at the accumulator's scale")
+                params = ArgmaxParams(
+                    ptq.quantize_values(weight, f_w, weight_bits),
+                    offsets.astype(np.int32),
+                    input_bits=read[0],
+                    weight_bits=weight_bits,
+                )
+                break
+            except QuantError:
+                if weight_bits == 8:
+                    raise
+                weight_bits -= 1
+        layer = ArgmaxLayer(params)
+        # The scale of the sums, for the report; the ids have none.
+        f_pre, f_y, bits = f_w + f_x, 0, 8
     elif op.kind == ADD:
         f_pre = ptq.scale_for(size, bits, lowest)
         input_shifts, shift = ptq.add_shifts(*given, f_pre, lowest)
@@ -1068,6 +1101,13 @@ def _compare(ops, run, converted, sizes, samples, device, lengths=None) -> tuple
             while at < choice.tensor:
                 q, got = next(integers)
                 at += 1
+            if op.kind == ARGMAX:
+                # The real model's scores against the integer model's ids:
+                # how many places the two choose differently.
+                picks = _real_argmax(want.numpy())
+                counts[k] += picks.size
+                squares[k] += np.count_nonzero(picks != got.numpy().reshape(picks.shape))
+                continue
             q = q.numpy()
             want = want.numpy().astype(np.float64)
             got = ptq.dequantize(got.numpy(), choice.scale).reshape(want.shape)
@@ -1096,8 +1136,10 @@ def _compare(ops, run, converted, sizes, samples, device, lengths=None) -> tuple
             scale=choice.scale,
             size=size,
             saturated=float(saturated[k] / counts[k]),
-            error=float(np.sqrt(squares[k] / counts[k])),
-            magnitude=float(np.sqrt(magnitudes[k] / counts[k])),
+            # For an argmax, the share of places where the integer model's
+            # choice is not the real model's, out of 1.
+            error=float(squares[k] / counts[k] if op.kind == ARGMAX else np.sqrt(squares[k] / counts[k])),
+            magnitude=1.0 if op.kind == ARGMAX else float(np.sqrt(magnitudes[k] / counts[k])),
             bits=choice.bits,
             weight_bits=choice.weight_bits,
         )
@@ -1148,6 +1190,35 @@ def _checked_percentiles(percentile) -> tuple[float | str, ...]:
             f"{percentile!r}"
         )
     return chosen
+
+
+def _real_argmax(scores: np.ndarray) -> np.ndarray:
+    """What an argmax picks of a batch of real scores of (n, choices, ...):
+    at each place the lowest index among the largest, int32 of (n, places)."""
+    n, choices = scores.shape[:2]
+    flat = scores.reshape(n, choices, -1)
+    index = np.arange(choices).reshape(1, choices, 1)
+    return np.where(flat == flat.max(axis=1, keepdims=True), index, choices).min(axis=1).astype(np.int32)
+
+
+#: The share of places at which a model that ends in an argmax and its
+#: record may choose differently: two runs of the same sums in floating
+#: point may break a near tie two ways.
+ARGMAX_TOLERANCE = 1e-3
+
+
+def _check_argmax_record(scores: np.ndarray, ids: np.ndarray) -> None:
+    """The recorded layers of a model that ends in an argmax give scores,
+    and the model gave ids: the largest score must be at the id."""
+    if not np.isfinite(scores).all():
+        raise QuantError("the model gives scores that are not finite on the samples")
+    picks = _real_argmax(scores)
+    unlike = float(np.mean(picks != ids.reshape(picks.shape)))
+    if not unlike <= ARGMAX_TOLERANCE:
+        raise QuantError(
+            f"the recorded layers do not choose what the model chose: they differ at {unlike:.2%} "
+            f"of places, where {ARGMAX_TOLERANCE:.2%} is allowed"
+        )
 
 
 def _check_record(got: np.ndarray, want: np.ndarray) -> None:
@@ -1303,7 +1374,9 @@ def quantize(
         part = samples[start : start + batch]
         got.append(run(part, device)[-1][1].numpy())
         want.append(model(Tensor(part, device=device)).numpy())
-    _check_record(np.concatenate(got), np.concatenate(want))
+    # A model that ends in an argmax gives ids, and its record scores.
+    check = _check_argmax_record if ops[-1].kind == ARGMAX else _check_record
+    check(np.concatenate(got), np.concatenate(want))
 
     streams = real.streams(ops) if channel_numbers > 1 else []
     if streams:
@@ -1312,7 +1385,8 @@ def quantize(
             ops = real.hold_channels(ops, tensors, ptq.channel_scales(each, channel_numbers))
         run = Batched(lambda x: real.run_ops(ops, x), batch, before)
         # It must still be the same model.
-        _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
+        again = _check_argmax_record if ops[-1].kind == ARGMAX else _check_record
+        again(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
 
     widths = _widths(ops, max_bits, wide_reads, weight_bits)
     numbers = [p for p in percentiles if p != LEAST_ERROR]

@@ -49,12 +49,15 @@ from .quant import (
     RotaryParams,
     SoftmaxParams,
     TakeLayer,
+    ArgmaxParams,
 )
 
 LINEAR, CONV2D, ADD, MAX_POOL2D = "linear", "conv2d", "add", "max_pool2d"
 CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM = "channel_dot", "softmax_average", "layer_norm"
 CONCAT, TAKE, CONSTANT = "concat", "take", "constant"
 PRODUCT, ROTARY, EMBEDDING = "product", "rotary", "embedding"
+#: The model's last layer, where its output is a choice: it writes ids.
+ARGMAX = "argmax"
 #: The kinds that compute nothing. They have no activation, and no values but
 #: their output.
 MOVING_KINDS = (CONCAT, TAKE, CONSTANT, EMBEDDING)
@@ -81,6 +84,7 @@ class RecordedOp:
         | TakeLayer
         | ConstantLayer
         | EmbeddingLayer
+        | ArgmaxParams
     )
     #: The activation table, or None if no activation followed the layer.
     table: np.ndarray | None
@@ -178,12 +182,19 @@ class Recorder:
             )
         if index == 0 and self.ids:
             raise QuantError(f"{what} cannot read token ids: an embedding reads them, and nothing else")
+        self._not_after_an_argmax(what)
         if bits is not None and self.widths[index] != bits:
             raise QuantError(
                 f"{what} reads a tensor of {self.widths[index]} bits, and was made for one of "
                 f"{bits}"
             )
         return index
+
+    def _not_after_an_argmax(self, what: str) -> None:
+        """An argmax is the model's last layer: it writes ids, which
+        nothing reads, and no layer comes after it."""
+        if any(op.kind == ARGMAX for op in self.ops):
+            raise QuantError(f"{what} cannot follow an argmax, which is a model's last layer")
 
     def _append(self, kind, params, inputs, tensors, acc, q, bits: int = 8) -> Tensor:
         pre = quant.saturate(q, bits).realize()
@@ -274,7 +285,33 @@ class Recorder:
         q = quant.max_pool_max(x, params).realize()
         return self._append(MAX_POOL2D, params, (index,), (x,), None, q)
 
+    def argmax(self, x: Tensor, params: ArgmaxParams) -> Tensor:
+        index = self._require(x, "an argmax", params.input_bits)
+        shape = params.output_shape(tuple(x.shape))
+        acc = quant.argmax_accumulate(x, params).realize()
+        out = quant.argmax_of(acc).reshape(*shape).realize()
+        # Ids, and not a tensor of a width: nothing is saturated, and the
+        # value before, the value after and the output are the one thing.
+        self.ops.append(
+            RecordedOp(
+                kind=ARGMAX,
+                params=params,
+                table=None,
+                inputs=(index,),
+                input_tensors=(x,),
+                acc=Held(acc),
+                q=out,
+                pre=out,
+                output=out,
+            )
+        )
+        self._read.add(index)
+        self._register(out, len(self.ops))
+        self.widths.append(8)
+        return out
+
     def _append_moved(self, kind, layer, inputs, tensors, out: Tensor) -> Tensor:
+        self._not_after_an_argmax("a layer")
         out = out.realize()
         self.ops.append(
             RecordedOp(
@@ -607,6 +644,26 @@ def avg_pool2d(
     if not isinstance(x, Tensor) or len(x.shape) != 3:
         raise QuantError("average pooling reads a (channels, height, width) tensor")
     return conv2d(x, quant.avg_pool_params(int(x.shape[0]), kernel, stride, padding))
+
+
+def argmax(x: Tensor, params: ArgmaxParams) -> Tensor:
+    """The model's last layer, where its output is a choice: a dense layer
+    at each position of a (channels, height, width) tensor, and for each
+    position the index of the largest of its accumulators, the lowest among
+    equals. For a language model, the token it picks at each position.
+
+    The accumulators are compared as they are, with no rescale. What comes
+    out is ids, an int32 Tensor of (height, width), which nothing in the
+    model reads: see `quant.ArgmaxParams`.
+
+    From a model of real numbers this is `real.argmax(real.conv2d(x, layer),
+    axis=1)`. Here it is one function with the layer's weights, since the
+    sums it compares are not a tensor of the integer model.
+    """
+    recorder = _active.get()
+    if recorder is None:
+        return quant.argmax(x, params)
+    return recorder.argmax(x, params)
 
 
 def max_pool2d(

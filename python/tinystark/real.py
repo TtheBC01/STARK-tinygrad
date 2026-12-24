@@ -71,6 +71,10 @@ LINEAR, CONV2D, ADD, MAX_POOL2D, AVG_POOL2D = "linear", "conv2d", "add", "max_po
 CHANNEL_DOT, SOFTMAX_AVERAGE, LAYER_NORM = "channel_dot", "softmax_average", "layer_norm"
 CONCAT, TAKE, CONSTANT = "concat", "take", "constant"
 PRODUCT, ROTARY, EMBEDDING = "product", "rotary", "embedding"
+#: A convolution of one by one and the argmax along the channels that
+#: directly followed it: a model's last layer, where its output is a choice.
+#: In the record it is its scores.
+ARGMAX = "argmax"
 #: A gain and an offset for each channel: a batch normalization, or the offset
 #: of a layer normalization. `fold_affines` leaves none in a record.
 AFFINE = "affine"
@@ -261,7 +265,10 @@ def _absorbs(op: RealOp, offset: np.ndarray) -> bool:
     can take a gain alone."""
     if op.kind in (LINEAR, AFFINE):
         return True
-    return op.kind == CONV2D and (op.padding == (0, 0) or not offset.any())
+    # An argmax is a convolution of one by one with no padding.
+    return op.kind == ARGMAX or op.kind == CONV2D and (
+        op.padding == (0, 0) or not offset.any()
+    )
 
 
 def _absorbed(op: RealOp, gain: np.ndarray, offset: np.ndarray) -> RealOp:
@@ -967,6 +974,52 @@ def add(a: Tensor, b: Tensor) -> Tensor:
     return out
 
 
+def argmax(x: Tensor, axis: int | None = None) -> Tensor:
+    """``x.argmax(axis=1)``, as a model's last step: of the scores a
+    convolution of one by one gave for a (n, channels, height, width) batch,
+    the index of the largest at each place. For a language model, the token
+    picked at each position. Ids out, int32 of (n, height, width).
+
+        ids = real.argmax(real.conv2d(h, self.output), axis=1)
+
+    It directly follows the convolution and is folded into it, as an
+    activation is. In the integer model the convolution's sums are then
+    compared as they are, exactly, with no rounding to int8 between; of two
+    equal ones the lower index is chosen, as tinygrad chooses. The scores are
+    not a tensor of the model, and nothing follows the argmax.
+    """
+    what = "an argmax"
+    _batch(x, 4, what)
+    if axis not in (1, -3):
+        raise QuantError(f"{what} is along the channels, axis=1, and not axis={axis}")
+    recorder = _active.get()
+    op = None if recorder is None else recorder.follow(x, what)
+    if op is not None:
+        plain = (
+            op.kind == CONV2D
+            and tuple(op.kernel) == (1, 1)
+            and op.stride == (1, 1)
+            and op.padding == (0, 0)
+            and op.groups == 1
+        )
+        if not plain:
+            raise QuantError(
+                f"{what} directly follows a convolution of 1 x 1, with a stride of 1, no padding "
+                "and no groups"
+            )
+        if op.activation is not None:
+            raise QuantError(f"{what} is of a layer's scores, with no activation between")
+    if int(x.shape[1]) < 2:
+        raise QuantError(f"{what} chooses among two outputs or more")
+    out = x.argmax(axis=1)
+    if op is not None:
+        # The layer is the two together from here on. What is measured and
+        # compared of it is still its scores, whose shape it keeps.
+        op.kind = ARGMAX
+        recorder.replace(x, out)
+    return out
+
+
 def max_pool2d(
     x: Tensor,
     kernel: int | tuple[int, int],
@@ -1067,7 +1120,10 @@ def each_op(ops: list[RealOp], x: Tensor, lengths: Tensor | None = None):
             yield pre, pre
             continue
         h = values[op.inputs[0]] if op.inputs else x
-        if op.kind == CONV2D:
+        if op.kind == ARGMAX:
+            # Its scores: the choice among them is made by whoever compares.
+            pre = h.conv2d(float32(op.weight), float32(op.bias))
+        elif op.kind == CONV2D:
             pre = h.conv2d(
                 float32(op.weight), float32(op.bias), op.groups, op.stride, 1, op.padding
             )
@@ -1137,6 +1193,7 @@ __all__ = [
     "layer_norm",
     "linear",
     "max_pool2d",
+    "argmax",
     "product",
     "relu",
     "rotary",

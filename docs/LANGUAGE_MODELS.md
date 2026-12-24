@@ -15,6 +15,11 @@ real one at 85.0% of reply positions, which is the bar, and proves at the same c
 25.1 GB and a proof of 22.4 MB. It holds the first position of every text as constants and has
 weights of up to 12 bits, which the prover takes. Steps 3 to 5 below are still to do.
 
+**[Step 3 is designed](#step-3-designed-the-argmax)**, and the design is approved: the
+operation that makes a proof say which token the model picks. **Its first two parts are built**:
+the [argmax in the Python package](#the-argmax-in-python-built) and
+[in the prover](#the-argmax-in-the-prover-built). A reply proved end to end is next.
+
 The plan below is as it was approved; where a report differs from it, the report says so.
 
 ## Step 1, measured
@@ -224,11 +229,11 @@ each of 49,152 tokens at each of 128 positions. In both texts the reply's token 
 score at every reply position. It has it alone at 86 of 88 positions in the first text and at 79
 of 89 in the second, where up to 7 tokens share the largest score. So a reader can check that the
 reply is among the model's top choices, not that it is the choice. That is what
-[the top choice](#the-new-operation) is for, and why it should compare the sums before rounding.
+[the argmax](#the-new-operation) is for, and why it should compare the sums before rounding.
 
 **What it means for step 3**
 
-- The top choice would replace 6.3 MB of public scores with 128 ids.
+- The argmax would replace 6.3 MB of public scores with 128 ids.
 - It adds to the output layer's segment, which is already the one that cannot be made smaller. Its
   design has to count that memory first.
 - A proof says the reply is the integer model's. That model agrees with the real one at 74% of
@@ -241,8 +246,356 @@ reply is among the model's top choices, not that it is the choice. That is what
   [`LANGUAGE_MODEL_ACCURACY.md`](LANGUAGE_MODEL_ACCURACY.md), and it proposes neither a wider
   stream nor a spec change for the stream. **Done the same day**: 85.0% agreement, at the cost of
   proving that step 2 measured.
-- **Design the top choice**, step 3, with this integer model as it is.
+- **Design the argmax**, step 3, with this integer model as it is.
 - **Stop here.**
+
+## Step 3, designed: the argmax
+
+Written on 2026-12-24, at the owner's request, and **approved by the owner the same day** with the
+recommended answer to each of the [decisions](#decisions-for-the-owner-on-the-design). Figures
+marked as estimates are estimates. What the prover does today was read in its code for this.
+
+**Named `argmax` since.** The design called the operation the top choice, and a model wrote it as
+one call that took the output layer. The owner asked the same day that it be named and written as
+tinygrad has it, and that the package keep to tinygrad's API from here on. So a model ends in
+`real.argmax(real.conv2d(h, layer), axis=1)`, which is `layer(h).argmax(axis=1)` in tinygrad, and
+gives what that gives: the same ids, of the same shape and type. What is proved did not change:
+the two are still one operation, which compares the layer's exact sums.
+
+### What it is
+
+A model's last operation, in place of the output layer as it is now: **a layer that gives, at each
+position, the id of the token with the largest score.** The model's public output is then one id
+for each position, and a proof says:
+
+> The committed model, reading these token ids, picks these ids at each position.
+
+Whoever verifies compares the pick at each position of the reply with the token that follows it.
+No table of scores is published or needed.
+
+### What is compared
+
+**The sums themselves**: the output layer's accumulators, `acc = b + sum w * x`, exact integers,
+before any rescale. Nothing is rounded and nothing is cut.
+
+- With int8 scores the largest is shared at 10% of reply positions, and half of those are scores
+  cut at 127. Before rounding it is shared at 0.1%.
+- The output layer then has no shift, no scale for its output, no saturation and no table. That
+  part of today's layer goes away.
+
+**The tie rule: the lowest id among the largest.** An honest run always meets it, and it is what
+the tool that wrote the integer model's replies in steps 1 and 2 already does. It is also what
+tinygrad's `Tensor.argmax` does at the pinned version, read in its source.
+
+### The operation, in the spec
+
+`argmax`: a dense layer applied at each position, of `C` outputs, with weights and a bias as a
+convolution of one by one has them, and no shift. For position `p`, with `acc[o][p]` the
+accumulator of output `o`:
+
+```text
+y[p] = the smallest o for which acc[o][p] >= acc[o'][p] for every o'
+```
+
+- **It reads** a tensor of (channels, 1, positions) or (channels, height, width), int8 or wide, as
+  a convolution does. Its weights may be wide, as a convolution's.
+- **It writes** ids: integers from 0 to `C − 1`, one for each position. They are held as int32,
+  as the model's input ids are, since 49,151 does not fit a tensor of 16 bits.
+- **It is the model's last operation**, and nothing reads what it writes but the verifier. In a
+  chain it is the last operation of the last segment.
+- **Its bound** is the accumulator bound every layer has: `A = 2^(b−1) * sum|w| + |b|` over the
+  rows, below 2^29. SmolLM2's output layer has `A` of about 2^24 with 12-bit weights.
+
+### As proved
+
+**One table, a row for each score**, in place of the rescale table the output layer has today.
+For SmolLM2 at 128 tokens that is 49,152 × 127 rows, in a table of 2^23, the height the rescale
+table has now.
+
+**The rows are in order of position, and within a position of token id.** That is what lets a row
+see its neighbour: a position's 49,152 rows are one run.
+
+| Columns | |
+| --- | --- |
+| Fixed by the model | the token id `o`; the bias; flags for a position's first and last row; the columns that fold the accumulators for the matmul check, as the rescale table has them |
+| Given by the prover | `acc`; `m`, the position's largest; `s`, 1 on the row picked; `c`, how many rows are picked so far in the position; `k`, the picked id so far; the bytes of `d` |
+
+**The conditions**, each on every row of a position:
+
+1. `s` is 0 or 1.
+2. `c` is `s` on the position's first row, and the row before's `c` plus `s` on the others. On the
+   last row `c` is 1. So exactly one row is picked.
+3. `m` is the row before's `m`, except on the first row. So a position has one `m`.
+4. `s * (m − acc) = 0`. So `m` is the picked row's accumulator.
+5. `d = m − acc − (1 − c)`, and `d` is its bytes, each looked up in the range table, which makes
+   it at least 0. After the picked row `c` is 1, so `acc <= m`. Before it `c` is 0, so `acc < m`:
+   **strictly less, which is the tie rule.** On the picked row `d` is 0.
+6. `k` is `s * o` on the first row and the row before's `k` plus `s * o` on the others. On the last
+   row it is the picked id, and that row puts `(output tensor, p, k)` on the bus, where the
+   verifier's term for the public output meets it.
+
+**Why a false pick cannot pass.** By 2 one row is picked. By 3 and 4 `m` is its accumulator. By 5
+no accumulator is larger, and none before it is as large. By 6 the id given out is that row's. And
+the accumulators are the weights' sums, by the matmul check, as now.
+
+**Why no value wraps.** Both `m` and `acc` are below 2^29 in size, so `m − acc − 1` is above
+−2^30. The bytes of `d` hold a number below 2^30 at most. A negative difference is a field element
+of 2^30 or more, and has no such bytes.
+
+**The matmul check needs its order of powers changed for this layer.** Today a layer's rows are
+in order of output and then position, and the check weights an accumulator by a power of the
+challenge that follows that order: the weights' side goes by `z^positions` and the values' side by
+`z`. For rows in order of position and then output, the weights' side goes by `z` and the values'
+side by `z^C`. It is the same check with the powers given out in another order: each accumulator
+still has a power of its own, which is all the argument needs. The check table of an `argmax`
+says which order it is in, and is shared only with others of that order.
+
+**The verifier**, for a public output of ids, does what it does for an input of ids: it takes each
+as a whole number, refuses one that is not from 0 to `C − 1`, and mixes the ids and `C` into the
+transcript before any challenge.
+
+### What it costs
+
+An estimate, from the columns counted in the code. A row of the table is narrower than a row of
+the rescale table it replaces: no remainder, no quotient, no saturation, no activation lookup.
+
+| The output layer's table, 2^23 rows | Columns | Cells |
+| --- | ---: | ---: |
+| Rescale, today: 12-bit weights, shift 10 | 46 | 386 million |
+| Argmax, `d` of 25 bits as SmolLM2 needs | about 38 | about 320 million |
+
+So the output layer's segment, 424 million cells now, would have about 360 million: **some 15%
+fewer, not more.** That segment sets the least memory the model can be proved in, 22.9 GB, so the
+floor should come down a little. The proof and the time should change by little. The published
+output shrinks from 6.2 MB of scores to 127 ids.
+
+### Formats
+
+**For the owner: these are format changes.**
+
+- **`model.json`**: an operation type `argmax`, with `name`, `input`, `output`, and
+  `weight_bits` where its weights are wide. No `shift` and no `table`. The tensor it writes has
+  `choices`, the number `C`, and no `scale` or `bits`. Its shape is (height, width), what it read
+  less the channels, as tinygrad's argmax along the channels has.
+- **`weights.npz`**: `<operation>.weight` and `<operation>.bias`, as a convolution's.
+- **`witness.npz`**: `<operation>.acc` as now, and the tensor it writes as int32 ids. No hints.
+- **`io.npz`**: the model's output is int32 ids.
+- **`commitment.json`**: `public_output` may have `vocab`, as `public_input` has. The table list
+  gains an `argmax` table, with the width of `d`; a matmul check table may say its order.
+- **A chain**: its last segment's output may be ids.
+- **The arithmetizer's name moves**, to `tinystark-air/m27`, as in every change that touched the
+  constraints. Commitments made before it are not accepted after it, and the file that
+  `tests/test_commitments_unchanged.py` holds them to is written again.
+- **The quantization spec's names do not change**: a new kind of operation has never changed them.
+
+### In the package
+
+- `st.argmax(x, params)` and its numpy reference, held equal on every backend. At the integer
+  level it is one function with the layer's weights, since the sums it compares are not a tensor
+  of the integer model.
+- `real.argmax(x, axis=1)`, directly after `real.conv2d`, so that `st.quantize` takes a model that
+  ends in one. Its report for that layer is how often the integer model's pick is the real
+  model's on the samples.
+- `examples/smollm2.py` ends in it.
+
+### Tests
+
+Every condition gets a negative test in the same change, and each is removed in turn to see a test
+fail. A dishonest prover's claims that must be refused:
+
+- a pick whose score is not the largest;
+- a pick that shares the largest score with a lower id;
+- two rows picked, and none;
+- an `m` that is no row's accumulator, and one that changes inside a position;
+- an id that is not the picked row's;
+- bytes of `d` for a negative difference;
+- an accumulator that is not the weights' sum, under the new order of powers;
+- a public id outside the vocabulary, one id changed, and ids of another length.
+
+And kept as they are: the old order of powers for every other layer, and a model with no
+`argmax`, whose tables do not change.
+
+### What was weighed and not proposed
+
+| Way | Why not |
+| --- | --- |
+| Compare the int8 scores | Ties at 10% of positions, and half of them from the cut at 127. |
+| Compare scores of 16 bits | Still tied at 3.7%: the cut again. |
+| Keep the rows in today's order, and give each row its position's largest by a lookup | No change to the matmul check. But a row cannot then see whether the pick is before or after it, so it needs the picked id and a comparison with its own, two more bytes and lookups. About 43 columns a row where the way proposed has 38, which is nearly what the rescale table has today. |
+| A second table that copies the accumulators into order of position | Also no change to the check, and about 15 cells a row more, on eight million rows. |
+| Give the reply as input and prove each of its tokens is the pick | The same table and cost. The statement is no stronger, and the model's output is then nothing. |
+| Pick at the reply's positions alone | Half the rows for a reply of half the length. Which positions are the reply's depends on the prompt, and a commitment fixes a model's shapes. Not now. |
+
+### Risks and things not known
+
+- **The change to the matmul check** is the part of this that touches what already works. It is a
+  reordering of powers and no new argument, but it is the prover's most delicate table.
+- **The rules that expect an activation.** The prover refuses a model in which no operation has an
+  activation table, and the output layer alone is a segment of the chain today. Those rules have to
+  let a segment end in an `argmax` with none.
+- **The cost is counted, not measured.**
+- **A table of 2^23 rows** is what the output layer has now. It is not made taller by this, and
+  not shorter.
+- **The agreement of picks with the real model** is what step 1 and the accuracy plan measured
+  before rounding: 85.0% at reply positions. This does not change it.
+
+### How it would be built
+
+Each ends with its tests passing and a report.
+
+1. **The spec in Python**: the operation, its reference, the files, `st.evaluate_batch`, and the
+   example and quantizer taking it. The integer model's picks measured against the real model's.
+   No prover.
+2. **The prover**: the table, the order of powers, the public output of ids, the chain's last
+   segment, and every negative test. The full treatment, and the new arithmetizer name.
+3. **A reply proved end to end**: step 4 of this plan, as written.
+
+One pull request for 1 and 2.
+
+### The argmax in Python, built
+
+On 2026-12-24, the first of the three parts above. No prover code changed, and the prover refuses
+a model with an argmax until the second part. Nothing is committed.
+
+**What was built**
+
+- **The spec** (`quant.py`): `ArgmaxParams`, its bound, the numpy reference and the tinygrad
+  function, held equal on every backend. The choice among equals is written out in both, and is
+  not left to a library's argmax.
+- **`st.argmax(x, params)`**, recorded like any layer. It is refused anywhere but last, and
+  nothing may read its ids.
+- **The files**, as the design lists them: the operation in `model.json`, `choices` on the tensor
+  it writes, int32 ids in `witness.npz` and `io.npz`, and its accumulators as the one hint.
+- **`st.evaluate_batch`, `st.run`, `st.segment` and `st.run_chain`** take a model that ends in one.
+- **`real.argmax(x, axis=1)`** and the quantizer. It directly follows a `real.conv2d` of one by
+  one and is folded into it, as an activation is. The quantizer's report for the layer is the
+  share of places at which the integer model's choice is not the real model's.
+- **`examples/smollm2.py` ends in it**: `real.argmax(self.scores(ids), axis=1)`. The model gives
+  ids now, of (n, 1, tokens - 1), and `scores` gives what it chooses among, for comparing it with
+  another model.
+
+**Measured.** SmolLM2 ending in an argmax, quantized as in the accuracy plan with 12-bit
+weights, on the same 50 held-out texts:
+
+| | |
+| --- | ---: |
+| The integer model's pick is the real model's, at reply positions | 85.04% |
+| The same figure for the model before, from its sums before rounding | 85.04% |
+| Ids the package gives that the measuring tool's own sums do not, on one text | 0 of 127 |
+| Positions with two sums equal at the top, of 2,901 | 0 |
+
+The model was quantized and measured again after the operation was renamed, with the same
+figures. The pick is what was measured before, to the last digit: the argmax changes what the model
+says, not what it computes. On these texts no two sums were equal at the top, so the tie rule did
+not come into play.
+
+**Tests**
+
+- `tests/test_argmax.py`, 40: the function against the reference, against the definition
+  written out in Python's own integers, and against tinygrad's own `argmax` of the same sums;
+  ties for the largest; the bound; everything refused; the files, read too by the reader that
+  shares no code with the package; a chain; the quantizer.
+- **Each new check removed in turn**: 27, and each removal made a test fail.
+- **The whole Python suite**, before the operation was renamed: 1,797 passed and 29 were skipped,
+  in 29 minutes, the tests marked slow among them. **After the rename**: the tests not marked slow, 1,717 passed and 26
+  were skipped, in 7 minutes.
+
+**One difference from the design.** The design said the quantizer's report for the layer would be
+"how often the integer model's pick is the real model's". It is the share that differ, so that it
+reads as every other layer's error does.
+
+### The argmax in the prover, built
+
+On 2026-12-24 and 25, the second of the three parts. The prover proves a model that ends in an
+argmax, alone or as the last segment of a chain, and the arithmetizer's name is
+`tinystark-air/m27`. Nothing is committed.
+
+**What was built**
+
+- **The argmax table**, as designed: a row for each output at each position, a position's outputs
+  together. Five columns from the prover and the bytes of the distance, with the six conditions
+  of the design as seven constraints, and the running sum that ties the accumulators to the
+  weights.
+- **The matmul check's other order of powers.** A check table says whether it is in the argmax's
+  order, `by_position`, and its powers follow. Where the weights and values sit in the table did
+  not change, and no other layer's powers did.
+- **Ids as the public output.** The commitment's `public_output` has `vocab` where the model ends
+  in an argmax. The verifier refuses an id outside it, and mixes the ids and that number into
+  the transcript before any challenge.
+- **The rules of a table list.** An argmax is the last operation, alone in its check table and
+  alone in its argmax table; no other layer's check table is in its order; the output is ids
+  exactly where there is one; and a list with an argmax needs no activation table.
+- **A chain.** Its last segment may end in an argmax, or be one alone. No other segment may: a
+  boundary is a tensor.
+- **The files**: the prover reads the model, the witness and the public values as the Python
+  package writes them.
+
+**The table's cost, counted from the code.** For SmolLM2 the distance is 25 bits wide, as the
+design took it to be, and the table has 2^23 rows for its 6,242,304 accumulators.
+
+| The output layer's table | Columns |
+| --- | ---: |
+| Rescale, before | 46 |
+| Argmax, estimated in the design | about 38 |
+| Argmax, as built: 8 fixed by the model, 9 from the prover, 20 for the lookups and the sum | 37 |
+
+Still counted and not measured: that is the third part.
+
+**Existing models are untouched.** The prover's commitments of three reference models were
+compared with those the release 0.1.0a2 made under `m26`: the same in every field but the
+arithmetizer's name. The file `tests/test_commitments_unchanged.py` holds them to was then
+written again under the new name, with a model that ends in an argmax added.
+
+**Tests**
+
+- **Rust**: 466 passed and 1 was ignored, in release and in debug, with the 5 of the command line;
+  29 of them are new. Formatting, the lints with warnings as errors, and the build of the verifier
+  alone are clean.
+- **A negative test for every condition**, each a dishonest prover's columns that meet every
+  other condition: a pick that is not the largest; a pick that shares the largest with a lower
+  index; a selector that is not a bit; no row picked, and two; a count that does not follow the
+  selectors; a largest that changes inside a position; a largest that is no row's accumulator;
+  an index that is not the picked row's; limbs of a distance below zero; an accumulator that is
+  not the weights' sum; a sum folded in the other order; a public id changed, outside the
+  vocabulary, and of another length.
+- **Each condition removed in turn**: 43, and each removal made a test of a false claim fail. 35
+  in the prover's own tests: the seven constraints, the running sum, the three bus entries, the
+  order of powers, the rules of a table list and of a commitment, the verifier's two checks of
+  public ids, the model's bound and rules, and the chain's. 8 more are the prover's checks of
+  the files, which the Python tests exercise.
+- **What the first removal run found.** Six removals were not caught as they should be, and all
+  six are settled: a new test for a running sum that is not the accumulators folded; three
+  bus entries taken out of both the constraints and the trace, since out of one alone the proof
+  library stops before any test can speak; and two rules of a table list taken out of the code,
+  because the others imply them and nothing could tell them apart.
+- **Not tested on its own**: the word `ids` that the transcript takes before an output of ids.
+  It keeps one kind of output from reading as another, as the same word does for an input.
+- **Python**: the whole suite, 1,818 passed and 29 were skipped, in 33 minutes, the slow tests
+  among them. `tests/test_argmax.py` has 73: a proof of which output a model picks, every other id
+  refused at every position, a run that claims another pick, 17 files the prover must refuse, a
+  chain, and a model quantized from real numbers and proved. After the last changes the files
+  around the argmax were run again, 108 tests.
+
+**Differences from the design**
+
+- **Seven constraints for the six conditions.** The second condition is two: the count follows
+  the selectors, and is 1 on a position's last row.
+- **The ids' shape** is (height, width), as tinygrad's argmax gives it, since the rename.
+- **The prover refuses a witness whose id is none of the choices**, before it builds anything:
+  there is no row to put the pick on. Every other false claim reaches the constraints.
+
+### Decisions for the owner on the design
+
+1. **Compare the exact sums**, not rounded scores. *Recommended.*
+2. **The tie rule**: the lowest id among the largest. *Recommended.*
+3. **Its form**: an operation of its own that is the output layer and the choice together, last in
+   the model, writing ids. *Recommended.*
+4. **Rows in order of position, with the matmul check's powers in that order for this layer.**
+   *Recommended*: it is the cheaper way, by about an eighth, and the simpler table. The other is
+   the lookup, which leaves the check as it is.
+5. **The format changes** [listed above](#formats), and **the arithmetizer's name moving to
+   `tinystark-air/m27`**. *Needed.*
+6. **No new name for the quantization spec.** *Recommended.*
 
 ## The short version
 
@@ -336,7 +689,7 @@ card says. A proof says the reply is the model's, not that it is right.
 
 A proof today states the model's output. For a language model the useful statement is which token
 the model picks at each position. So the model's last layer would be a new one, here called the
-**top choice**: at each position, the id of the largest of the 49,152 scores.
+**argmax**: at each position, the id of the largest of the 49,152 scores.
 
 The model's public output is then one id for each position, and the statement is small:
 
@@ -357,6 +710,9 @@ Three things about it are not settled, and step 3 settles them from step 1's mea
 
 It is a prover change and a file format change: a new kind of layer in `model.json`, and a new
 arithmetizer version. It gets the full treatment, and its own approval when it is designed.
+
+**Designed since**: [the design](#step-3-designed-the-argmax) settles the three, and waits for
+that approval.
 
 ## What a proof would say, and what it would not
 
@@ -407,7 +763,7 @@ scale for each group of weights, is a change to the quantization spec and a plan
 - If RMS normalization or grouped-query attention cannot be written with what is released, this step
   says which, and they join step 3.
 
-**3. The top choice.** A prover change and a format change, with the full treatment.
+**3. The argmax.** A prover change and a format change, with the full treatment.
 - The design first, as a section of this document, with the owner's approval before any code: the
   precision, the tie rule, the constraint and its cost.
 - Then the operation in Python and in the prover. Every condition gets a negative test in the same
@@ -481,7 +837,7 @@ out by hand in the example, so nothing is needed to run it.
   find out cheaply.
 - **A layer may be refused.** The exporter refuses a layer whose sums could reach the field's size.
   Laya's layers, at width 1,024, passed. The output layer is new.
-- **Ties.** If the top score is often tied even at 16 bits, the top choice has to compare sums before
+- **Ties.** If the top score is often tied even at 16 bits, the argmax has to compare sums before
   rounding, which is a larger design.
 - **The doubled normalization.** If RMS normalization by way of layer normalization costs too much,
   or its bounds refuse a 16-bit stream at twice the width, it needs a constraint of its own, and
@@ -520,5 +876,5 @@ out by hand in the example, so nothing is needed to run it.
    sentence or two. The chat template takes about 30 of them, an estimate. 256 or 512 once it works.
 6. **The tokenizer**: `tokenizers`, in a scratch environment and not as a dependency, as for Laya.
 
-Not asked now, and asked when they come: the top choice's design and its format change at step 3,
+Not asked now, and asked when they come: the argmax's design and its format change at step 3,
 any change to the quantization spec, and a release.

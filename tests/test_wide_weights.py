@@ -211,7 +211,7 @@ def _all_int8(c, w):
         # A narrower width than the weights have: int16 does not say which.
         (lambda c, w: c["operations"][0].update(weight_bits=11), "outside its width of 11 bits"),
         (_beyond, "outside its width of 12 bits"),
-        (lambda c, w: c["operations"][1].update(weight_bits=12), "only a dense layer or a convolution"),
+        (lambda c, w: c["operations"][1].update(weight_bits=12), "only a dense layer, a convolution or an argmax"),
         (lambda c, w: c.update(quantization="tinystark-quant-v1"), "tinystark-quant-v2"),
         (lambda c, w: c.update(quantization="tinystark-quant-v0"), "tinystark-quant-v2"),
         (lambda c, w: c.update(quantization="tinystark-quant-v3"), "quantization"),

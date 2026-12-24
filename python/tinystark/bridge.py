@@ -388,8 +388,10 @@ def verify(
     arrays must be int8, but for a model whose input is token ids, whose
     commitment gives the vocabulary's size: its input is integers, which are
     written as int32 if each fits one, and are accepted only if each is at
-    least 0 and below that size. They are written to a temporary ``io.npz``
-    under the tensor names the commitment gives.
+    least 0 and below that size. The output of a model that ends in an argmax
+    is ids too, taken the same way: below the number the argmax chooses
+    among, which the commitment gives. They are written to a temporary
+    ``io.npz`` under the tensor names the commitment gives.
 
     If the commitment names the ``"insecure-test"`` parameters, an accepted
     proof comes with an :class:`InsecureParametersWarning`: anyone can forge
@@ -403,19 +405,22 @@ def verify(
     """
     names = json.loads(Path(commitment).read_text())
     first, last = _ends(names)
-    public_input = np.asarray(public_input).reshape(-1)
-    if "vocab" in first["public_input"] and np.issubdtype(public_input.dtype, np.integer):
-        # Token ids are int32 in io.npz. A cast is made only where it changes
-        # no value: an id that does not fit stays as it is, and is refused.
-        int32 = np.iinfo(np.int32)
-        if public_input.size == 0 or (
-            public_input.min() >= int32.min and public_input.max() <= int32.max
-        ):
-            public_input = public_input.astype(np.int32)
+
+    def stated(tensor: dict, values: np.ndarray) -> np.ndarray:
+        """A tensor as its elements in row-major order. Ids are int32 in
+        io.npz: token ids read, or the ids an argmax writes. A cast is made
+        only where it changes no value: an id that does not fit stays as it
+        is, and is refused."""
+        values = np.asarray(values).reshape(-1)
+        if "vocab" in tensor and np.issubdtype(values.dtype, np.integer):
+            int32 = np.iinfo(np.int32)
+            if values.size == 0 or (values.min() >= int32.min and values.max() <= int32.max):
+                values = values.astype(np.int32)
+        return values
+
     arrays = {
-        # A tensor is stated as its elements in row-major order.
-        first["public_input"]["name"]: public_input,
-        last["public_output"]["name"]: np.asarray(public_output).reshape(-1),
+        first["public_input"]["name"]: stated(first["public_input"], public_input),
+        last["public_output"]["name"]: stated(last["public_output"], public_output),
     }
     with tempfile.TemporaryDirectory() as tmp:
         io_path = Path(tmp) / "io.npz"

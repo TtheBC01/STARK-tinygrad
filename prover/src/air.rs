@@ -15,6 +15,7 @@
 //! | Layer norm | one per element | reads a position's channels, adds them and their squares up, proves each channel's rounded quotient, applies the activation, and emits the output element |
 //! | Root | one per position | takes a position's two sums and proves the divisor they give, which is a square root |
 //! | Rescale | one per output element | takes an accumulator, proves the rescale, saturates, applies the activation, and emits the output element |
+//! | Argmax | one per output at each position | takes a position's accumulators, proves which is the largest and the lowest of those, and emits its index as the position's output element |
 //! | Add | one per output element | reads an element of each of two tensors, saturates the sum, applies the activation, and emits the output element |
 //! | Scaled add | one per output element | reads an element of each of two tensors and emits the sum of the two, each shifted left, as an accumulator for a rescale table |
 //! | Product | one per output element | reads an element of each of two tensors, proves their product, and emits it as an accumulator for a rescale table |
@@ -42,6 +43,9 @@
 //!   preprocessed columns.
 //! * A rescale table holds layers with the same shift and quotient width,
 //!   proved the same way.
+//! * An argmax table is the one argmax a model has, which is its last
+//!   operation. Its matmul check table is in the argmax's order of powers,
+//!   and holds no layer of the other order.
 //! * An add table holds adds.
 //! * A scaled add table holds the adds with one pair of input shifts.
 //! * A product table holds products, and a rotary table rotaries.
@@ -94,6 +98,12 @@
 //! the bus under the layer's key, and the rescale table reads it under the
 //! same key. The key is the bus id of the layer's output tensor, which no
 //! two layers share.
+//!
+//! An argmax table takes the place of the rescale table for the layer of an
+//! argmax: it commits to the same accumulators and folds them the same way,
+//! over rows that are in order of position and then output. The matmul check
+//! table of that layer gives each output its power in that order: see
+//! [`CheckPowers`].
 //!
 //! Together: `sum_j rho_j * (acc_j - b_j - sum_i W[j][i] * x_i) = 0`. The
 //! accumulators, the inputs and the weights are all fixed before `r` is
@@ -347,6 +357,12 @@ pub enum TableSpec {
         w_cols: u32,
         /// Input values held by one row.
         x_cols: u32,
+        /// Whether its layer's accumulators are taken in order of position
+        /// and then output, as an argmax table has them. Left out where
+        /// not: every other layer's are in order of output and then
+        /// position.
+        #[serde(default, skip_serializing_if = "is_false")]
+        by_position: bool,
     },
     /// The randomized check of the products of two computed tensors, for
     /// every channel dot whose tensors have these numbers of positions.
@@ -422,6 +438,17 @@ pub enum TableSpec {
         /// int8, which the commitment leaves unsaid.
         #[serde(default = "int8_bits", skip_serializing_if = "is_int8_bits")]
         bits: u32,
+    },
+    /// A model's argmax: for each position, a row for each output, in order,
+    /// with the output's accumulator. The rows prove which is the largest
+    /// and the lowest index that has it, and the position's last row emits
+    /// that index.
+    Argmax {
+        ops: Vec<u32>,
+        log_size: u32,
+        /// The width a row's distance below its position's largest is
+        /// range-checked to.
+        d_bits: u32,
     },
     /// Every elementwise add of two tensors of one width of output and of
     /// saturation distance, saturated, with its activation.
@@ -654,6 +681,14 @@ pub const RESCALE_CHECK_PREPROCESSED: [&str; 7] = [
     "tensor",
     "act",
 ];
+/// An argmax table's. `id` is the output a row is of, `first` and `last` are
+/// 1 on the first and the last row of a position, `position` is the index of
+/// the element the position's last row writes, and `tensor` the bus id of
+/// the tensor it is written to. `bias`, `step` and `is_end` are a checked
+/// rescale table's: they fold the accumulators for the matmul check.
+pub const ARGMAX_PREPROCESSED: [&str; 8] = [
+    "id", "first", "last", "position", "bias", "step", "is_end", "tensor",
+];
 /// `a_tensor` and `b_tensor` are the bus ids of the two tensors a row reads.
 pub const ADD_PREPROCESSED: [&str; 7] = [
     "idx",
@@ -728,6 +763,11 @@ pub struct CheckShape {
     pub positions: usize,
     pub w_cols: usize,
     pub x_cols: usize,
+    /// Whether the outputs take their powers of the challenge in order of
+    /// position and then output: the layer of an argmax. See
+    /// [`CheckPowers`]. Where the weights and the values sit does not
+    /// depend on it.
+    pub by_position: bool,
 }
 
 impl CheckShape {
@@ -769,6 +809,7 @@ impl TableSpec {
             | TableSpec::LayerNorm { log_size, .. }
             | TableSpec::Root { log_size, .. }
             | TableSpec::Rescale { log_size, .. }
+            | TableSpec::Argmax { log_size, .. }
             | TableSpec::Add { log_size, .. }
             | TableSpec::ScaledAdd { log_size, .. }
             | TableSpec::Product { log_size, .. }
@@ -830,6 +871,7 @@ impl TableSpec {
             | TableSpec::LayerNorm { ops, .. }
             | TableSpec::Root { ops, .. }
             | TableSpec::Rescale { ops, .. }
+            | TableSpec::Argmax { ops, .. }
             | TableSpec::Add { ops, .. }
             | TableSpec::ScaledAdd { ops, .. }
             | TableSpec::Product { ops, .. }
@@ -854,12 +896,14 @@ impl TableSpec {
                 positions,
                 w_cols,
                 x_cols,
+                by_position,
                 ..
             } => Some(CheckShape {
                 c_out: c_out as usize,
                 positions: positions as usize,
                 w_cols: w_cols as usize,
                 x_cols: x_cols as usize,
+                by_position,
             }),
             _ => None,
         }
@@ -879,6 +923,7 @@ impl TableSpec {
                 positions: b_positions as usize,
                 w_cols: a_cols as usize,
                 x_cols: b_cols as usize,
+                by_position: false,
             }),
             _ => None,
         }
@@ -901,6 +946,7 @@ impl TableSpec {
                 Matmul::Rows => &RESCALE_PREPROCESSED,
                 Matmul::Check => &RESCALE_CHECK_PREPROCESSED,
             },
+            TableSpec::Argmax { .. } => &ARGMAX_PREPROCESSED,
             TableSpec::Add { .. } => &ADD_PREPROCESSED,
             TableSpec::ScaledAdd { .. } => &SCALED_ADD_PREPROCESSED,
             TableSpec::Product { .. } => &PRODUCT_PREPROCESSED,
@@ -961,6 +1007,7 @@ impl TableSpec {
             TableSpec::Root { .. } => format!("op{}/root", first()),
             TableSpec::Exponential { id } => format!("exponential{id}"),
             TableSpec::Rescale { .. } => format!("op{}/rescale", first()),
+            TableSpec::Argmax { .. } => format!("op{}/argmax", first()),
             TableSpec::Add { .. } => format!("op{}/add", first()),
             TableSpec::ScaledAdd { .. } => format!("op{}/scaled_add", first()),
             TableSpec::Product { .. } => format!("op{}/product", first()),
@@ -1360,11 +1407,22 @@ impl FrameworkEval for MacEval {
 /// `r^(c_out - 1 - o) * z^(positions - 1 - p)` with `r = z^positions`. So a
 /// column of weights is folded with `r` and a row of the unfolded input with
 /// `z`, and the rescale table folds its accumulators, in order, with `z`.
+///
+/// The layer of an argmax has its accumulators in the other order, a
+/// position's outputs together: element `p * c_out + o`, weighted by
+/// `z^(c_out * positions - 1 - p * c_out - o)`, which is
+/// `z^(c_out - 1 - o) * q^(positions - 1 - p)` with `q = z^c_out`. So there a
+/// column of weights is folded with `z` and a row of the input with `q`,
+/// and the argmax table folds its accumulators, in its order, with `z`. It
+/// is the same check: every accumulator has a power of the challenge that
+/// no other has, which is all the argument needs.
 #[derive(Clone, Debug)]
 pub struct CheckPowers {
-    /// For each weight column `t`: `r^(w_cols - 1 - t)`.
+    /// For each weight column `t`: `r^(w_cols - 1 - t)`, or with `z` in the
+    /// place of `r` for the layer of an argmax.
     pub w: Vec<SecureField>,
-    /// For each value column `t`: `z^(x_cols - 1 - t)`.
+    /// For each value column `t`: `z^(x_cols - 1 - t)`, or with `q` in the
+    /// place of `z`.
     pub x: Vec<SecureField>,
     /// `r^w_cols`: what a group's weight sum is multiplied by from one row
     /// to the next.
@@ -1380,13 +1438,17 @@ pub struct CheckPowers {
 
 impl CheckPowers {
     pub fn new(z: SecureField, shape: CheckShape) -> Self {
-        let r = z.pow(shape.positions as u128);
+        // What a column of weights is folded with, and a row of values.
+        let (of_weights, of_values) = match shape.by_position {
+            false => (z.pow(shape.positions as u128), z),
+            true => (z, z.pow(shape.c_out as u128)),
+        };
         Self {
-            w: matmul_powers(r, shape.w_cols),
-            x: matmul_powers(z, shape.x_cols),
-            w_step: r.pow(shape.w_cols as u128),
-            x_step: z.pow(shape.x_cols as u128),
-            group_step: r.pow(shape.c_out as u128),
+            w: matmul_powers(of_weights, shape.w_cols),
+            x: matmul_powers(of_values, shape.x_cols),
+            w_step: of_weights.pow(shape.w_cols as u128),
+            x_step: of_values.pow(shape.x_cols as u128),
+            group_step: z.pow(shape.c_out as u128 * shape.positions as u128),
         }
     }
 }
@@ -2661,6 +2723,135 @@ impl FrameworkEval for RescaleEval {
 }
 
 // ---------------------------------------------------------------------------
+// Argmax
+// ---------------------------------------------------------------------------
+
+/// The limbs of a row's distance below its position's largest accumulator.
+pub const fn argmax_distance_plan(d_bits: u32) -> LimbPlan {
+    LimbPlan::new(d_bits)
+}
+
+/// A model's argmax. A position is a run of rows, one for each output in
+/// order, and a row holds its output's accumulator `acc`.
+///
+/// * `s` is 1 on the row picked. It is a bit, and `c` counts the rows picked
+///   so far in the position: `c` is 1 on the position's last row, so one row
+///   is picked.
+/// * `m` is the same on every row of a position, and is `acc` on the row
+///   picked: the picked row's accumulator.
+/// * `d = m - acc - (1 - c)` is at least 0, by the range check of its limbs.
+///   From the picked row on `c` is 1, so `acc <= m`. Before it `c` is 0, so
+///   `acc < m`: an output before the picked one is strictly less, which is
+///   why the picked one is the lowest index among the largest.
+/// * `k` adds up `s * id` over the position, so on the last row it is the
+///   picked row's index. That row emits it as the position's output element.
+///
+/// The accumulators are a layer's sums by the matmul check, as a rescale
+/// table's are: `acc - bias` is folded into a running sum by Horner's rule,
+/// and the layer's last row reads the matmul check table's sum.
+///
+/// No value wraps. An accumulator is below 2^29 in size, which the model's
+/// bound on the layer gives and the matmul check carries over to `acc`; `m`
+/// is one of them. So `m - acc - 1` is above -2^30, and a negative one is a
+/// field element of 2^30 or more, which no limbs of at most 30 bits add up
+/// to.
+///
+/// A padding row has no flag set: it carries `m`, `c` and `k` on, and is
+/// neither a position's first row nor its last, so nothing reads what it
+/// holds.
+#[derive(Clone)]
+pub struct ArgmaxEval {
+    pub spec: TableSpec,
+    pub relation: Bus,
+    /// The matmul challenge.
+    pub challenge: SecureField,
+}
+
+impl ArgmaxEval {
+    pub fn new(spec: TableSpec, challenges: &Challenges) -> Self {
+        assert!(matches!(spec, TableSpec::Argmax { .. }));
+        Self {
+            spec,
+            relation: challenges.relation.clone(),
+            challenge: challenges.matmul,
+        }
+    }
+}
+
+impl FrameworkEval for ArgmaxEval {
+    fn log_size(&self) -> u32 {
+        self.spec.log_size()
+    }
+
+    fn max_constraint_log_degree_bound(&self) -> u32 {
+        self.spec.log_size() + 1
+    }
+
+    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+        let TableSpec::Argmax { d_bits, .. } = self.spec else {
+            unreachable!("an ArgmaxEval is built from an Argmax spec")
+        };
+        let d_plan = argmax_distance_plan(d_bits);
+        let pre = |eval: &mut E, name| eval.get_preprocessed_column(self.spec.column_id(name));
+        let id = pre(&mut eval, "id");
+        let first = pre(&mut eval, "first");
+        let last = pre(&mut eval, "last");
+        let position = pre(&mut eval, "position");
+        let bias = pre(&mut eval, "bias");
+        let step = pre(&mut eval, "step");
+        let is_end = pre(&mut eval, "is_end");
+        let tensor = pre(&mut eval, "tensor");
+
+        let acc = eval.next_trace_mask();
+        let [m_prev, m] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
+        let s = eval.next_trace_mask();
+        let [c_prev, c] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
+        let [k_prev, k] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [-1, 0]);
+        let d_limbs: Vec<E::F> = (0..d_plan.n_limbs)
+            .map(|_| eval.next_trace_mask())
+            .collect();
+        let d = recompose::<E>(&d_limbs);
+        // 1 on every row but a position's first: what carries a running
+        // value on from the row before.
+        let carry = constant::<E>(1) - first;
+
+        // The selector is a bit. Left free, the count below could be made 1
+        // by field-valued selectors on several rows.
+        eval.add_constraint(s.clone() * (s.clone() - constant::<E>(1)));
+        // How many rows are picked so far in the position, and on its last
+        // row exactly one.
+        eval.add_constraint(c.clone() - s.clone() - carry.clone() * c_prev);
+        eval.add_constraint(last.clone() * (c.clone() - constant::<E>(1)));
+        // A position has one largest.
+        eval.add_constraint(carry.clone() * (m.clone() - m_prev));
+        // It is the picked row's accumulator.
+        eval.add_constraint(s.clone() * (m.clone() - acc.clone()));
+        // No accumulator is above it, and none before the picked row is as
+        // large: d is at least 0 by its limbs' lookups.
+        eval.add_constraint(d - (m - acc.clone()) + constant::<E>(1) - c);
+        // The index of the row picked, so far in the position.
+        eval.add_constraint(k.clone() - s * id - carry * k_prev);
+
+        // The matmul check, as a checked rescale table has it.
+        let (sum_prev, sum, sum_coordinates) = running_column(&mut eval);
+        eval.add_constraint(sum + (bias - acc) - sum_prev * self.challenge * step);
+
+        let mut entries = Entries {
+            eval: &mut eval,
+            relation: &self.relation,
+        };
+        entries.range_limbs(&d_limbs, d_plan);
+        // On a position's last row, emit the picked index as the position's
+        // output element. The verifier reads it, and nothing else does.
+        entries.add(-E::EF::from(last), tensor.clone(), position, k);
+        // On the layer's last row, take the matmul check table's sum.
+        entries.claim(E::EF::from(is_end), tensor, sum_coordinates);
+        eval.finalize_logup_in_pairs();
+        eval
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Add
 // ---------------------------------------------------------------------------
 
@@ -3342,6 +3533,7 @@ pub enum TableComponent {
     LayerNorm(FrameworkComponent<LayerNormEval>),
     Root(FrameworkComponent<RootEval>),
     Rescale(FrameworkComponent<RescaleEval>),
+    Argmax(FrameworkComponent<ArgmaxEval>),
     Add(FrameworkComponent<AddEval>),
     ScaledAdd(FrameworkComponent<ScaledAddEval>),
     Product(FrameworkComponent<ProductEval>),
@@ -3371,6 +3563,7 @@ impl TableComponent {
             TableComponent::Root(c) => c.logup_counts(),
             TableComponent::Exponential(c) => c.logup_counts(),
             TableComponent::Rescale(c) => c.logup_counts(),
+            TableComponent::Argmax(c) => c.logup_counts(),
             TableComponent::Add(c) => c.logup_counts(),
             TableComponent::ScaledAdd(c) => c.logup_counts(),
             TableComponent::Product(c) => c.logup_counts(),
@@ -3399,6 +3592,7 @@ impl TableComponent {
             TableComponent::Root(c) => c,
             TableComponent::Exponential(c) => c,
             TableComponent::Rescale(c) => c,
+            TableComponent::Argmax(c) => c,
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
             TableComponent::Product(c) => c,
@@ -3429,6 +3623,7 @@ impl TableComponent {
             TableComponent::Root(c) => c,
             TableComponent::Exponential(c) => c,
             TableComponent::Rescale(c) => c,
+            TableComponent::Argmax(c) => c,
             TableComponent::Add(c) => c,
             TableComponent::ScaledAdd(c) => c,
             TableComponent::Product(c) => c,
@@ -3513,6 +3708,11 @@ pub fn components(
                 TableSpec::Rescale { .. } => TableComponent::Rescale(FrameworkComponent::new(
                     a,
                     RescaleEval::new(spec, challenges),
+                    sum,
+                )),
+                TableSpec::Argmax { .. } => TableComponent::Argmax(FrameworkComponent::new(
+                    a,
+                    ArgmaxEval::new(spec, challenges),
                     sum,
                 )),
                 TableSpec::Add { .. } => {
@@ -3646,6 +3846,7 @@ mod tests {
                         positions: 1,
                         w_cols: 9,
                         x_cols: 1,
+                        by_position: false,
                     },
                 },
                 TableSpec::Rescale {
@@ -3707,6 +3908,7 @@ mod tests {
                     positions: 20,
                     w_cols: 1,
                     x_cols: 4,
+                    by_position: false,
                 },
                 TableSpec::Rescale {
                     ops: ops.clone(),
@@ -4155,6 +4357,7 @@ mod tests {
                 positions: 1,
                 w_cols: 3,
                 x_cols: 1,
+                by_position: false,
             },
             TableSpec::Rescale {
                 ops: vec![0],
@@ -4222,5 +4425,86 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn every_accumulator_has_its_own_power_in_the_tables_order() {
+        // The coefficient of output `o` at position `p`, as the matmul check
+        // table gives it: the weight's slot folded over a group's rows, times
+        // the value's. It must be the power the table that holds the
+        // accumulators folds that row with: by Horner's rule over its rows,
+        // `z^(rows - 1 - row)`.
+        let z = SecureField::from_m31_array([3, 5, 7, 11].map(m31));
+        for (c_out, positions, w_cols, x_cols) in
+            [(5, 3, 2, 2), (4, 6, 4, 1), (7, 1, 3, 1), (2, 9, 1, 4)]
+        {
+            for by_position in [false, true] {
+                let shape = CheckShape {
+                    c_out,
+                    positions,
+                    w_cols,
+                    x_cols,
+                    by_position,
+                };
+                let powers = CheckPowers::new(z, shape);
+                let rows = shape.rows_per_group();
+                let of_slot = |slot: usize, cols: usize, per: &[SecureField], step: SecureField| {
+                    per[slot % cols] * step.pow((rows - 1 - slot / cols) as u128)
+                };
+                let mut seen = Vec::new();
+                for slot_w in 0..rows * w_cols {
+                    let Some(o) = shape.output_of_slot(slot_w) else {
+                        continue;
+                    };
+                    for slot_x in 0..rows * x_cols {
+                        let Some(p) = shape.position_of_slot(slot_x) else {
+                            continue;
+                        };
+                        let got = of_slot(slot_w, w_cols, &powers.w, powers.w_step)
+                            * of_slot(slot_x, x_cols, &powers.x, powers.x_step);
+                        // A rescale table's rows are output-major; an argmax
+                        // table's are a position's outputs together.
+                        let row = match by_position {
+                            false => o * positions + p,
+                            true => p * c_out + o,
+                        };
+                        assert_eq!(
+                            got,
+                            z.pow((c_out * positions - 1 - row) as u128),
+                            "{shape:?} {o} {p}"
+                        );
+                        seen.push(got);
+                    }
+                }
+                // As many powers as accumulators, and no two the same.
+                assert_eq!(seen.len(), c_out * positions);
+                for (i, a) in seen.iter().enumerate() {
+                    assert!(seen[i + 1..].iter().all(|b| a != b), "{shape:?}");
+                }
+                // A group of a convolution takes up the same powers either way.
+                assert_eq!(powers.group_step, z.pow((c_out * positions) as u128));
+            }
+        }
+    }
+
+    #[test]
+    fn an_argmax_tables_columns_and_constraints() {
+        // acc, m, s, c, k and the limbs of the distance: 20 bits is three.
+        let tables = [TableSpec::Argmax {
+            ops: vec![0],
+            log_size: 6,
+            d_bits: 20,
+        }];
+        let sizes = column_log_sizes(&tables);
+        assert_eq!(sizes[0].len(), ARGMAX_PREPROCESSED.len());
+        assert_eq!(sizes[1].len(), 5 + 3);
+        // The bit, the count and its end, the largest twice, the distance,
+        // the index, the running sum: eight, and the lookups' own.
+        let lookups = argmax_distance_plan(20).n_lookups() + 2;
+        assert_eq!(lookups, 6);
+        assert_eq!(constraint_count(&tables), 8 + lookups.div_ceil(2));
+        // A distance of a whole number of bytes has no scaled lookup.
+        assert_eq!(argmax_distance_plan(24).n_lookups(), 3);
+        assert_eq!(argmax_distance_plan(25).n_lookups(), 5);
     }
 }

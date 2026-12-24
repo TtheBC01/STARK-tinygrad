@@ -4,8 +4,9 @@ SmolLM2-135M-Instruct (https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruc
 Apache 2.0) is a small language model of Llama's design: 30 blocks 576 wide,
 each an attention and a gated feed-forward layer after an RMS normalization,
 with rotary positions and three key and value heads shared among nine query
-heads. Its input is token ids, and its output a score for every token of the
-vocabulary at every position: the token it would write next there.
+heads. Its input is token ids. At every position it has a score for every
+token of the vocabulary, and its output is the token with the largest: the
+one it would write next there (`real.argmax`, as `Tensor.argmax`).
 
 Two things the package has no layer of its own for are written here with
 the layers it has:
@@ -198,8 +199,9 @@ class Block:
 
 class SmolLM2:
     """The model, on (n, tokens - 1) token ids: texts without their first
-    token (`after_first`). Gives (n, vocab, 1, tokens - 1): at every position
-    but the first, a score for each token that could come next."""
+    token (`after_first`). Gives (n, 1, tokens - 1) ids: at every position
+    but the first, the token it picks to come next. `scores` gives what it
+    picks among: a score for each token of the vocabulary."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -209,11 +211,22 @@ class SmolLM2:
         #: The same numbers as the table: the model's embedding is tied.
         self.output = conv(config.channels, config.vocab)
 
-    def __call__(self, ids: Tensor) -> Tensor:
+    def stream(self, ids: Tensor) -> Tensor:
+        """The residual stream after the last block, normalized: what the
+        output layer reads."""
         h = real.embedding(ids, self.table)
         for block in self.blocks:
             h = block(h)
-        return real.conv2d(self.final_norm(h), self.output)
+        return self.final_norm(h)
+
+    def scores(self, ids: Tensor) -> Tensor:
+        """(n, vocab, 1, tokens - 1): at every position but the first, a
+        score for each token that could come next. For comparing the model
+        with another; the model's own output is the largest of them."""
+        return real.conv2d(self.stream(ids), self.output)
+
+    def __call__(self, ids: Tensor) -> Tensor:
+        return real.argmax(self.scores(ids), axis=1)
 
     def fix_first(self) -> None:
         """Works out each block's constant from the weights: the model at

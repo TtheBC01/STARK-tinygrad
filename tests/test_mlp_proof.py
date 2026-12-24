@@ -268,7 +268,7 @@ def test_description_round_trips_through_its_files(tmp_path):
         for part in export_mod.WIRING_PARTS:
             assert np.array_equal(a.wiring[part], b.wiring[part])
     written = json.loads((tmp_path / "model.json").read_text())
-    assert written["arithmetizer"] == "tinystark-air/m26"
+    assert written["arithmetizer"] == "tinystark-air/m27"
     assert [t["name"] for t in written["tensors"]] == ["t0", "t1", "t2", "t3"]
     assert [t["shape"] for t in written["tensors"]] == [[12], [10], [10], [5]]
 

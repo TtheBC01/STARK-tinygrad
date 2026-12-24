@@ -112,7 +112,7 @@ def ids_of(config, seed: int = 1) -> np.ndarray:
 def scores_of(model, ids: np.ndarray) -> np.ndarray:
     """(n, tokens - 1, vocab): the example's scores at every position of the
     texts but the first, as the reference has them."""
-    return model(Tensor(ids[:, 1:])).numpy()[:, :, 0, :].transpose(0, 2, 1)
+    return model.scores(Tensor(ids[:, 1:])).numpy()[:, :, 0, :].transpose(0, 2, 1)
 
 
 def reference(arrays, config, ids: np.ndarray) -> np.ndarray:
@@ -127,6 +127,16 @@ def test_the_example_is_llama_as_written_out():
     got = scores_of(model, ids)
     assert got.shape == (2, model.config.tokens - 1, model.config.vocab)
     assert np.abs(got - reference(arrays, model.config, ids)).max() < TOLERANCE
+
+
+def test_the_models_output_is_the_token_with_the_largest_score():
+    """What the model gives is ids: at each position but the first, the
+    token the reference scores highest."""
+    model, arrays = small()
+    ids = ids_of(model.config)
+    got = model(Tensor(ids[:, 1:])).numpy()
+    assert got.dtype == np.int32 and got.shape == (2, 1, model.config.tokens - 1)
+    assert np.array_equal(got[:, 0], reference(arrays, model.config, ids).argmax(axis=-1))
 
 
 @pytest.mark.parametrize(
@@ -180,6 +190,8 @@ def test_a_model_without_its_constants_does_not_run():
     config = smollm2.Config(**SMALL)
     with pytest.raises(ValueError, match="fix_first"):
         smollm2.SmolLM2(config)(Tensor(ids_of(config)[:, 1:]))
+    with pytest.raises(ValueError, match="fix_first"):
+        smollm2.SmolLM2(config).scores(Tensor(ids_of(config)[:, 1:]))
 
 
 def test_a_text_must_begin_with_the_first_token():

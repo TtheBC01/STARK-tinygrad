@@ -1239,6 +1239,7 @@ fn kind(spec: &TableSpec) -> &'static str {
         TableSpec::Root { .. } => "root",
         TableSpec::Exponential { .. } => "exponential",
         TableSpec::Rescale { .. } => "rescale",
+        TableSpec::Argmax { .. } => "argmax",
         TableSpec::Add { .. } => "add",
         TableSpec::ScaledAdd { .. } => "scaled_add",
         TableSpec::Product { .. } => "product",
@@ -1417,6 +1418,8 @@ fn one(spec: &str, parameters: &str, raw: Option<&str>, runs: usize) -> Result<V
         .iter()
         .map(|op| match op {
             Op::Linear(_) | Op::Dot(_) | Op::Softmax(_) => op.n_out() as u64 - 1,
+            // An accumulator for each output at each position.
+            Op::Argmax(op) => op.layer.n_out as u64 - 1,
             Op::Add(_)
             | Op::Product(_)
             | Op::Rotary(_)

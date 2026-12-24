@@ -1,10 +1,14 @@
-"""The commitments of three small models, as the released prover made them.
+"""The commitments of four small models, as the prover made them when the
+arithmetizer took its name.
 
 A change that leaves the arithmetizer's name as it is must leave every
 commitment as it is: a commitment is what a proof is checked against, and one
 made by an earlier prover of the same name has to stay good. The file in
-`tests/data` was written by the prover of release 0.1.0a2, before weights
-could be wider than int8 (`docs/LANGUAGE_MODEL_ACCURACY.md`, step 3).
+`tests/data` was written by the prover that first had the name
+`tinystark-air/m27`, the one that took the argmax (`docs/LANGUAGE_MODELS.md`,
+step 3). Before it was written, that prover's commitments of the first three
+models were compared with those of release 0.1.0a2, under `m26`: they were
+the same but for the name.
 
 When the arithmetizer's name moves, the commitments may change, and the file
 is written again by the new prover:
@@ -23,7 +27,7 @@ import numpy as np
 import tinystark as st
 from tinystark import quant as Q
 
-GOLDEN = Path(__file__).parent / "data" / "commitments_m26.json"
+GOLDEN = Path(__file__).parent / "data" / "commitments_m27.json"
 
 
 def pattern(shape, low: int, high: int, dtype, step: int = 37) -> np.ndarray:
@@ -51,7 +55,14 @@ def models() -> dict:
     def wide_tensors(x):
         return st.conv2d(st.conv2d(x, widen), narrow)
 
+    picked = Q.ArgmaxParams(pattern((5, 4), -2048, 2047, np.int16, 43), pattern(5, -700, 700, np.int32), weight_bits=12)
+
+    def argmax(x):
+        return st.argmax(st.conv2d(x, conv), picked)
+
     return {
+        # A model that ends in an argmax, with weights of 12 bits.
+        "argmax": (argmax, (2, 4, 4), None),
         "int8": (int8, (2, 4, 4), None),
         "wide tensors": (wide_tensors, (2, 2, 2), None),
         # The first model again, as a chain cut after its pooling.
@@ -76,7 +87,8 @@ def test_each_commitment_is_what_the_released_prover_made(prover_binary, tmp_pat
     assert set(made) == set(golden["commitments"])
     for name, commitment in made.items():
         assert commitment == golden["commitments"][name], name
-    # They are of the three specs' first two; neither has a wide weight.
+    # They are of the three specs: only the argmax's model has a wide weight.
+    assert made["argmax"]["quantization"] == "tinystark-quant-v2"
     assert made["int8"]["quantization"] == "tinystark-quant-v0"
     assert made["wide tensors"]["quantization"] == "tinystark-quant-v1"
     assert made["chain"]["quantization"] == "tinystark-quant-v0"

@@ -158,11 +158,14 @@ fn read_io(
     path: &Path,
     (input, output): (&PublicTensor, &PublicTensor),
 ) -> Result<PublicIo, String> {
-    PublicIo::load_text(
+    // The output is ids where the commitment says the model ends in an
+    // argmax.
+    PublicIo::load_ids(
         path,
         (&input.name, input.len, input.vocab, input.bits),
         (&output.name, output.len, output.bits),
         input.tokens,
+        output.vocab,
     )
     .map_err(|e| e.to_string())
 }
@@ -368,16 +371,11 @@ fn prove_model(
         };
         // The statement is read from io.npz, separately from the witness. If
         // the two disagree the prover still runs; the proof will not verify.
-        let io = PublicIo::load_text(
+        let io = PublicIo::load_as(
             &run_dir.join("io.npz"),
-            (
-                model.input_name(),
-                model.n_in(),
-                model.vocab(),
-                model.input_bits(),
-            ),
-            (model.output_name(), model.n_out(), model.output_bits()),
-            model.text_tokens(),
+            (model.input_name(), model.n_in()),
+            (model.output_name(), model.n_out()),
+            model.widths(),
         )
         .map_err(|e| fail(e.to_string()))?;
         let path = run_dir.join("proof.bin");
@@ -416,11 +414,11 @@ fn chain_proof(chain: &ChainCommitment, run_dir: &Path) -> Result<ChainProof, St
     for (index, segment) in chain.segments.iter().enumerate() {
         let dir = run_dir.join("segments").join(segment_name(index));
         let (input, output) = (&segment.public_input, &segment.public_output);
-        let io = PublicIo::load_text(
+        let io = PublicIo::load_as(
             &dir.join("io.npz"),
-            (&input.name, input.len, input.vocab, input.bits),
-            (&output.name, output.len, output.bits),
-            input.tokens,
+            (&input.name, input.len),
+            (&output.name, output.len),
+            segment.widths(),
         )
         .map_err(|e| e.to_string())?;
         if previous.is_some_and(|previous| previous != io.input) {

@@ -144,6 +144,13 @@ impl ChainCommitment {
         }
         for (index, pair) in self.segments.windows(2).enumerate() {
             let output = &pair[0].public_output;
+            // A boundary is a tensor. An argmax's ids are a model's output,
+            // which nothing reads: only the last segment ends in one.
+            if output.vocab.is_some() {
+                return Err(format!(
+                    "segment {index} ends in an argmax, and only a chain's last segment may"
+                ));
+            }
             // A segment's input may say that its statement gives the text's
             // length, which the tensor before it does not.
             let input = &PublicTensor {
@@ -182,7 +189,8 @@ impl ChainCommitment {
             }
         }
         // The chain's ends are the model's, and a model's input and output
-        // are int8, or its input token ids. Only a boundary may be wide.
+        // are int8, or its input token ids, or its output an argmax's ids.
+        // Only a boundary may be wide.
         for (what, tensor) in [
             ("input", self.public_input()),
             ("output", self.public_output()),
@@ -1580,6 +1588,124 @@ mod tests {
         assert!(
             other.validate().is_err(),
             "a segment with no padded softmax given the length"
+        );
+    }
+
+    // ---- a chain whose model ends in an argmax -------------------------------
+
+    use crate::model::{ArgmaxOp, Weights};
+
+    fn part_of_ops(ops: Vec<Op>, input: &[i32]) -> Part {
+        let model = Model::new(ops).unwrap();
+        let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
+        let x = input.iter().map(|&v| v as i64).collect();
+        let witness = ModelWitness::honest_from_input(&model, x, 0, &[]);
+        let io = witness.public_io();
+        let traces = build_traces(&model, &witness).unwrap();
+        let proof = prove(&model, commitment.config, &io, &traces).unwrap();
+        Part {
+            model,
+            commitment,
+            io,
+            proof,
+        }
+    }
+
+    /// An argmax among four, of the five values of `t5`, as a segment of
+    /// its own. Outputs 1 and 2 are alike.
+    fn argmax_part(input: &[i32]) -> Part {
+        let weight: Vec<i8> = vec![
+            3, -7, 20, 1, -4, 9, 9, -30, 5, 2, 9, 9, -30, 5, 2, -8, 14, 6, -1, 0,
+        ];
+        let argmax = ArgmaxOp::new(
+            "pick",
+            "t5",
+            "ids",
+            [5, 1, 1],
+            4,
+            Weights::from(weight),
+            vec![10, -3, -3, 0],
+            8,
+        )
+        .unwrap();
+        part_of_ops(vec![Op::from(argmax)], input)
+    }
+
+    fn argmax_chain() -> Chain {
+        let mut parts = parts_on(&input(1), PARAMETERS_INSECURE_TEST);
+        let last = argmax_part(&parts[2].io.output);
+        parts.push(last);
+        chain_of(parts)
+    }
+
+    #[test]
+    fn a_chain_may_end_in_an_argmax() {
+        let c = argmax_chain();
+        let output = c.commitment.public_output();
+        assert_eq!(
+            (output.name.as_str(), output.len, output.vocab),
+            ("ids", 1, Some(4))
+        );
+        // The last segment has no activation table: it is an argmax alone.
+        assert!(!c.parts[3]
+            .commitment
+            .tables
+            .iter()
+            .any(|table| matches!(table, crate::air::TableSpec::Activation { .. })));
+        verify_chain(&c.commitment, &c.io, &c.proof).unwrap();
+        // Another id, and one that is none of the four.
+        for id in [(c.io.output[0] + 1) % 4, 4, -1] {
+            let mut io = c.io.clone();
+            io.output[0] = id;
+            let refused = verify_chain(&c.commitment, &io, &c.proof).unwrap_err();
+            assert!(
+                matches!(refused, ChainVerifyError::Segment { index: 3, .. }),
+                "{id}: {refused:?}"
+            );
+        }
+        // The boundary before it is a tensor, and is bound as any other is.
+        let mut proof = c.proof.clone();
+        boundary(&mut proof, 2)[0] ^= 1;
+        assert!(verify_chain(&c.commitment, &c.io, &proof).is_err());
+    }
+
+    #[test]
+    fn only_a_chains_last_segment_ends_in_an_argmax() {
+        // A segment that reads four token ids' worth of vocabulary, named as
+        // the argmax's output is: the two would join as any boundary does,
+        // were ids a tensor.
+        let c = argmax_chain();
+        let embedding =
+            EmbeddingOp::new("embed", "ids", "e", [4, 3], 1, (0..12).collect()).unwrap();
+        let conv = LinearOp::conv(
+            "after",
+            "e",
+            "out",
+            ConvShape {
+                c_in: 3,
+                h: 1,
+                w: 1,
+                c_out: 2,
+                kernel: [1, 1],
+                stride: [1, 1],
+                padding: [0, 0],
+            },
+            3,
+            vec![1, -2, 3, 4, 5, -6],
+            vec![0, 7],
+            relu_table(),
+        )
+        .unwrap();
+        let after = part_of_ops(vec![Op::from(embedding), Op::from(conv)], &c.io.output);
+        let reads = &after.commitment.public_input;
+        let writes = c.commitment.public_output();
+        assert_eq!(reads, writes);
+        let mut segments: Vec<Commitment> = c.parts.iter().map(|p| p.commitment.clone()).collect();
+        segments.push(after.commitment.clone());
+        let refused = ChainCommitment::new(segments).unwrap_err();
+        assert!(
+            refused.contains("segment 3 ends in an argmax, and only a chain's last segment may"),
+            "{refused}"
         );
     }
 }

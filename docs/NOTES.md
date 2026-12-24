@@ -2557,6 +2557,79 @@ What is worth knowing beyond the report:
 - **Ten tokens can share the top int8 score.** At one reply position of the second text. Cut at
   127, as step 2 found half such ties are.
 
+## The argmax in Python
+
+On 2026-12-24, the first part of [the design](LANGUAGE_MODELS.md#the-argmax-in-python-built).
+What is worth knowing beyond the report:
+
+- **The quantizer sees an argmax as its scores.** A record's layers each have a value that is
+  real numbers, and the quantizer measures, rounds and compares those. So in the record the layer
+  is the convolution it is made of, and only the model's own output is ids. The record's check
+  then compares the largest score with the id, and allows one place in a thousand to differ, since
+  two runs of one sum in floating point may break a near tie two ways.
+- **`Tensor.arange` takes no device in tinygrad at the pin.** **Run.** The index an argmax
+  compares with is made in numpy and moved.
+- **A tie rule needs a test whose ties are at the top.** Two rows alike tie everywhere, but with
+  random weights neither was ever the largest, and the first version of the test checked nothing.
+  The rows that are alike now have weights eight times the others'.
+- **A stand-in compiler leaves its kernels in tinygrad's cache.** The CPU backend was tried here
+  through gcc for timing continuous integration. After that tinygrad's check of the CPU backend
+  passed from the cache, and tests ran on a backend that then failed for want of clang. The
+  entries were deleted. A stand-in is given a cache of its own, with `CACHEDB`.
+- **It was the top choice for an afternoon.** The design named it so, as one call that took the
+  output layer. The owner asked that it be tinygrad's: `real.argmax(real.conv2d(h, layer), axis=1)`,
+  with tinygrad's shape, type and rule for equals. The rule was already the same; the shape was
+  (positions,) and is now (height, width). **Run.** A test holds the integer function equal to
+  `Tensor.argmax` of the same sums on each backend.
+- **At the integer level it is still one function**, `st.argmax(x, params)`, with the layer's
+  weights. `st.conv2d` gives a tensor rounded to int8, and an argmax of that is another function:
+  the sums it must compare are not a tensor of the integer model.
+- **Keep to tinygrad's API.** The owner's direction from 2026-12-24 on: where tinygrad has a name
+  and a signature for something, the package's is that, and gives what tinygrad's gives.
+- **The ids an argmax writes are the model's output in every sense but one**: `Quantized.to_real`
+  has nothing to turn them into, and refuses.
+
+## The argmax in the prover
+
+On 2026-12-24 and 25, the second part of [the design](LANGUAGE_MODELS.md#the-argmax-in-the-prover-built).
+What is worth knowing beyond the report:
+
+- **An argmax is its own kind of operation in the prover, and holds a layer.** Its dense layer is
+  a convolution of one by one with no rescale: shift 0, no table, and of its bound only the
+  accumulators'. Every place that proves a layer with the matmul check asks for "the checked
+  layer" of an operation, which a dense layer, a convolution and an argmax each have. Making the
+  argmax a dense layer with a mark on it was weighed and not taken: a marked layer could have
+  reached a rescale table by any path that asks only whether an operation is a layer.
+- **The order of powers is a field of the check table's shape**, so that two layers of different
+  orders never share a table: sharing goes by shape. The verifier's rule is stricter and simpler:
+  the argmax's check table holds it alone.
+- **The first run of the removals proved nothing.** The copy of the prover it ran in had no
+  toolchain file, every build failed, and a failed build read as a failed test: thirty-seven
+  "caught". The run now proves the unaltered copy passes before it removes anything, and names
+  the tests that fail.
+- **A test that counts a table's constraints fails for any constraint taken out.** It says the
+  count, not what a constraint is for. The removal run does not count it: a removal is caught
+  only where a test of a false claim fails.
+- **Two rules of a table list were implied by the others.** "The argmax is alone in its check
+  table" and "alone in its argmax table" could not be removed so that a test failed: a second
+  operation of the check table is a layer in the argmax's order, and a second of the argmax table
+  an argmax that is not last, and each is refused already. They are out of the code, and the
+  comment says why the argmax is alone.
+- **A bus entry has two sides.** Taken out of the constraints alone, the trace still has its
+  column, and the proof library stops in a worker thread: the test process dies, and no test
+  says why. A removal takes the entry out of both.
+- **A wrong accumulator does not test the running sum's constraint.** The honest trace builder
+  folds whatever accumulators it is given, so the two sums differ and the bus refuses: with or
+  without the constraint. The test that tells them apart forges the sum's last value to match.
+- **An id that is none of the choices cannot be put in the table**: no row is picked, and the
+  largest would be read from an accumulator that is not there. The prover refuses that witness.
+  The verifier refuses the id on its own account, and a tampered `io.npz` never reaches a proof.
+- **`m26`'s commitments were held against the release's before the name moved.** Once the file is
+  written again by the new prover it says only that the prover agrees with itself, so the
+  comparison had to come first.
+- **`cargo fmt` moves code a script is matching.** The removal run works on a copy taken before
+  formatting; a later run would need its patterns checked against the formatted text.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

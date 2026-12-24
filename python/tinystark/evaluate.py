@@ -30,6 +30,7 @@ from .quant import (
     RotaryLayer,
     SoftmaxLayer,
     TakeLayer,
+    ArgmaxLayer,
 )
 from .trace import (
     activation,
@@ -47,6 +48,7 @@ from .trace import (
     rotary,
     softmax_average,
     take,
+    argmax,
 )
 
 #: An operation as the functions here read it: its layer, and the tensors it
@@ -80,6 +82,10 @@ def model_from_steps(steps: Sequence[Step]) -> Callable[[Tensor], Tensor]:
                 values.append(embedding(values[inputs[0]], layer.rows, pad=layer.pad))
                 continue
             h = values[inputs[0]]
+            if isinstance(layer, ArgmaxLayer):
+                # The model's last layer: ids, with no activation.
+                values.append(argmax(h, layer.argmax))
+                continue
             if isinstance(layer, DenseLayer):
                 y = linear(h if len(h.shape) == 1 else flatten(h), layer.linear)
             elif isinstance(layer, ConvLayer):
@@ -220,6 +226,23 @@ def _move(layer: Layer, inputs: list[Tensor], x: Tensor) -> Tensor | None:
     return None
 
 
+def _argmax(layer: ArgmaxLayer, h: Tensor) -> Tensor:
+    """A batch's choices, int32 of (n, height, width): `quant.argmax` for
+    each of the batch."""
+    choice = layer.argmax
+    n, channels = int(h.shape[0]), choice.channels
+    values = h.cast(dtypes.int32).reshape(n, 1, channels, -1)
+    weight = Tensor(choice.weight, device=h.device).cast(dtypes.int32)
+    bias = Tensor(choice.bias, device=h.device)
+    # (1, choices, channels, 1) * (n, 1, channels, positions), over channels.
+    acc = (weight.reshape(1, choice.choices, channels, 1) * values).sum(axis=2)
+    acc = acc + bias.reshape(1, choice.choices, 1)
+    index = Tensor(np.arange(choice.choices, dtype=np.int32), device=h.device)
+    largest = acc.max(axis=1, keepdim=True)
+    held = (acc == largest).where(index.reshape(1, choice.choices, 1), choice.choices)
+    return held.min(axis=1).cast(dtypes.int32).reshape(n, *h.shape[2:])
+
+
 def _shift(layer: Layer) -> int:
     if isinstance(layer, DenseLayer):
         return layer.linear.shift
@@ -292,6 +315,12 @@ def each_step(steps: Sequence[Step], x: Tensor, lengths: Tensor | None = None):
             values[k + 1] = moved
             let_go(k)
             yield moved, moved
+            continue
+        if isinstance(layer, ArgmaxLayer):
+            ids = _argmax(layer, values[inputs[0]]).realize()
+            values[k + 1] = ids
+            let_go(k)
+            yield ids, ids
             continue
         q = _accumulate(layer, [values[i] for i in inputs], lengths)
         shift = _shift(layer)
@@ -369,7 +398,8 @@ def evaluate_batch(
 ) -> np.ndarray:
     """The int8 outputs of a model for a batch of inputs, int8 or as wide as
     the model's input, of shape
-    (n, *input shape). ``batch`` is how many go through at once.
+    (n, *input shape). ``batch`` is how many go through at once. A model
+    that ends in an argmax gives its ids, int32 of (n, height, width).
 
     This is for measuring a model. It proves nothing and keeps nothing: use
     `run` and `prove` for that. The outputs are the ones `run` gives.

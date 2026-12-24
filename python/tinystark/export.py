@@ -49,6 +49,8 @@ from .quant import (
     SoftmaxLayer,
     SoftmaxParams,
     TakeLayer,
+    ArgmaxLayer,
+    ArgmaxParams,
 )
 from .trace import (
     ADD,
@@ -65,11 +67,12 @@ from .trace import (
     ROTARY,
     SOFTMAX_AVERAGE,
     TAKE,
+    ARGMAX,
     record,
 )
 
 SCHEMA_VERSION = 1
-ARITHMETIZER = "tinystark-air/m26"
+ARITHMETIZER = "tinystark-air/m27"
 FIELD = "m31"
 
 #: The wiring arrays of each kind of operation, as keys of ``wiring.npz``.
@@ -89,6 +92,7 @@ WIRING_PARTS_BY_KIND = {
     PRODUCT: (),
     ROTARY: (),
     EMBEDDING: (),
+    ARGMAX: (),
 }
 
 Layer = (
@@ -105,6 +109,7 @@ Layer = (
     | ProductLayer
     | RotaryLayer
     | EmbeddingLayer
+    | ArgmaxLayer
 )
 KIND_OF_LAYER = {
     DenseLayer: LINEAR,
@@ -120,7 +125,10 @@ KIND_OF_LAYER = {
     ProductLayer: PRODUCT,
     RotaryLayer: ROTARY,
     EmbeddingLayer: EMBEDDING,
+    ArgmaxLayer: ARGMAX,
 }
+#: The kinds whose weights may be wider than int8.
+WEIGHTED_KINDS = (LINEAR, CONV2D, ARGMAX)
 #: The kinds of operation that read two tensors.
 TWO_INPUT_KINDS = (ADD, CHANNEL_DOT, SOFTMAX_AVERAGE, PRODUCT)
 
@@ -186,6 +194,7 @@ class OpDescription:
         | TakeLayer
         | ConstantLayer
         | EmbeddingLayer
+        | ArgmaxParams
         | None
     ):
         """The parameters of the layer; None for an add. A layer that computes
@@ -201,6 +210,7 @@ class OpDescription:
             LAYER_NORM: lambda: self.layer.norm,
             PRODUCT: lambda: self.layer.product,
             ROTARY: lambda: self.layer.rotary,
+            ARGMAX: lambda: self.layer.argmax,
         }.get(self.kind, lambda: None)()
 
     @property
@@ -227,6 +237,9 @@ class OpDescription:
             PRODUCT: lambda: list(self.layer.product.input_bits),
             ROTARY: lambda: [self.layer.rotary.input_bits],
             SOFTMAX_AVERAGE: lambda: [8, self.layer.softmax.bits],
+            # What it writes is ids, which have no width, and keep 8 as the
+            # ids a model reads do.
+            ARGMAX: lambda: [self.layer.argmax.input_bits],
         }.get(self.kind)
         if self.kind in (CONCAT, TAKE):
             if len(set(input_bits)) != 1:
@@ -276,6 +289,8 @@ class OpDescription:
             return self.layer.rotary.output_shape(input_shapes[0])
         if self.kind == EMBEDDING:
             return self.layer.output_shape(input_shapes[0])
+        if self.kind == ARGMAX:
+            return self.layer.argmax.output_shape(input_shapes[0])
         if input_shapes[0] != input_shapes[1]:
             raise QuantError(f"{self.name}: an add needs two tensors of the same shape")
         return input_shapes[0]
@@ -365,6 +380,8 @@ class ModelDescription:
                 )
         elif any(op.kind == EMBEDDING for op in self.ops):
             raise QuantError("an embedding reads token ids, and this model's input is not ids")
+        if any(op.kind == ARGMAX for op in self.ops[:-1]):
+            raise QuantError("an argmax is a model's last operation: nothing reads its ids")
         self._check_padding()
 
     @property
@@ -427,11 +444,18 @@ class ModelDescription:
         return self.ops[-1].output
 
     @property
+    def choices(self) -> int | None:
+        """For a model that ends in an argmax, how many it chooses among:
+        its output is ids from 0 to one less. None for an int8 output."""
+        last = self.ops[-1]
+        return last.layer.argmax.choices if last.kind == ARGMAX else None
+
+    @property
     def spec_id(self) -> str:
         """The spec the model is of: v2 if a layer's weights are wider than
         8 bits; if none are, v1 if it has a wide tensor, and v0, as every
         model before v1, if it has none."""
-        if any(op.kind in (CONV2D, LINEAR) and op.params.weight_bits > 8 for op in self.ops):
+        if any(op.kind in WEIGHTED_KINDS and op.params.weight_bits > 8 for op in self.ops):
             return quant.SPEC_ID_V2
         return quant.SPEC_ID if max(self.bits.values()) > 8 else quant.SPEC_ID_V0
 
@@ -528,6 +552,15 @@ class ModelDescription:
                 # No weights and no rescale: there is nothing to shift.
                 entry["input"] = op.input
                 entry["output"] = op.output
+            elif op.kind == ARGMAX:
+                # Weights and no rescale: the accumulators are compared as
+                # they are, and what is written is ids, with no table.
+                entry["input"] = op.input
+                entry["output"] = op.output
+                if op.params.weight_bits > 8:
+                    entry["weight_bits"] = int(op.params.weight_bits)
+                weights[f"{op.name}.weight"] = op.params.weight
+                weights[f"{op.name}.bias"] = op.params.bias
             else:
                 entry["input"] = op.input
                 entry["output"] = op.output
@@ -540,7 +573,8 @@ class ModelDescription:
                 weights[f"{op.name}.bias"] = op.params.bias
             # A wide tensor has no table, unless a dense layer or a
             # convolution gives it an activation.
-            if op.kind not in MOVING_KINDS and (self.bits[op.output] == 8 or op.layer.table is not None):
+            tabled = op.kind not in MOVING_KINDS and op.kind != ARGMAX
+            if tabled and (self.bits[op.output] == 8 or op.layer.table is not None):
                 entry["table"] = [int(v) for v in op.table]
             if op.kind in (CONV2D, MAX_POOL2D):
                 entry["kernel"] = list(op.params.kernel)
@@ -555,7 +589,11 @@ class ModelDescription:
             "field": FIELD,
             "quantization": self.spec_id,
             "tensors": [
-                {"name": name, "shape": list(shape), "scale": 0}
+                # The ids an argmax writes have no scale and no width:
+                # they say how many it chose among.
+                {"name": name, "shape": list(shape), "choices": self.choices}
+                if self.choices is not None and name == self.output_name
+                else {"name": name, "shape": list(shape), "scale": 0}
                 | ({"vocab": self.vocab} if self.vocab is not None and k == 0 else {})
                 | ({"padded": True} if self.padded and k == 0 else {})
                 | ({"bits": self.bits[name]} if self.bits[name] > 8 else {})
@@ -633,8 +671,10 @@ def _stated_weight_bits(op: dict, wide_weights: bool) -> int:
     if "weight_bits" not in op:
         return 8
     bits = op["weight_bits"]
-    if op["type"] not in (LINEAR, CONV2D):
-        raise QuantError(f"{name}: only a dense layer or a convolution has weight_bits")
+    if op["type"] not in WEIGHTED_KINDS:
+        raise QuantError(
+            f"{name}: only a dense layer, a convolution or an argmax has weight_bits"
+        )
     if not wide_weights:
         raise QuantError(f"{name}: weights wider than 8 bits are of {quant.SPEC_ID_V2}")
     if type(bits) is not int or not quant.MIN_BITS < bits <= quant.MAX_BITS:
@@ -660,6 +700,20 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
     widths = dict(zip(shapes, read_bits(model_dir)))
     if description["quantization"] == quant.SPEC_ID_V0 and max(widths.values()) > 8:
         raise QuantError("a model of v0 has no wide tensor")
+    # Only what an argmax writes, the model's last tensor, says how many
+    # it was chosen among; and it says nothing of a scale or a width.
+    chosen = {t["name"]: t["choices"] for t in description["tensors"] if "choices" in t}
+    for tensor in description["tensors"]:
+        if "choices" in tensor and (
+            type(tensor["choices"]) is not int or "scale" in tensor or "bits" in tensor
+        ):
+            raise QuantError(
+                f"tensor {tensor['name']!r}: what an argmax writes has choices, an integer, "
+                "and no scale or width"
+            )
+    last = description["operations"][-1] if description["operations"] else {}
+    if chosen and (last.get("type") != ARGMAX or list(chosen) != [last.get("output")]):
+        raise QuantError("only the tensor an argmax writes, a model's last, has choices")
     entries, widest_weights = [], 8
     with np.load(model_dir / "weights.npz") as weights:
         for op in description["operations"]:
@@ -671,7 +725,10 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
             widest_weights = max(widest_weights, weight_bits)
             # A wide tensor has no table, unless a dense layer or a
             # convolution gives it an activation.
-            has_table = kind not in MOVING_KINDS and (bits == 8 or kind in (LINEAR, CONV2D) and "table" in op)
+            tabled = kind not in MOVING_KINDS and kind != ARGMAX
+            has_table = tabled and (bits == 8 or kind in (LINEAR, CONV2D) and "table" in op)
+            if kind == ARGMAX and ("table" in op or "shift" in op):
+                raise QuantError(f"{name}: an argmax has no shift and no table: it writes ids")
             if has_table != ("table" in op):
                 raise QuantError(
                     f"{name}: an int8 output has a table, and a wide one none unless a dense layer "
@@ -766,6 +823,20 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                     ),
                     table=table,
                 )
+            elif kind == ARGMAX:
+                layer = ArgmaxLayer(
+                    argmax=ArgmaxParams(
+                        weight=weights[f"{name}.weight"],
+                        bias=weights[f"{name}.bias"],
+                        input_bits=first,
+                        weight_bits=weight_bits,
+                    )
+                )
+                if chosen.get(op["output"]) != layer.argmax.choices:
+                    raise QuantError(
+                        f"{name}: an argmax of {layer.argmax.choices} outputs writes a tensor "
+                        f"that says so, and this one says {chosen.get(op['output'])!r}"
+                    )
             else:
                 raise QuantError(f"unknown operation type {kind!r}")
             if kind == CONSTANT:
@@ -947,6 +1018,20 @@ class PoolValues:
 
 
 @dataclass
+class ArgmaxValues:
+    """Every value of one argmax. ``x`` is what it reads; ``acc`` is its
+    accumulators, int64, of (choices, positions) flattened; ``y`` is the ids
+    it writes, int32, one for each position. ``pre`` is ``y`` again and ``q``
+    is ``y`` in int64: nothing is rescaled or saturated."""
+
+    x: np.ndarray
+    pre: np.ndarray
+    y: np.ndarray
+    q: np.ndarray
+    acc: np.ndarray
+
+
+@dataclass
 class MovedValues:
     """The one value of a join, of a part, and of a constant: its output,
     int8."""
@@ -978,6 +1063,8 @@ HINT_PARTS_BY_KIND = {
     PRODUCT: HINT_PARTS,
     ROTARY: HINT_PARTS,
     EMBEDDING: (),
+    # Its accumulators, and nothing else: which is largest follows from them.
+    ARGMAX: ("acc",),
 }
 #: Every hint, of any operation. These are int64 in ``witness.npz``.
 ALL_HINT_PARTS = (
@@ -1187,6 +1274,13 @@ def each_ref(description: ModelDescription, x: np.ndarray, length: int | None = 
             layer = MovedValues(op.layer.value.reshape(-1))
         elif op.kind == EMBEDDING:
             layer = MovedValues(quant.embedding_ref(inputs[0], op.layer).reshape(-1))
+        elif op.kind == ARGMAX:
+            x = inputs[0].reshape(description.shapes[op.input])
+            acc = quant.argmax_accumulate_ref(x, op.params)
+            y = quant.argmax_of_ref(acc)
+            layer = ArgmaxValues(
+                x=inputs[0], pre=y, y=y, q=y.astype(np.int64), acc=acc.reshape(-1)
+            )
         elif op.kind == PRODUCT:
             a, b = (x.reshape(description.shapes[name]) for x, name in zip(inputs, op.inputs))
             acc = quant.product_accumulate_ref(a, b, op.params)
@@ -1313,6 +1407,8 @@ def export(
             layer, wiring = RotaryLayer(rotary=op.params, table=op.table), {}
         elif op.kind in MOVING_KINDS:
             layer, wiring = op.params, {}
+        elif op.kind == ARGMAX:
+            layer, wiring = ArgmaxLayer(argmax=op.params), {}
         else:
             layer = AddLayer(
                 table=op.table,
@@ -1342,6 +1438,7 @@ def export(
                     f"export self-check failed: layer {k}'s {what} from the exported wiring "
                     "differs from what tinygrad computed"
                 )
-    if recorded.output.dtype != dtypes.int8:
-        raise QuantError("the model's output must be int8")
+    # A model's output is int8, or the ids of an argmax.
+    if recorded.output.dtype != (dtypes.int8 if description.choices is None else dtypes.int32):
+        raise QuantError("the model's output must be int8, or the ids an argmax writes")
     return description

@@ -47,8 +47,10 @@ pub struct PublicTensor {
     pub len: usize,
     /// For a model whose input is token ids, on its public input: the
     /// vocabulary's size. The verifier accepts each id only from 0 to one
-    /// less. Left out for int8 values, which the input otherwise is and the
-    /// output always is.
+    /// less. On the public output of a model that ends in an argmax: how
+    /// many the argmax chooses among, and the output is ids below it. Left
+    /// out for a tensor's values, which the input and the output otherwise
+    /// are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocab: Option<usize>,
     /// For a padded model, on its public input of token ids: the padding
@@ -77,8 +79,8 @@ pub struct PublicTensor {
 pub struct OpInfo {
     pub name: String,
     /// `linear`, `conv2d`, `add`, `max_pool2d`, `channel_dot`,
-    /// `softmax_average`, `layer_norm`, `concat`, `take` or `constant`. An add
-    /// that shifts its inputs is an `add` with a rescale.
+    /// `softmax_average`, `layer_norm`, `concat`, `take`, `constant` or
+    /// `argmax`. An add that shifts its inputs is an `add` with a rescale.
     pub kind: String,
     /// Elements of the tensor read, of either tensor an add reads, of the
     /// first a channel dot or a softmax reads, or of all that a `concat` joins.
@@ -172,11 +174,8 @@ impl Commitment {
         {
             return Err("the vocabulary's size is outside the spec".into());
         }
-        if self.public_output.vocab.is_some()
-            || self.public_output.pad.is_some()
-            || self.public_output.tokens.is_some()
-        {
-            return Err("a model's output is int8, not token ids".into());
+        if self.public_output.pad.is_some() || self.public_output.tokens.is_some() {
+            return Err("a model's output is not a text: it has no padding and no length".into());
         }
         if let Some(pad) = self.public_input.pad {
             if self.public_input.vocab.is_none_or(|vocab| pad >= vocab) {
@@ -184,6 +183,23 @@ impl Commitment {
             }
         }
         validate_tables(&self.tables)?;
+        // The output is ids exactly where the model ends in an argmax: one
+        // for each position, each below the number the argmax chooses among.
+        // Both numbers are the shape of the argmax's matmul check table.
+        match (argmax_shape(&self.tables)?, self.public_output.vocab) {
+            (None, None) => {}
+            (Some(shape), Some(vocab))
+                if vocab == shape.c_out
+                    && self.public_output.len == shape.positions
+                    && self.public_output.bits == INT8_BITS => {}
+            _ => {
+                return Err(
+                    "a model's output is ids where it ends in an argmax, and only there: one \
+                     for each of its positions, below the number it chooses among"
+                        .into(),
+                )
+            }
+        }
         // The length table and padded softmax tables are of a padded model,
         // and its padding token says how to find each position's bit; or of a
         // part of one, whose statement gives the length.
@@ -247,6 +263,7 @@ impl Commitment {
             tokens: self.public_input.tokens,
             input_bits: self.public_input.bits,
             output_bits: self.public_output.bits,
+            output_vocab: self.public_output.vocab,
         }
     }
 }
@@ -262,6 +279,9 @@ pub struct PublicWidths {
     pub tokens: Option<usize>,
     pub input_bits: u32,
     pub output_bits: u32,
+    /// For a model that ends in an argmax, how many it chooses among: the
+    /// output is ids below this.
+    pub output_vocab: Option<usize>,
 }
 
 impl PublicWidths {
@@ -273,6 +293,7 @@ impl PublicWidths {
             tokens: None,
             input_bits: INT8_BITS,
             output_bits: INT8_BITS,
+            output_vocab: None,
         }
     }
 
@@ -338,6 +359,9 @@ pub enum OpKind {
     /// Tensors joined, or a part of one: a copy table.
     Copy,
     Constant,
+    /// An argmax: a matmul check table in its order of powers, and an
+    /// argmax table that takes the check's sum.
+    Argmax,
 }
 
 /// Where one operation's rows are in a table list: which tables, and the
@@ -350,7 +374,8 @@ pub struct OpPlace {
     pub main: (usize, usize),
     /// The rescale table of an operation that has one: a dense layer, a
     /// convolution, a channel dot, a scaled add, a product or a rotary; or the division table of a
-    /// softmax, which takes its accumulators the same way.
+    /// softmax, which takes its accumulators the same way; or the argmax
+    /// table of an argmax, which takes a check's sum as a rescale table does.
     pub rescale: Option<(usize, usize)>,
     /// The softmax table of a softmax, the root table of a layer
     /// normalization, or the entries table of an embedding. Any other
@@ -370,17 +395,18 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
         TableSpec::Rotary { .. } => Some(5),
         TableSpec::Softmax { .. } => Some(6),
         TableSpec::Rescale { .. } => Some(7),
-        TableSpec::Division { .. } => Some(8),
-        TableSpec::LayerNorm { .. } => Some(9),
-        TableSpec::Root { .. } => Some(10),
-        TableSpec::Add { .. } => Some(11),
-        TableSpec::MaxPool { .. } => Some(12),
-        TableSpec::Copy { .. } => Some(13),
-        TableSpec::Constant { .. } => Some(14),
-        TableSpec::Embedding { .. } => Some(15),
-        TableSpec::Activation { .. } => Some(16),
-        TableSpec::Exponential { .. } => Some(17),
-        TableSpec::Entries { .. } => Some(18),
+        TableSpec::Argmax { .. } => Some(8),
+        TableSpec::Division { .. } => Some(9),
+        TableSpec::LayerNorm { .. } => Some(10),
+        TableSpec::Root { .. } => Some(11),
+        TableSpec::Add { .. } => Some(12),
+        TableSpec::MaxPool { .. } => Some(13),
+        TableSpec::Copy { .. } => Some(14),
+        TableSpec::Constant { .. } => Some(15),
+        TableSpec::Embedding { .. } => Some(16),
+        TableSpec::Activation { .. } => Some(17),
+        TableSpec::Exponential { .. } => Some(18),
+        TableSpec::Entries { .. } => Some(19),
         TableSpec::Input { .. } | TableSpec::Length { .. } | TableSpec::Range {} => None,
     }
 }
@@ -389,7 +415,8 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 ///
 /// A well-formed list is: the Input table; the multiply tables, one for each
 /// dense layer proved by rows; the matmul check tables; the dot check tables;
-/// the scaled add tables; the product tables; the rotary tables; the softmax tables; the rescale tables; the division
+/// the scaled add tables; the product tables; the rotary tables; the softmax tables; the rescale tables; the argmax
+/// table, if the model ends in an argmax; the division
 /// tables; the layer norm tables; the root tables; the add tables; the max
 /// pooling tables; the copy tables; the constant tables; the embedding
 /// tables; the activation tables; the exponential tables, if there is a
@@ -403,7 +430,10 @@ fn kind_rank(table: &TableSpec) -> Option<u32> {
 /// sum of a check; and an add that shifts its inputs is in one rescale table
 /// that takes its accumulators over the bus, as are a product and a rotary. A softmax is in one softmax
 /// table, one dot check table and one division table, and in no other. A
-/// layer normalization is in one layer norm table and one root table.
+/// layer normalization is in one layer norm table and one root table. An
+/// argmax is the last operation, in a matmul check table that is in its
+/// order of powers and in the argmax table; no other layer's matmul check
+/// table is in that order, so it is alone in both.
 ///
 /// Which operations share a table is not constrained further. Two tables may
 /// have the same parameters: a prover splits a table that would grow too
@@ -413,7 +443,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         Err(format!(
             "malformed table list ({why}). Tables must be: input; length, for a padded model; a mac table for each layer \
              proved by rows; the matmul_check tables; the dot_check tables; the scaled_add tables; \
-             the product tables; the rotary tables; the softmax tables; the rescale tables; the division tables; the layer_norm \
+             the product tables; the rotary tables; the softmax tables; the rescale tables; the argmax table; the division tables; the layer_norm \
              tables; the root tables; the add tables; the max_pool tables; the copy tables; the constant \
              tables; the embedding tables; the activation tables; the exponential tables; \
              the entries tables; range"
@@ -475,7 +505,12 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         }
         previous = Some((rank, order));
     }
-    if activations == 0 {
+    // An argmax looks nothing up in one, and may be a model's only
+    // operation that computes anything.
+    let argmax = middle
+        .iter()
+        .any(|table| matches!(table, TableSpec::Argmax { .. }));
+    if activations == 0 && !argmax {
         return malformed("there is no activation table");
     }
 
@@ -495,6 +530,7 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
     enum Taker {
         Rescale(Matmul),
         Division,
+        Argmax,
     }
     let mut taker: Vec<Option<(usize, usize, Taker)>> = vec![None; n_ops];
     let mut softmax: Vec<Option<(usize, usize)>> = vec![None; n_ops];
@@ -538,13 +574,18 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
                 TableSpec::MaxPool { .. } => Some(OpKind::MaxPool),
                 TableSpec::Copy { .. } => Some(OpKind::Copy),
                 TableSpec::Constant { .. } => Some(OpKind::Constant),
-                TableSpec::Rescale { .. } | TableSpec::Division { .. } => {
+                TableSpec::Rescale { .. }
+                | TableSpec::Division { .. }
+                | TableSpec::Argmax { .. } => {
                     let way = match *table {
                         TableSpec::Rescale { matmul, .. } => Taker::Rescale(matmul),
+                        TableSpec::Argmax { .. } => Taker::Argmax,
                         _ => Taker::Division,
                     };
                     if taker[op].replace((index, position, way)).is_some() {
-                        return malformed("an operation is in two rescale or division tables");
+                        return malformed(
+                            "an operation is in two rescale, division or argmax tables",
+                        );
                     }
                     None
                 }
@@ -590,12 +631,32 @@ pub fn op_places(tables: &[TableSpec]) -> Result<Vec<OpPlace>, String> {
         if entries[op].is_some() != (kind == OpKind::Embedding) {
             return malformed("an embedding has one entries table, and nothing else has one");
         }
+        // Whether the operation's matmul check table is in an argmax's
+        // order of powers.
+        let by_position = matches!(
+            middle[table - first],
+            TableSpec::MatmulCheck {
+                by_position: true,
+                ..
+            }
+        );
         let (kind, rescale) = match (kind, taker, softmax[op], root[op]) {
             (OpKind::Linear(matmul), Some((table, position, Taker::Rescale(way))), None, None)
-                if way == matmul =>
+                if way == matmul && !by_position =>
             {
                 (kind, Some((table, position)))
             }
+            // An argmax is the last operation, and its check table is in its
+            // order of powers. It is then alone in both its tables: another
+            // operation of the check table would be a layer in the argmax's
+            // order, and another of the argmax table an argmax that is not
+            // last, and each is refused on its own account.
+            (
+                OpKind::Linear(Matmul::Check),
+                Some((taking, position, Taker::Argmax)),
+                None,
+                None,
+            ) if by_position && op + 1 == n_ops => (OpKind::Argmax, Some((taking, position))),
             // A channel dot's products are a check's sum.
             (OpKind::Dot, Some((table, position, Taker::Rescale(Matmul::Check))), None, None) => {
                 (kind, Some((table, position)))
@@ -664,9 +725,24 @@ pub fn matmul_choices(tables: &[TableSpec]) -> Result<Vec<Option<Matmul>>, Strin
             | OpKind::Embedding
             | OpKind::MaxPool
             | OpKind::Copy
-            | OpKind::Constant => None,
+            | OpKind::Constant
+            | OpKind::Argmax => None,
         })
         .collect())
+}
+
+/// The shape of the matmul check table of a model's argmax: how many it
+/// chooses among, as `c_out`, and its positions. None for a table list with
+/// no argmax.
+pub fn argmax_shape(tables: &[TableSpec]) -> Result<Option<crate::air::CheckShape>, String> {
+    Ok(op_places(tables)?
+        .into_iter()
+        .find(|place| place.kind == OpKind::Argmax)
+        .map(|place| {
+            tables[place.main.0]
+                .check_shape()
+                .expect("an argmax's main table is a matmul check table")
+        }))
 }
 
 /// Checks the shape of the table list and the parameters of every table.
@@ -705,6 +781,15 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
                 {
                     return Err(format!(
                         "rescale shift {shift} and quotient width {q_bits} are outside the spec"
+                    ));
+                }
+            }
+            // The limbs of an argmax's distance come from this number, and a
+            // distance of more bits could pass for a negative one.
+            TableSpec::Argmax { d_bits, .. } => {
+                if !(1..=MAX_RESCALE_BITS).contains(&d_bits) {
+                    return Err(format!(
+                        "an argmax's distance of {d_bits} bits is outside the spec"
                     ));
                 }
             }
@@ -810,8 +895,9 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
     // table list gives that number, or with groups the number for one of them,
     // which is the least it can be.
     for (index, table) in tables.iter().enumerate() {
-        let (TableSpec::Rescale { ops, log_size, .. } | TableSpec::Division { ops, log_size, .. }) =
-            table
+        let (TableSpec::Rescale { ops, log_size, .. }
+        | TableSpec::Division { ops, log_size, .. }
+        | TableSpec::Argmax { ops, log_size, .. }) = table
         else {
             continue;
         };
@@ -826,7 +912,8 @@ pub fn validate_tables(tables: &[TableSpec]) -> Result<(), String> {
         }
         if rows > 1u64 << log_size {
             return Err(format!(
-                "a rescale or division table of 2^{log_size} rows cannot hold {rows} output elements"
+                "a rescale, division or argmax table of 2^{log_size} rows cannot hold {rows} \
+                 output elements"
             ));
         }
     }
@@ -1307,6 +1394,7 @@ mod tests {
             positions: 1,
             w_cols: 8,
             x_cols: 1,
+            by_position: false,
         };
         let rescale = |matmul| TableSpec::Rescale {
             ops: vec![0],
@@ -1353,6 +1441,7 @@ mod tests {
                 positions: 1,
                 w_cols: n_out,
                 x_cols: 1,
+                by_position: false,
             };
             assert_eq!(
                 with(check, rescale(Matmul::Check)).validate().is_ok(),
@@ -1368,6 +1457,7 @@ mod tests {
             positions: 1,
             w_cols: 8,
             x_cols: 1,
+            by_position: false,
         };
         assert!(with(other_op, rescale(Matmul::Check)).validate().is_err());
     }
@@ -1391,6 +1481,7 @@ mod tests {
             positions: 8,
             w_cols: 1,
             x_cols: 4,
+            by_position: false,
         }
     }
 
@@ -1666,6 +1757,7 @@ mod tests {
             positions,
             w_cols: 1,
             x_cols: 1,
+            by_position: false,
         };
         let two = |first: TableSpec, second: TableSpec| {
             vec![
@@ -2574,5 +2666,226 @@ mod tests {
             serde_json::from_str::<Vec<OpInfo>>(&json).unwrap(),
             vec![linear, add]
         );
+    }
+
+    // ---- a model that ends in an argmax ---------------------------------------
+
+    /// A check table in an argmax's order of powers: `c_out` is how many it
+    /// chooses among.
+    fn argmax_check_of(ops: &[u32], c_out: u32) -> TableSpec {
+        match check_of(ops, c_out) {
+            TableSpec::MatmulCheck {
+                ops,
+                log_size,
+                c_out,
+                positions,
+                w_cols,
+                x_cols,
+                ..
+            } => TableSpec::MatmulCheck {
+                ops,
+                log_size,
+                c_out,
+                positions,
+                w_cols,
+                x_cols,
+                by_position: true,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn argmax_of(ops: &[u32], log_size: u32, d_bits: u32) -> TableSpec {
+        TableSpec::Argmax {
+            ops: ops.to_vec(),
+            log_size,
+            d_bits,
+        }
+    }
+
+    /// A convolution of 2 outputs at 8 positions, then an argmax among 5.
+    fn argmax_tables() -> Vec<TableSpec> {
+        vec![
+            TableSpec::Input { log_size: 4 },
+            check_of(&[0], 2),
+            argmax_check_of(&[1], 5),
+            rescale_of(&[0], Matmul::Check),
+            argmax_of(&[1], 6, 20),
+            TableSpec::Activation { id: 0, bits: 8 },
+            TableSpec::Range {},
+        ]
+    }
+
+    fn argmax_commitment() -> Commitment {
+        let mut commitment = sample();
+        commitment.tables = argmax_tables();
+        commitment.public_output.name = "ids".into();
+        commitment.public_output.vocab = Some(5);
+        commitment
+    }
+
+    #[test]
+    fn table_lists_with_an_argmax() {
+        let tables = argmax_tables();
+        assert_eq!(
+            op_places(&tables).unwrap(),
+            vec![
+                OpPlace {
+                    kind: OpKind::Linear(Matmul::Check),
+                    main: (1, 0),
+                    rescale: Some((3, 0)),
+                    helper: None,
+                },
+                OpPlace {
+                    kind: OpKind::Argmax,
+                    main: (2, 0),
+                    rescale: Some((4, 0)),
+                    helper: None,
+                },
+            ]
+        );
+        validate_tables(&tables).unwrap();
+        let shape = argmax_shape(&tables).unwrap().unwrap();
+        assert_eq!(
+            (shape.c_out, shape.positions, shape.by_position),
+            (5, 8, true)
+        );
+        assert_eq!(argmax_shape(&graph_tables()).unwrap(), None);
+        assert_eq!(
+            matmul_choices(&tables).unwrap(),
+            [Some(Matmul::Check), None]
+        );
+        assert_eq!(quantization_of(&tables), QUANTIZATION);
+
+        // An argmax alone: no operation has an activation, and no table.
+        let alone = vec![
+            TableSpec::Input { log_size: 4 },
+            argmax_check_of(&[0], 5),
+            argmax_of(&[0], 6, 20),
+            TableSpec::Range {},
+        ];
+        validate_tables(&alone).unwrap();
+        // Any other list needs one.
+        let mut none = argmax_tables();
+        none.remove(5);
+        none.remove(4);
+        none.remove(2);
+        assert!(validate_tables(&none)
+            .unwrap_err()
+            .contains("no activation table"));
+
+        let refused = |edit: &dyn Fn(&mut Vec<TableSpec>), why: &str| {
+            let mut tables = argmax_tables();
+            edit(&mut tables);
+            let error = validate_tables(&tables).unwrap_err();
+            assert!(error.contains(why), "{why}: {error}");
+        };
+        let mismatch = "an operation's tables do not match each other";
+        // The argmax's check table in the other order of powers, and a
+        // layer's in the argmax's: each would fold what its other table
+        // does not.
+        refused(&|t| t[2] = check_of(&[1], 5), mismatch);
+        refused(&|t| t[1] = argmax_check_of(&[0], 2), mismatch);
+        // An argmax that is not the last operation.
+        refused(
+            &|t| {
+                t[1] = argmax_check_of(&[0], 2);
+                t[2] = check_of(&[1], 5);
+                t[3] = rescale_of(&[1], Matmul::Check);
+                t[4] = argmax_of(&[0], 6, 20);
+            },
+            mismatch,
+        );
+        // Two layers in its check table, or in its own.
+        refused(
+            &|t| {
+                t[1] = argmax_check_of(&[0, 1], 5);
+                t.remove(2);
+            },
+            mismatch,
+        );
+        refused(
+            &|t| {
+                t[1] = argmax_check_of(&[0], 2);
+                t[3] = argmax_of(&[0, 1], 6, 20);
+                t.remove(4);
+            },
+            mismatch,
+        );
+        // In a rescale table as well, or in none.
+        refused(
+            &|t| t[3] = rescale_of(&[0, 1], Matmul::Check),
+            "an operation is in two rescale, division or argmax tables",
+        );
+        refused(
+            &|t| {
+                t.remove(4);
+            },
+            mismatch,
+        );
+        // Its table comes after the rescale tables.
+        refused(&|t| t.swap(3, 4), "tables are out of order");
+        // A distance of no bits, and of more than a difference of two
+        // accumulators has.
+        for d_bits in [0, 31, 32, u32::MAX] {
+            refused(
+                &|t| t[4] = argmax_of(&[1], 6, d_bits),
+                "is outside the spec",
+            );
+        }
+        for d_bits in [1, 30] {
+            let mut tables = argmax_tables();
+            tables[4] = argmax_of(&[1], 6, d_bits);
+            validate_tables(&tables).unwrap();
+        }
+        // A row for each of the 5 at each of the 8 positions: 40.
+        refused(
+            &|t| t[4] = argmax_of(&[1], 5, 20),
+            "cannot hold 40 output elements",
+        );
+    }
+
+    #[test]
+    fn a_commitments_output_is_ids_where_its_model_ends_in_an_argmax() {
+        argmax_commitment().validate().unwrap();
+        let why = "a model's output is ids where it ends in an argmax, and only there";
+        let refused = |edit: &dyn Fn(&mut Commitment)| {
+            let mut commitment = argmax_commitment();
+            edit(&mut commitment);
+            let error = commitment.validate().unwrap_err();
+            assert!(error.contains(why), "{error}");
+        };
+        // The number chosen among is the argmax's, and so is the number of
+        // ids.
+        refused(&|c| c.public_output.vocab = None);
+        refused(&|c| c.public_output.vocab = Some(4));
+        refused(&|c| c.public_output.vocab = Some(6));
+        refused(&|c| c.public_output.vocab = Some(0));
+        refused(&|c| c.public_output.len = 7);
+        refused(&|c| c.public_output.len = 40);
+        // Ids are not a wide tensor.
+        refused(&|c| c.public_output.bits = 12);
+        // And a model that ends in no argmax gives no ids.
+        let mut plain = sample();
+        plain.public_output.vocab = Some(5);
+        assert!(plain.validate().unwrap_err().contains(why));
+        // An output is not a text.
+        for edit in [
+            (|c: &mut Commitment| c.public_output.pad = Some(0)) as fn(&mut Commitment),
+            |c| c.public_output.tokens = Some(8),
+        ] {
+            let mut commitment = argmax_commitment();
+            edit(&mut commitment);
+            assert!(commitment.validate().unwrap_err().contains("not a text"));
+        }
+        // It reads as it is written.
+        let text = serde_json::to_string(&argmax_commitment()).unwrap();
+        assert!(text.contains(r#""vocab":5"#));
+        assert_eq!(
+            serde_json::from_str::<Commitment>(&text).unwrap(),
+            argmax_commitment()
+        );
+        assert_eq!(argmax_commitment().widths().output_vocab, Some(5));
+        assert_eq!(sample().widths().output_vocab, None);
     }
 }

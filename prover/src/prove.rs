@@ -25,20 +25,20 @@ use stwo::prover::{
 use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 use crate::air::{
-    add_distance_plan, bus, components, division_limb_plan, index_column_name, own_column_name,
-    real_column_name, rescale_limb_plans, weight_column_name, Bus, Challenges, CheckPowers,
-    CheckShape, LimbPlan, Side, TableSpec, ENTRIES_LOG_PART, LOG_BYTE_TABLE, ROOT_CARRY_OFFSET,
-    ROOT_CARRY_PLAN, ROOT_DISTANCE_PLAN, ROOT_PLAN, ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET,
-    ROOT_SUM_PLAN,
+    add_distance_plan, argmax_distance_plan, bus, components, division_limb_plan,
+    index_column_name, own_column_name, real_column_name, rescale_limb_plans, weight_column_name,
+    Bus, Challenges, CheckPowers, CheckShape, LimbPlan, Side, TableSpec, ENTRIES_LOG_PART,
+    LOG_BYTE_TABLE, ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN, ROOT_DISTANCE_PLAN, ROOT_PLAN,
+    ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET, ROOT_SUM_PLAN,
 };
 use crate::commitment::{
     named_parameters, op_places, validate_bus_entries, Commitment, OpInfo, OpPlace, PublicTensor,
     HASH, MIN_LOG_TABLE_SIZE, STATEMENT,
 };
 use crate::model::{
-    softmax_limbs, AddOp, CopyKind, DotOp, EmbeddingOp, LinearOp, Matmul, MaxPoolOp, Model,
-    ModelError, ModelWitness, NormOp, NormSums, Op, ProductOp, PublicIo, RotaryOp, SoftmaxOp,
-    ARITHMETIZER, FIELD, INT8_BITS, MAX_LOG_TABLE_SIZE, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
+    softmax_limbs, AddOp, ArgmaxOp, CopyKind, DotOp, EmbeddingOp, LinearOp, Matmul, MaxPoolOp,
+    Model, ModelError, ModelWitness, NormOp, NormSums, Op, ProductOp, PublicIo, RotaryOp,
+    SoftmaxOp, ARITHMETIZER, FIELD, INT8_BITS, MAX_LOG_TABLE_SIZE, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
 use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
@@ -63,6 +63,7 @@ fn check_shape(op: &LinearOp) -> CheckShape {
         positions: op.positions,
         w_cols: op.layout.w_cols,
         x_cols: op.layout.x_cols,
+        by_position: op.by_position,
     }
 }
 
@@ -73,6 +74,7 @@ fn dot_shape(op: &DotOp) -> CheckShape {
         positions: op.b_positions,
         w_cols: op.layout.a_cols,
         x_cols: op.layout.b_cols,
+        by_position: false,
     }
 }
 
@@ -123,6 +125,7 @@ impl DotChecked for SoftmaxOp {
             positions: self.queries,
             w_cols: self.layout.a_cols,
             x_cols: self.layout.b_cols,
+            by_position: false,
         }
     }
 
@@ -255,6 +258,12 @@ fn real_rows(op: &Op) -> (usize, usize) {
         Op::Softmax(op) => (op.terms() * op.shape().rows_per_group(), op.n_out()),
         Op::Norm(op) => (op.n(), 0),
         Op::Copy(_) | Op::Constant(_) => (op.n_out(), 0),
+        // A checked layer's rows, and in its argmax table a row for each
+        // output at each position.
+        Op::Argmax(op) => (
+            op.layer.groups * check_shape(&op.layer).rows_per_group(),
+            op.layer.n_out,
+        ),
     }
 }
 
@@ -366,6 +375,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
     let mut pools: Vec<Group<u32>> = Vec::new();
     let mut copies: Vec<Group<()>> = Vec::new();
     let mut constants: Vec<Group<()>> = Vec::new();
+    let mut argmaxes = Vec::new();
     for (k, op) in model.ops.iter().enumerate() {
         let op_id = k as u32;
         let (main_rows, rescale_rows) = real_rows(op);
@@ -444,6 +454,17 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
             }
             Op::Copy(_) => join(&mut copies, (), op_id, main_rows, cap),
             Op::Constant(_) => join(&mut constants, (), op_id, main_rows, cap),
+            // Its check table is in its own order of powers, which is part
+            // of the shape: no other layer joins it. Its argmax table is
+            // its own.
+            Op::Argmax(op) => {
+                join(&mut checks, check_shape(&op.layer), op_id, main_rows, cap);
+                argmaxes.push(TableSpec::Argmax {
+                    ops: vec![op_id],
+                    log_size: log_table_size(rescale_rows),
+                    d_bits: op.d_bits,
+                });
+            }
         }
     }
 
@@ -466,6 +487,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
         positions: group.key.positions as u32,
         w_cols: group.key.w_cols as u32,
         x_cols: group.key.x_cols as u32,
+        by_position: group.key.by_position,
     }));
     tables.extend(dots.into_iter().map(|group| TableSpec::DotCheck {
         ops: group.ops,
@@ -508,6 +530,7 @@ fn table_specs_with(model: &Model, headroom: u32) -> Vec<TableSpec> {
             bits,
         }
     }));
+    tables.extend(argmaxes);
     tables.extend(divisions.into_iter().map(|group| TableSpec::Division {
         ops: group.ops,
         log_size: log_table_size(group.rows),
@@ -614,7 +637,9 @@ impl Layout {
                         let held = &model.ops[op as usize];
                         let (main, rescale) = real_rows(held);
                         let real = match table {
-                            TableSpec::Rescale { .. } | TableSpec::Division { .. } => rescale,
+                            TableSpec::Rescale { .. }
+                            | TableSpec::Division { .. }
+                            | TableSpec::Argmax { .. } => rescale,
                             TableSpec::Softmax { .. } | TableSpec::Root { .. } => helper_rows(held),
                             TableSpec::Entries { part, .. } => entries_part_rows(held, *part),
                             _ => main,
@@ -665,7 +690,7 @@ impl Layout {
     }
 
     /// The block of an operation that has one in its rescale or division
-    /// table.
+    /// table, or of an argmax in its argmax table.
     fn rescale(&self, op: usize) -> Block {
         let (table, position) = self.places[op].rescale.expect("a layer with a rescale");
         self.blocks[table][position]
@@ -974,6 +999,25 @@ fn rescale_columns(op: &LinearOp, len: usize, read_counts: &[u32]) -> Vec<(Strin
     columns
 }
 
+/// An argmax table's columns, but for the bus id of what it writes. Row
+/// `p * choices + o` is output `o` at position `p`.
+fn argmax_columns(op: &ArgmaxOp, len: usize) -> Vec<(String, Vec<M31>)> {
+    let (choices, positions) = (op.choices(), op.positions());
+    let n = choices * positions;
+    let of_row = |value: &dyn Fn(usize, usize) -> M31| -> Vec<M31> {
+        padded((0..n).map(|j| value(j / choices, j % choices)), len)
+    };
+    let mut columns = vec![
+        named("id", of_row(&|_, o| M31::from(o))),
+        named("first", of_row(&|_, o| m31((o == 0) as u32))),
+        named("last", of_row(&|_, o| m31((o + 1 == choices) as u32))),
+        named("position", of_row(&|p, _| M31::from(p))),
+    ];
+    // The running sum of the matmul check, over the rows in their order.
+    columns.extend(check_sum_columns(n, len, |j| op.layer.bias[j % choices]));
+    columns
+}
+
 /// The columns a rescale table's running sum needs, for `n` outputs.
 fn check_sum_columns(n: usize, len: usize, bias: impl Fn(usize) -> i32) -> [(String, Vec<M31>); 3] {
     [
@@ -1254,7 +1298,9 @@ impl Preprocessed {
             let act = layout.activation[k].map_or(0, bus::activation);
             match (spec, piece) {
                 (TableSpec::MatmulCheck { .. }, piece) => {
-                    let linear = model.ops[k].linear();
+                    let linear = model.ops[k]
+                        .checked_layer()
+                        .expect("a matmul check table holds checked layers");
                     let shape = check_shape(linear);
                     match piece {
                         PrePiece::CheckWeight(t) => vec![(
@@ -1387,6 +1433,14 @@ impl Preprocessed {
                         let acc_bus = bus::accumulator(k as u32);
                         columns.push(named("acc_bus", constant_column(acc_bus, len)));
                     }
+                    columns
+                }
+                (TableSpec::Argmax { .. }, _) => {
+                    let Op::Argmax(argmax) = &model.ops[k] else {
+                        unreachable!("an argmax table holds an argmax")
+                    };
+                    let mut columns = argmax_columns(argmax, len);
+                    columns.push(named("tensor", constant_column(output, len)));
                     columns
                 }
                 (TableSpec::Add { .. }, _) => {
@@ -1595,6 +1649,23 @@ pub struct RescaleTrace {
     pub y: Vec<M31>,
 }
 
+/// The witness columns of an argmax table, in row order: a position's
+/// outputs together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArgmaxTrace {
+    pub acc: Vec<M31>,
+    /// The position's largest accumulator, on every row of it.
+    pub m: Vec<M31>,
+    /// 1 on the row picked.
+    pub s: Vec<M31>,
+    /// The rows picked so far in the position.
+    pub c: Vec<M31>,
+    /// The index of the row picked, so far in the position.
+    pub k: Vec<M31>,
+    /// Limbs of `m - acc - (1 - c)`.
+    pub d_limbs: Vec<Vec<M31>>,
+}
+
 /// The witness columns of an add table, in row order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddTrace {
@@ -1711,6 +1782,8 @@ pub struct LayerTrace {
     pub dot_a: Vec<Vec<M31>>,
     pub dot_b: Vec<Vec<M31>>,
     pub rescale: RescaleTrace,
+    /// An argmax's: it has `check_x` too, and no `rescale`.
+    pub argmax: ArgmaxTrace,
     pub add: AddTrace,
     pub pool: MaxPoolTrace,
     pub softmax: SoftmaxTrace,
@@ -1928,6 +2001,18 @@ impl Traces {
                 layer.count_entries(embedding);
                 continue;
             }
+            if let Op::Argmax(argmax) = op {
+                // Its distances' limbs, and no activation.
+                let plan = argmax_distance_plan(argmax.d_bits);
+                for column in limb_lookups(&layer.argmax.d_limbs, plan) {
+                    for value in column {
+                        if let Some(count) = range.get_mut(value.0 as usize) {
+                            *count += 1;
+                        }
+                    }
+                }
+                continue;
+            }
             if op.activation().is_none() {
                 // It looks nothing up.
                 continue;
@@ -2012,6 +2097,89 @@ fn limb_columns(plan: LimbPlan, len: usize, value_at: &dyn Fn(usize) -> i64) -> 
         .collect()
 }
 
+/// The value columns of a checked layer's matmul check table: each holds the
+/// input elements its slots read. Where a slot reads nothing the cell is
+/// left at zero; the constraints ignore it.
+fn check_values(op: &LinearOp, x: &[i64], len: usize) -> Vec<Vec<M31>> {
+    let shape = check_shape(op);
+    let rows = shape.rows_per_group();
+    let mut check_x = vec![zeros(len); shape.x_cols];
+    for k in 0..op.groups {
+        for c in 0..rows {
+            for (t, column) in check_x.iter_mut().enumerate() {
+                let read = shape
+                    .position_of_slot(c * shape.x_cols + t)
+                    .and_then(|p| op.read_at(k, p));
+                if let Some(input) = read {
+                    column[k * rows + c] = felt(x[input]);
+                }
+            }
+        }
+    }
+    check_x
+}
+
+/// An argmax: the values its layer reads, in its matmul check table, and its
+/// argmax table's columns from the accumulators and the ids as given.
+///
+/// The accumulators come in order of output and then position, as every
+/// layer's do, and the table's rows are in order of position and then
+/// output. At each position the row picked is the one the witness's id
+/// names, and the largest is that row's accumulator: a wrong id gives a
+/// distance below zero on some row, which its range lookup refuses.
+///
+/// A padding row carries the last position's values on, at no distance.
+fn argmax_trace(
+    op: &ArgmaxOp,
+    x: &[i64],
+    hints: &crate::model::LayerWitness,
+    check_len: usize,
+    len: usize,
+) -> LayerTrace {
+    let (choices, positions) = (op.choices(), op.positions());
+    let plan = argmax_distance_plan(op.d_bits);
+    let n = choices * positions;
+    let (mut acc, mut m, mut s) = (Vec::with_capacity(len), Vec::with_capacity(len), zeros(len));
+    let (mut c, mut k, mut d) = (Vec::with_capacity(len), Vec::with_capacity(len), Vec::new());
+    for p in 0..positions {
+        let pick = hints.y[p] as usize;
+        let largest = hints.acc[pick * positions + p];
+        let (mut picked, mut index) = (0i64, 0i64);
+        for o in 0..choices {
+            let own = hints.acc[o * positions + p];
+            if o == pick {
+                s[p * choices + o] = m31(1);
+                (picked, index) = (picked + 1, index + o as i64);
+            }
+            acc.push(felt(own));
+            m.push(felt(largest));
+            c.push(felt(picked));
+            k.push(felt(index));
+            d.push(largest - own - (1 - picked));
+        }
+    }
+    let last = |column: &[M31]| column.last().copied().unwrap_or_else(M31::zero);
+    let (m_last, k_last) = (last(&m), last(&k));
+    acc.resize(len, m_last);
+    m.resize(len, m_last);
+    c.resize(len, m31(1));
+    k.resize(len, k_last);
+    d.resize(len, 0);
+    debug_assert_eq!(n.min(len), n);
+    LayerTrace {
+        check_x: check_values(&op.layer, x, check_len),
+        argmax: ArgmaxTrace {
+            acc,
+            m,
+            s,
+            c,
+            k,
+            d_limbs: limb_columns(plan, len, &|j| d[j]),
+        },
+        ..LayerTrace::default()
+    }
+}
+
 fn linear_trace(
     op: &LinearOp,
     x: &[i64],
@@ -2023,26 +2191,7 @@ fn linear_trace(
     let mut mac_acc = Vec::new();
     let mut check_x = Vec::new();
     match op.matmul {
-        Matmul::Check => {
-            // Each value column holds the input elements its slots read.
-            // Where a slot reads nothing the cell is left at zero; the
-            // constraints ignore it.
-            let shape = check_shape(op);
-            let rows = shape.rows_per_group();
-            check_x = vec![zeros(mac_len); shape.x_cols];
-            for k in 0..op.groups {
-                for c in 0..rows {
-                    for (t, column) in check_x.iter_mut().enumerate() {
-                        let read = shape
-                            .position_of_slot(c * shape.x_cols + t)
-                            .and_then(|p| op.read_at(k, p));
-                        if let Some(input) = read {
-                            column[k * rows + c] = felt(x[input]);
-                        }
-                    }
-                }
-            }
-        }
+        Matmul::Check => check_x = check_values(op, x, mac_len),
         Matmul::Rows => {
             mac_x = zeros(mac_len);
             mac_acc = zeros(mac_len);
@@ -2599,11 +2748,17 @@ fn build_traces_at(
             Op::Product(_) | Op::Rotary(_) => (n, n, 0),
             Op::Embedding(_) => (0, 0, 0),
             Op::MaxPool(_) => (0, 0, n),
-            Op::Copy(_) | Op::Constant(_) => (0, 0, 0),
+            Op::Copy(_) | Op::Constant(_) | Op::Argmax(_) => (0, 0, 0),
+        };
+        // An argmax has an accumulator for each output at each position,
+        // and rescales none of them.
+        let accumulators = match op {
+            Op::Argmax(argmax) => argmax.layer.n_out,
+            _ => rescale,
         };
         let activated = if op.activation().is_some() { n } else { 0 };
         for (what, values, want) in [
-            ("acc", &layer.acc, rescale),
+            ("acc", &layer.acc, accumulators),
             ("q", &layer.q, if runs > 0 { 0 } else { rescale }),
             ("r", &layer.r, rescale),
             ("b_lo", &layer.b_lo, saturate),
@@ -2638,6 +2793,17 @@ fn build_traces_at(
                 "witness {}.arg has {arg}, which is no element of a {whole} of {choices}",
                 op.name(),
             )));
+        }
+        // An argmax's id names the row picked, and one that names none has
+        // no row to be put on.
+        if let Op::Argmax(argmax) = op {
+            let choices = argmax.choices() as i64;
+            if let Some(id) = layer.y.iter().find(|&&id| !(0..choices).contains(&id)) {
+                return Err(ModelError(format!(
+                    "witness {} has {id}, which is none of the {choices} an argmax chooses among",
+                    op.output(),
+                )));
+            }
         }
     }
     let tables = table_specs(model);
@@ -2701,6 +2867,13 @@ fn build_traces_at(
                     ..LayerTrace::default()
                 },
                 Op::Constant(_) => LayerTrace::default(),
+                Op::Argmax(op) => argmax_trace(
+                    op,
+                    witness.tensor(inputs[0]),
+                    hints,
+                    layout.main(k).len,
+                    layout.rescale(k).len,
+                ),
                 Op::Embedding(op) => embedding_trace(
                     op,
                     witness.tensor(inputs[0]),
@@ -2919,9 +3092,11 @@ impl CheckInputs {
         challenge: SecureField,
     ) -> Self {
         let len = check_rows.len;
-        // A softmax's sums are in its division table, and have no bias.
+        // A softmax's sums are in its division table, and have no bias. An
+        // argmax's accumulators are in its argmax table, in its rows' order.
         let acc = match op {
             Op::Softmax(_) => &layer.division.acc,
+            Op::Argmax(_) => &layer.argmax.acc,
             _ => &layer.rescale.acc,
         };
         assert_eq!(acc.len(), rescale_rows.len);
@@ -2944,7 +3119,8 @@ impl CheckInputs {
                 fold_columns(&values, powers, len)
             };
         let (powers, row_weights, row_values, single_row) = match op {
-            Op::Linear(op) => {
+            Op::Linear(_) | Op::Argmax(_) => {
+                let op = op.checked_layer().expect("a layer proved with the check");
                 let shape = check_shape(op);
                 let powers = CheckPowers::new(challenge, shape);
                 let weights: Vec<&[M31]> = (0..shape.w_cols as u32)
@@ -3325,6 +3501,20 @@ fn main_columns<'a>(
             columns.push(across(blocks, |op| &layer(op).rescale.y));
             columns
         }
+        TableSpec::Argmax { d_bits, .. } => {
+            let mut columns = vec![
+                across(blocks, |op| &layer(op).argmax.acc),
+                across(blocks, |op| &layer(op).argmax.m),
+                across(blocks, |op| &layer(op).argmax.s),
+                across(blocks, |op| &layer(op).argmax.c),
+                across(blocks, |op| &layer(op).argmax.k),
+            ];
+            columns.extend(
+                (0..argmax_distance_plan(d_bits).n_limbs)
+                    .map(|i| across(blocks, move |op| &layer(op).argmax.d_limbs[i])),
+            );
+            columns
+        }
         TableSpec::Add { distance_bits, .. } => {
             let mut columns = vec![
                 across(blocks, |op| &layer(op).add.a),
@@ -3530,6 +3720,25 @@ fn bus_entries(
                     running_sum.expect("a checked rescale table has a running sum"),
                 ));
             }
+            entries
+        }
+        TableSpec::Argmax { d_bits, .. } => {
+            let plan = argmax_distance_plan(d_bits);
+            // The order of `main_columns`.
+            let (k, d_limbs) = (&main[4], &main[5..]);
+            assert_eq!(d_limbs.len(), plan.n_limbs);
+            let mut entries = limb_entries(d_limbs, plan);
+            entries.push(Entry::new(
+                emit(pre.col("last")),
+                col(pre.col("tensor")),
+                pre.col("position"),
+                k,
+            ));
+            entries.push(Entry::claim(
+                read(pre.col("is_end")),
+                pre.col("tensor"),
+                running_sum.expect("an argmax table has a running sum"),
+            ));
             entries
         }
         TableSpec::Add { distance_bits, .. } => {
@@ -4079,7 +4288,7 @@ impl<'a> ModelProver<'a> {
             public_output: PublicTensor {
                 name: self.model.output_name().into(),
                 len: self.model.n_out(),
-                vocab: None,
+                vocab: self.model.choices(),
                 pad: None,
                 tokens: None,
                 bits: self.model.output_bits(),
@@ -4109,6 +4318,7 @@ impl<'a> ModelProver<'a> {
                                 CopyKind::Take => "take",
                             },
                             Op::Constant(_) => "constant",
+                            Op::Argmax(_) => "argmax",
                         }
                         .into(),
                         n_in: match op {
@@ -4240,7 +4450,7 @@ impl<'a> ModelProver<'a> {
                 let op = &model.ops[k];
                 match op {
                     Op::Linear(linear) if linear.matmul == Matmul::Check => {}
-                    Op::Dot(_) | Op::Softmax(_) => {}
+                    Op::Dot(_) | Op::Softmax(_) | Op::Argmax(_) => {}
                     _ => return None,
                 }
                 let place = layout.places[k];
@@ -4308,7 +4518,8 @@ impl<'a> ModelProver<'a> {
                         matmul: Matmul::Check,
                         ..
                     }
-                    | TableSpec::Division { .. } => Some(running(&|c| &c.rescale_sum)),
+                    | TableSpec::Division { .. }
+                    | TableSpec::Argmax { .. } => Some(running(&|c| &c.rescale_sum)),
                     _ => None,
                 };
                 if let Some(sum) = &running_sum {
@@ -6566,6 +6777,7 @@ mod tests {
                 positions: 1,
                 w_cols: n_out as u32,
                 x_cols: 1,
+                by_position: false,
             }
         );
         // The weights, an index and a real-row flag, and the five columns
@@ -7212,6 +7424,7 @@ mod tests {
                 positions: 36,
                 w_cols: 1,
                 x_cols: 12,
+                by_position: false,
             }
         );
         // Each input element is read once for every window it is in: 9 in
@@ -9672,6 +9885,7 @@ mod tests {
                 positions: 16,
                 w_cols: 2,
                 x_cols: 16,
+                by_position: false,
             }]
         );
         let outcome = f.attempt(&f.io, &f.traces);
@@ -16920,5 +17134,765 @@ mod tests {
         relabelled.validate().unwrap();
         let refused = verify(&relabelled, &g.io, proof).unwrap_err();
         assert!(!matches!(refused, VerifyError::Commitment(_)), "{refused}");
+    }
+
+    // ---- the argmax ---------------------------------------------------------
+
+    mod argmax {
+        use super::*;
+        use crate::air::argmax_distance_plan;
+        use crate::model::{ArgmaxOp, ConvShape, Weights};
+
+        /// A convolution of one by one, then an argmax among `choices` at each of
+        /// `h * w` positions. Rows 1 and `choices - 2` of the argmax's weights
+        /// are alike and larger than the others', so that every position has a
+        /// tie and at many it is for the largest. Row 0 is as large.
+        fn model(seed: u64, choices: usize, [h, w]: [usize; 2], weight_bits: u32) -> Model {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |bound: i64| -> i64 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % (2 * bound as u64 + 1)) as i64 - bound
+            };
+            let (c_in, mid) = (3usize, 5usize);
+            let conv = LinearOp::conv(
+                "conv",
+                "x",
+                "h",
+                ConvShape {
+                    c_in,
+                    h,
+                    w,
+                    c_out: mid,
+                    kernel: [1, 1],
+                    stride: [1, 1],
+                    padding: [0, 0],
+                },
+                6,
+                (0..mid * c_in).map(|_| next(127) as i8).collect(),
+                (0..mid).map(|_| next(300) as i32).collect(),
+                relu_table(),
+            )
+            .unwrap();
+            let top = (1i64 << (weight_bits - 1)) - 1;
+            let mut weight: Vec<i16> = (0..choices * mid).map(|_| next(top / 8) as i16).collect();
+            let mut bias: Vec<i32> = (0..choices).map(|_| next(500) as i32).collect();
+            for c in 0..mid {
+                // What they read has been through a ReLU, so weights above zero
+                // make theirs the largest sums. Output 0 is as large, so
+                // that the pick is not the same at every position.
+                weight[c] = (top / 2 + next(top / 2).abs()) as i16;
+                weight[mid + c] = (top / 2 + next(top / 2).abs()) as i16;
+                weight[(choices - 2) * mid + c] = weight[mid + c];
+            }
+            bias[choices - 2] = bias[1];
+            let argmax = ArgmaxOp::new(
+                "pick",
+                "h",
+                "ids",
+                [mid, h, w],
+                choices,
+                Weights::wide(weight, weight_bits),
+                bias,
+                8,
+            )
+            .unwrap();
+            Model::new(vec![Op::from(conv), Op::from(argmax)]).unwrap()
+        }
+
+        fn input(model: &Model, seed: u64) -> Vec<i8> {
+            (0..model.n_in())
+                .map(|i| ((i as u64 * 37 + seed * 101) % 251) as i64 - 125)
+                .map(|v| v as i8)
+                .collect()
+        }
+
+        /// A fixture from the first seed, from `seed` on, whose positions do
+        /// not all pick the same output and one of which has a tie for the
+        /// largest. With two outputs the two are alike: every position is a
+        /// tie, and picks output 0.
+        fn fixture(seed: u64, choices: usize, shape: [usize; 2], weight_bits: u32) -> Fixture {
+            (seed..seed + 200)
+                .map(|seed| {
+                    let model = model(seed, choices, shape, weight_bits);
+                    let x = input(&model, seed);
+                    of_model(model, x)
+                })
+                .find(|f| {
+                    let picks = picks(f);
+                    let tie = (0..picks.op.positions()).any(|p| picks.holders(p).len() > 1);
+                    let varied = f.io.output.iter().any(|&id| id != f.io.output[0]);
+                    tie && (varied || choices == 2)
+                })
+                .expect("some seed has a tie for the largest and picks that differ")
+        }
+
+        fn of_model(model: Model, x: Vec<i8>) -> Fixture {
+            let commitment = setup(&model, PARAMETERS_INSECURE_TEST).unwrap();
+            let witness = ModelWitness::honest(&model, &x);
+            let io = witness.public_io();
+            let traces = build_traces(&model, &witness).unwrap();
+            Fixture {
+                model,
+                commitment,
+                x,
+                witness,
+                io,
+                traces,
+            }
+        }
+
+        /// What a test needs of a fixture's argmax, its last operation.
+        struct Picks<'a> {
+            op: &'a ArgmaxOp,
+            /// The accumulators, at `o * positions + p`.
+            acc: &'a [i64],
+            k: usize,
+        }
+
+        impl Picks<'_> {
+            fn at(&self, o: usize, p: usize) -> i64 {
+                self.acc[o * self.op.positions() + p]
+            }
+
+            fn largest(&self, p: usize) -> i64 {
+                (0..self.op.choices()).map(|o| self.at(o, p)).max().unwrap()
+            }
+
+            /// The outputs that hold the largest at a position, in order.
+            fn holders(&self, p: usize) -> Vec<usize> {
+                let largest = self.largest(p);
+                (0..self.op.choices())
+                    .filter(|&o| self.at(o, p) == largest)
+                    .collect()
+            }
+
+            /// A position where two outputs or more hold the largest.
+            fn tied(&self) -> usize {
+                (0..self.op.positions())
+                    .find(|&p| self.holders(p).len() > 1)
+                    .expect("the fixture has a tie for the largest")
+            }
+
+            /// The table row of output `o` at position `p`.
+            fn row(&self, o: usize, p: usize) -> usize {
+                p * self.op.choices() + o
+            }
+        }
+
+        fn picks(f: &Fixture) -> Picks<'_> {
+            let k = f.model.ops.len() - 1;
+            let Op::Argmax(op) = &f.model.ops[k] else {
+                unreachable!("the fixture ends in an argmax")
+            };
+            Picks {
+                op,
+                acc: &f.witness.layers[k].acc,
+                k,
+            }
+        }
+
+        /// The argmax table's columns for one position, set from what a
+        /// dishonest prover says of each row: its selector, the largest it
+        /// claims there, and its distance. The count and the index follow
+        /// the selectors, as the constraints make them.
+        fn set_position(
+            traces: &mut Traces,
+            picks: &Picks,
+            p: usize,
+            row: impl Fn(usize) -> (i64, i64, i64),
+        ) {
+            let plan = argmax_distance_plan(picks.op.d_bits);
+            let table = &mut traces.layers[picks.k].argmax;
+            let (mut count, mut index) = (0i64, 0i64);
+            for o in 0..picks.op.choices() {
+                let (s, m, d) = row(o);
+                (count, index) = (count + s, index + s * o as i64);
+                let at = picks.row(o, p);
+                table.s[at] = felt(s);
+                table.m[at] = felt(m);
+                table.c[at] = felt(count);
+                table.k[at] = felt(index);
+                for (limb, value) in table.d_limbs.iter_mut().zip(decompose(d, plan)) {
+                    limb[at] = value;
+                }
+            }
+        }
+
+        /// Attempts a proof of traces altered by `edit`, claiming `id` at
+        /// position `p`. The lookups' multiplicities follow the alteration.
+        fn attempt_claim(
+            f: &Fixture,
+            p: usize,
+            id: i64,
+            edit: impl FnOnce(&mut Traces, &Picks),
+        ) -> Outcome {
+            let picks = picks(f);
+            let mut traces = f.traces.clone();
+            edit(&mut traces, &picks);
+            traces.recount_multiplicities(&f.model);
+            let mut io = f.io.clone();
+            io.output[p] = id as i32;
+            f.attempt(&io, &traces)
+        }
+
+        // ---- the honest path -------------------------------------------------
+
+        #[test]
+        fn an_argmax_is_proved_and_its_ids_are_the_lowest_of_the_largest() {
+            // 16 rows and 64 are tables exactly full; the others have padding.
+            for (seed, choices, shape, weight_bits) in [
+                (1, 9, [1, 5], 8),
+                (2, 6, [2, 3], 12),
+                (3, 33, [1, 4], 8),
+                (4, 4, [2, 2], 8),
+                (5, 16, [1, 4], 16),
+                (6, 2, [3, 3], 8),
+            ] {
+                let f = fixture(seed, choices, shape, weight_bits);
+                let picks = picks(&f);
+                let positions = picks.op.positions();
+                for p in 0..positions {
+                    assert_eq!(f.io.output[p] as usize, picks.holders(p)[0], "seed {seed}");
+                }
+                if choices > 2 {
+                    picks.tied();
+                }
+                assert_eq!(f.commitment.public_output.vocab, Some(choices));
+                assert_eq!(f.commitment.public_output.len, positions);
+                assert!(
+                    matches!(f.attempt(&f.io, &f.traces), Accepted),
+                    "seed {seed}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_table_list_of_a_model_that_ends_in_an_argmax() {
+            let f = fixture(1, 9, [1, 5], 8);
+            let tables = &f.commitment.tables;
+            // The convolution's check table, in every other layer's order of
+            // powers, and the argmax's, in its own: the two share nothing.
+            let checks: Vec<(Vec<u32>, bool)> = tables
+                .iter()
+                .filter_map(|table| match table {
+                    TableSpec::MatmulCheck {
+                        ops, by_position, ..
+                    } => Some((ops.clone(), *by_position)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(checks, [(vec![0], false), (vec![1], true)]);
+            let argmax: Vec<&TableSpec> = tables
+                .iter()
+                .filter(|table| matches!(table, TableSpec::Argmax { .. }))
+                .collect();
+            let picks = picks(&f);
+            assert_eq!(
+                argmax,
+                [&TableSpec::Argmax {
+                    ops: vec![1],
+                    log_size: log_table_size(9 * 5),
+                    d_bits: picks.op.d_bits,
+                }]
+            );
+            // The one rescale table is the convolution's.
+            let rescaled: Vec<&[u32]> = tables
+                .iter()
+                .filter(|table| matches!(table, TableSpec::Rescale { .. }))
+                .map(TableSpec::ops)
+                .collect();
+            assert_eq!(rescaled, [&[0][..]]);
+            // And the commitment says so in words a reader can follow.
+            let text = serde_json::to_string(&f.commitment).unwrap();
+            assert!(text.contains(r#""kind":"argmax""#) && text.contains(r#""by_position":true"#));
+            let again: Commitment = serde_json::from_str(&text).unwrap();
+            assert_eq!(again, f.commitment);
+        }
+
+        #[test]
+        fn a_model_that_is_an_argmax_alone_is_proved() {
+            // No operation has an activation, so there is no activation
+            // table: a chain's last segment may be this.
+            let whole = model(7, 9, [1, 5], 12);
+            let Op::Argmax(argmax) = whole.ops[1].clone() else {
+                unreachable!()
+            };
+            let model = Model::new(vec![Op::from(argmax)]).unwrap();
+            let x = input(&model, 7);
+            let f = of_model(model, x);
+            assert!(!f
+                .commitment
+                .tables
+                .iter()
+                .any(|table| matches!(table, TableSpec::Activation { .. })));
+            assert!(matches!(f.attempt(&f.io, &f.traces), Accepted));
+        }
+
+        #[test]
+        fn an_argmax_of_a_wide_tensor_is_proved() {
+            let whole = model(8, 9, [1, 5], 8);
+            let [Op::Linear(conv), Op::Argmax(argmax)] = &whole.ops[..] else {
+                unreachable!()
+            };
+            let conv = conv.clone().with_widths(8, 12).unwrap();
+            let layer = &argmax.layer;
+            let argmax = ArgmaxOp::new(
+                "pick",
+                "h",
+                "ids",
+                [5, 1, 5],
+                9,
+                layer.weights(),
+                layer.bias.clone(),
+                12,
+            )
+            .unwrap();
+            // The bound is of the width read, and so is the distance's.
+            assert!(argmax.d_bits > picks(&fixture(8, 9, [1, 5], 8)).op.d_bits);
+            let model = Model::new(vec![Op::from(conv), Op::from(argmax)]).unwrap();
+            let x = input(&model, 8);
+            let f = of_model(model, x);
+            assert!(f.witness.layers[0].y.iter().any(|&v| v > 127));
+            assert!(matches!(f.attempt(&f.io, &f.traces), Accepted));
+        }
+
+        // ---- a dishonest prover's claims ------------------------------------------
+
+        #[test]
+        fn a_pick_whose_accumulator_is_not_the_largest_is_rejected() {
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            for p in 0..picks.op.positions() {
+                let honest = picks.holders(p)[0];
+                for id in (0..picks.op.choices()).filter(|&o| picks.at(o, p) < picks.largest(p)) {
+                    // The witness says so, and everything follows it: the
+                    // largest it claims is its pick's accumulator, and some
+                    // row is then above it. That row's distance is below
+                    // zero, and has no limbs.
+                    let outcome = f.attempt_model_edit(|witness, io| {
+                        witness.layers[1].y[p] = id as i64;
+                        io.output[p] = id as i32;
+                    });
+                    assert!(
+                        sum_check_rejects(&outcome),
+                        "{id} for {honest}: {outcome:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_pick_that_shares_the_largest_with_a_lower_index_is_rejected() {
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            let p = picks.tied();
+            let holders = picks.holders(p);
+            for &id in &holders[1..] {
+                // The lower index's row is before the pick, where a row must
+                // be strictly below the largest: its distance is -1.
+                let outcome = f.attempt_model_edit(|witness, io| {
+                    witness.layers[1].y[p] = id as i64;
+                    io.output[p] = id as i32;
+                });
+                assert!(sum_check_rejects(&outcome), "{id}: {outcome:?}");
+                // With that distance written as 0, the lookups balance and
+                // the row's own equation does not hold.
+                let largest = picks.largest(p);
+                let outcome = attempt_claim(&f, p, id as i64, |traces, picks| {
+                    set_position(traces, picks, p, |o| {
+                        let c = (o >= id) as i64;
+                        let d = largest - picks.at(o, p) - (1 - c);
+                        ((o == id) as i64, largest, d.max(0))
+                    })
+                });
+                assert!(matches!(outcome, Refused), "{id}: {outcome:?}");
+            }
+        }
+
+        #[test]
+        fn a_selector_that_is_not_a_bit_is_refused() {
+            // Four outputs, of which 1 and 2 are alike and the largest. With
+            // selectors 2 and -1 on those two rows the count ends at 1, the
+            // largest is each one's accumulator, every distance is at least
+            // 0, and the index adds up to 2 * 1 - 2 = 0: a claim of output 0,
+            // which is not among the largest.
+            let f = fixture(4, 4, [2, 2], 8);
+            let picks = picks(&f);
+            let p = picks.tied();
+            assert_eq!(picks.holders(p), [1, 2]);
+            let largest = picks.largest(p);
+            let outcome = attempt_claim(&f, p, 0, |traces, picks| {
+                set_position(traces, picks, p, |o| {
+                    let s = [0, 2, -1, 0][o];
+                    let c = [0, 2, 1, 1][o];
+                    (s, largest, largest - picks.at(o, p) - (1 - c))
+                })
+            });
+            assert!(matches!(outcome, Refused), "{outcome:?}");
+        }
+
+        #[test]
+        fn no_row_picked_and_two_rows_picked_are_refused() {
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            let p = picks.tied();
+            let largest = picks.largest(p);
+            // None: every row is strictly below a largest that is no row's,
+            // and the index is 0.
+            let outcome = attempt_claim(&f, p, 0, |traces, picks| {
+                set_position(traces, picks, p, |o| {
+                    (0, largest + 1, largest - picks.at(o, p))
+                })
+            });
+            assert!(matches!(outcome, Refused), "{outcome:?}");
+            // Two, both of the largest: the indices add up to another id.
+            let holders = picks.holders(p);
+            let (a, b) = (holders[0], holders[1]);
+            let outcome = attempt_claim(&f, p, (a + b) as i64, |traces, picks| {
+                set_position(traces, picks, p, |o| {
+                    let c = (o >= a) as i64 + (o >= b) as i64;
+                    (
+                        (o == a || o == b) as i64,
+                        largest,
+                        largest - picks.at(o, p) - (1 - c),
+                    )
+                })
+            });
+            assert!(matches!(outcome, Refused), "{outcome:?}");
+        }
+
+        #[test]
+        fn a_count_that_does_not_follow_the_selectors_is_refused() {
+            // No row is picked and the count is 1 on every row all the same:
+            // the largest is then free, the index is 0, and output 0 is
+            // claimed.
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            let p = (0..picks.op.positions())
+                .find(|&p| picks.holders(p)[0] != 0)
+                .unwrap();
+            let largest = picks.largest(p);
+            let outcome = attempt_claim(&f, p, 0, |traces, picks| {
+                set_position(traces, picks, p, |o| (0, largest, largest - picks.at(o, p)));
+                for o in 0..picks.op.choices() {
+                    traces.layers[picks.k].argmax.c[picks.row(o, p)] = m31(1);
+                }
+            });
+            assert!(matches!(outcome, Refused), "{outcome:?}");
+        }
+
+        #[test]
+        fn a_largest_that_changes_inside_a_position_is_refused() {
+            // Each row has a largest of its own, just large enough for it,
+            // and the picked row's is its accumulator: any output passes.
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            for p in 0..picks.op.positions() {
+                let id = (0..picks.op.choices())
+                    .find(|&o| picks.at(o, p) < picks.largest(p))
+                    .unwrap();
+                let outcome = attempt_claim(&f, p, id as i64, |traces, picks| {
+                    set_position(traces, picks, p, |o| {
+                        let c = (o >= id) as i64;
+                        ((o == id) as i64, picks.at(o, p) + (1 - c), 0)
+                    })
+                });
+                assert!(matches!(outcome, Refused), "position {p}: {outcome:?}");
+            }
+        }
+
+        #[test]
+        fn a_largest_that_is_no_rows_accumulator_is_refused() {
+            // One largest for the position, above every accumulator, and a
+            // pick that is not among the largest: every distance is at
+            // least 0.
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            for p in 0..picks.op.positions() {
+                let id = (0..picks.op.choices())
+                    .find(|&o| picks.at(o, p) < picks.largest(p))
+                    .unwrap();
+                let claimed = picks.largest(p) + 1;
+                let outcome = attempt_claim(&f, p, id as i64, |traces, picks| {
+                    set_position(traces, picks, p, |o| {
+                        let c = (o >= id) as i64;
+                        (
+                            (o == id) as i64,
+                            claimed,
+                            claimed - picks.at(o, p) - (1 - c),
+                        )
+                    })
+                });
+                assert!(matches!(outcome, Refused), "position {p}: {outcome:?}");
+            }
+        }
+
+        #[test]
+        fn an_index_that_is_not_the_picked_rows_is_refused() {
+            // Everything honest but the index on the position's last row,
+            // which is what goes out.
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            let choices = picks.op.choices();
+            for p in 0..picks.op.positions() {
+                let other = (f.io.output[p] as usize + 1) % choices;
+                let outcome = attempt_claim(&f, p, other as i64, |traces, picks| {
+                    traces.layers[picks.k].argmax.k[picks.row(choices - 1, p)] = M31::from(other);
+                });
+                assert!(matches!(outcome, Refused), "position {p}: {outcome:?}");
+            }
+        }
+
+        #[test]
+        fn limbs_of_a_distance_below_zero_are_rejected() {
+            // A row above the claimed largest, with its distance as the
+            // field has it: a number of 2^30 or more, which no limbs hold.
+            // Put whole into one limb, the row's equation holds and the
+            // limb's lookup finds nothing.
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            let plan = argmax_distance_plan(picks.op.d_bits);
+            let p = (0..picks.op.positions())
+                .find(|&p| picks.holders(p)[0] != 0)
+                .unwrap();
+            // Output 0 is claimed, with its own accumulator as the largest.
+            let claimed = picks.at(0, p);
+            assert!(claimed < picks.largest(p));
+            let outcome = attempt_claim(&f, p, 0, |traces, picks| {
+                set_position(traces, picks, p, |o| {
+                    ((o == 0) as i64, claimed, claimed - picks.at(o, p))
+                })
+            });
+            assert!(sum_check_rejects(&outcome), "{outcome:?}");
+            // The distance as limbs would hold it, were it 2^bits more: the
+            // lookups balance, and the equation is off by that much.
+            let outcome = attempt_claim(&f, p, 0, |traces, picks| {
+                set_position(traces, picks, p, |o| {
+                    let d = claimed - picks.at(o, p);
+                    let wrapped = if d < 0 {
+                        d + (1 << (8 * plan.n_limbs))
+                    } else {
+                        d
+                    };
+                    ((o == 0) as i64, claimed, wrapped)
+                })
+            });
+            assert!(!matches!(outcome, Accepted), "{outcome:?}");
+        }
+
+        #[test]
+        fn an_accumulator_that_is_not_the_weights_sum_is_rejected() {
+            // The accumulators are tied to the weights by the matmul check,
+            // in the argmax's order of powers. One accumulator off by one,
+            // and the pick that follows from it, with every row's own
+            // conditions met.
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            let (choices, positions) = (picks.op.choices(), picks.op.positions());
+            for (o, p) in [(0, 0), (choices - 1, positions - 1), (3, 2)] {
+                for by in [1i64, -1, 1 << 20] {
+                    let outcome = f.attempt_model_edit(|witness, io| {
+                        let layer = &mut witness.layers[1];
+                        layer.acc[o * positions + p] += by;
+                        let Op::Argmax(op) = &f.model.ops[1] else {
+                            unreachable!()
+                        };
+                        layer.y = op.choose(&layer.acc);
+                        io.output = layer.y.iter().map(|&v| v as i32).collect();
+                    });
+                    assert!(
+                        f.accumulator_link_rejects(&outcome),
+                        "{o} {p} {by}: {outcome:?}"
+                    );
+                }
+            }
+            // Two accumulators exchanged: the same numbers, each at the
+            // other's power of the challenge.
+            let outcome = f.attempt_model_edit(|witness, io| {
+                let layer = &mut witness.layers[1];
+                let (a, b) = (positions + 1, 4 * positions + 3);
+                assert_ne!(layer.acc[a], layer.acc[b]);
+                layer.acc.swap(a, b);
+                let Op::Argmax(op) = &f.model.ops[1] else {
+                    unreachable!()
+                };
+                layer.y = op.choose(&layer.acc);
+                io.output = layer.y.iter().map(|&v| v as i32).collect();
+            });
+            assert!(f.accumulator_link_rejects(&outcome), "{outcome:?}");
+        }
+
+        #[test]
+        fn a_running_sum_that_is_not_the_accumulators_folded_is_refused() {
+            // An output made the largest by an accumulator that is not the
+            // weights' sum, with the pick and every row's own conditions
+            // following from it. The table's running sum is then made to
+            // end where the matmul check table's does, so that the two
+            // agree on the bus: it is no longer the accumulators folded.
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            let positions = picks.op.positions();
+            for p in 0..positions {
+                let other = (0..picks.op.choices())
+                    .find(|&o| picks.at(o, p) < picks.largest(p))
+                    .unwrap();
+                let (mut witness, mut io) = (f.witness.clone(), f.io.clone());
+                witness.layers[1].acc[other * positions + p] = picks.largest(p) + 1;
+                witness.layers[1].y[p] = other as i64;
+                io.output[p] = other as i32;
+                let traces = build_traces(&f.model, &witness).unwrap();
+                // As it stands the two sums differ, and the bus says so.
+                let outcome = f.attempt(&io, &traces);
+                assert!(f.accumulator_link_rejects(&outcome), "{outcome:?}");
+                let outcome = f.attempt_check(&io, &traces, |k, inputs, check| {
+                    if k == 1 {
+                        check.rescale_sum[inputs.rescale_end] = check.matmul_sum[inputs.matmul_end];
+                    }
+                });
+                assert!(matches!(outcome, Refused), "position {p}: {outcome:?}");
+            }
+        }
+
+        #[test]
+        fn a_running_sum_in_another_order_of_powers_is_rejected() {
+            // The argmax table's sum folded as a rescale table's rows would
+            // be, output by output: the two tables then disagree.
+            let f = fixture(1, 9, [1, 5], 8);
+            let picks = picks(&f);
+            let (choices, positions) = (picks.op.choices(), picks.op.positions());
+            let outcome = f.attempt_check(&f.io, &f.traces, |k, inputs, check| {
+                if k != 1 {
+                    return;
+                }
+                let n = choices * positions;
+                let reordered: Vec<M31> = (0..inputs.terms.len())
+                    .map(|j| match j < n {
+                        true => inputs.terms[(j % positions) * choices + j / positions],
+                        false => inputs.terms[j],
+                    })
+                    .collect();
+                check.rescale_sum = rescale_sum_column(&reordered, &inputs.step, inputs.challenge);
+            });
+            assert!(!matches!(outcome, Accepted), "{outcome:?}");
+        }
+
+        // ---- the public output ---------------------------------------------------
+
+        #[test]
+        fn public_ids_are_what_the_proof_is_of() {
+            let f = fixture(1, 9, [1, 5], 8);
+            let proof = || f.prove_honest();
+            verify(&f.commitment, &f.io, proof()).unwrap();
+            // One id changed, to each other id.
+            for p in 0..f.io.output.len() {
+                for id in (0..9).filter(|&id| id != f.io.output[p]) {
+                    let mut io = f.io.clone();
+                    io.output[p] = id;
+                    let refused = verify(&f.commitment, &io, proof()).unwrap_err();
+                    assert!(
+                        matches!(refused, VerifyError::LogupSumNonZero),
+                        "{refused:?}"
+                    );
+                }
+            }
+            // An id that is none of the nine, whatever it is.
+            for id in [9, -1, 127, 128, i32::MAX, i32::MIN] {
+                let mut io = f.io.clone();
+                io.output[2] = id;
+                let refused = verify(&f.commitment, &io, proof()).unwrap_err();
+                assert!(
+                    matches!(refused, VerifyError::PublicValueRange),
+                    "{id}: {refused:?}"
+                );
+            }
+            // Ids of another length.
+            for len in [0, 4, 6] {
+                let mut io = f.io.clone();
+                io.output.resize(len, 0);
+                let refused = verify(&f.commitment, &io, proof()).unwrap_err();
+                assert!(
+                    matches!(refused, VerifyError::PublicValueShape),
+                    "{len}: {refused:?}"
+                );
+            }
+            // Two ids exchanged between positions.
+            let (a, b) = (0..5)
+                .flat_map(|a| (0..5).map(move |b| (a, b)))
+                .find(|&(a, b)| f.io.output[a] != f.io.output[b])
+                .expect("two positions pick differently");
+            let mut io = f.io.clone();
+            io.output.swap(a, b);
+            let refused = verify(&f.commitment, &io, proof()).unwrap_err();
+            assert!(
+                matches!(refused, VerifyError::LogupSumNonZero),
+                "{refused:?}"
+            );
+        }
+
+        #[test]
+        fn the_number_chosen_among_is_part_of_what_is_proved() {
+            // Ids are mixed into the transcript with the number they are
+            // chosen among, and as ids: a proof made for a statement that
+            // mixes them any other way is of another transcript.
+            let f = fixture(1, 9, [1, 5], 8);
+            let widths = f.model.widths();
+            assert_eq!(widths.output_vocab, Some(9));
+            let transcript = |widths| {
+                let channel = &mut Blake2sChannel::default();
+                mix_statement(
+                    channel,
+                    f.model.quantization(),
+                    &f.commitment.tables,
+                    &f.io,
+                    widths,
+                );
+                channel.draw_secure_felt()
+            };
+            let honest = transcript(widths);
+            for other in [
+                crate::commitment::PublicWidths {
+                    output_vocab: Some(10),
+                    ..widths
+                },
+                crate::commitment::PublicWidths {
+                    output_vocab: None,
+                    ..widths
+                },
+            ] {
+                assert_ne!(transcript(other), honest);
+            }
+            // A commitment that says another number is refused before any
+            // proof is looked at: the number is the argmax's own.
+            for vocab in [Some(8), Some(10), None] {
+                let mut commitment = f.commitment.clone();
+                commitment.public_output.vocab = vocab;
+                let refused = verify(&commitment, &f.io, f.prove_honest()).unwrap_err();
+                assert!(
+                    matches!(refused, VerifyError::Commitment(_)),
+                    "{vocab:?}: {refused:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_witness_id_that_is_none_of_the_choices_is_refused() {
+            let f = fixture(1, 9, [1, 5], 8);
+            for id in [9, -1] {
+                let mut witness = f.witness.clone();
+                witness.layers[1].y[0] = id;
+                let refused = build_traces(&f.model, &witness).unwrap_err().0;
+                assert!(refused.contains("none of the 9"), "{refused}");
+            }
+            // And accumulators of another number.
+            let mut witness = f.witness.clone();
+            witness.layers[1].acc.pop();
+            let refused = build_traces(&f.model, &witness).unwrap_err().0;
+            assert!(
+                refused.contains("pick.acc has 44 elements, expected 45"),
+                "{refused}"
+            );
+        }
     }
 }

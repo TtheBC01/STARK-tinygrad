@@ -203,3 +203,19 @@ It is for a model whose weights have a few large values and many small ones. Int
 - **Nothing else changes**: biases, embedding tables, constants, a layer normalization's gains, tensors' widths otherwise, and the model's input and output.
 
 A layer's width is `weight_bits` in the report and in `model.json`, where it is left out for int8, and its weights are an int16 array in `weights.npz`. The model is then of spec v2, and so is its commitment. The prover proves it as it proves an int8 layer: a weight is a number in a committed column, whatever its width.
+
+## A model that ends in a choice
+
+**`real.argmax(x, axis=1)`** is a model's last step where its output is a choice among many: for a language model, the token it picks at each position. It is tinygrad's `x.argmax(axis=1)`, and gives what that gives: ids, int32 of (n, height, width). It directly follows a `real.conv2d` of one by one, whose outputs are the scores, and is folded into that layer as an activation is:
+
+```python
+ids = real.argmax(real.conv2d(h, self.output), axis=1)
+```
+
+In the integer model the scores are the layer's exact sums: nothing is rescaled, rounded or cut, and of two equal sums the lower index is chosen. So the layer has weights and a bias as a convolution has, quantized the same way and as wide as `weight_bits` allows, and no scale for what it writes.
+
+- **The report** for that layer gives, as its error, the share of places on the samples at which the integer model's choice is not the real model's.
+- **`quantized.evaluate`** gives ids. `quantized.to_real` refuses them: they stand for themselves.
+- **Nothing follows it**, and nothing reads its ids.
+
+See [`LANGUAGE_MODELS.md`](LANGUAGE_MODELS.md#step-3-designed-the-argmax). The prover proves such a model: its public output is the ids, and the scores are in no statement.

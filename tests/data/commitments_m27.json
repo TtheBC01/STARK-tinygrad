@@ -1,10 +1,109 @@
 {
- "written_by": "the prover of release 0.1.0a2",
- "arithmetizer": "tinystark-air/m26",
+ "written_by": "the prover that first had the name tinystark-air/m27",
+ "arithmetizer": "tinystark-air/m27",
  "commitments": {
+  "argmax": {
+   "schema_version": 1,
+   "arithmetizer": "tinystark-air/m27",
+   "field": "m31",
+   "hash": "blake2s",
+   "quantization": "tinystark-quant-v2",
+   "statement": "inference",
+   "parameters": "insecure-test",
+   "config": {
+    "pow_bits": 10,
+    "fri_config": {
+     "log_blowup_factor": 1,
+     "log_last_layer_degree_bound": 0,
+     "n_queries": 3,
+     "fold_step": 1
+    },
+    "lifting_log_size": null
+   },
+   "preprocessed_root": "1999411367fe819e57de9f5e3fabdf2ab27635fe8905831757befb297f954bbf",
+   "public_input": {
+    "name": "t0",
+    "len": 32
+   },
+   "public_output": {
+    "name": "t2",
+    "len": 16,
+    "vocab": 5
+   },
+   "tables": [
+    {
+     "kind": "input",
+     "log_size": 5
+    },
+    {
+     "kind": "matmul_check",
+     "ops": [
+      0
+     ],
+     "log_size": 5,
+     "c_out": 2,
+     "positions": 16,
+     "w_cols": 2,
+     "x_cols": 16
+    },
+    {
+     "kind": "matmul_check",
+     "ops": [
+      1
+     ],
+     "log_size": 4,
+     "c_out": 5,
+     "positions": 16,
+     "w_cols": 5,
+     "x_cols": 16,
+     "by_position": true
+    },
+    {
+     "kind": "rescale",
+     "ops": [
+      0
+     ],
+     "log_size": 6,
+     "shift": 9,
+     "q_bits": 9,
+     "matmul": "check"
+    },
+    {
+     "kind": "argmax",
+     "ops": [
+      1
+     ],
+     "log_size": 7,
+     "d_bits": 21
+    },
+    {
+     "kind": "activation",
+     "id": 0
+    },
+    {
+     "kind": "range"
+    }
+   ],
+   "info": [
+    {
+     "name": "op0",
+     "kind": "conv2d",
+     "n_in": 32,
+     "n_out": 64,
+     "shift": 9,
+     "q_bits": 9
+    },
+    {
+     "name": "op1",
+     "kind": "argmax",
+     "n_in": 64,
+     "n_out": 16
+    }
+   ]
+  },
   "int8": {
    "schema_version": 1,
-   "arithmetizer": "tinystark-air/m26",
+   "arithmetizer": "tinystark-air/m27",
    "field": "m31",
    "hash": "blake2s",
    "quantization": "tinystark-quant-v0",
@@ -148,7 +247,7 @@
   },
   "wide tensors": {
    "schema_version": 1,
-   "arithmetizer": "tinystark-air/m26",
+   "arithmetizer": "tinystark-air/m27",
    "field": "m31",
    "hash": "blake2s",
    "quantization": "tinystark-quant-v1",
@@ -263,7 +362,7 @@
    "segments": [
     {
      "schema_version": 1,
-     "arithmetizer": "tinystark-air/m26",
+     "arithmetizer": "tinystark-air/m27",
      "field": "m31",
      "hash": "blake2s",
      "quantization": "tinystark-quant-v0",
@@ -349,7 +448,7 @@
     },
     {
      "schema_version": 1,
-     "arithmetizer": "tinystark-air/m26",
+     "arithmetizer": "tinystark-air/m27",
      "field": "m31",
      "hash": "blake2s",
      "quantization": "tinystark-quant-v0",

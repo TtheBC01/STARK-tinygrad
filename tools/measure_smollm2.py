@@ -60,8 +60,6 @@ from tinystark.evaluate import Batched, each_step, embedder, steps_of  # noqa: E
 
 #: The commit of tinygrad that `pyproject.toml` pins.
 PIN = "6f87158d77f66a36d5f8bbe915170b24e2acabe8"
-#: The widths at which the output's scores are compared.
-WIDTHS = (8, 12, 16)
 
 
 def load_example():
@@ -96,7 +94,7 @@ def text_scores(model, rows: np.ndarray) -> np.ndarray:
     """The example's scores for a batch of texts, (n, vocab, tokens), by the
     texts' positions. The model does not compute the first position, and
     what is here for it is zeros, which nothing counts."""
-    out = model(Tensor(smollm2.after_first(rows, model.config))).numpy()[:, :, 0, :]
+    out = model.scores(Tensor(smollm2.after_first(rows, model.config))).numpy()[:, :, 0, :]
     return np.concatenate([np.zeros_like(out[:, :, :1]), out], axis=2)
 
 
@@ -238,8 +236,8 @@ def real_scores(model, rows: np.ndarray, batch: int):
 
 
 class Output:
-    """The integer model's last layer, done here in exact integers, so that
-    its sums can be looked at before they are rounded."""
+    """The integer model's last layer, an argmax, done here in exact
+    integers, so that the sums it chooses among can be looked at."""
 
     def __init__(self, quantized, first: int) -> None:
         description = quantized.description
@@ -247,14 +245,15 @@ class Output:
         self.first = first
         self.steps = steps_of(description.ops, description.input_name)
         layer = self.steps[-1][0]
-        if not isinstance(layer, quant.ConvLayer) or layer.table is not None or layer.conv.bits != 8:
-            raise SystemExit("the model's last layer is not a convolution that writes int8")
+        if not isinstance(layer, quant.ArgmaxLayer):
+            raise SystemExit("the model's last layer is not an argmax")
         self.before = embedder(description.ops[0].layer)
-        # Sums stay below 2**31, so float64 holds them exactly.
-        self.weight = layer.conv.weight.reshape(len(layer.conv.weight), -1).astype(np.float64)
-        self.bias = layer.conv.bias.astype(np.float64)[:, None]
-        self.shift = int(layer.conv.shift)
-        self.scale = quantized.output_scale
+        # Sums stay below 2**29, so float64 holds them exactly.
+        self.weight = layer.argmax.weight.astype(np.float64)
+        self.bias = layer.argmax.bias.astype(np.float64)[:, None]
+        #: What one unit of a sum stands for: the sums' scale is the weights'
+        #: and the input's together.
+        self.unit = 2.0 ** -quantized.report.tensors[-1].pre_scale
         self.bodies: dict[int, Batched] = {}
 
     def body(self, rows: np.ndarray, device: str | None = None) -> np.ndarray:
@@ -278,14 +277,6 @@ class Output:
     def sums(self, read: np.ndarray) -> np.ndarray:
         """The sums of one text, (vocab, tokens), from what the layer reads."""
         return self.weight @ read.astype(np.float64) + self.bias
-
-    def rounded(self, sums: np.ndarray, bits: int) -> np.ndarray:
-        """The scores as the spec rounds them, were the output ``bits`` wide."""
-        shift = self.shift - (bits - 8)
-        if shift < 1:
-            raise ValueError(f"the output's shift, {self.shift}, leaves none for {bits} bits")
-        low, high = quant.int_range(bits)
-        return np.clip(np.floor((sums + 2.0 ** (shift - 1)) / 2.0**shift), low, high)
 
 
 def tied(scores: np.ndarray) -> np.ndarray:
@@ -396,13 +387,19 @@ def with_weights_of(quantized, files: Path, tokens: int):
         layers += [block.query, block.key, block.value, block.out, block.gate, block.up, block.down]
     layers.append(model.output)
     scales = {t.tensor: t.weight_scale for t in quantized.report.tensors}
-    ops = [op for op in quantized.description.ops if op.kind == "conv2d" and op.params.groups == 1]
+    ops = [
+        op
+        for op in quantized.description.ops
+        if op.kind == "argmax" or (op.kind == "conv2d" and op.params.groups == 1)
+    ]
     if len(ops) != len(layers):
         raise SystemExit(f"{len(ops)} convolutions in the integer model, and {len(layers)} in the real one")
     names = ["query", "key", "value", "out", "gate", "up", "down"]
     widths: dict[str, dict[int, int]] = {}
     for k, (layer, op) in enumerate(zip(layers, ops)):
         weight = op.params.weight.astype(np.float64) * 2.0 ** -scales[op.output]
+        # An argmax's weights are (choices, channels): a convolution of one by one.
+        weight = weight.reshape(tuple(layer.weight.shape)) if weight.size == np.prod(layer.weight.shape) else weight
         if weight.shape != tuple(layer.weight.shape):
             raise SystemExit(f"{op.name} is not the layer it is taken for")
         layer.weight = Tensor(weight.astype(np.float32)).realize()
@@ -497,24 +494,19 @@ def measure(args) -> None:
             )["reply"]
             print("these weights", json.dumps(entry["these weights, real arithmetic"], indent=1), json.dumps(widths), flush=True)
             del held, its
-        entry["output error"] = report.tensors[-1].error
-        entry["output saturated"] = report.tensors[-1].saturated
-        entry["output shift"] = output.shift
+        entry["choices unlike the real model's, on the texts quantized with"] = report.tensors[-1].error
 
-        # The last layer done here must be the package's own.
-        whole = quantized.evaluate(smollm2.after_first(rows[:1], config), batch=1)[0, :, 0, :]
-        mine = output.rounded(output.sums(output.body(rows[:1])[0]), 8)[:, 1:]
-        entry["scores unlike the package's, of one text"] = int((whole != mine).sum())
+        # The last layer done here must be the package's own: the same ids,
+        # the lowest among the largest sums, which numpy's argmax also takes.
+        whole = quantized.evaluate(smollm2.after_first(rows[:1], config), batch=1)[0, 0]
+        mine = output.sums(output.body(rows[:1])[0]).argmax(axis=0)[1:]
+        entry["ids unlike the package's, of one text"] = int((whole != mine).sum())
 
         read = (r for i in range(0, len(rows), args.batch) for r in output.body(rows[i : i + args.batch]))
 
         def scores_of(i: int) -> dict:
             sums = output.sums(next(read))
-            named = {"exact": sums, "unit": 2.0 ** -(output.scale + output.shift)}
-            for width in WIDTHS:
-                if output.shift - (width - 8) >= 1:
-                    named[f"{width} bits"] = output.rounded(sums, width)
-            return named
+            return {"exact": sums, "unit": output.unit}
 
         def without_unit(i: int) -> dict:
             named = scores_of(i)

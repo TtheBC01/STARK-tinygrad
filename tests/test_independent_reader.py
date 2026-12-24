@@ -176,6 +176,23 @@ def evaluate(model_dir, x):
                 length = ids.index(op["pad"]) if op["pad"] in ids else len(ids)
                 assert length >= 1 and all(i == op["pad"] for i in ids[length:])
             out = [rows[i][c] for c in range(len(rows[0])) for i in ids]
+        elif kind == "argmax":
+            # At each place the sums of a dense layer, as they are, and the
+            # first of the indices that hold the largest.
+            rows, biases = weights[f"{name}.weight"], weights[f"{name}.bias"]
+            channels = sizes[0][0]
+            places = len(read[0]) // channels
+            assert "shift" not in op and "table" not in op
+            # One id for each place, in the shape of what it read less its channels.
+            assert model["tensors"][-1] == {
+                "name": op["output"], "shape": list(sizes[0][1:]), "choices": len(rows),
+            }  # fmt: skip
+            for p in range(places):
+                sums = [
+                    b + sum(w * read[0][c * places + p] for c, w in enumerate(row))
+                    for row, b in zip(rows, biases)
+                ]
+                out.append(sums.index(max(sums)))
         else:
             raise AssertionError(kind)
         assert len(out) == math.prod(shape), name
@@ -185,7 +202,7 @@ def evaluate(model_dir, x):
             # convolution.
             assert len(op["table"]) == 1 << bits and (bits == 8 or kind in ("linear", "conv2d"))
             out = [op["table"][cut(v, bits) + (1 << (bits - 1))] for v in out]
-        elif kind not in ("concat", "take", "constant", "embedding"):
+        elif kind not in ("concat", "take", "constant", "embedding", "argmax"):
             # A wide tensor with no table is cut to its width.
             assert bits > 8
             out = [cut(v, bits) for v in out]
@@ -559,7 +576,7 @@ def test_the_prover_holds_a_model_of_int8_tensors_to_v0(prover_binary, tmp_path)
 
 @pytest.mark.parametrize(
     "field, old",
-    [("arithmetizer", "stark-tinygrad-air/m26"), ("quantization", "stark-tinygrad-quant-v1")],
+    [("arithmetizer", "stark-tinygrad-air/m27"), ("quantization", "stark-tinygrad-quant-v1")],
 )
 def test_files_from_before_the_project_was_renamed_are_refused(field, old, prover_binary, tmp_path):
     """The names in the files are bound into every proof, so a file with the

@@ -186,7 +186,8 @@ pub enum VerifyError {
     PublicValueShape,
     /// A public value is outside its range: its tensor's width, int8 unless
     /// the commitment says it is wide, or for a token id below the committed
-    /// vocabulary's size.
+    /// vocabulary's size, or for an argmax's id below the number it chooses
+    /// among.
     PublicValueRange,
     /// A field element in the proof is not in canonical form.
     NonCanonicalFieldElement,
@@ -313,6 +314,28 @@ pub fn in_width(values: &[i32], bits: u32) -> bool {
     values.iter().all(|&v| (low..=high).contains(&(v as i64)))
 }
 
+/// The public output: a tensor's values, or for a model that ends in an
+/// argmax its ids, each whole, after the word `ids` and the number chosen
+/// among, as an input of token ids is mixed.
+fn mix_output(channel: &mut Blake2sChannel, values: &[i32], widths: PublicWidths) {
+    match widths.output_vocab {
+        None => mix_values(channel, values, widths.output_bits),
+        Some(choices) => {
+            mix_text(channel, "ids");
+            channel.mix_u64(choices as u64);
+            channel.mix_u64(values.len() as u64);
+            channel.mix_u32s(&values.iter().map(|&v| v as u32).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// Whether each public output value is in its range: inside its width, or
+/// for the ids of an argmax from 0 to one less than the number it chooses
+/// among.
+pub fn output_in_range(values: &[i32], widths: PublicWidths) -> bool {
+    input_in_range(values, widths.output_vocab, widths.output_bits)
+}
+
 /// Binds the statement to the transcript before any challenge is drawn: the
 /// table list, and the public input and output.
 ///
@@ -342,7 +365,7 @@ pub fn mix_statement(
         channel.mix_u64(tokens as u64);
         channel.mix_u64(io.length.unwrap_or(0) as u64);
     }
-    mix_values(channel, &io.output, widths.output_bits);
+    mix_output(channel, &io.output, widths);
 }
 
 /// The bus id of the model's output tensor: the output of its last operation.
@@ -418,7 +441,7 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
     // the input's is not, and is checked here alone.
     let widths = commitment.widths();
     if !input_in_range(&io.input, widths.vocab, widths.input_bits)
-        || !in_width(&io.output, widths.output_bits)
+        || !output_in_range(&io.output, widths)
     {
         return Err(VerifyError::PublicValueRange);
     }
