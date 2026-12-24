@@ -122,12 +122,10 @@ uv run --with "tokenizers<1" examples/smollm2.py FILES "What is the capital of F
 On Linux, x86-64, with Python 3.12 to 3.14:
 
 ```bash
-pip install https://github.com/TtheBC01/tinystark/releases/download/v0.1.0a2/tinystark-0.1.0a2-py3-none-manylinux_2_34_x86_64.whl
+pip install https://github.com/TtheBC01/tinystark/releases/download/v0.1.0a3/tinystark-0.1.0a3-py3-none-manylinux_2_34_x86_64.whl
 ```
 
-The release before it, `v0.1.0a1`, installed as `stark_tinygrad`. If you have that one, run `pip uninstall stark-tinygrad`. Its commitments and proofs are not accepted by this one, so export your models and set them up again.
-
-This release is from before weights could be wider than int8 and before the argmax: a language model's reply needs the repository, as below. A commitment or a proof made with the release is not accepted by the repository's prover, and the other way round.
+This release is the first with weights wider than int8 and the argmax, which a language model's reply needs. The constraints changed for it, so a commitment or a proof made with `v0.1.0a2` is not accepted by this one: export your models and set them up again. The first release, `v0.1.0a1`, installed as `stark_tinygrad`; if you have that one, run `pip uninstall stark-tinygrad`.
 
 The wheel includes the prover, ready to run. You also need:
 

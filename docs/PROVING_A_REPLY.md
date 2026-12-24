@@ -33,10 +33,10 @@ It does not say:
 
 ## What you need
 
-- **The repository, not the release.** The wheel of `v0.1.0a2` does not have the argmax, which is
-  what makes a proof say which token the model picks. Until a later release, clone the
-  repository and build the prover as [the README](../README.md#working-in-the-repository) says:
-  Git LFS, uv and rustup.
+- **The release `v0.1.0a3` or later, or the repository.** Earlier releases do not have the
+  argmax, which is what makes a proof say which token the model picks. The release is a wheel
+  for Linux on x86-64, with the prover in it. The example and the checking tool are files of the
+  repository, and each runs by itself beside the installed package.
 - **A GPU that tinygrad supports**, or patience: writing a reply runs the integer model once for
   each token.
 - **About 25 GB of memory** to prove, and 3 GB of disk for one proof's working files.
@@ -44,6 +44,23 @@ It does not say:
   for an earlier one.
 
 ## The short way
+
+With the release, in a Python environment of your own:
+
+```bash
+pip install https://github.com/TtheBC01/tinystark/releases/download/v0.1.0a3/tinystark-0.1.0a3-py3-none-manylinux_2_34_x86_64.whl "tokenizers<1"
+```
+
+```bash
+curl -LO https://raw.githubusercontent.com/TtheBC01/tinystark/v0.1.0a3/examples/smollm2.py -LO https://raw.githubusercontent.com/TtheBC01/tinystark/v0.1.0a3/tools/smollm2_questions.txt -LO https://raw.githubusercontent.com/TtheBC01/tinystark/v0.1.0a3/tools/verify_reply.py
+```
+
+```bash
+python smollm2.py FILES "What is the capital of France?" --questions smollm2_questions.txt --draft
+```
+
+Or in a clone of the repository, with the prover built as
+[the README](../README.md#working-in-the-repository) says:
 
 ```bash
 uv run --with "tokenizers<1" examples/smollm2.py FILES "What is the capital of France?" --draft
@@ -62,8 +79,9 @@ it can go wrong.
 
 ### 1. Install
 
-Clone the repository and build the prover, as the README says. `pip install` of the release
-gives you everything on this page except the argmax.
+`pip install` the release, as above: the wheel has the package and the prover. Or clone the
+repository and build the prover, as the README says. Every `st.` call on this page is the same
+either way.
 
 ### 2. Download the model
 
@@ -198,8 +216,10 @@ pass's values takes 12 seconds, and proving about two minutes and 25 GB.
 ### 11. Check it, anywhere
 
 ```bash
-python tools/verify_reply.py commitment.json statement.json proof.bin
+python verify_reply.py commitment.json statement.json proof.bin
 ```
+
+In the repository the tool is `tools/verify_reply.py`.
 
 The example leaves the three files in `smollm2-work/model/commitment.json`,
 `smollm2-work/run/statement.json` and `smollm2-work/run/proof.bin`, and prints this command with
@@ -241,7 +261,8 @@ Said plainly, so that you do not find out the slow way:
 - **Replies are written slowly**, as above, and one that has not ended by the commitment's
   length is cut there: asked for the capital of France, the model was still listing sights at
   token 128.
-- **Not in the release.** Everything here needs the repository until the next one.
+- **The example is not in the wheel.** It and the checking tool are single files to fetch from
+  the repository, as above.
 
 ## Where the details are
 

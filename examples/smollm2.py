@@ -10,6 +10,10 @@ one it would write next there (`real.argmax`, as `Tensor.argmax`).
 
     uv run --with "tokenizers<1" examples/smollm2.py FILES "How many days are there in a week?" [--draft]
 
+With the package installed from a release there is no need for the
+repository: this file and `tools/smollm2_questions.txt` are enough, with
+``--questions`` saying where the second is.
+
 ``FILES`` is a folder with the model's `model.safetensors` and
 `tokenizer.json`, which you download from the page above: nothing here
 fetches anything, and nothing in either file is run. The `tokenizers`
@@ -503,6 +507,7 @@ def main() -> None:
     parser.add_argument("question")
     parser.add_argument("--work", default="smollm2-work", help="where the integer model and the proof are kept")
     parser.add_argument("--draft", action="store_true", help="the unreviewed-draft-1 parameters, not insecure-test")
+    parser.add_argument("--questions", default=str(QUESTIONS), help="the questions the model is quantized on, one a line")
     args = parser.parse_args()
     try:
         from tokenizers import Tokenizer
@@ -523,7 +528,7 @@ def main() -> None:
         print("reading the weights")
         model = SmolLM2(config)
         load_weights(model, read_safetensors(files / "model.safetensors"))
-        questions = QUESTIONS.read_text().splitlines()[:SAMPLES]
+        questions = Path(args.questions).read_text().splitlines()[:SAMPLES]
         print(f"the real model answers {len(questions)} questions: about 17 minutes")
         start = time.time()
         texts = real_replies(model, [ids_of(question) for question in questions])
@@ -546,8 +551,8 @@ def main() -> None:
     print("the proof is accepted:", made["the proof is accepted"])
     print("each token of the reply is the model's pick:", made["each reply token is the model's pick"])
     print()
-    print("to check it again, anywhere, from these three files alone:")
-    print(f"  python tools/verify_reply.py {made['commitment']} {made['statement']} {made['proof']}")
+    print("to check it again, anywhere, from these three files alone, with the repository's tools/verify_reply.py:")
+    print(f"  python verify_reply.py {made['commitment']} {made['statement']} {made['proof']}")
     if not (made["the proof is accepted"] and made["each reply token is the model's pick"]):
         raise SystemExit(1)
 
