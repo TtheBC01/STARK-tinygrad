@@ -1,4 +1,4 @@
-"""Quantization spec v1.
+"""Quantization spec v2.
 
 This module defines the exact integer semantics that a proof certifies. It
 holds two implementations of the same operations:
@@ -13,7 +13,11 @@ holds two implementations of the same operations:
 Values
 ------
 * Weights are int8 in [-128, 127]. Quantization is symmetric: the zero point
-  is always 0.
+  is always 0. Since v2 the weights of a dense layer or a convolution may be
+  wider: the layer has a weight width ``w`` of 8 to 16 bits, its weights are
+  integers from ``-2**(w-1)`` to ``2**(w-1) - 1``, and they have one scale,
+  as int8 weights do. Nothing else of a layer changes with it: the bound
+  below is computed from the weights as they are.
 * A tensor has a width ``b`` of 8 to 16 bits, and holds integers from
   ``-2**(b-1)`` to ``2**(b-1) - 1``. Most are int8, ``b = 8``, which is every
   tensor of spec v0. A wider one is written by a dense layer, a convolution,
@@ -98,6 +102,8 @@ model gives for the text alone.
 
 A model that uses nothing of v1, no wide tensor and no scale below zero, is
 a model of v0 and is described as one, so that its files are what they were.
+In the same way a model with no weight wider than 8 bits is a model of v1 or
+of v0, and only one that has such a weight is described as of v2.
 """
 
 from __future__ import annotations
@@ -110,9 +116,13 @@ from typing import ClassVar
 import numpy as np
 from tinygrad import Tensor, dtypes
 
+#: What a model with a wide tensor, and no weight wider than 8 bits, is
+#: described as.
 SPEC_ID = "tinystark-quant-v1"
 #: What a model that uses nothing of v1 is described as.
 SPEC_ID_V0 = "tinystark-quant-v0"
+#: What a model with a weight wider than 8 bits is described as.
+SPEC_ID_V2 = "tinystark-quant-v2"
 
 INT8_MIN = -128
 INT8_MAX = 127
@@ -205,7 +215,7 @@ class AccumulatorBound:
 
 
 def accumulator_bound(
-    weight: np.ndarray, bias: np.ndarray, shift: int, input_bits: int = 8
+    weight: np.ndarray, bias: np.ndarray, shift: int, input_bits: int = 8, weight_bits: int = 8
 ) -> AccumulatorBound:
     """Computes the layer's static bounds, or raises if it cannot be proved.
 
@@ -217,9 +227,10 @@ def accumulator_bound(
     unless ``B_q + s <= 30``.
 
     Weights are public and fixed, so the bound uses them instead of assuming
-    every weight is extreme.
+    every weight is extreme. That is also all a weight's width changes: a
+    wider weight is a larger number in the same sum.
     """
-    _check_weight_bias(weight, bias)
+    _check_weight_bias(weight, bias, weight_bits)
     _check_shift(shift)
     abs_w = np.abs(weight.astype(np.int64)).sum(axis=1)
     abs_b = np.abs(bias.astype(np.int64))
@@ -253,7 +264,8 @@ class LinearParams:
     """One linear layer. Construction fails if the layer violates the spec, so
     every instance is safe to run in int32 and to prove in a 31-bit field."""
 
-    #: int8, shape (n_out, n_in).
+    #: Integers of ``weight_bits`` bits, held as int8 or int16, shape
+    #: (n_out, n_in).
     weight: np.ndarray
     #: int32, shape (n_out,), at scale f_w + f_x.
     bias: np.ndarray
@@ -262,12 +274,17 @@ class LinearParams:
     #: The widths of what it reads and of what it writes.
     input_bits: int = 8
     bits: int = 8
+    #: The width of its weights: 8 for int8, more since v2.
+    weight_bits: int = 8
     bound: AccumulatorBound = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "input_bits", check_bits(self.input_bits, "an input's width"))
         object.__setattr__(self, "bits", check_bits(self.bits, "an output's width"))
-        bound = accumulator_bound(self.weight, self.bias, self.shift, self.input_bits)
+        object.__setattr__(self, "weight_bits", check_bits(self.weight_bits, "a weight's width"))
+        bound = accumulator_bound(
+            self.weight, self.bias, self.shift, self.input_bits, self.weight_bits
+        )
         object.__setattr__(self, "bound", bound)
 
     @property
@@ -309,7 +326,8 @@ class ConvParams:
     input channel.
     """
 
-    #: int8, shape (c_out, c_in / groups, kernel height, kernel width).
+    #: Integers of ``weight_bits`` bits, held as int8 or int16, shape
+    #: (c_out, c_in / groups, kernel height, kernel width).
     weight: np.ndarray
     #: int32, shape (c_out,), at scale f_w + f_x.
     bias: np.ndarray
@@ -323,12 +341,19 @@ class ConvParams:
     #: The widths of what it reads and of what it writes.
     input_bits: int = 8
     bits: int = 8
+    #: The width of its weights: 8 for int8, more since v2.
+    weight_bits: int = 8
     bound: AccumulatorBound = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
         weight = self.weight
-        if not isinstance(weight, np.ndarray) or weight.dtype != np.int8 or weight.ndim != 4:
-            raise QuantError("a convolution's weight must be a 4-D int8 numpy array")
+        object.__setattr__(self, "weight_bits", check_bits(self.weight_bits, "a weight's width"))
+        kind = numpy_dtype(self.weight_bits)
+        if not isinstance(weight, np.ndarray) or weight.dtype != kind or weight.ndim != 4:
+            raise QuantError(
+                f"a convolution's weight of {self.weight_bits} bits must be a 4-D "
+                f"{np.dtype(kind).name} numpy array"
+            )
         if 0 in weight.shape:
             raise QuantError("a convolution's weight must have no empty dimension")
         groups = self.groups
@@ -343,7 +368,9 @@ class ConvParams:
         object.__setattr__(self, "padding", _pair(self.padding, "padding", 0))
         object.__setattr__(self, "input_bits", check_bits(self.input_bits, "an input's width"))
         object.__setattr__(self, "bits", check_bits(self.bits, "an output's width"))
-        bound = accumulator_bound(self.matrix, self.bias, self.shift, self.input_bits)
+        bound = accumulator_bound(
+            self.matrix, self.bias, self.shift, self.input_bits, self.weight_bits
+        )
         object.__setattr__(self, "bound", bound)
 
     @property
@@ -1318,11 +1345,21 @@ def _check_shift(shift: int) -> None:
         raise QuantError(f"shift must be an integer of at least 1, got {shift!r}")
 
 
-def _check_weight_bias(weight: np.ndarray, bias: np.ndarray) -> None:
-    if not isinstance(weight, np.ndarray) or weight.dtype != np.int8 or weight.ndim != 2:
-        raise QuantError("weight must be a 2-D int8 numpy array of shape (n_out, n_in)")
+def _check_weight_bias(weight: np.ndarray, bias: np.ndarray, weight_bits: int = 8) -> None:
+    """Weights of ``weight_bits`` bits are held as `numpy_dtype` holds a
+    tensor of that width, int8 or int16, and every one is within the width:
+    an int16 array says nothing by itself of a width of 9 to 15."""
+    kind = numpy_dtype(check_bits(weight_bits, "a weight's width"))
+    if not isinstance(weight, np.ndarray) or weight.dtype != kind or weight.ndim != 2:
+        raise QuantError(
+            f"weight of {weight_bits} bits must be a 2-D {np.dtype(kind).name} numpy array of "
+            "shape (n_out, n_in)"
+        )
     if weight.shape[0] == 0 or weight.shape[1] == 0:
         raise QuantError("weight must have at least one row and one column")
+    low, high = int_range(weight_bits)
+    if weight.min() < low or weight.max() > high:
+        raise QuantError(f"a weight is outside its width of {weight_bits} bits, {low} to {high}")
     if not isinstance(bias, np.ndarray) or bias.dtype != np.int32 or bias.shape != weight.shape[:1]:
         raise QuantError("bias must be an int32 numpy array of shape (n_out,)")
 

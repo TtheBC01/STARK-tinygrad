@@ -100,6 +100,8 @@ DEFAULT_PERCENTILE = 99.9
 LEAST_ERROR = "least error"
 #: How many scales are tried for it, from the one that holds every value.
 ERROR_SCALES = 6
+#: How many rows are stacked in one kernel: `_stacked`.
+STACK_ROWS = 64
 #: How far the recorded model may be from the original, as a share of how much
 #: an output varies over the samples. An offset that all samples have does not
 #: make a difference smaller, so it is left out.
@@ -149,6 +151,8 @@ class TensorReport:
     magnitude: float
     #: The output's width: 8 for int8, more for a wide tensor.
     bits: int = 8
+    #: The width of the layer's weights: 8 for int8, more for wide weights.
+    weight_bits: int = 8
 
 
 def _method(percentile: float | str) -> str:
@@ -205,7 +209,7 @@ class Quantized:
         if list(self.scales) != list(self.description.shapes):
             raise QuantError("there must be one scale for each tensor of the model, in order")
         # A scale below 0 is of spec v1, as a wide tensor is.
-        lowest = quant.MIN_SCALE if self.description.spec_id == quant.SPEC_ID else 0
+        lowest = quant.MIN_SCALE if max(self.description.bits.values()) > 8 else 0
         for name, f in self.scales.items():
             if not isinstance(f, int) or isinstance(f, bool) or f < lowest:
                 what = "a non-negative integer" if lowest == 0 else f"an integer of at least {lowest}"
@@ -260,7 +264,8 @@ class Quantized:
         # A width is written only where it is not int8, so that the file of a
         # model of v0 is what it was.
         report["tensors"] = [
-            {k: v for k, v in t.items() if (k, v) != ("bits", 8)} for t in report["tensors"]
+            {k: v for k, v in t.items() if (k, v) not in (("bits", 8), ("weight_bits", 8))}
+            for t in report["tensors"]
         ]
         contents = {
             "schema_version": QUANTIZED_SCHEMA_VERSION,
@@ -437,6 +442,24 @@ def _errors(value: Tensor, scales: Tensor, bits: int = 8, live: Tensor | None = 
     return (held - value).square().sum(axis=1)
 
 
+def _stacked(rows: Sequence[Tensor]) -> Tensor:
+    """``Tensor.stack(*rows)``, realized, a group of rows at a time.
+
+    tinygrad makes one kernel of a stack, and what it takes to lower a
+    kernel that joins n tensors grows much faster than n: on CUDA at the pin,
+    250 small rows took 8 seconds and 0.4 GB, and 500 took 103 seconds and
+    25 GB. A language model of a thousand operations has two thousand rows.
+    In groups of 64 those take 5 seconds and 0.3 GB.
+    """
+    if len(rows) <= STACK_ROWS:
+        return Tensor.stack(*rows).realize()
+    groups = [
+        Tensor.stack(*rows[start : start + STACK_ROWS]).realize()
+        for start in range(0, len(rows), STACK_ROWS)
+    ]
+    return Tensor.cat(*groups).realize()
+
+
 def _least_error_sizes(
     ops: list[RealOp],
     samples: np.ndarray,
@@ -483,7 +506,7 @@ def _least_error_sizes(
             for op, pair, powers, bits in zip(ops, real.run_ops(ops, x, found), tried, widths[1:])
             for value, scales in zip(pair, powers)
         ]
-        return Tensor.stack(*rows).realize()
+        return _stacked(rows)
 
     run = Batched(errors, batch, before, lengths)
     total = np.zeros((2 * len(ops), ERROR_SCALES))
@@ -589,13 +612,74 @@ def _table(
 WIDE_READER_BITS = 28
 
 
+#: Where weights wider than int8 are asked for, a layer that reads a wide
+#: tensor shares one bound between its weights and its input. Its input is
+#: made no narrower than this for the weights' sake: the weights are then as
+#: wide as that leaves room for. On SmolLM2 the integer model scored the
+#: same, within what one measurement shows, at 10, 12 and 14
+#: (`docs/LANGUAGE_MODEL_ACCURACY.md`, step 2); 12 is the middle of them.
+WIDE_WEIGHT_INPUT_BITS = 12
+
+
 #: A softmax's values, as `_widths` and `_reader_bits` name what reads them.
 VALUES = 1
 
 
-def _reader_bits(op: RealOp, max_bits: int, slot: int = 0, shape: tuple[int, ...] = ()) -> int:
+def _row_sum(op: RealOp, weight_bits: int, cache: dict) -> int:
+    """The largest sum of sizes of a row of ``op``'s weights, as integers of
+    ``weight_bits`` bits at their scale: what an accumulator's bound is
+    made of. ``cache`` keeps it, since a large layer is asked more than once."""
+    key = (id(op), weight_bits)
+    if key not in cache:
+        weight = np.asarray(op.weight, dtype=np.float64)
+        f_w = ptq.scale_for(np.abs(weight).max(), weight_bits)
+        integers = ptq.quantize_values(weight, f_w, weight_bits)
+        cache[key] = int(np.abs(integers.astype(np.int64)).reshape(len(integers), -1).sum(axis=1).max())
+    return cache[key]
+
+
+def _fits(op: RealOp, input_bits: int, weight_bits: int, cache: dict) -> bool:
+    """Whether the accumulator of ``op``, reading ``input_bits`` bits with
+    weights of ``weight_bits``, stays below two to `WIDE_READER_BITS`."""
+    return quant.abs_max(input_bits) * _row_sum(op, weight_bits, cache) < 1 << WIDE_READER_BITS
+
+
+def _exact_in_int8(op: RealOp, cache: dict) -> bool:
+    """Whether int8 already holds every weight of ``op`` exactly, as it does
+    a convolution that only multiplies by a power of two. Wider weights
+    would then be the same numbers with a longer shift."""
+    key = (id(op), "exact")
+    if key not in cache:
+        weight = np.asarray(op.weight, dtype=np.float64)
+        scaled = weight * 2.0 ** ptq.scale_for(np.abs(weight).max())
+        cache[key] = bool(np.array_equal(scaled, np.rint(scaled)))
+    return cache[key]
+
+
+def _weight_bits(op: RealOp, input_bits: int, weight_bits: int, cache: dict) -> int:
+    """The width of ``op``'s weights where it reads ``input_bits`` bits: the
+    widest of up to ``weight_bits`` that its bound has room for, and int8
+    where int8 loses nothing."""
+    if weight_bits == 8 or _exact_in_int8(op, cache):
+        return 8
+    for bits in range(weight_bits, 8, -1):
+        if _fits(op, input_bits, bits, cache):
+            return bits
+    return 8
+
+
+def _reader_bits(
+    op: RealOp,
+    max_bits: int,
+    slot: int = 0,
+    shape: tuple[int, ...] = (),
+    weight_bits: int = 8,
+    cache: dict | None = None,
+) -> int:
     """The widest tensor of at most ``max_bits`` bits that ``op`` can read as
-    its input ``slot``, a tensor of ``shape``."""
+    its input ``slot``, a tensor of ``shape``. A convolution or dense layer
+    whose weights may have ``weight_bits`` bits gives some of its input's
+    width up for them, down to `WIDE_WEIGHT_INPUT_BITS`."""
     if op.kind == ADD:
         return max_bits
     if op.kind == ROTARY:
@@ -631,18 +715,21 @@ def _reader_bits(op: RealOp, max_bits: int, slot: int = 0, shape: tuple[int, ...
                 continue
         return 8
     if op.kind in (CONV2D, LINEAR):
-        weight = np.asarray(op.weight, dtype=np.float64)
-        integers = ptq.quantize_values(weight, ptq.scale_for(np.abs(weight).max()))
-        rows = int(np.abs(integers.astype(np.int64)).reshape(len(integers), -1).sum(axis=1).max())
-        for bits in range(max_bits, 8, -1):
-            if quant.abs_max(bits) * rows < 1 << WIDE_READER_BITS:
+        cache = {} if cache is None else cache
+        widest = 8 if weight_bits == 8 or _exact_in_int8(op, cache) else weight_bits
+        least = min(max_bits, WIDE_WEIGHT_INPUT_BITS)
+        for weights in range(widest, 7, -1):
+            # The widest input these weights leave room for.
+            bits = next((b for b in range(max_bits, 8, -1) if _fits(op, b, weights, cache)), 8)
+            if weights == 8 or bits >= least:
                 return bits
-        return 8
     # A join or a part copies; anything else reads int8 alone.
     return max_bits if op.kind in (CONCAT, TAKE) else 8
 
 
-def _widths(ops: list[RealOp], max_bits: int, wide_reads: int | None = None) -> list[int]:
+def _widths(
+    ops: list[RealOp], max_bits: int, wide_reads: int | None = None, weight_bits: int = 8
+) -> list[int]:
     """The width of each tensor of the real model, the input first.
 
     A tensor is wide where it has no activation and is written by an add, by
@@ -656,11 +743,16 @@ def _widths(ops: list[RealOp], max_bits: int, wide_reads: int | None = None) -> 
     or without an activation, where everything that reads it is a rotary, a
     product, or a softmax as its values: up to ``wide_reads`` bits. A
     softmax's average is then as wide as its values.
+
+    With ``weight_bits`` above 8, a tensor that a convolution or dense layer
+    reads may be narrower than it would be, to leave room for wider weights:
+    see `_reader_bits`.
     """
     n = len(ops)
     widths = [8] * (n + 1)
     if max_bits == 8:
         return widths
+    rows: dict = {}
     readers: list[list[tuple[RealOp, int]]] = [[] for _ in range(n + 1)]
     for op in ops:
         for slot, t in enumerate(op.inputs):
@@ -694,7 +786,8 @@ def _widths(ops: list[RealOp], max_bits: int, wide_reads: int | None = None) -> 
         for t in range(n + 1):
             shape = ops[t - 1].shape if t > 0 else ()
             allowed = min(
-                [widths[t]] + [_reader_bits(op, max_bits, slot, shape) for op, slot in readers[t]]
+                [widths[t]]
+                + [_reader_bits(op, max_bits, slot, shape, weight_bits, rows) for op, slot in readers[t]]
             )
             for a, b in tied:
                 if t in (a, b):
@@ -719,6 +812,7 @@ class _Choice:
     #: scale; see `_convert`.
     rows: bool = False
     bits: int = 8
+    weight_bits: int = 8
 
 
 class _Conversion:
@@ -731,8 +825,12 @@ class _Conversion:
         input_scale: int,
         widths: Sequence[int] | None = None,
         lowest: int = 0,
+        weight_bits: int = 8,
     ) -> None:
         self.ops = ops
+        #: The widest a layer's weights may be, and what `_row_sum` keeps.
+        self.weight_bits = weight_bits
+        self.rows: dict = {}
         self.shapes = [tuple(input_shape)] + [op.shape for op in ops]
         #: The width each tensor of the real model is to have, and the lowest
         #: scale any may.
@@ -799,8 +897,9 @@ def _choose(
     input_scale: int,
     widths: Sequence[int] | None = None,
     lowest: int = 0,
+    weight_bits: int = 8,
 ) -> _Conversion:
-    c = _Conversion(ops, input_shape, input_scale, widths, lowest)
+    c = _Conversion(ops, input_shape, input_scale, widths, lowest, weight_bits)
     for k, (op, (size, size_out)) in enumerate(zip(ops, sizes)):
         try:
             _convert(c, op, size, size_out)
@@ -819,18 +918,30 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
     bits, lowest = c.widths[len(c.place)], c.lowest
     f_x = given[0] if given else 0
     f_w, shift, table = None, 0, None
+    weight_bits = 8
     if op.kind in (CONV2D, LINEAR):
-        q = ptq.quantize_layer(op.weight, op.bias, f_x, size, bits, lowest)
+        # The widest weights the bound has room for. The estimate leaves out
+        # the bias and the rescale's rounding, so where the spec's own bound
+        # then refuses the layer, the next width down is tried.
+        weight_bits = _weight_bits(op, read[0], c.weight_bits, c.rows)
+        while True:
+            try:
+                q = ptq.quantize_layer(op.weight, op.bias, f_x, size, bits, lowest, weight_bits)
+                widths = dict(input_bits=read[0], bits=bits, weight_bits=weight_bits)
+                if op.kind == LINEAR:
+                    params = LinearParams(q.weight, q.bias, q.shift, **widths)
+                else:
+                    params = ConvParams(
+                        q.weight, q.bias, q.shift, op.stride, op.padding, op.groups, **widths
+                    )
+                break
+            except QuantError:
+                if weight_bits == 8:
+                    raise
+                weight_bits -= 1
         f_w, shift, f_pre = q.f_w, q.shift, q.f_y
         table, f_y = _table(op, f_pre, size_out, lowest, bits)
-        widths = dict(input_bits=read[0], bits=bits)
-        if op.kind == LINEAR:
-            layer = DenseLayer(LinearParams(q.weight, q.bias, q.shift, **widths), table)
-        else:
-            params = ConvParams(
-                q.weight, q.bias, q.shift, op.stride, op.padding, op.groups, **widths
-            )
-            layer = ConvLayer(params, table)
+        layer = DenseLayer(params, table) if op.kind == LINEAR else ConvLayer(params, table)
     elif op.kind == ADD:
         f_pre = ptq.scale_for(size, bits, lowest)
         input_shifts, shift = ptq.add_shifts(*given, f_pre, lowest)
@@ -919,7 +1030,7 @@ def _convert(c: _Conversion, op: RealOp, size: float, size_out: float) -> None:
         # A copy is as wide as what it copies.
         bits = c.bits[inputs[0]]
     c.place.append(c.step(layer, inputs, f_y, bits))
-    c.choices.append(_Choice(c.place[-1], f_w, shift, f_pre, f_y, bits=bits))
+    c.choices.append(_Choice(c.place[-1], f_w, shift, f_pre, f_y, bits=bits, weight_bits=weight_bits))
 
 
 # --------------------------------------------------------------------------
@@ -988,6 +1099,7 @@ def _compare(ops, run, converted, sizes, samples, device, lengths=None) -> tuple
             error=float(np.sqrt(squares[k] / counts[k])),
             magnitude=float(np.sqrt(magnitudes[k] / counts[k])),
             bits=choice.bits,
+            weight_bits=choice.weight_bits,
         )
         for k, (op, choice, (size, _)) in enumerate(zip(ops, choices, sizes))
     )
@@ -1065,6 +1177,7 @@ def quantize(
     channel_numbers: int = 1,
     max_bits: int = 8,
     wide_reads: int | None = None,
+    weight_bits: int = 8,
     batch: int = 100,
     device: str | None = None,
 ) -> Quantized:
@@ -1099,8 +1212,19 @@ def quantize(
     wide is every add's output, what a convolution or dense layer writes into
     an add, and a gated product, where none has an activation, each as wide
     as the layers that read it allow: see `_widths`. A scale may then be
-    below 0. The weights stay int8, and so do every other tensor and the
-    model's input and output. It cannot be given with ``channel_numbers``.
+    below 0. The weights stay int8 unless ``weight_bits`` says otherwise, and
+    so do every other tensor and the model's input and output. It cannot be
+    given with ``channel_numbers``.
+
+    ``weight_bits`` above 8 is of quantization spec v2: the weights of each
+    convolution and dense layer are integers of up to that many bits, still
+    at one scale for the layer. It suits a model whose weights have a few
+    large values and many small ones, which int8 at one scale leaves two or
+    three bits. Each layer gets the widest weights its bound has room for,
+    and one that int8 already holds exactly keeps int8. A layer that reads a
+    wide tensor shares its bound between the two: with ``max_bits`` above 8
+    its input may be made narrower for the weights' sake, down to 12 bits.
+    See `docs/LANGUAGE_MODEL_ACCURACY.md`.
 
     ``wide_reads``, with ``max_bits`` above 8, widens what reads a layer
     normalization in a transformer block as well: what a convolution or dense
@@ -1138,6 +1262,7 @@ def quantize(
     if not isinstance(channel_numbers, int) or isinstance(channel_numbers, bool) or channel_numbers < 1:
         raise QuantError(f"channel_numbers must be a positive integer, got {channel_numbers!r}")
     max_bits = quant.check_bits(max_bits, "max_bits")
+    weight_bits = quant.check_bits(weight_bits, "weight_bits")
     if max_bits > 8 and channel_numbers > 1:
         raise QuantError(
             "channel_numbers and max_bits are two ways of holding a residual stream; give one"
@@ -1189,7 +1314,7 @@ def quantize(
         # It must still be the same model.
         _check_record(run(samples[:batch], device)[-1][1].numpy(), output.numpy())
 
-    widths = _widths(ops, max_bits, wide_reads)
+    widths = _widths(ops, max_bits, wide_reads, weight_bits)
     numbers = [p for p in percentiles if p != LEAST_ERROR]
     if LEAST_ERROR in percentiles and 100.0 not in numbers:
         numbers.append(100.0)
@@ -1201,7 +1326,7 @@ def quantize(
     shape = tuple(samples.shape[1:])
     best, best_score, scores = None, None, {}
     for p in percentiles:
-        converted = _choose(ops, sizes[p], shape, input_scale, widths, lowest)
+        converted = _choose(ops, sizes[p], shape, input_scale, widths, lowest, weight_bits)
         description = export(
             model_from_steps(converted.steps), shape, vocab=vocab, device=device, pad=pad
         )

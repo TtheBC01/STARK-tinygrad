@@ -3,7 +3,8 @@
 A trained model has real weights. The spec has int8 weights, int8
 activations or wider ones, and power-of-two scales: a tensor's real value is
 its integer times ``2**-f``. By default every tensor is int8 and every scale
-at least 0, as in spec v0; a wider tensor, or a scale below 0, is asked for. The functions here choose those scales and round a layer's
+at least 0, as in spec v0; a wider tensor, or a scale below 0, is asked for,
+and so are weights wider than int8. The functions here choose those scales and round a layer's
 weights to them. They are the simplest thing that fits the spec: one scale
 for each tensor, picked from a largest magnitude, and rounding to nearest.
 
@@ -82,7 +83,7 @@ def dequantize(values: np.ndarray, f: int) -> np.ndarray:
 class QuantizedLayer:
     """One dense layer or convolution, quantized."""
 
-    #: int8, in the shape of the real weight.
+    #: Integers of ``weight_bits`` bits, in the shape of the real weight.
     weight: np.ndarray
     #: int32, at scale ``f_w + f_x``.
     bias: np.ndarray
@@ -91,6 +92,8 @@ class QuantizedLayer:
     #: The scales of the weight and of the output.
     f_w: int
     f_y: int
+    #: The width of the weights: 8 for int8.
+    weight_bits: int = 8
 
 
 def quantize_layer(
@@ -100,9 +103,10 @@ def quantize_layer(
     output_max_abs: float,
     bits: int = 8,
     lowest: int = 0,
+    weight_bits: int = 8,
 ) -> QuantizedLayer:
     """Quantizes a layer that reads a tensor at scale ``f_x``, and writes
-    one of ``bits`` bits.
+    one of ``bits`` bits, to weights of ``weight_bits`` bits.
 
     The weight's scale is the largest that holds its largest magnitude. The
     output's scale is the largest that holds ``output_max_abs``, the largest
@@ -120,7 +124,7 @@ def quantize_layer(
         raise QuantError(f"f_x must be an integer of at least {lowest}, got {f_x!r}")
     if weight.size == 0 or bias.shape != (weight.shape[0],):
         raise QuantError("a layer has a weight and one bias for each of its rows")
-    f_w = scale_for(np.abs(weight).max())
+    f_w = scale_for(np.abs(weight).max(), weight_bits)
     if f_w + f_x - 1 < lowest:
         raise QuantError(
             f"the weight and the input are at scales {f_w} and {f_x}, which leaves no shift to "
@@ -131,11 +135,12 @@ def quantize_layer(
     if not np.isfinite(scaled_bias).all() or np.abs(scaled_bias).max(initial=0) >= 2**31:
         raise QuantError("a bias does not fit int32 at the accumulator's scale")
     return QuantizedLayer(
-        weight=quantize_values(weight, f_w),
+        weight=quantize_values(weight, f_w, weight_bits),
         bias=scaled_bias.astype(np.int32),
         shift=f_w + int(f_x) - f_y,
         f_w=f_w,
         f_y=f_y,
+        weight_bits=weight_bits,
     )
 
 

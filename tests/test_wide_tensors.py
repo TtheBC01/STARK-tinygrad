@@ -333,7 +333,9 @@ def test_a_model_with_a_wide_tensor_is_of_v1_and_says_its_widths(written):
         (lambda c: c["operations"][0].update(table=[0] * 256), "table"),
         (lambda c: c["operations"][1].pop("table"), "table"),
         (lambda c: c.update(quantization="tinystark-quant-v0"), "v0"),
-        (lambda c: c.update(quantization="tinystark-quant-v2"), "quantization"),
+        # A name that is no spec's, and v2, which is of wide weights.
+        (lambda c: c.update(quantization="tinystark-quant-v3"), "quantization"),
+        (lambda c: c.update(quantization="tinystark-quant-v2"), "wider than 8 bits"),
     ],
 )
 def test_a_files_widths_must_be_what_its_operations_read(written, change, message):

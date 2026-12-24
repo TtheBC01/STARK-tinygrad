@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! <model dir>/model.json
-//! <model dir>/weights.npz    <op>.weight        int8   (n_out, n_in)
+//! <model dir>/weights.npz    <op>.weight        int8   (n_out, n_in)      int16 where the operation has weight_bits
 //!                            <op>.bias          int32  (n_out,)
 //! <model dir>/wiring.npz     <op>.weight_index  int64  (n_out * n_in,)
 //!                            <op>.input_index   int64  (n_out * n_in,)
@@ -27,7 +27,9 @@
 //!
 //! The activation table is 256 integers in `model.json`, entry `x + 128` for
 //! input `x`. A wide tensor, of 9 to 16 bits (quantization spec v1), has
-//! `bits` in `model.json`, and what writes it has no table.
+//! `bits` in `model.json`, and what writes it has no table. A dense layer or
+//! a convolution whose weights are of 9 to 16 bits (quantization spec v2)
+//! has `weight_bits` in `model.json`.
 
 use std::fmt;
 use std::path::Path;
@@ -45,6 +47,8 @@ pub const FIELD: &str = "m31";
 pub const QUANTIZATION: &str = "tinystark-quant-v0";
 /// The spec of a model with a wide tensor.
 pub const QUANTIZATION_V1: &str = "tinystark-quant-v1";
+/// The spec of a model with a weight wider than 8 bits.
+pub const QUANTIZATION_V2: &str = "tinystark-quant-v2";
 
 /// The width of an int8 tensor, and the narrowest a tensor may have.
 pub const INT8_BITS: u32 = 8;
@@ -84,6 +88,58 @@ pub fn check_bits(what: &str, bits: u32) -> Result<(), ModelError> {
         ));
     }
     Ok(())
+}
+
+/// The weights of a dense layer or a convolution: integers of `bits` bits,
+/// from 8 to 16, each within that width. Int8 weights are of 8 bits, which
+/// is what every weight was before quantization spec v2.
+///
+/// The width changes nothing in what is proved of a layer. A weight is a
+/// field element in a column the commitment fixes, and the accumulator's
+/// bound is computed from the weights as they are. The width is what the
+/// model's files state, and what they are held to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Weights {
+    pub values: Vec<i16>,
+    pub bits: u32,
+}
+
+impl Weights {
+    /// Weights of `bits` bits. Whether each is within the width is checked
+    /// when a layer is made of them.
+    pub fn wide(values: Vec<i16>, bits: u32) -> Self {
+        Self { values, bits }
+    }
+
+    fn check(&self, name: &str) -> Result<(), ModelError> {
+        if !(INT8_BITS..=MAX_BITS).contains(&self.bits) {
+            return err(format!(
+                "{name}: weights are {INT8_BITS} to {MAX_BITS} bits wide, not {}",
+                self.bits
+            ));
+        }
+        let (low, high) = bits_range(self.bits);
+        if let Some(&w) = self
+            .values
+            .iter()
+            .find(|&&w| !(low..=high).contains(&(w as i64)))
+        {
+            return err(format!(
+                "{name}: the weight {w} is outside its width of {} bits, {low} to {high}",
+                self.bits
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl From<Vec<i8>> for Weights {
+    fn from(values: Vec<i8>) -> Self {
+        Self {
+            values: values.into_iter().map(i16::from).collect(),
+            bits: INT8_BITS,
+        }
+    }
 }
 
 /// The bounds of a tensor of `bits` bits: -2^(bits-1) and 2^(bits-1) - 1.
@@ -408,8 +464,10 @@ pub struct LinearOp {
     pub conv_groups: usize,
     pub shift: u32,
     /// Row-major, `c_out` rows of `groups / conv_groups`: for each row, the
-    /// weights of the columns of its own group.
-    pub weight: Vec<i8>,
+    /// weights of the columns of its own group. Each is within `weight_bits`.
+    pub weight: Vec<i16>,
+    /// The width of the weights: 8 for int8.
+    pub weight_bits: u32,
     /// One per row of the weight matrix.
     pub bias: Vec<i32>,
     /// `unfold[k * positions + p]`: the input element read, or -1 for
@@ -457,7 +515,7 @@ fn check_table(table: &[i8]) -> Result<(), ModelError> {
 }
 
 impl LinearOp {
-    /// A dense layer.
+    /// A dense layer of int8 weights.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &str,
@@ -471,9 +529,34 @@ impl LinearOp {
         wiring: MacWiring,
         table: Vec<i8>,
     ) -> Result<Self, ModelError> {
+        let weight = weight.into();
+        Self::new_wide(
+            name, input, output, n_in, n_out, shift, weight, bias, wiring, table,
+        )
+    }
+
+    /// A dense layer whose weights are of a stated width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_wide(
+        name: &str,
+        input: &str,
+        output: &str,
+        n_in: usize,
+        n_out: usize,
+        shift: u32,
+        weight: Weights,
+        bias: Vec<i32>,
+        wiring: MacWiring,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
         for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
             check_name(what, text)?;
         }
+        weight.check(name)?;
+        let Weights {
+            values: weight,
+            bits: weight_bits,
+        } = weight;
         if n_in == 0 || n_out == 0 {
             return err("a linear layer needs at least one input and one output");
         }
@@ -508,6 +591,7 @@ impl LinearOp {
             conv_groups: 1,
             shift,
             weight,
+            weight_bits,
             bias,
             unfold: (0..n_in as i32).collect(),
             wiring,
@@ -555,9 +639,42 @@ impl LinearOp {
         bias: Vec<i32>,
         table: Vec<i8>,
     ) -> Result<Self, ModelError> {
+        let weight = weight.into();
+        Self::grouped_conv_wide(
+            name,
+            input,
+            output,
+            shape,
+            conv_groups,
+            shift,
+            weight,
+            bias,
+            table,
+        )
+    }
+
+    /// A convolution with `conv_groups` groups whose weights are of a
+    /// stated width: [`LinearOp::grouped_conv`] otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_conv_wide(
+        name: &str,
+        input: &str,
+        output: &str,
+        shape: ConvShape,
+        conv_groups: usize,
+        shift: u32,
+        weight: Weights,
+        bias: Vec<i32>,
+        table: Vec<i8>,
+    ) -> Result<Self, ModelError> {
         for (what, text) in [("operation", name), ("tensor", input), ("tensor", output)] {
             check_name(what, text)?;
         }
+        weight.check(name)?;
+        let Weights {
+            values: weight,
+            bits: weight_bits,
+        } = weight;
         let [oh, ow] = shape.output_hw()?;
         if conv_groups == 0
             || !shape.c_in.is_multiple_of(conv_groups)
@@ -613,6 +730,7 @@ impl LinearOp {
             conv_groups,
             shift,
             weight,
+            weight_bits,
             bias,
             unfold,
             wiring: MacWiring::default(),
@@ -644,19 +762,24 @@ impl LinearOp {
 
     /// The weight in column `k` of the weight matrix and row `o` of that
     /// column's own group: every weight the column has.
-    pub fn group_weight(&self, k: usize, o: usize) -> i8 {
+    pub fn group_weight(&self, k: usize, o: usize) -> i16 {
         let (window, group) = (self.window(), self.group_of_column(k));
         self.weight[(group * self.group_outputs() + o) * window + (k - group * window)]
     }
 
     /// The weight in row `o`, column `k` of the whole weight matrix, which
     /// is zero outside the row's own group.
-    pub fn weight_at(&self, o: usize, k: usize) -> i8 {
+    pub fn weight_at(&self, o: usize, k: usize) -> i16 {
         let group = self.group_of_column(k);
         match o / self.group_outputs() == group {
             true => self.weight[o * self.window() + (k - group * self.window())],
             false => 0,
         }
+    }
+
+    /// The weights with their width, as a layer is made of them.
+    pub fn weights(&self) -> Weights {
+        Weights::wide(self.weight.clone(), self.weight_bits)
     }
 
     /// The bias of output element `j`.
@@ -2608,9 +2731,10 @@ fn check_name(what: &str, name: &str) -> Result<(), ModelError> {
 ///
 /// `A = 128 * sum|w| + |b|` bounds `|acc|`; `T = A + 2^(s-1)`;
 /// `Q = ceil(T / 2^s)` bounds `|q|`; `B_q = bit_length(Q) + 1`. The layer is
-/// refused unless `B_q + s <= 30`.
+/// refused unless `B_q + s <= 30`. The weights are taken as they are, so a
+/// wider weight is a larger number in the same sum.
 pub fn accumulator_bound(
-    weight: &[i8],
+    weight: &[i16],
     bias: &[i32],
     n_in: usize,
     shift: u32,
@@ -2621,7 +2745,7 @@ pub fn accumulator_bound(
 /// [`accumulator_bound`] for an input of `input_bits` bits: `2^(b-1)` in
 /// place of 128.
 pub fn accumulator_bound_of(
-    weight: &[i8],
+    weight: &[i16],
     bias: &[i32],
     n_in: usize,
     shift: u32,
@@ -2996,11 +3120,21 @@ impl Model {
         self.tensor_bits.iter().any(|&bits| bits > INT8_BITS)
     }
 
-    /// The quantization spec the model is of.
+    /// Whether a layer's weights are wider than 8 bits, which makes the
+    /// model one of spec v2.
+    pub fn has_wide_weights(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, Op::Linear(layer) if layer.weight_bits > INT8_BITS))
+    }
+
+    /// The quantization spec the model is of: v2 with a weight wider than 8
+    /// bits; without one, v1 with a wide tensor and v0 with none.
     pub fn quantization(&self) -> &'static str {
-        match self.is_wide() {
-            true => QUANTIZATION_V1,
-            false => QUANTIZATION,
+        match (self.has_wide_weights(), self.is_wide()) {
+            (true, _) => QUANTIZATION_V2,
+            (false, true) => QUANTIZATION_V1,
+            (false, false) => QUANTIZATION,
         }
     }
 
@@ -3303,6 +3437,9 @@ enum OperationJson {
         input: String,
         output: String,
         shift: u32,
+        /// The width of the weights, where they are wider than int8.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight_bits: Option<u32>,
         #[serde(default)]
         table: Option<Vec<i64>>,
     },
@@ -3311,6 +3448,9 @@ enum OperationJson {
         input: String,
         output: String,
         shift: u32,
+        /// The width of the weights, where they are wider than int8.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight_bits: Option<u32>,
         #[serde(default)]
         table: Option<Vec<i64>>,
         kernel: [usize; 2],
@@ -3506,14 +3646,39 @@ impl Model {
                 ));
             }
         }
-        if ![QUANTIZATION, QUANTIZATION_V1].contains(&json.quantization.as_str()) {
+        if ![QUANTIZATION, QUANTIZATION_V1, QUANTIZATION_V2].contains(&json.quantization.as_str()) {
             return err(format!(
-                "model.json has quantization {:?}, this prover reads {QUANTIZATION:?} and \
-                 {QUANTIZATION_V1:?}",
+                "model.json has quantization {:?}, this prover reads {QUANTIZATION:?}, \
+                 {QUANTIZATION_V1:?} and {QUANTIZATION_V2:?}",
                 json.quantization
             ));
         }
-        let v1 = json.quantization == QUANTIZATION_V1;
+        // A model of v2 may have what one of v1 has: wide tensors, and
+        // scales below zero.
+        let v2 = json.quantization == QUANTIZATION_V2;
+        let v1 = v2 || json.quantization == QUANTIZATION_V1;
+        // The width of a layer's weights, as its operation states it: 8
+        // where it says nothing, and 9 to 16 where it does, in a model of v2.
+        let stated_weight_bits = |name: &str, bits: Option<u32>| -> Result<u32, ModelError> {
+            match bits {
+                None => Ok(INT8_BITS),
+                Some(_) if !v2 => err(format!(
+                    "{name}: weights wider than 8 bits are of {QUANTIZATION_V2:?}, and the model \
+                     is of {:?}",
+                    json.quantization
+                )),
+                Some(bits) if !(INT8_BITS + 1..=MAX_BITS).contains(&bits) => err(format!(
+                    "{name}: weight_bits is {} to {MAX_BITS}, not {bits}; int8 weights have none",
+                    INT8_BITS + 1
+                )),
+                Some(bits) => Ok(bits),
+            }
+        };
+        // How weights of a width are held in `weights.npz`.
+        let weight_dtype = |bits: u32| match bits {
+            INT8_BITS => DType::I8,
+            _ => DType::I16,
+        };
         for tensor in &json.tensors {
             let name = &tensor.name;
             match tensor.bits {
@@ -3636,9 +3801,11 @@ impl Model {
                     input,
                     output,
                     shift,
+                    weight_bits,
                     table,
                 } => {
-                    let weight = weights.array(&key("weight"), DType::I8)?;
+                    let weight_bits = stated_weight_bits(name, *weight_bits)?;
+                    let weight = weights.array(&key("weight"), weight_dtype(weight_bits))?;
                     let [n_out, n_in] = weight.shape[..] else {
                         return err(format!("{name}: weight must have shape (n_out, n_in)"));
                     };
@@ -3677,14 +3844,19 @@ impl Model {
                         .collect::<Result<Vec<bool>, _>>()?;
 
                     ops.push(
-                        LinearOp::new(
+                        LinearOp::new_wide(
                             name,
                             input,
                             output,
                             n_in,
                             n_out,
                             *shift,
-                            weight.data.iter().map(|&v| v as i8).collect(),
+                            // The array's type holds each value in an i16;
+                            // the layer checks each against its width.
+                            Weights::wide(
+                                weight.data.iter().map(|&v| v as i16).collect(),
+                                weight_bits,
+                            ),
                             bias.data.iter().map(|&v| v as i32).collect(),
                             MacWiring {
                                 weight_index,
@@ -3703,6 +3875,7 @@ impl Model {
                     input,
                     output,
                     shift,
+                    weight_bits,
                     table,
                     kernel,
                     stride,
@@ -3714,7 +3887,8 @@ impl Model {
                             "{name}: a convolution reads a (channels, height, width) tensor"
                         ));
                     };
-                    let weight = weights.array(&key("weight"), DType::I8)?;
+                    let weight_bits = stated_weight_bits(name, *weight_bits)?;
+                    let weight = weights.array(&key("weight"), weight_dtype(weight_bits))?;
                     let [c_out, weight_c_in, kh, kw] = weight.shape[..] else {
                         return err(format!(
                             "{name}: weight must have shape (c_out, c_in, kernel height, \
@@ -3743,14 +3917,14 @@ impl Model {
                         padding: *padding,
                     };
                     let [oh, ow] = shape.output_hw()?;
-                    let conv = LinearOp::grouped_conv(
+                    let conv = LinearOp::grouped_conv_wide(
                         name,
                         input,
                         output,
                         shape,
                         *groups,
                         *shift,
-                        weight.data.iter().map(|&v| v as i8).collect(),
+                        Weights::wide(weight.data.iter().map(|&v| v as i16).collect(), weight_bits),
                         bias.data.iter().map(|&v| v as i32).collect(),
                         table_for(name, table, bits_of(output))?,
                     )?
@@ -4188,9 +4362,15 @@ impl Model {
         }
         if json.quantization != model.quantization() {
             return err(format!(
-                "model.json has quantization {:?}, and a model {} wide tensors is of {:?}",
+                "model.json has quantization {:?}, and a model {} wide tensors and {} a weight \
+                 wider than 8 bits is of {:?}",
                 json.quantization,
                 if model.is_wide() { "with" } else { "without" },
+                if model.has_wide_weights() {
+                    "with"
+                } else {
+                    "without"
+                },
                 model.quantization()
             ));
         }
@@ -4834,6 +5014,105 @@ mod tests {
         let accepted = op(32767, 1, 4, -128, 0).unwrap();
         assert_eq!(accepted.bound.q_bits + 4, 30);
         assert!(op(32768, 1, 4, -128, 0).is_err());
+    }
+
+    // ---- weights wider than int8: quantization spec v2 --------------------
+
+    /// A dense layer of `n_in` weights `w`, stated to be of `bits` bits.
+    fn wide_op(n_in: usize, shift: u32, w: i16, bits: u32) -> Result<LinearOp, ModelError> {
+        LinearOp::new_wide(
+            "fc",
+            "x",
+            "y",
+            n_in,
+            1,
+            shift,
+            Weights::wide(vec![w; n_in], bits),
+            vec![0],
+            MacWiring::dense(n_in, 1),
+            relu_table(),
+        )
+    }
+
+    #[test]
+    fn weights_are_within_the_width_they_state() {
+        // Both ends of 12 bits are weights of 12 bits.
+        for w in [2047, -2048] {
+            assert_eq!(wide_op(4, 13, w, 12).unwrap().weight_bits, 12);
+        }
+        // One past either end is not, though an i16 holds it.
+        for w in [2048, -2049] {
+            let refused = wide_op(4, 13, w, 12).unwrap_err().0;
+            assert!(
+                refused.contains("outside its width of 12 bits"),
+                "{refused}"
+            );
+        }
+        // The same weights are of 13 bits.
+        wide_op(4, 14, 2048, 13).unwrap();
+        // And int8's ends hold for a layer stated to be of 8.
+        for w in [128, -129] {
+            let refused = wide_op(4, 13, w, 8).unwrap_err().0;
+            assert!(refused.contains("outside its width of 8 bits"), "{refused}");
+        }
+        // A width is 8 to 16 bits.
+        for bits in [0, 7, 17, 32] {
+            let refused = wide_op(4, 13, 1, bits).unwrap_err().0;
+            assert!(refused.contains("8 to 16 bits wide"), "{refused}");
+        }
+        // A convolution is held to its width too.
+        let shape = ConvShape {
+            c_in: 1,
+            h: 2,
+            w: 2,
+            c_out: 1,
+            kernel: [1, 1],
+            stride: [1, 1],
+            padding: [0, 0],
+        };
+        let conv = |w: i16| {
+            let weight = Weights::wide(vec![w], 12);
+            LinearOp::grouped_conv_wide("c", "x", "y", shape, 1, 13, weight, vec![0], relu_table())
+        };
+        assert_eq!(conv(-2048).unwrap().weight_bits, 12);
+        assert!(conv(2048).unwrap_err().0.contains("outside its width"));
+        // A layer made of int8 weights is one of 8 bits, with those weights.
+        let narrow = op(3, 2, 5, -128, 7).unwrap();
+        assert_eq!(narrow.weight_bits, 8);
+        assert_eq!(narrow.weights(), Weights::from(vec![-128i8; 6]));
+    }
+
+    #[test]
+    fn the_bound_takes_wide_weights_as_they_are() {
+        // 128 * (2047 + 2047): the int8 formula with larger numbers.
+        let layer = wide_op(2, 13, 2047, 12).unwrap();
+        assert_eq!(layer.bound.abs_acc, 128 * 2 * 2047);
+        // Weights and input share the one bound. 32 weights of 2,047 read
+        // int8, 2^23, and not 16 bits, 2^31.
+        let layer = wide_op(32, 20, 2047, 12).unwrap();
+        assert!(layer.with_widths(16, 8).is_err());
+        // The same layer in int8 has room for that input: 2^27.
+        op(32, 1, 20, 127, 0).unwrap().with_widths(16, 8).unwrap();
+        // The limit is where it was, counted in what the weights add up to:
+        // 127 weights of -32768 at shift 4, as 32767 of -128.
+        let accepted = wide_op(127, 4, -32768, 16).unwrap();
+        assert_eq!(accepted.bound.q_bits + 4, 30);
+        assert!(wide_op(128, 4, -32768, 16).is_err());
+    }
+
+    #[test]
+    fn a_model_with_a_wide_weight_is_of_v2() {
+        let narrow = Model::single(op(3, 2, 5, 1, 0).unwrap());
+        assert!(!narrow.has_wide_weights());
+        assert_eq!(narrow.quantization(), QUANTIZATION);
+        let wide = Model::single(wide_op(3, 13, 2047, 12).unwrap());
+        assert!(wide.has_wide_weights());
+        assert_eq!(wide.quantization(), QUANTIZATION_V2);
+        // Weights of 9 bits are wide; a width stated as 8 is int8.
+        let least = Model::single(wide_op(3, 13, 255, 9).unwrap());
+        assert_eq!(least.quantization(), QUANTIZATION_V2);
+        let stated = Model::single(wide_op(3, 13, 127, 8).unwrap());
+        assert_eq!(stated.quantization(), QUANTIZATION);
     }
 
     #[test]
@@ -5512,7 +5791,7 @@ mod tests {
     /// zero wherever a row would read a column of another group.
     fn ungrouped(op: &LinearOp) -> LinearOp {
         let weight = (0..op.c_out)
-            .flat_map(|o| (0..op.groups).map(move |k| op.weight_at(o, k)))
+            .flat_map(|o| (0..op.groups).map(move |k| op.weight_at(o, k) as i8))
             .collect();
         LinearOp::conv(
             &op.name,
@@ -5551,7 +5830,7 @@ mod tests {
             vec![10 + 3, 10 + 6, 20 - 35, 20 + 40]
         );
         // The whole matrix has a zero where a row is not in a column's group.
-        let whole: Vec<i8> = (0..2)
+        let whole: Vec<i16> = (0..2)
             .flat_map(|o| (0..2).map(move |k| (o, k)))
             .map(|(o, k)| conv.weight_at(o, k))
             .collect();
@@ -5586,7 +5865,7 @@ mod tests {
             vec![10 + 40 + 90 + 160, -10 + 40, 5, 100 + 1 + 2 + 3 + 4]
         );
         // Each column has the weights of its own group's rows.
-        let columns: Vec<[i8; 2]> = (0..8)
+        let columns: Vec<[i16; 2]> = (0..8)
             .map(|k| [conv.group_weight(k, 0), conv.group_weight(k, 1)])
             .collect();
         assert_eq!(

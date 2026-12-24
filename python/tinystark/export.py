@@ -428,8 +428,11 @@ class ModelDescription:
 
     @property
     def spec_id(self) -> str:
-        """The spec the model is of: v1 if it has a wide tensor, and v0, as
-        every model before v1, if it has none."""
+        """The spec the model is of: v2 if a layer's weights are wider than
+        8 bits; if none are, v1 if it has a wide tensor, and v0, as every
+        model before v1, if it has none."""
+        if any(op.kind in (CONV2D, LINEAR) and op.params.weight_bits > 8 for op in self.ops):
+            return quant.SPEC_ID_V2
         return quant.SPEC_ID if max(self.bits.values()) > 8 else quant.SPEC_ID_V0
 
     @property
@@ -529,6 +532,10 @@ class ModelDescription:
                 entry["input"] = op.input
                 entry["output"] = op.output
                 entry["shift"] = int(op.params.shift)
+                # Written only where the weights are wider than int8, so that
+                # the file of a model without them is what it was.
+                if op.params.weight_bits > 8:
+                    entry["weight_bits"] = int(op.params.weight_bits)
                 weights[f"{op.name}.weight"] = op.params.weight
                 weights[f"{op.name}.bias"] = op.params.bias
             # A wide tensor has no table, unless a dense layer or a
@@ -618,6 +625,26 @@ def read_vocab(model_dir: Path) -> int | None:
     return vocab
 
 
+def _stated_weight_bits(op: dict, wide_weights: bool) -> int:
+    """The width of a layer's weights as ``model.json`` states it: 8 where
+    it says nothing, and from 9 to 16 where it does, which only a
+    convolution or dense layer of a model of v2 may."""
+    name = op["name"]
+    if "weight_bits" not in op:
+        return 8
+    bits = op["weight_bits"]
+    if op["type"] not in (LINEAR, CONV2D):
+        raise QuantError(f"{name}: only a dense layer or a convolution has weight_bits")
+    if not wide_weights:
+        raise QuantError(f"{name}: weights wider than 8 bits are of {quant.SPEC_ID_V2}")
+    if type(bits) is not int or not quant.MIN_BITS < bits <= quant.MAX_BITS:
+        raise QuantError(
+            f"{name}: weight_bits is an integer from {quant.MIN_BITS + 1} to {quant.MAX_BITS}, "
+            f"got {bits!r}; int8 weights have none"
+        )
+    return bits
+
+
 def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
     """Reads what :meth:`ModelDescription.write_layers` wrote: the shape of
     the model's input, and for each operation its ``name``, ``inputs``,
@@ -625,19 +652,23 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
     spec."""
     model_dir = Path(model_dir)
     description = json.loads((model_dir / "model.json").read_text())
-    if description.get("quantization") not in (quant.SPEC_ID, quant.SPEC_ID_V0):
+    specs = (quant.SPEC_ID_V2, quant.SPEC_ID, quant.SPEC_ID_V0)
+    if description.get("quantization") not in specs:
         raise QuantError(f"model.json is of quantization {description.get('quantization')!r}")
+    wide_weights = description["quantization"] == quant.SPEC_ID_V2
     shapes = {tensor["name"]: tuple(tensor["shape"]) for tensor in description["tensors"]}
     widths = dict(zip(shapes, read_bits(model_dir)))
     if description["quantization"] == quant.SPEC_ID_V0 and max(widths.values()) > 8:
         raise QuantError("a model of v0 has no wide tensor")
-    entries = []
+    entries, widest_weights = [], 8
     with np.load(model_dir / "weights.npz") as weights:
         for op in description["operations"]:
             name, kind = op["name"], op["type"]
             reads = [widths[t] for t in (op["inputs"] if "inputs" in op else [op["input"]] if "input" in op else [])]
             first = reads[0] if reads else 8
             bits = widths[op["output"]]
+            weight_bits = _stated_weight_bits(op, wide_weights)
+            widest_weights = max(widest_weights, weight_bits)
             # A wide tensor has no table, unless a dense layer or a
             # convolution gives it an activation.
             has_table = kind not in MOVING_KINDS and (bits == 8 or kind in (LINEAR, CONV2D) and "table" in op)
@@ -719,6 +750,7 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                         groups=op["groups"],
                         input_bits=first,
                         bits=bits,
+                        weight_bits=weight_bits,
                     ),
                     table=table,
                 )
@@ -730,6 +762,7 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
                         shift=op["shift"],
                         input_bits=first,
                         bits=bits,
+                        weight_bits=weight_bits,
                     ),
                     table=table,
                 )
@@ -742,6 +775,8 @@ def read_layers(model_dir: Path) -> tuple[tuple[int, ...], list[dict]]:
             else:
                 inputs = (op["input"],)
             entries.append(dict(name=name, inputs=inputs, output=op["output"], layer=layer))
+    if wide_weights and widest_weights == 8:
+        raise QuantError(f"a model of {quant.SPEC_ID_V2} has a weight wider than 8 bits")
     return tuple(description["tensors"][0]["shape"]), entries
 
 

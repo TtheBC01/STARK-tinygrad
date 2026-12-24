@@ -9,7 +9,7 @@ use crate::air::{bus_entries, int8_bits, is_int8_bits, TableSpec, ENTRIES_LOG_PA
 use crate::model::{
     Matmul, ARITHMETIZER, FIELD, INT8_BITS, MAX_BITS, MAX_INPUT_SHIFT, MAX_LOG_TABLE_SIZE, MAX_OPS,
     MAX_POOL_WINDOW, MAX_RESCALE_BITS, MAX_SHIFTED_BITS, MAX_SOFTMAX_KEYS, QUANTIZATION,
-    QUANTIZATION_V1, SCHEMA_VERSION,
+    QUANTIZATION_V1, QUANTIZATION_V2, SCHEMA_VERSION,
 };
 use crate::util::{insecure_test_pcs_config, unreviewed_draft_1_pcs_config};
 
@@ -212,10 +212,16 @@ impl Commitment {
                 return Err("the length table has a row for each position of the text".into());
             }
         }
+        // The tables and the public tensors say whether the model is of v0
+        // or of v1. A weight's width is in neither: a weight is a number in
+        // a committed column. So a commitment may also be of v2, the spec of
+        // a model with a weight wider than 8 bits, whatever its tables are.
+        // Which it is goes into every proof's transcript, as it says it.
         let want = statement_quantization(&self.tables, self.widths());
-        if self.quantization != want {
+        if self.quantization != want && self.quantization != QUANTIZATION_V2 {
             return Err(format!(
-                "quantization is {:?}, and these tables and public tensors are of {want:?}",
+                "quantization is {:?}, and these tables and public tensors are of {want:?} or \
+                 of {QUANTIZATION_V2:?}",
                 self.quantization
             ));
         }
@@ -1061,6 +1067,18 @@ mod tests {
         let mut c = sample();
         c.quantization = QUANTIZATION_V1.into();
         assert!(c.validate().unwrap_err().contains("quantization"));
+        // v2 is of a model with a weight wider than 8 bits, which no table
+        // shows: a commitment may be of it with tables of either kind.
+        for mut c in [sample(), wide_sample(12)] {
+            c.quantization = QUANTIZATION_V2.into();
+            c.validate().unwrap();
+        }
+        // A name that is no spec's is refused.
+        for name in ["tinystark-quant-v3", "tinystark-quant-v", ""] {
+            let mut c = sample();
+            c.quantization = name.into();
+            assert!(c.validate().unwrap_err().contains("quantization"), "{name}");
+        }
         assert_eq!(quantization_of(&sample().tables), QUANTIZATION);
         assert_eq!(quantization_of(&wide_sample(13).tables), QUANTIZATION_V1);
     }

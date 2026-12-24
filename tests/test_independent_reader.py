@@ -523,7 +523,9 @@ def test_a_chain_with_wide_boundaries_is_set_up_proved_and_verified(prover_binar
         (lambda c: c["operations"][0].update(table=list(range(-128, 128))), "no activation, and no table"),
         (lambda c: c["operations"][1].pop("table"), "has an activation table"),
         (lambda c: c.update(quantization="tinystark-quant-v0"), "a model of \"tinystark-quant-v0\" has none"),
-        (lambda c: c.update(quantization="tinystark-quant-v2"), "this prover reads"),
+        # A name that is no spec's, and v2, which is of wide weights.
+        (lambda c: c.update(quantization="tinystark-quant-v3"), "this prover reads"),
+        (lambda c: c.update(quantization="tinystark-quant-v2"), "without a weight wider than 8 bits"),
         (lambda c: c["tensors"][1].update(scale=-25), "below the spec's -24"),
     ],
 )

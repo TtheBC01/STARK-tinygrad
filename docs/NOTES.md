@@ -2378,6 +2378,185 @@ knowing beyond that work:
 - **tinygrad's `CUDA` backend works on this machine now.** The list of backends under milestone 1 says
   it did not. All of this was measured with it.
 
+## A small language model: SmolLM2, step 1
+
+From 2026-12-22 to 2026-12-23. The report is in [`LANGUAGE_MODELS.md`](LANGUAGE_MODELS.md#step-1-measured).
+What is worth knowing beyond it:
+
+- **tinygrad 0.14.0's `tinygrad.llm.model` does not import from an installed copy.** **Run.** It
+  imports `tinygrad.llm.kernels.amd`, and the release's `pyproject.toml` lists `tinygrad.llm` among
+  its packages but not `tinygrad.llm.kernels`. The file is in the source at the pinned commit.
+  `tools/measure_smollm2.py` reads that one file from a checkout with `git show` and gives it to
+  Python as the missing module. tinygrad is not changed.
+- **Its `Transformer.generate` fails on the `CUDA` backend** with "CUDA Error 1, invalid argument",
+  where the compiled function's kernels are put in one graph. **Run.** With `JIT=2`, or on `NV`, it
+  works. The cause was not looked into.
+- **Its rotary pairs a channel with the one half a head on**, as Hugging Face's Llama does and as
+  `real.rotary_numbers` does. **Run.** Its GGUF loader rearranges the weights to that, so weights
+  from a safetensors file go in as they are.
+- **Its `Transformer` holds keys and values in float16.** **Read**, and seen: the example's scores,
+  in float32, differ from its by up to 0.07 where the largest score is 41.
+- **RMS normalization is a layer normalization of twice the width.** A tensor joined to its own
+  negation has a mean of zero and the tensor's mean square. The negation is `-2x + x`: a
+  convolution with a weight for each channel, then an add. A convolution that an add reads is wide,
+  so the negation is as wide as the stream, and a join's parts must be of one width. A layer
+  normalization of 1,152 channels still takes 16 bits.
+- **One position can set the scale of a whole stream.** SmolLM2 has a very large value at the first
+  token, in one channel, as other language models are reported to. "Least error" holds it, since
+  cutting it would cost more squared error than anything else, and the model needs it: with it cut,
+  the model is useless. The scale that holds it is too coarse for every other position. Laya's
+  stream had large channels, not a large position, and 16 bits held it.
+- **A kernel is compiled for every shape the first time**, and a model of 968 operations has many.
+  The first quantization of four texts did not finish in 28 minutes. With the kernels in tinygrad's
+  cache, 12 texts took 8 minutes.
+- **`st.quantize` ran out of 55 GB on 50 texts at four to a batch, twice, and used 14.7 GB on 48.**
+  It was in `_least_error_sizes`, with the main process at 6.6 GB, so the rest was outside it.
+  The last batch of 50 has two texts, which is a new shape for every kernel. Whether that is the
+  cause was not checked.
+- **The model's output is 49,152 scores at each of 128 positions**, 25 MB a text in float32. The
+  check that the record gives the model's outputs holds all the samples' at once, in float64 and
+  more than once: 13 GB for 48 texts.
+
+## A small language model: SmolLM2, step 2
+
+On 2026-12-23. The report is in [`LANGUAGE_MODELS.md`](LANGUAGE_MODELS.md#step-2-measured). What is
+worth knowing beyond it:
+
+- **The layers as large as the vocabulary set the memory, not the blocks.** **Run.** Proved alone,
+  the output layer, one convolution of 576 channels to 49,152 at 128 positions, peaks at 22.8 GB and
+  takes 26 to 32 seconds. A segment of three and a half blocks peaks at 13.4 GB. The embedding with
+  the first attention layer peaks at 14.4 GB.
+- **`max_elements` counts tensor elements**, and an embedding's output is small: 73,728 elements
+  here. What it costs is its table. `tools/prove_laya.py` cuts after the embedding's normalization
+  for the same reason. A segment's cost follows its elements only among segments of blocks.
+- **An embedding is not "an operation that computes something"** to `st.segment`, so a cut at its
+  output is refused. The first place to cut after it here is the end of the first attention layer.
+- **A proof was about 2 MB a segment here**, where Laya's were about 1.2. The output layer's, of one
+  operation, is 1.0 MB, and the first segment's 2.9. Why these are larger was not looked into.
+- **`load_quantized` takes 22 seconds** for 968 operations: it exports the model again and holds
+  each layer to the reference.
+- **The wheel's package is the repository's**, file for file, at `bcfdf9d`. **Run**: a comparison of
+  the two folders found no difference. So the model quantized in step 1 is what the wheel would have
+  made, though quantizing was not repeated with it.
+- **The reply was made from the sums before rounding**, and the proved int8 scores agree with it as
+  far as they can: the reply's token always has the largest score, and shares it at 12 of 177
+  positions.
+
+## A small language model: what the accuracy plan found
+
+On 2026-12-23, for [`LANGUAGE_MODEL_ACCURACY.md`](LANGUAGE_MODEL_ACCURACY.md). Nothing was built.
+
+- **SmolLM2's large value is written by block 11's feed-forward layer, at the first position
+  alone**, and mostly taken away by blocks 28 and 29. **Run**, on the real model. It is in that
+  layer's gated product and output as well as in the stream, so three kinds of tensor have their
+  scale set by one position.
+- **What the first position gives the others is not large.** Its normalized values, keys and
+  values are of the others' size. So it can be a constant in the tensors the attention reads.
+- **Step 1's guess at the cure was wrong on both counts.** A wider stream is not needed if the
+  first position is not computed, and a scale for each weight row gives less than wider weights at
+  one scale: 94.9% against 99.0%, simulated.
+- **Nothing in the prover's constraints depends on a weight's width.** **Read.** A weight is a
+  field element in a preprocessed column. Int8 is in the types, the file checks and the quantizer.
+- **A rescale's shift is a constant of its table**, in the constraint and in the number of bytes
+  the remainder is split into. **Read.**
+- **Int8 at one scale leaves most of this model's weights three bits.** 74% are below 8 in size
+  and 0.013% are 64 or more.
+- **The feed-forward layer's output convolution is where the weights' width matters most, and it
+  is the layer whose bound is full**, since it reads the widest tensor. With it alone at int8 and
+  the rest at 12 bits, 88.6%.
+
+## A small language model: the first position as constants
+
+On 2026-12-23, step 1 of [`LANGUAGE_MODEL_ACCURACY.md`](LANGUAGE_MODEL_ACCURACY.md#step-1-measured).
+What is worth knowing beyond the report:
+
+- **A kernel that joins many tensors costs tinygrad far more than their number.** **Run**, on CUDA
+  at the pin, with nothing but the stack: 125 rows 3.7 seconds and 0.3 GB, 250 rows 8 seconds and
+  0.4 GB, 500 rows 103 seconds and 25 GB. The quantizer's comment on masks already said that a
+  kernel reading hundreds of buffers stalls one backend; the stack of errors was the same thing.
+- **tinygrad 0.14.0 prepares new kernels in a pool of processes**, one for each processor thread
+  unless `PARALLEL` says otherwise. **Read**, in `tinygrad/engine/worker.py`. So a kernel that
+  takes too much memory takes it outside the process that asked, which is why the quantizer's own
+  process stayed near 7 GB. Fewer processes did not help: one kernel was the whole of it.
+- **The kernel's log shows which process grew.** `journalctl -k` lists each process of the group
+  with its size when one is stopped for memory. That is what showed one process at 48 GB.
+- **At position 0 the attention is the position's own value.** A softmax over one key is 1,
+  whatever the query and the key. So the constants need no rotary and no scores: each block's is
+  the stream after the normalization, and the stream goes on by the value and output convolutions
+  and the feed-forward layer.
+- **A join of a constant with a computed tensor may cost a convolution.** A constant's scale is the
+  finest that holds it, with no choice, and a join is at its coarsest input's scale. In five blocks
+  of thirty the constant is the coarser, at scale 4 where the normalization's output has 5, and
+  the quantizer adds a convolution for each channel to bring the output to it. **Read**, in the
+  quantized model's files.
+- **The simulation's rounding of the stream alone was too kind.** It gave 99.8% for remedy 1, and
+  the integer model lost 5 points more than its weights account for. What the simulation leaves
+  exact, the int8 tensors inside a block, is where those are.
+
+## A small language model: wide weights in Python
+
+On 2026-12-23, step 2 of [`LANGUAGE_MODEL_ACCURACY.md`](LANGUAGE_MODEL_ACCURACY.md#step-2-measured).
+What is worth knowing beyond the report:
+
+- **Nothing in the Python arithmetic knew a weight was int8.** **Run.** The reference works in
+  int64 and the tinygrad functions cast weights to int32, so wide weights needed the checks, the
+  quantizer and the files, and no change to how a layer is computed.
+- **Two losses that overlap look smaller than they are.** With int8 weights the int8 tensors seemed
+  to cost 5 points. With the weights made nearly exact they cost 14. A weight's error and a
+  tensor's are not independent: both push the same sums off, and one hides behind the other.
+- **A simulation that rounds one thing says little about an integer model.** Twice here: 99.8%
+  promised for the stream and 79.9% measured; 99.0% promised with the weights and 85% measured.
+- **Half the ties at the top of the int8 scores are scores cut at 127.** **Run**, on 12 texts: 41 of
+  90 tied positions. "Least error" picks a scale that cuts the few largest scores, and at the top
+  those are the ones that matter. With a 16-bit output the top is still shared at 3.7%.
+- **`_reader_bits` is asked about every reader on every pass of `_widths`.** With wide weights it
+  quantizes a layer's weights once for each width it tries, so the sums of rows are kept between
+  calls. For the output layer, 28 million weights, each is about a second.
+- **`max_bits=16` on a model that ends up with no wide tensor is refused when it has a scale below
+  zero.** **Run**, by a test written for this step and then changed: a single dense layer with a
+  large bias. The model is then described as v0, which has no scale below zero. It was so before
+  this step. Not fixed.
+- **Where wider tensors are asked for with `wide_reads`**, what is still int8 by the spec is a
+  layer normalization's output, a rotary's output and a channel dot's scores, and the softmax's
+  weights are 8 bits. With 12-bit weights and `wide_reads=16` the integer model is at 87.3%, so
+  about 12 points are in those, or in something not thought of.
+
+## A small language model: wide weights in the prover
+
+On 2026-12-23, step 3 of [`LANGUAGE_MODEL_ACCURACY.md`](LANGUAGE_MODEL_ACCURACY.md#step-3-built).
+What is worth knowing beyond the report:
+
+- **The verifier worked a commitment's spec out from its tables**, and mixed that into the
+  transcript, not the name the commitment gave. **Read.** The two were held equal, so it made no
+  difference until a spec appeared that no table shows.
+- **The released prover is the base to compare with, and it is at hand.** A wheel installed in a
+  scratch environment has the binary of the last release. Setting the same files up with both and
+  comparing `commitment.json` byte for byte, then having each verify the other's proofs, showed
+  that nothing changed without building the old source again.
+- **The prover's int8 constructors stayed as they were**, and ones for a stated width were added
+  beside them. Making the old ones generic over the weights' type broke type inference at some
+  forty call sites that collect straight into an argument.
+- **A weight changed by `wrapping_add(1)` in 16 bits leaves int8's range at 127.** Six tests that
+  change a weight and make the layer again would have been refused for the width, not for what
+  they test. Each now wraps as an int8.
+- **serde refuses a field it does not know, and `weight_bits` on a pooling is one.** So a width on
+  the wrong kind of operation needs no check in the prover, where the Python reader has one.
+
+## A small language model: the new model proved
+
+On 2026-12-23, step 4 of [`LANGUAGE_MODEL_ACCURACY.md`](LANGUAGE_MODEL_ACCURACY.md#step-4-measured).
+What is worth knowing beyond the report:
+
+- **Wider weights are 2.9% more committed cells and no more time.** **Run.** 6.53 billion against
+  6.34 billion over the ten segments, with 65 more operations and one position fewer. A shift past
+  8 bits is one more byte of remainder in a rescale's row.
+- **The prover's `setup` prints each segment's committed cells.** That is the quickest way to
+  compare two models' cost without proving either.
+- **A text shorter than the length proves at the length's cost.** The second text here has 49
+  tokens and took the 130 seconds of the first, which has 101: the commitment is for 128.
+- **Ten tokens can share the top int8 score.** At one reply position of the second text. Cut at
+  127, as step 2 found half such ties are.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

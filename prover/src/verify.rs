@@ -16,7 +16,7 @@ use stwo::core::verifier::{verify as stwo_verify, VerificationError};
 use stwo_constraint_framework::Relation;
 
 use crate::air::{bus, column_log_sizes, components, Bus, Challenges, TableSpec};
-use crate::commitment::{n_ops, statement_quantization, Commitment, PublicWidths, STATEMENT};
+use crate::commitment::{n_ops, Commitment, PublicWidths, STATEMENT};
 use crate::model::{bits_range, PublicIo, ARITHMETIZER, INT8_BITS};
 use crate::util::{checked_inverse, felt, m31};
 
@@ -320,12 +320,16 @@ pub fn in_width(values: &[i32], bits: u32) -> bool {
 /// challenges first and then search for an output whose terms balance.
 pub fn mix_statement(
     channel: &mut Blake2sChannel,
+    quantization: &str,
     tables: &[TableSpec],
     io: &PublicIo,
     widths: PublicWidths,
 ) {
     mix_text(channel, ARITHMETIZER);
-    mix_text(channel, statement_quantization(tables, widths));
+    // The spec the commitment says its model is of. For a model of v0 or v1
+    // it is what the tables and the public tensors say, which is what was
+    // mixed in before a commitment could be of v2.
+    mix_text(channel, quantization);
     mix_text(channel, STATEMENT);
     mix_text(
         channel,
@@ -462,7 +466,7 @@ fn verify_checked(commitment: &Commitment, io: &PublicIo, proof: Proof) -> Resul
 
     // The root comes from the commitment, never from the proof.
     commitment_scheme.commit(commitment.preprocessed_root, &sizes[0], channel);
-    mix_statement(channel, tables, io, widths);
+    mix_statement(channel, &commitment.quantization, tables, io, widths);
     commitment_scheme.commit(proof.stark_proof.commitments[1], &sizes[1], channel);
 
     let challenges = Challenges::draw(channel);

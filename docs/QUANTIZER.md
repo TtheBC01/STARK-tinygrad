@@ -190,3 +190,16 @@ The model is the same one afterwards, which is checked on the samples before any
 where none has an activation, and each only as wide as every layer that reads it allows. An add or a layer normalization reads 16 bits. A convolution or dense layer reads a wide tensor while its accumulator, from its int8 weights alone, stays below 2^28. Anything else reads int8. A join and what it joins have one width. The weights, every other tensor, and the model's input and output stay int8. Scales may then be below zero, for tensors whose values pass 127 or 32,767.
 
 The model is then of spec v1. The prover proves it since milestone 25's step 3, but for a layer normalization of a wide tensor and a chain cut at a wide tensor, which come in steps 4 and 5: see [`WIDER_NUMBERS.md`](WIDER_NUMBERS.md). Without `max_bits` the quantizer makes what it made, and the model is written as v0.
+
+## Wide weights
+
+**`weight_bits=12`** is of quantization spec v2: the weights of each convolution and dense layer are integers of up to that many bits, still at one scale for the layer. Without it they are int8, and the quantizer makes what it made.
+
+It is for a model whose weights have a few large values and many small ones. Int8 at one scale then leaves most weights two or three bits: in SmolLM2-135M, 74% of them are below 8 in size. See [`LANGUAGE_MODEL_ACCURACY.md`](LANGUAGE_MODEL_ACCURACY.md).
+
+- **Each layer gets the widest weights its bound has room for**, up to what is asked. The bound is the spec's, on the accumulator: a wider weight is a larger number in the same sum. A layer the spec then refuses for its bias is given the next width down.
+- **A layer that int8 holds exactly keeps int8**: one that multiplies by a power of two would gain nothing but a longer shift.
+- **A layer that reads a wide tensor shares its bound between its weights and its input.** With `max_bits` above 8, what it reads may be made narrower for the weights' sake, down to 12 bits, and the weights are as wide as that leaves room for.
+- **Nothing else changes**: biases, embedding tables, constants, a layer normalization's gains, tensors' widths otherwise, and the model's input and output.
+
+A layer's width is `weight_bits` in the report and in `model.json`, where it is left out for int8, and its weights are an int16 array in `weights.npz`. The model is then of spec v2, and so is its commitment. The prover proves it as it proves an int8 layer: a weight is a number in a committed column, whatever its width.

@@ -1,0 +1,454 @@
+{
+ "written_by": "the prover of release 0.1.0a2",
+ "arithmetizer": "tinystark-air/m26",
+ "commitments": {
+  "int8": {
+   "schema_version": 1,
+   "arithmetizer": "tinystark-air/m26",
+   "field": "m31",
+   "hash": "blake2s",
+   "quantization": "tinystark-quant-v0",
+   "statement": "inference",
+   "parameters": "insecure-test",
+   "config": {
+    "pow_bits": 10,
+    "fri_config": {
+     "log_blowup_factor": 1,
+     "log_last_layer_degree_bound": 0,
+     "n_queries": 3,
+     "fold_step": 1
+    },
+    "lifting_log_size": null
+   },
+   "preprocessed_root": "5f1af0ce0f0a1239bed773fe4639d67186316d5e4a7564f3207d6dea7eb389d6",
+   "public_input": {
+    "name": "t0",
+    "len": 32
+   },
+   "public_output": {
+    "name": "t4",
+    "len": 3
+   },
+   "tables": [
+    {
+     "kind": "input",
+     "log_size": 5
+    },
+    {
+     "kind": "matmul_check",
+     "ops": [
+      0
+     ],
+     "log_size": 5,
+     "c_out": 2,
+     "positions": 16,
+     "w_cols": 2,
+     "x_cols": 16
+    },
+    {
+     "kind": "matmul_check",
+     "ops": [
+      2
+     ],
+     "log_size": 4,
+     "c_out": 6,
+     "positions": 1,
+     "w_cols": 6,
+     "x_cols": 1
+    },
+    {
+     "kind": "matmul_check",
+     "ops": [
+      3
+     ],
+     "log_size": 4,
+     "c_out": 3,
+     "positions": 1,
+     "w_cols": 3,
+     "x_cols": 1
+    },
+    {
+     "kind": "rescale",
+     "ops": [
+      0
+     ],
+     "log_size": 6,
+     "shift": 9,
+     "q_bits": 9,
+     "matmul": "check"
+    },
+    {
+     "kind": "rescale",
+     "ops": [
+      2
+     ],
+     "log_size": 4,
+     "shift": 10,
+     "q_bits": 9,
+     "matmul": "check"
+    },
+    {
+     "kind": "rescale",
+     "ops": [
+      3
+     ],
+     "log_size": 4,
+     "shift": 7,
+     "q_bits": 10,
+     "matmul": "check"
+    },
+    {
+     "kind": "max_pool",
+     "ops": [
+      1
+     ],
+     "log_size": 4,
+     "window": 4
+    },
+    {
+     "kind": "activation",
+     "id": 0
+    },
+    {
+     "kind": "range"
+    }
+   ],
+   "info": [
+    {
+     "name": "op0",
+     "kind": "conv2d",
+     "n_in": 32,
+     "n_out": 64,
+     "shift": 9,
+     "q_bits": 9
+    },
+    {
+     "name": "op1",
+     "kind": "max_pool2d",
+     "n_in": 64,
+     "n_out": 16
+    },
+    {
+     "name": "op2",
+     "kind": "linear",
+     "n_in": 16,
+     "n_out": 6,
+     "shift": 10,
+     "q_bits": 9
+    },
+    {
+     "name": "op3",
+     "kind": "linear",
+     "n_in": 6,
+     "n_out": 3,
+     "shift": 7,
+     "q_bits": 10
+    }
+   ]
+  },
+  "wide tensors": {
+   "schema_version": 1,
+   "arithmetizer": "tinystark-air/m26",
+   "field": "m31",
+   "hash": "blake2s",
+   "quantization": "tinystark-quant-v1",
+   "statement": "inference",
+   "parameters": "insecure-test",
+   "config": {
+    "pow_bits": 10,
+    "fri_config": {
+     "log_blowup_factor": 1,
+     "log_last_layer_degree_bound": 0,
+     "n_queries": 3,
+     "fold_step": 1
+    },
+    "lifting_log_size": null
+   },
+   "preprocessed_root": "935e9e825a6efb3817e0114d20b6a5f6bf2adbc04587c618bba7520d773f8c37",
+   "public_input": {
+    "name": "t0",
+    "len": 8
+   },
+   "public_output": {
+    "name": "t2",
+    "len": 8
+   },
+   "tables": [
+    {
+     "kind": "input",
+     "log_size": 4
+    },
+    {
+     "kind": "matmul_check",
+     "ops": [
+      0,
+      1
+     ],
+     "log_size": 4,
+     "c_out": 2,
+     "positions": 4,
+     "w_cols": 2,
+     "x_cols": 4
+    },
+    {
+     "kind": "rescale",
+     "ops": [
+      0
+     ],
+     "log_size": 4,
+     "shift": 1,
+     "q_bits": 15,
+     "matmul": "check",
+     "bits": 12
+    },
+    {
+     "kind": "rescale",
+     "ops": [
+      1
+     ],
+     "log_size": 4,
+     "shift": 9,
+     "q_bits": 11,
+     "matmul": "check"
+    },
+    {
+     "kind": "activation",
+     "id": 0,
+     "bits": 12
+    },
+    {
+     "kind": "activation",
+     "id": 1
+    },
+    {
+     "kind": "range"
+    }
+   ],
+   "info": [
+    {
+     "name": "op0",
+     "kind": "conv2d",
+     "n_in": 8,
+     "n_out": 8,
+     "shift": 1,
+     "q_bits": 15
+    },
+    {
+     "name": "op1",
+     "kind": "conv2d",
+     "n_in": 8,
+     "n_out": 8,
+     "shift": 9,
+     "q_bits": 11
+    }
+   ]
+  },
+  "chain": {
+   "schema_version": 2,
+   "field": "m31",
+   "hash": "blake2s",
+   "quantization": "tinystark-quant-v0",
+   "statement": "inference-chain",
+   "parameters": "insecure-test",
+   "config": {
+    "pow_bits": 10,
+    "fri_config": {
+     "log_blowup_factor": 1,
+     "log_last_layer_degree_bound": 0,
+     "n_queries": 3,
+     "fold_step": 1
+    },
+    "lifting_log_size": null
+   },
+   "segments": [
+    {
+     "schema_version": 1,
+     "arithmetizer": "tinystark-air/m26",
+     "field": "m31",
+     "hash": "blake2s",
+     "quantization": "tinystark-quant-v0",
+     "statement": "inference",
+     "parameters": "insecure-test",
+     "config": {
+      "pow_bits": 10,
+      "fri_config": {
+       "log_blowup_factor": 1,
+       "log_last_layer_degree_bound": 0,
+       "n_queries": 3,
+       "fold_step": 1
+      },
+      "lifting_log_size": null
+     },
+     "preprocessed_root": "ea5e59fe2f386a08a206c7de56a98ad865ecbe6d9cfc1c4584504f0f26d7c9ee",
+     "public_input": {
+      "name": "t0",
+      "len": 32
+     },
+     "public_output": {
+      "name": "t2",
+      "len": 16
+     },
+     "tables": [
+      {
+       "kind": "input",
+       "log_size": 5
+      },
+      {
+       "kind": "matmul_check",
+       "ops": [
+        0
+       ],
+       "log_size": 5,
+       "c_out": 2,
+       "positions": 16,
+       "w_cols": 2,
+       "x_cols": 16
+      },
+      {
+       "kind": "rescale",
+       "ops": [
+        0
+       ],
+       "log_size": 6,
+       "shift": 9,
+       "q_bits": 9,
+       "matmul": "check"
+      },
+      {
+       "kind": "max_pool",
+       "ops": [
+        1
+       ],
+       "log_size": 4,
+       "window": 4
+      },
+      {
+       "kind": "activation",
+       "id": 0
+      },
+      {
+       "kind": "range"
+      }
+     ],
+     "info": [
+      {
+       "name": "op0",
+       "kind": "conv2d",
+       "n_in": 32,
+       "n_out": 64,
+       "shift": 9,
+       "q_bits": 9
+      },
+      {
+       "name": "op1",
+       "kind": "max_pool2d",
+       "n_in": 64,
+       "n_out": 16
+      }
+     ]
+    },
+    {
+     "schema_version": 1,
+     "arithmetizer": "tinystark-air/m26",
+     "field": "m31",
+     "hash": "blake2s",
+     "quantization": "tinystark-quant-v0",
+     "statement": "inference",
+     "parameters": "insecure-test",
+     "config": {
+      "pow_bits": 10,
+      "fri_config": {
+       "log_blowup_factor": 1,
+       "log_last_layer_degree_bound": 0,
+       "n_queries": 3,
+       "fold_step": 1
+      },
+      "lifting_log_size": null
+     },
+     "preprocessed_root": "59fc4f4963256ff8b73e7b48019a4f8f0f70059e405ed5fe3eb93fdd1c985f94",
+     "public_input": {
+      "name": "t2",
+      "len": 16
+     },
+     "public_output": {
+      "name": "t4",
+      "len": 3
+     },
+     "tables": [
+      {
+       "kind": "input",
+       "log_size": 4
+      },
+      {
+       "kind": "matmul_check",
+       "ops": [
+        0
+       ],
+       "log_size": 4,
+       "c_out": 6,
+       "positions": 1,
+       "w_cols": 6,
+       "x_cols": 1
+      },
+      {
+       "kind": "matmul_check",
+       "ops": [
+        1
+       ],
+       "log_size": 4,
+       "c_out": 3,
+       "positions": 1,
+       "w_cols": 3,
+       "x_cols": 1
+      },
+      {
+       "kind": "rescale",
+       "ops": [
+        0
+       ],
+       "log_size": 4,
+       "shift": 10,
+       "q_bits": 9,
+       "matmul": "check"
+      },
+      {
+       "kind": "rescale",
+       "ops": [
+        1
+       ],
+       "log_size": 4,
+       "shift": 7,
+       "q_bits": 10,
+       "matmul": "check"
+      },
+      {
+       "kind": "activation",
+       "id": 0
+      },
+      {
+       "kind": "range"
+      }
+     ],
+     "info": [
+      {
+       "name": "op2",
+       "kind": "linear",
+       "n_in": 16,
+       "n_out": 6,
+       "shift": 10,
+       "q_bits": 9
+      },
+      {
+       "name": "op3",
+       "kind": "linear",
+       "n_in": 6,
+       "n_out": 3,
+       "shift": 7,
+       "q_bits": 10
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

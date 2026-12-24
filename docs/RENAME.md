@@ -2,8 +2,7 @@
 
 Written on 2026-12-22, from a search of the repository at `848fd0f`. The owner approved it the same day
 with the recommended answer to each of the [decisions](#decisions-for-the-owner).
-[Step 1](#step-1-done), [step 2](#step-2-done) and [step 3](#step-3-done) are done. [Step 4](#step-4-ready-to-release),
-the release, is ready: what is left is to run it.
+All four steps are done: [1](#step-1-done), [2](#step-2-done), [3](#step-3-done) and [4](#step-4-done).
 
 ## Step 1, done
 
@@ -54,20 +53,21 @@ On 2026-12-22.
 - **Not added then**: the line saying the project is independent of tinygrad's makers and of StarkWare.
   The owner confirmed it afterwards, and step 4 adds it.
 
-## Step 4, ready to release
+## Step 4, done
 
 On 2026-12-22.
 
 - **The version is `0.1.0a2`**, in `pyproject.toml`, the package and `uv.lock`.
 - **The README** installs the new wheel and no longer marks what `v0.1.0a1` lacked. It says what to do
   with that older release, and that the project is independent of tinygrad's makers and of StarkWare.
-- **Tried here**: a wheel built as CI builds it has the file name the README links to. In a new
-  environment with Python 3.14 it ran the README's three examples from an empty folder. CI's wheel is
-  the one released, not this one.
-- **Not run again**: the full suites, since only the version and documents changed after step 2. CI
-  runs them.
-- **Left**: merge this, then run the "Release" workflow on `main`, which needs the owner's go-ahead.
-  Between the two, the README's install link leads nowhere, so they should be close together.
+- **Released**: [`v0.1.0a2`](https://github.com/TtheBC01/tinystark/releases/tag/v0.1.0a2), a
+  pre-release on GitHub, built by the "Release" workflow from `bcfdf9d`. The workflow tested the wheel
+  on Python 3.12 and 3.14 before publishing it.
+- **The published wheel works.** Installed from the README's link in a new environment with Python
+  3.14, it ran the README's three examples from an empty folder. The prover in it does not contain the
+  development machine's home folder.
+- **Not run again here**: the full suites, since only the version and documents changed after step 2.
+  CI passed on the pull request.
 
 ## The short version
 

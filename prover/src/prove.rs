@@ -4185,7 +4185,13 @@ impl<'a> ModelProver<'a> {
         commitment_scheme.commit_tree(MaybeOwned::Borrowed(&self.tree), channel);
         timings.preprocessed = lap();
 
-        mix_statement(channel, tables, io, self.model.widths());
+        mix_statement(
+            channel,
+            self.model.quantization(),
+            tables,
+            io,
+            self.model.widths(),
+        );
 
         // Tree 1: main trace, table by table. A table's columns are its
         // operations' columns one after another.
@@ -6484,7 +6490,7 @@ mod tests {
             type Edit = fn(&mut LinearOp);
             let edits: [(usize, &str, Edit); 3] = [
                 (2, "weight", |op| {
-                    op.weight[7] = op.weight[7].wrapping_add(1)
+                    op.weight[7] = (op.weight[7] as i8).wrapping_add(1) as i16
                 }),
                 (1, "bias", |op| op.bias[3] += 1),
                 (1, "activation table entry", |op| {
@@ -6907,7 +6913,9 @@ mod tests {
         let f = checked();
         type Edit = fn(&mut LinearOp);
         let edits: [(&str, Edit); 3] = [
-            ("weight", |op| op.weight[11] = op.weight[11].wrapping_add(1)),
+            ("weight", |op| {
+                op.weight[11] = (op.weight[11] as i8).wrapping_add(1) as i16
+            }),
             ("bias", |op| op.bias[2] += 1),
             ("activation table entry", |op| {
                 op.table[200] = op.table[200].wrapping_add(1)
@@ -7419,7 +7427,7 @@ mod tests {
             "y",
             bordered_shape,
             op.shift,
-            op.weight.clone(),
+            op.weight.iter().map(|&w| w as i8).collect(),
             op.bias.clone(),
             op.table.clone(),
         )
@@ -7513,7 +7521,9 @@ mod tests {
         let f = conv();
         type Edit = fn(&mut LinearOp);
         let edits: [(&str, Edit); 3] = [
-            ("weight", |op| op.weight[11] = op.weight[11].wrapping_add(1)),
+            ("weight", |op| {
+                op.weight[11] = (op.weight[11] as i8).wrapping_add(1) as i16
+            }),
             ("bias", |op| op.bias[2] += 1),
             ("activation table entry", |op| {
                 op.table[200] = op.table[200].wrapping_add(1)
@@ -7545,7 +7555,7 @@ mod tests {
                 "y",
                 shape,
                 9,
-                f.op().weight[..3 * k].to_vec(),
+                f.op().weight[..3 * k].iter().map(|&w| w as i8).collect(),
                 f.op().bias.clone(),
                 relu_table(),
             )
@@ -9353,7 +9363,7 @@ mod tests {
     /// zero wherever a row would read a column of another group.
     fn ungrouped(op: &LinearOp) -> LinearOp {
         let weight = (0..op.c_out)
-            .flat_map(|o| (0..op.groups).map(move |k| op.weight_at(o, k)))
+            .flat_map(|o| (0..op.groups).map(move |k| op.weight_at(o, k) as i8))
             .collect();
         let (shape, bias, table) = (op.conv.unwrap(), op.bias.clone(), op.table.clone());
         LinearOp::conv(
@@ -10544,7 +10554,7 @@ mod tests {
         let edits: [(usize, &str, Edit); 5] = [
             (0, "convolution weight", |op| {
                 let op = op.linear_mut();
-                op.weight[5] = op.weight[5].wrapping_add(1)
+                op.weight[5] = (op.weight[5] as i8).wrapping_add(1) as i16
             }),
             (1, "convolution bias", |op| op.linear_mut().bias[1] += 1),
             (2, "the add's table", |op| {
@@ -10554,7 +10564,7 @@ mod tests {
             }),
             (3, "strided convolution weight", |op| {
                 let op = op.linear_mut();
-                op.weight[70] = op.weight[70].wrapping_add(1)
+                op.weight[70] = (op.weight[70] as i8).wrapping_add(1) as i16
             }),
             (4, "dense bias", |op| op.linear_mut().bias[3] += 1),
         ];
@@ -10702,8 +10712,9 @@ mod tests {
         let mut op = f.model.ops[0].linear().clone();
         edit(&mut op);
         // Re-validate, as loading from disk would.
-        let op = LinearOp::new(
-            &op.name, &op.input, &op.output, op.n_in, op.n_out, op.shift, op.weight, op.bias,
+        let weight = crate::model::Weights::wide(op.weight, op.weight_bits);
+        let op = LinearOp::new_wide(
+            &op.name, &op.input, &op.output, op.n_in, op.n_out, op.shift, weight, op.bias,
             op.wiring, op.table,
         )
         .unwrap();
@@ -10724,7 +10735,9 @@ mod tests {
         let f = standard();
         type Edit = fn(&mut LinearOp);
         let edits: [(&str, Edit); 4] = [
-            ("weight", |op| op.weight[11] = op.weight[11].wrapping_add(1)),
+            ("weight", |op| {
+                op.weight[11] = (op.weight[11] as i8).wrapping_add(1) as i16
+            }),
             ("bias", |op| op.bias[2] += 1),
             ("wiring order", |op| {
                 op.wiring.input_index.swap(0, 1);
@@ -16736,5 +16749,176 @@ mod tests {
             requotient(op, v, position);
         });
         assert!(sum_check_rejects(&outcome), "{outcome:?}");
+    }
+
+    // ---- weights wider than int8: quantization spec v2 --------------------
+
+    /// Weights of `bits` bits, with both ends of the width among them.
+    fn weights_of(rng: &mut Lcg, bits: u32, count: usize) -> crate::model::Weights {
+        let (low, span) = (-(1i64 << (bits - 1)), 1u64 << bits);
+        let mut weight: Vec<i16> = (0..count)
+            .map(|_| (low + (rng.next() % span) as i64) as i16)
+            .collect();
+        (weight[0], weight[1]) = (low as i16, (-low - 1) as i16);
+        crate::model::Weights::wide(weight, bits)
+    }
+
+    /// A dense layer whose weights are of `bits` bits, reading int8.
+    fn wide_weights(seed: u64, bits: u32, n_in: usize, n_out: usize, shift: u32) -> Fixture {
+        let mut rng = Lcg(seed);
+        let weight = weights_of(&mut rng, bits, n_in * n_out);
+        let bias: Vec<i32> = (0..n_out)
+            .map(|_| (rng.next() % 4001) as i32 - 2000)
+            .collect();
+        let x: Vec<i8> = (0..n_in).map(|_| rng.int8()).collect();
+        let wiring = crate::model::MacWiring::dense(n_in, n_out);
+        let table = relu_table();
+        let op = LinearOp::new_wide(
+            "fc", "x", "y", n_in, n_out, shift, weight, bias, wiring, table,
+        )
+        .unwrap();
+        fixture_of(Model::single(op), x)
+    }
+
+    /// The first accumulator of a fixture's one layer, from its weights and
+    /// its input, without the code that makes a witness.
+    fn first_accumulator(f: &Fixture) -> i64 {
+        let op = f.op();
+        let row = &op.weight[..op.window()];
+        op.bias[0] as i64
+            + (0..op.window())
+                .map(|k| row[k] as i64 * f.x[k] as i64)
+                .sum::<i64>()
+    }
+
+    #[test]
+    fn honest_proofs_of_wide_weights_verify() {
+        // (bits, n_in, n_out, shift). The shifts leave quotients on both
+        // sides of the int8 range, and take the remainder past one byte.
+        let cases = [
+            (9, 7, 9, 8),
+            (12, 7, 9, 11),
+            (12, 33, 5, 13),
+            (16, 7, 9, 15),
+            (16, 60, 4, 17),
+        ];
+        for (i, &(bits, n_in, n_out, shift)) in cases.iter().enumerate() {
+            for matmul in Matmul::ALL {
+                let f =
+                    wide_weights(300 + i as u64, bits, n_in, n_out, shift).with_matmul(&[matmul]);
+                let what = format!("({bits}, {n_in}, {n_out}, {shift}), {matmul:?}");
+                // The weights are wide, and they are what was accumulated.
+                assert!(
+                    f.op().weight.iter().any(|&w| !(-128..128).contains(&w)),
+                    "{what}"
+                );
+                assert_eq!(f.witness.layers[0].acc[0], first_accumulator(&f), "{what}");
+                assert_eq!(f.model.quantization(), crate::model::QUANTIZATION_V2);
+                assert_eq!(f.commitment.quantization, "tinystark-quant-v2", "{what}");
+                let outcome = f.attempt(&f.io, &f.traces);
+                assert!(matches!(outcome, Accepted), "{what}: {outcome:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_honest_convolution_of_wide_weights_verifies() {
+        // With groups and without, a border that reads padding, 12 bits.
+        for (groups, shape) in [
+            (1, conv_shape(2, [6, 6], 3, [3, 3], [1, 1], [1, 1])),
+            (2, conv_shape(4, [5, 5], 4, [3, 3], [1, 1], [1, 1])),
+        ] {
+            let mut rng = Lcg(310 + groups as u64);
+            let weight = weights_of(&mut rng, 12, shape.c_out * shape.groups() / groups);
+            let bias: Vec<i32> = vec![5; shape.c_out];
+            let x: Vec<i8> = (0..shape.c_in * shape.h * shape.w)
+                .map(|_| rng.int8())
+                .collect();
+            let table = relu_table();
+            let op = LinearOp::grouped_conv_wide(
+                "conv", "x", "y", shape, groups, 13, weight, bias, table,
+            )
+            .unwrap();
+            let f = fixture_of(Model::single(op), x);
+            assert_eq!(f.commitment.quantization, "tinystark-quant-v2");
+            let outcome = f.attempt(&f.io, &f.traces);
+            assert!(matches!(outcome, Accepted), "{groups} groups: {outcome:?}");
+        }
+    }
+
+    /// What is refused of an int8 layer is refused of one with wide weights:
+    /// a false output, an accumulator that is not the weights' sum, and a
+    /// proof made with other weights of the same width.
+    #[test]
+    fn a_false_claim_about_wide_weights_is_not_accepted() {
+        for matmul in Matmul::ALL {
+            let f = wide_weights(301, 12, 7, 9, 11).with_matmul(&[matmul]);
+            // Another output, with an honest witness.
+            let mut io = f.io.clone();
+            io.output[0] = io.output[0].wrapping_add(1);
+            let outcome = f.attempt(&io, &f.traces);
+            assert!(!matches!(outcome, Accepted), "{matmul:?}: {outcome:?}");
+            // An accumulator one more than the weights give, with the
+            // quotient and remainder that follow from it.
+            let outcome = f.attempt_edit(|w, _| {
+                w.acc[0] += 1;
+                w.r[0] += 1;
+            });
+            assert!(!matches!(outcome, Accepted), "{matmul:?}: {outcome:?}");
+            // One weight changed, within its width: another model. Its own
+            // proof is honest, and is refused under this model's commitment.
+            let mut other = f.model.clone();
+            let weight = &mut other.ops[0].linear_mut().weight[5];
+            *weight = if *weight == 2047 { 2046 } else { *weight + 1 };
+            let prepared = ModelProver::new(&other, f.commitment.config).unwrap();
+            assert_ne!(prepared.root(), f.commitment.preprocessed_root);
+            let witness = ModelWitness::honest(&other, &f.x);
+            let traces = build_traces(&other, &witness).unwrap();
+            let proof = prepared.prove(&witness.public_io(), &traces).unwrap();
+            assert!(matches!(
+                verify(&f.commitment, &witness.public_io(), proof),
+                Err(VerifyError::RootMismatch)
+            ));
+            // And the first model, given the other's values, cannot prove them.
+            let outcome = f.attempt(&witness.public_io(), &traces);
+            assert!(!matches!(outcome, Accepted), "{matmul:?}: {outcome:?}");
+        }
+    }
+
+    /// A commitment says which spec its model is of, and a proof is bound to
+    /// it. The tables do not show a weight's width, so v2 is the one name a
+    /// commitment may have that its tables do not give; a proof made under
+    /// one name is not a proof under another.
+    #[test]
+    fn a_proof_is_bound_to_the_spec_its_commitment_names() {
+        // A model of wide weights, whose tables are int8's: of v0 by them.
+        let f = wide_weights(301, 12, 7, 9, 11);
+        let proof = f.prove_honest();
+        verify(&f.commitment, &f.io, proof.clone()).unwrap();
+        let mut relabelled = f.commitment.clone();
+        relabelled.quantization = "tinystark-quant-v0".into();
+        relabelled.validate().unwrap();
+        let refused = verify(&relabelled, &f.io, proof.clone()).unwrap_err();
+        assert!(!matches!(refused, VerifyError::Commitment(_)), "{refused}");
+        // Neither v1, which these tables are not of, nor a name of no spec.
+        for name in ["tinystark-quant-v1", "tinystark-quant-v3", ""] {
+            let mut relabelled = f.commitment.clone();
+            relabelled.quantization = name.into();
+            let refused = verify(&relabelled, &f.io, proof.clone()).unwrap_err();
+            assert!(
+                matches!(refused, VerifyError::Commitment(_)),
+                "{name}: {refused}"
+            );
+        }
+        // An int8 model's proof is not one under v2 either, though a
+        // commitment may be of v2 with any tables.
+        let g = standard();
+        let proof = g.prove_honest();
+        verify(&g.commitment, &g.io, proof.clone()).unwrap();
+        let mut relabelled = g.commitment.clone();
+        relabelled.quantization = "tinystark-quant-v2".into();
+        relabelled.validate().unwrap();
+        let refused = verify(&relabelled, &g.io, proof).unwrap_err();
+        assert!(!matches!(refused, VerifyError::Commitment(_)), "{refused}");
     }
 }

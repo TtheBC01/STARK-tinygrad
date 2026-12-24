@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use stwo::core::pcs::PcsConfig;
 
 use crate::commitment::{named_parameters, Commitment, PublicTensor, HASH};
-use crate::model::{PublicIo, FIELD, INT8_BITS, QUANTIZATION, QUANTIZATION_V1};
+use crate::model::{PublicIo, FIELD, INT8_BITS, QUANTIZATION, QUANTIZATION_V1, QUANTIZATION_V2};
 use crate::verify::{in_width, input_length, verify, Proof};
 
 /// The `schema_version` of a chain's `commitment.json`. A single model's is 1.
@@ -46,12 +46,15 @@ const CHAIN_PROOF_HEADER_LEN: usize = CHAIN_PROOF_MAGIC.len() + 1;
 /// The largest chain proof the decoder will look at.
 pub const MAX_CHAIN_PROOF_BYTES: usize = 1 << 32;
 
-/// The quantization spec of a chain: v1 where a segment is of v1, and v0
-/// where every segment is.
+/// The quantization spec of a chain: the latest any segment is of. A
+/// segment of v2 has a weight wider than 8 bits, one of v1 a wide tensor and
+/// no such weight, and one of v0 neither.
 fn chain_quantization(segments: &[Commitment]) -> &'static str {
-    match segments.iter().any(|s| s.quantization == QUANTIZATION_V1) {
-        true => QUANTIZATION_V1,
-        false => QUANTIZATION,
+    let any = |spec: &str| segments.iter().any(|s| s.quantization == spec);
+    match (any(QUANTIZATION_V2), any(QUANTIZATION_V1)) {
+        (true, _) => QUANTIZATION_V2,
+        (false, true) => QUANTIZATION_V1,
+        (false, false) => QUANTIZATION,
     }
 }
 
@@ -1014,6 +1017,61 @@ mod tests {
         assert!(verify_chain(&commitment, &c.io, &c.proof).is_err());
         // A chain of int8 segments alone is of v0.
         assert_eq!(chain().commitment.quantization, QUANTIZATION);
+    }
+
+    /// A chain with weights of 12 bits in one segment: that segment is of
+    /// spec v2, and so is the chain, whatever its other segments are of.
+    #[test]
+    fn a_chain_with_wide_weights_in_a_segment_is_of_v2() {
+        // Sixteen times the weights and the bias, shifted four bits further:
+        // the same layer, in weights of 12 bits.
+        let widened = |op: &LinearOp| {
+            let weight = op.weight.iter().map(|&w| w * 16).collect();
+            LinearOp::new_wide(
+                &op.name,
+                &op.input,
+                &op.output,
+                op.n_in,
+                op.n_out,
+                op.shift + 4,
+                crate::model::Weights::wide(weight, 12),
+                op.bias.iter().map(|&b| b * 16).collect(),
+                op.wiring.clone(),
+                op.table.clone(),
+            )
+            .unwrap()
+        };
+        let specs = |c: &Chain| -> Vec<String> {
+            let parts = c.parts.iter();
+            parts.map(|p| p.commitment.quantization.clone()).collect()
+        };
+        let mut ops = layers(3);
+        ops[1] = widened(&ops[1]);
+        let c = chain_of(parts_of(ops.clone(), &input(1), PARAMETERS_INSECURE_TEST));
+        assert_eq!(
+            specs(&c).iter().filter(|s| *s == QUANTIZATION_V2).count(),
+            1
+        );
+        assert!(specs(&c).iter().any(|s| s == QUANTIZATION));
+        assert_eq!(c.commitment.quantization, QUANTIZATION_V2);
+        verify_chain(&c.commitment, &c.io, &c.proof).unwrap();
+        // It computes what the int8 chain computes.
+        assert_eq!(c.io, chain().io);
+        // And it is of no earlier spec.
+        for earlier in [QUANTIZATION, QUANTIZATION_V1] {
+            let mut commitment = c.commitment.clone();
+            commitment.quantization = earlier.into();
+            assert!(commitment.validate().unwrap_err().contains("quantization"));
+            assert!(verify_chain(&commitment, &c.io, &c.proof).is_err());
+        }
+        // With a segment of v1 beside it, the chain is still of v2.
+        let last = ops.len() - 1;
+        ops[last - 1] = ops[last - 1].clone().with_widths(8, 12).unwrap();
+        ops[last] = ops[last].clone().with_widths(12, 8).unwrap();
+        let c = chain_of(parts_of(ops, &input(1), PARAMETERS_INSECURE_TEST));
+        assert!(specs(&c).iter().any(|s| s == QUANTIZATION_V1));
+        assert_eq!(c.commitment.quantization, QUANTIZATION_V2);
+        verify_chain(&c.commitment, &c.io, &c.proof).unwrap();
     }
 
     /// The five layers with wide boundaries: `t1`, after the first segment,

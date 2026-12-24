@@ -424,6 +424,26 @@ def test_the_batch_size_changes_nothing(small):
                 assert np.array_equal(a.params.bias, b.params.bias)
 
 
+@pytest.mark.parametrize("count", [1, 3, 64, 65, 150])
+def test_rows_stacked_in_groups_are_the_rows_stacked(count):
+    """Up to a group, one group and one more, and groups with a short last."""
+    rows = np.arange(count * 5, dtype=np.float32).reshape(count, 5)
+    got = quantizer._stacked([Tensor(row) * 2 for row in rows])
+    assert got.shape == (count, 5)
+    assert np.array_equal(got.numpy(), rows * 2)
+
+
+def test_stacking_in_groups_changes_no_scale(small, monkeypatch):
+    """The scales of least error, with every tensor's row in a group of two
+    and with all in one."""
+    net, samples, _ = small
+    whole = st.quantize(net, samples, percentile="least error")
+    monkeypatch.setattr(quantizer, "STACK_ROWS", 2)
+    grouped = st.quantize(net, samples, percentile="least error")
+    assert grouped.scales == whole.scales
+    assert [t.size for t in grouped.report.tensors] == [t.size for t in whole.report.tensors]
+
+
 def test_the_scale_of_an_input_is_the_largest_that_holds_the_samples():
     scale = quantizer._input_scale
     # Bytes less 128, over 128: -128 is an int8 though 128 is not.

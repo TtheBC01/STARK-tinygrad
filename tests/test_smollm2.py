@@ -1,0 +1,286 @@
+"""`examples/smollm2.py` writes SmolLM2, a small language model of Llama's
+design, with `tinystark.real` (`docs/LANGUAGE_MODELS.md`, step 1).
+
+Here a small one, with random weights, is held to the same model written
+out in numpy the way Hugging Face `transformers` computes it: RMS
+normalization as itself, rotary positions by halves of a head, and shared
+key and value heads by repeating them. The example has neither as a layer,
+and makes both from layers the package has.
+
+The example does not compute the first position: it holds what the others
+read of it as constants, worked out from the weights for the one token every
+text begins with (`docs/LANGUAGE_MODEL_ACCURACY.md`, step 1). The reference
+computes every position, and the two are compared at all but the first.
+
+On the real weights the example was held to tinygrad's own `Transformer`,
+outside the tests: see the plan's report.
+"""
+
+import json
+import struct
+
+import numpy as np
+import pytest
+from test_trained_mobilenet import load_example
+from tinygrad import Tensor, nn
+
+smollm2 = load_example("smollm2")
+#: Float32 rounding is below 1e-5 here. A mistake must show at ten times it.
+TOLERANCE = 1e-4
+SMALL = dict(channels=24, heads=6, kv_heads=2, layers=2, intermediate=16, vocab=40, tokens=10)
+
+
+def arrays_of(config, seed: int = 0) -> dict[str, np.ndarray]:
+    """Random weights under the published names."""
+    rng = np.random.default_rng(seed)
+    c, i, kv = config.channels, config.intermediate, config.kv_heads * config.head_channels
+
+    def weight(*shape: int) -> np.ndarray:
+        return (rng.normal(size=shape) / np.sqrt(shape[-1])).astype(np.float32)
+
+    def gain() -> np.ndarray:
+        return rng.uniform(0.5, 1.5, size=c).astype(np.float32)
+
+    arrays = {"model.embed_tokens.weight": weight(config.vocab, c), "model.norm.weight": gain()}
+    for k in range(config.layers):
+        at = f"model.layers.{k}"
+        arrays |= {
+            f"{at}.input_layernorm.weight": gain(),
+            f"{at}.self_attn.q_proj.weight": weight(c, c),
+            f"{at}.self_attn.k_proj.weight": weight(kv, c),
+            f"{at}.self_attn.v_proj.weight": weight(kv, c),
+            f"{at}.self_attn.o_proj.weight": weight(c, c),
+            f"{at}.post_attention_layernorm.weight": gain(),
+            f"{at}.mlp.gate_proj.weight": weight(i, c),
+            f"{at}.mlp.up_proj.weight": weight(i, c),
+            f"{at}.mlp.down_proj.weight": weight(c, i),
+        }
+    return arrays
+
+
+def small(**change):
+    config = smollm2.Config(**(SMALL | change))
+    model = smollm2.SmolLM2(config)
+    arrays = arrays_of(smollm2.Config(**SMALL))
+    smollm2.load_weights(model, arrays)
+    return model, arrays
+
+
+def llama(arrays, config, ids: np.ndarray) -> np.ndarray:
+    """The scores of one text, (tokens, vocab), in float64."""
+    a = {k: v.astype(np.float64) for k, v in arrays.items()}
+    heads, kv, d = config.heads, config.kv_heads, config.head_channels
+    tokens = len(ids)
+
+    def rms(x, gain):
+        return x / np.sqrt(np.square(x).mean(axis=-1, keepdims=True) + config.eps) * gain
+
+    def turned(x):  # (tokens, heads, d)
+        angle = np.arange(tokens)[:, None] * config.base ** (-np.arange(d // 2) * 2.0 / d)[None, :]
+        cos, sin = np.cos(angle)[:, None, :], np.sin(angle)[:, None, :]
+        first, second = x[..., : d // 2], x[..., d // 2 :]
+        return np.concatenate([first * cos - second * sin, second * cos + first * sin], axis=-1)
+
+    x = a["model.embed_tokens.weight"][ids]
+    for k in range(config.layers):
+        at = f"model.layers.{k}"
+        h = rms(x, a[f"{at}.input_layernorm.weight"])
+        q = turned((h @ a[f"{at}.self_attn.q_proj.weight"].T).reshape(tokens, heads, d))
+        key = turned((h @ a[f"{at}.self_attn.k_proj.weight"].T).reshape(tokens, kv, d))
+        value = (h @ a[f"{at}.self_attn.v_proj.weight"].T).reshape(tokens, kv, d)
+        key, value = (np.repeat(t, heads // kv, axis=1) for t in (key, value))
+        scores = np.einsum("qhd,khd->hqk", q, key) / np.sqrt(d)
+        scores = np.where(np.tril(np.ones((tokens, tokens), dtype=bool)), scores, -np.inf)
+        p = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        p /= p.sum(axis=-1, keepdims=True)
+        mixed = np.einsum("hqk,khd->qhd", p, value).reshape(tokens, -1)
+        x = x + mixed @ a[f"{at}.self_attn.o_proj.weight"].T
+        h = rms(x, a[f"{at}.post_attention_layernorm.weight"])
+        gate = h @ a[f"{at}.mlp.gate_proj.weight"].T
+        gate = gate / (1 + np.exp(-gate))
+        x = x + (gate * (h @ a[f"{at}.mlp.up_proj.weight"].T)) @ a[f"{at}.mlp.down_proj.weight"].T
+    return rms(x, a["model.norm.weight"]) @ a["model.embed_tokens.weight"].T
+
+
+def ids_of(config, seed: int = 1) -> np.ndarray:
+    """Two texts, each beginning with the token every text begins with."""
+    ids = np.random.default_rng(seed).integers(0, config.vocab, size=(2, config.tokens)).astype(np.int32)
+    ids[:, 0] = config.first
+    return ids
+
+
+def scores_of(model, ids: np.ndarray) -> np.ndarray:
+    """(n, tokens - 1, vocab): the example's scores at every position of the
+    texts but the first, as the reference has them."""
+    return model(Tensor(ids[:, 1:])).numpy()[:, :, 0, :].transpose(0, 2, 1)
+
+
+def reference(arrays, config, ids: np.ndarray) -> np.ndarray:
+    """The reference at the same positions: it computes the first, and its
+    scores there are left out."""
+    return np.stack([llama(arrays, config, text)[1:] for text in ids])
+
+
+def test_the_example_is_llama_as_written_out():
+    model, arrays = small()
+    ids = ids_of(model.config)
+    got = scores_of(model, ids)
+    assert got.shape == (2, model.config.tokens - 1, model.config.vocab)
+    assert np.abs(got - reference(arrays, model.config, ids)).max() < TOLERANCE
+
+
+@pytest.mark.parametrize(
+    "change",
+    [dict(base=10000.0), dict(eps=1e-2), dict(heads=3, kv_heads=1), dict(first=5)],
+    ids=["rotary base", "eps", "larger heads", "constants for another first token"],
+)
+def test_the_comparison_would_see_a_mistake(change):
+    """The reference keeps the configuration; the example is given another."""
+    model, arrays = small()
+    other = smollm2.SmolLM2(smollm2.Config(**(SMALL | change)))
+    smollm2.load_weights(other, arrays)
+    ids = ids_of(model.config)
+    want = reference(arrays, model.config, ids)
+    assert np.abs(scores_of(other, ids) - want).max() > 10 * TOLERANCE
+
+
+@pytest.mark.parametrize("wrong", ["queries turned as from position 0", "a mask that hides position 0"])
+def test_the_comparison_would_see_the_first_position_misplaced(wrong):
+    """The queries are of positions 1 on, and each reads the first position."""
+    model, arrays = small()
+    config = model.config
+    ids = ids_of(config)
+    numbers = dict(head=config.head_channels, base=config.base)
+    for block in model.blocks:
+        if wrong.startswith("queries"):
+            turn = smollm2.real.rotary_numbers(config.channels, config.tokens, **numbers)
+            block.query_turn = tuple(a[:, :, :-1] for a in turn)
+        else:
+            block.mask = block.mask.copy()
+            block.mask[:, 0] = False
+    assert np.abs(scores_of(model, ids) - reference(arrays, config, ids)).max() > 10 * TOLERANCE
+
+
+def test_the_constants_are_the_first_positions_normalized_stream():
+    """Each block's constant against the same thing computed with the
+    package's own layers, on the one token, as the model was written before:
+    position 0 reads itself alone."""
+    model, _ = small()
+    config = model.config
+    x = smollm2.real.embedding(Tensor(np.array([[config.first]], dtype=np.int32)), model.table)
+    for block in model.blocks:
+        h = block.attn_norm(x)
+        assert np.abs(h.numpy()[0] - block.first.numpy()).max() < 1e-5
+        x = x + block.out(smollm2.spread(block.value(h), config))
+        h = block.mlp_norm(x)
+        x = x + block.down(block.gate(h).silu() * block.up(h))
+
+
+def test_a_model_without_its_constants_does_not_run():
+    config = smollm2.Config(**SMALL)
+    with pytest.raises(ValueError, match="fix_first"):
+        smollm2.SmolLM2(config)(Tensor(ids_of(config)[:, 1:]))
+
+
+def test_a_text_must_begin_with_the_first_token():
+    config = smollm2.Config(**SMALL)
+    ids = ids_of(config)
+    assert np.array_equal(smollm2.after_first(ids, config), ids[:, 1:])
+    other = ids.copy()
+    other[1, 0] = config.first + 1
+    with pytest.raises(ValueError, match="begins with"):
+        smollm2.after_first(other, config)
+    with pytest.raises(ValueError, match="token ids"):
+        smollm2.after_first(ids[:, 1:], config)
+
+
+def test_the_comparison_would_see_heads_shared_in_another_order(monkeypatch):
+    """Query head ``h`` reads key and value head ``h // 3``, not ``h % 2``."""
+    model, arrays = small()
+    ids = ids_of(model.config)
+    want = reference(arrays, model.config, ids)
+
+    def in_turn(x, config):
+        c = config.head_channels
+        parts = [smollm2.real.take(x, g * c, (g + 1) * c, axis="channels") for g in range(config.kv_heads)]
+        return smollm2.real.concat([parts[h % config.kv_heads] for h in range(config.heads)], axis="channels")
+
+    monkeypatch.setattr(smollm2, "spread", in_turn)
+    assert np.abs(scores_of(model, ids) - want).max() > 10 * TOLERANCE
+
+
+def test_rms_normalization_is_tinygrads():
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=(3, 24, 1, 5)).astype(np.float32) * 7
+    gain = rng.uniform(0.5, 1.5, size=24).astype(np.float32)
+    ours = smollm2.RmsNorm(24, 1e-5)
+    ours.set_gain(gain)
+    theirs = nn.RMSNorm(24, 1e-5)
+    theirs.weight = Tensor(gain)
+    want = theirs(Tensor(x).permute(0, 2, 3, 1)).permute(0, 3, 1, 2).numpy()
+    assert np.abs(ours(Tensor(x)).numpy() - want).max() < 1e-5
+
+
+def test_shared_heads_are_copies():
+    config = smollm2.Config(**SMALL)
+    d = config.head_channels
+    x = np.arange(2 * config.kv_heads * d * 3, dtype=np.float32).reshape(2, config.kv_heads * d, 1, 3)
+    got = smollm2.spread(Tensor(x), config).numpy()
+    want = np.repeat(x.reshape(2, config.kv_heads, d, 1, 3), config.heads // config.kv_heads, axis=1)
+    assert np.array_equal(got, want.reshape(2, config.channels, 1, 3))
+
+
+def test_no_token_reads_a_later_one():
+    """What makes a shorter text its ids followed by anything."""
+    model, _ = small()
+    ids = ids_of(model.config)
+    other = ids.copy()
+    other[:, 6:] = (other[:, 6:] + 1) % model.config.vocab
+    # Row p of the scores is position p + 1 of the text.
+    a, b = scores_of(model, ids), scores_of(model, other)
+    assert np.abs(a[:, :5] - b[:, :5]).max() < 1e-5
+    assert np.abs(a[:, 5:] - b[:, 5:]).max() > 10 * TOLERANCE
+
+
+def test_the_chat_template_is_the_models():
+    """As the `chat_template` of the model's `tokenizer_config.json` writes a
+    question with no system turn given."""
+    assert smollm2.chat("Hi?") == (
+        "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face"
+        "<|im_end|>\n<|im_start|>user\nHi?<|im_end|>\n<|im_start|>assistant\n"
+    )
+
+
+def safetensors(arrays: dict[str, tuple[str, np.ndarray]]) -> bytes:
+    header, body = {}, b""
+    for name, (kind, array) in arrays.items():
+        header[name] = {"dtype": kind, "shape": list(array.shape), "data_offsets": [len(body), len(body) + array.nbytes]}
+        body += array.tobytes()
+    text = json.dumps(header).encode()
+    return struct.pack("<Q", len(text)) + text + body
+
+
+def test_bfloat16_is_read_as_the_upper_half_of_a_float32(tmp_path):
+    values = np.array([[1.0, -2.5, 0.0], [3.140625, -1e-3, 65280.0]], dtype=np.float32)
+    upper = (values.view(np.uint32) >> 16).astype(np.uint16)
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(safetensors({"a": ("BF16", upper), "b": ("F32", values)}))
+    got = smollm2.read_safetensors(path)
+    assert np.array_equal(got["b"], values)
+    assert np.array_equal(got["a"], (upper.astype(np.uint32) << 16).view(np.float32))
+    assert np.abs(got["a"] - values).max() <= np.abs(values).max() * 2.0**-8
+    path.write_bytes(safetensors({"a": ("I64", np.zeros(2, dtype=np.int64))}))
+    with pytest.raises(ValueError, match="not an array of floats"):
+        smollm2.read_safetensors(path)
+
+
+def test_the_weights_must_be_exactly_the_models():
+    config = smollm2.Config(**SMALL)
+    arrays = arrays_of(config)
+    with pytest.raises(ValueError, match="does not use"):
+        smollm2.load_weights(smollm2.SmolLM2(config), arrays | {"lm_head.bias": np.zeros(3)})
+    with pytest.raises(KeyError):
+        smollm2.load_weights(smollm2.SmolLM2(config), {k: v for k, v in arrays.items() if k != "model.norm.weight"})
+    arrays["model.layers.1.self_attn.k_proj.weight"] = np.zeros((config.channels, config.channels), dtype=np.float32)
+    with pytest.raises(ValueError, match="has shape"):
+        smollm2.load_weights(smollm2.SmolLM2(config), arrays)
