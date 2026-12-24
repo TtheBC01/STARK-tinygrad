@@ -2630,6 +2630,25 @@ What is worth knowing beyond the report:
 - **`cargo fmt` moves code a script is matching.** The removal run works on a copy taken before
   formatting; a later run would need its patterns checked against the formatted text.
 
+## A reply, proved
+
+On 2026-12-25, [step 4](LANGUAGE_MODELS.md#step-4-measured-a-reply-proved). Beyond the report:
+
+- **The statement needs the picks, not only the text.** At the reply's positions a pick is the
+  next token, and could be read off the text. At the prompt's positions and after the reply's end
+  it is whatever the model picks there, and the proof is of all 127.
+- **The fill token is the end token.** A text shorter than the model is filled with id 2, which is
+  also what a reply ends with. Nothing reads a later position, so it changes no pick before it;
+  the picks after the end are the model's on a text of end tokens, and mean nothing.
+- **A reply said to be longer than it is has an accepted proof.** The ids and the picks are true.
+  It is the second check that refuses it: the token after the end is not the pick before it.
+- **A chain's cutter has to know what an operation costs the prover.** It counts tensor elements,
+  and the argmax is the one operation whose table has far more rows than it writes elements.
+  An embedding was the last such surprise (`max_elements` does not know what a vocabulary costs),
+  and this is the same lesson from the other end of the model.
+- **A tool in a process of its own does not find the package** unless it is told where: a test
+  that runs one passes `PYTHONPATH` and `TINYSTARK_PROVER` on.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

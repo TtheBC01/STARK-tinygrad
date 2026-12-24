@@ -362,6 +362,25 @@ def test_a_chain_ends_in_the_argmax(tmp_path):
         assert arrays["t2"].dtype == np.int32 and arrays["t2"].tolist() == whole.numpy().reshape(-1).tolist()
 
 
+def test_a_chain_is_cut_by_the_sums_an_argmax_compares():
+    """An argmax writes one id for each position, and its cost is the sums
+    it compares: nine at each of five positions. Cutting by elements counts
+    those, so that an argmax among many is not packed in with what is
+    before it."""
+    model, shape, conv, choice = a_model(seed=7)
+    description = st.export(model, shape)
+    # Its input's 20 elements, the convolution's 30, and 45 sums.
+    assert st.segment(description, cuts=[]).elements == (20 + 30 + 45,)
+    whole = st.segment(description, max_elements=95)
+    assert len(whole.segments) == 1
+    cut = st.segment(description, max_elements=94)
+    assert [[op.kind for op in part.ops] for part in cut.segments] == [["conv2d"], ["argmax"]]
+    assert cut.elements == (20 + 30, 30 + 45)
+    # A model with no argmax is counted as it was.
+    plain = st.export(lambda x: st.conv2d(x, conv), shape)
+    assert st.segment(plain, cuts=[]).elements == (20 + 30,)
+
+
 # --------------------------------------------------------------------------
 # From a model of real numbers
 # --------------------------------------------------------------------------

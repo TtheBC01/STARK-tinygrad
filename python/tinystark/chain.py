@@ -105,7 +105,9 @@ class Chain:
     @property
     def elements(self) -> tuple[int, ...]:
         """How many tensor elements each segment has: its input and every
-        operation's output. A segment's cost follows this number."""
+        operation's output. A segment's cost follows this number. An argmax
+        counts as the sums it compares, one for each output at each position,
+        and not as the ids it writes: its table has a row for each sum."""
         return tuple(_elements(segment) for segment in self.segments)
 
     def write(self, model_dir: Path) -> None:
@@ -116,8 +118,19 @@ class Chain:
             segment.write(part_dir(model_dir, index, len(self.segments)))
 
 
+def _sizes(description: ModelDescription) -> dict[str, int]:
+    """What each tensor counts for when a model is cut: its elements, but
+    for the ids an argmax writes, which count as the sums the argmax
+    compares. A vocabulary of 49,152 at 127 positions is 127 ids and six
+    million sums, and it is the sums that the prover has a row for."""
+    sizes = {name: int(np.prod(shape)) for name, shape in description.shapes.items()}
+    if description.choices is not None:
+        sizes[description.output_name] *= description.choices
+    return sizes
+
+
 def _elements(description: ModelDescription) -> int:
-    return sum(int(np.prod(shape)) for shape in description.shapes.values())
+    return sum(_sizes(description).values())
 
 
 def _computes(ops: Sequence[OpDescription]) -> bool:
@@ -215,7 +228,7 @@ def _greedy(description: ModelDescription, max_elements: int) -> list[int]:
         raise ValueError("max_elements must be positive")
     ops = description.ops
     places = set(cuts(description))
-    size = {name: int(np.prod(shape)) for name, shape in description.shapes.items()}
+    size = _sizes(description)
     at: list[int] = []
     start, total, best = 0, size[description.input_name], None
     k = 0

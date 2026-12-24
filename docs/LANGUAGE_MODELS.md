@@ -13,12 +13,16 @@ of 21 MB in all.
 [`LANGUAGE_MODEL_ACCURACY.md`](LANGUAGE_MODEL_ACCURACY.md). The integer model now agrees with the
 real one at 85.0% of reply positions, which is the bar, and proves at the same cost: 131 seconds,
 25.1 GB and a proof of 22.4 MB. It holds the first position of every text as constants and has
-weights of up to 12 bits, which the prover takes. Steps 3 to 5 below are still to do.
+weights of up to 12 bits, which the prover takes.
 
 **[Step 3 is designed](#step-3-designed-the-argmax)**, and the design is approved: the
 operation that makes a proof say which token the model picks. **Its first two parts are built**:
 the [argmax in the Python package](#the-argmax-in-python-built) and
-[in the prover](#the-argmax-in-the-prover-built). A reply proved end to end is next.
+[in the prover](#the-argmax-in-the-prover-built).
+
+**[Step 4 is done](#step-4-measured-a-reply-proved)**: the integer model wrote a reply to a
+prompt, and a proof says the reply is the model's. It costs what proving the scores did: 126
+seconds, 25.2 GB and a proof of 22.4 MB, verified in 0.7 seconds. Step 5, the documents, is left.
 
 The plan below is as it was approved; where a report differs from it, the report says so.
 
@@ -539,7 +543,7 @@ design took it to be, and the table has 2^23 rows for its 6,242,304 accumulators
 | Argmax, estimated in the design | about 38 |
 | Argmax, as built: 8 fixed by the model, 9 from the prover, 20 for the lookups and the sum | 37 |
 
-Still counted and not measured: that is the third part.
+Measured since, in [step 4](#step-4-measured-a-reply-proved).
 
 **Existing models are untouched.** The prover's commitments of three reference models were
 compared with those the release 0.1.0a2 made under `m26`: the same in every field but the
@@ -596,6 +600,90 @@ written again under the new name, with a model that ends in an argmax added.
 5. **The format changes** [listed above](#formats), and **the arithmetizer's name moving to
    `tinystark-air/m27`**. *Needed.*
 6. **No new name for the quantization spec.** *Recommended.*
+
+## Step 4, measured: a reply, proved
+
+On 2026-12-25, with the prover and package of [step 3](#the-argmax-in-the-prover-built). No
+prover change, and nothing downloaded. Not committed yet.
+
+**What was proved.** Two prompts, and for each the reply the integer SmolLM2 writes to it, always
+taking its argmax:
+
+| Prompt | The integer model's reply | Tokens |
+| --- | --- | ---: |
+| Name three fruits. | Three fruits are: Banana: A large, sweet fruit with a high water content and a high sugar content. Apple: A small, sweet fruit with … Orange: A large, sweet fruit with … | 67 |
+| How many days are there in a week? | There are 7 days in a week. | 10 |
+
+Each reply ends with the model's own end token. A proof is of one pass of the model over the
+prompt and the reply, under one commitment of 128 tokens, and says which token the model picks at
+every position.
+
+**What makes a reply the model's** is two things, and `tools/verify_reply.py` checks both from
+three files, the commitment, a statement of 1.3 kB and the proof, in a process that has no model:
+
+- the proof is accepted for the statement's ids and picks;
+- each token of the reply is the pick at the position before it.
+
+**Verified and refused**, each in a process of its own:
+
+| The statement | The proof | Each reply token is the pick | The verdict |
+| --- | --- | --- | --- |
+| The first prompt and reply | accepted | yes, 67 | the reply is the model's |
+| The second | accepted | yes, 10 | the reply is the model's |
+| A reply token changed | refused | no | refused |
+| A reply token changed, and the pick changed to match | refused | yes | refused |
+| A prompt token changed | refused | yes | refused |
+| The picks of the other reply | refused | no | refused |
+| The proof of the other prompt | refused | yes | refused |
+| The reply said to be a token longer | accepted | no | refused |
+
+The commitment is the one `setup` computes from the model's files: `st.check_commitment` says so
+in 16 seconds.
+
+**The cost**, beside the same model proving its int8 scores
+([the accuracy plan's step 4](LANGUAGE_MODEL_ACCURACY.md)):
+
+| One text of 128 tokens, `unreviewed-draft-1` parameters | Scores | Picks |
+| --- | ---: | ---: |
+| Operations, and segments at `max_elements=10_000_000` | 1,033, 10 | 1,033, 10 |
+| Setting the chain up | 16 s | 16 s |
+| **Proving** | **131 s and 130 s** | **126 s and 126 s** |
+| **Peak memory of the prover** | **25.1 GB** | **25.2 GB** |
+| **The proof** | **22.4 MB** | **22.4 MB** |
+| Verifying | 1.5 s | 0.7 s |
+| The public output | 6.2 MB of scores | 127 ids |
+| The commitment | 285 kB | 285 kB |
+| The last segment, proved alone | 26 s, 22.9 GB | 29 s, 21.6 GB |
+
+So the argmax costs nothing to speak of, and what the proof says is the thing wanted. The last
+segment's memory came down by 6%, where the design counted 15% fewer cells: its matmul check
+table is the larger part of it and did not change. That segment still sets the least memory the
+model can be proved in. The peak is still the first segment's.
+
+**Writing a reply is the slow part.** The integer model is run over the whole text once for each
+new token, 8 seconds a pass: 9 minutes for the 67 tokens, the two prompts together. Nothing is
+kept from one pass to the next.
+
+**One thing found and fixed: how a chain is cut.** `max_elements` counted the argmax as the 127
+ids it writes, and packed it into one segment with the 73 operations before it: 9 segments, and
+a prover that peaked at 31.6 GB. An argmax now counts as the sums it compares, six million here,
+which is what its table has a row for. It is a segment of its own again, and the peak is 25.2 GB.
+
+**What was written**
+
+- `tools/reply_smollm2.py`: the integer model writes its reply to each prompt.
+- `tools/prove_smollm2.py` takes a model that ends in an argmax, and writes each run's statement.
+- `tools/verify_reply.py`: the check above.
+- A test, marked slow, 20 seconds: the small model quantized, a reply written, proved as a chain
+  and checked by the tool; each false statement refused. Eight checks of the tools were removed
+  in turn, and each removal made it fail.
+
+**Not done: a longer commitment.** The plan allowed one "if the first fits easily". It does not:
+25 GB of this machine's 60, and at 256 tokens the argmax's table doubles to 2^24 rows. The model
+would also have to be quantized again at that length.
+
+**Differences from the plan**: none in what was proved. The plan's "picks of another reply" is
+the fourth row of the table, and two rows more were added.
 
 ## The short version
 

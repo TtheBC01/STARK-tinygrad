@@ -17,7 +17,9 @@ outside the tests: see the plan's report.
 """
 
 import json
+import os
 import struct
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -296,3 +298,120 @@ def test_the_weights_must_be_exactly_the_models():
     arrays["model.layers.1.self_attn.k_proj.weight"] = np.zeros((config.channels, config.channels), dtype=np.float32)
     with pytest.raises(ValueError, match="has shape"):
         smollm2.load_weights(smollm2.SmolLM2(config), arrays)
+
+
+# --------------------------------------------------------------------------
+# A reply, written by the integer model and proved (step 4)
+# --------------------------------------------------------------------------
+
+
+def load_tool(name: str):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).parent.parent / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"tool_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.slow
+@pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
+def test_a_reply_is_written_by_the_integer_model_proved_and_checked(prover_binary, tmp_path):
+    """The small model, quantized, writes a reply to a prompt a token at a
+    time; the pass over the prompt and reply is proved; and the proof is
+    checked by the tool that needs the commitment, the statement and the
+    proof alone. Then each false statement is refused."""
+    import subprocess
+    import sys
+
+    import tinystark as st
+
+    reply_tool, prove_tool = load_tool("reply_smollm2"), load_tool("prove_smollm2")
+    model, _ = small()
+    config = model.config
+    texts = np.random.default_rng(5).integers(0, config.vocab, size=(8, config.tokens)).astype(np.int32)
+    texts[:, 0] = config.first
+    quantized = st.quantize(model, smollm2.after_first(texts, config), max_bits=16, weight_bits=12)
+    description = quantized.description
+    assert description.choices == config.vocab and description.ops[-1].kind == "argmax"
+
+    # Two prompts of four tokens, and no stop token: each reply runs to the
+    # model's length.
+    prompts = [texts[0, :4].tolist(), texts[1, :4].tolist()]
+    written = reply_tool.replies(quantized, prompts, first=config.first, stop=None, fill=2)
+    assert [(len(text["ids"]), text["prompt"]) for text in written] == [(config.tokens, 4)] * 2
+    assert [text["ids"][:4] for text in written] == prompts
+    # A reply is the model's picks: one pass over the whole text says so.
+    for text in written:
+        ids = np.array(text["ids"], dtype=np.int32)
+        picks = quantized.evaluate(quantized.to_input(ids[None, 1:]))[0].reshape(-1)
+        # The model reads the text from its second token: its pick at place
+        # j is for the text's token j + 2.
+        assert picks[2:-1].tolist() == text["ids"][4:]
+        count = prove_tool.reply_is_picked(picks, ids, 4, config.tokens, 1)
+        assert count == {"reply positions": 6, "the reply's token is the model's pick": 6}
+    # A stop token ends a reply, and is its last.
+    stop = written[0]["ids"][5]
+    stopped = reply_tool.replies(quantized, prompts[:1], first=config.first, stop=stop, fill=2)[0]
+    assert stopped["ids"] == written[0]["ids"][: stopped["ids"].index(stop, 4) + 1]
+    with pytest.raises(SystemExit, match="does not begin with"):
+        reply_tool.replies(quantized, [[config.first + 1, 3, 4]], first=config.first, stop=None, fill=2)
+    with pytest.raises(SystemExit, match="leave no room"):
+        reply_tool.replies(quantized, [written[0]["ids"]], first=config.first, stop=None, fill=2)
+
+    # Proved, as a chain of two segments.
+    prover = st.Prover(prover_binary)
+    chain = st.segment(description, cuts=st.cuts(description)[len(st.cuts(description)) // 2 :][:1])
+    commitment = st.setup(chain, tmp_path / "model", parameters="insecure-test", prover=prover)
+    made = []
+    for n, text in enumerate(written):
+        ids = np.array(text["ids"][1:], dtype=np.int32)
+        picks = st.run_chain(chain, quantized.to_input(ids), tmp_path / f"run{n}").numpy().reshape(-1)
+        proof = st.prove_chain(tmp_path / "model", tmp_path / f"run{n}", prover=prover)
+        statement = {"ids": ids.tolist(), "picks": picks.tolist(), "prompt": 4, "length": config.tokens, "first": config.first}
+        made.append((statement, proof))
+
+    def checked(statement: dict, proof) -> dict:
+        path = tmp_path / "statement.json"
+        path.write_text(json.dumps(statement))
+        tool = Path(__file__).parent.parent / "tools" / "verify_reply.py"
+        # A process of its own, which finds the package where this one did.
+        package = str(Path(st.__file__).parent.parent)
+        env = {**os.environ, "TINYSTARK_PROVER": str(prover_binary), "PYTHONPATH": package}
+        command = [sys.executable, str(tool), str(commitment), str(path), str(proof)]
+        result = subprocess.run(command, capture_output=True, text=True, env=env)
+        assert result.stdout, result.stderr
+        verdict = json.loads(result.stdout)
+        assert (result.returncode == 0) == verdict["the reply is the model's"]
+        return verdict
+
+    (first, proof0), (second, proof1) = made
+    verdict = checked(first, proof0)
+    assert verdict["the reply is the model's"] and verdict["reply tokens"] == 6
+    assert verdict["the model chooses among"] == config.vocab
+
+    def other(statement: dict, at: int, pick: bool = False) -> dict:
+        changed = json.loads(json.dumps(statement))
+        changed["ids"][at] = (changed["ids"][at] + 1) % config.vocab
+        if pick:
+            changed["picks"][at - 1] = changed["ids"][at]
+        return changed
+
+    refused = {
+        "a reply token changed": (other(first, 6), proof0),
+        "a reply token changed, and the pick to match": (other(first, 6, pick=True), proof0),
+        "a prompt token changed": (other(first, 1), proof0),
+        "the picks of another reply": ({**first, "picks": second["picks"]}, proof0),
+        "the proof of another prompt": (first, proof1),
+    }
+    assert first["picks"] != second["picks"]
+    for what, (statement, proof) in refused.items():
+        verdict = checked(statement, proof)
+        assert not verdict["the reply is the model's"], what
+        assert not verdict["the proof is accepted"], what
+    # A prompt said to be shorter claims a prompt token as the model's own.
+    verdict = checked({**first, "prompt": 2}, proof0)
+    assert verdict["the proof is accepted"] and not verdict["each is the model's pick"]
+    assert not verdict["the reply is the model's"]

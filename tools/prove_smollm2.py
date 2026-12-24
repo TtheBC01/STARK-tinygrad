@@ -1,9 +1,14 @@
 """Proves one pass of a quantized language model over a prompt and its reply.
 
-Step 2 of `docs/LANGUAGE_MODELS.md`: what the package can prove of SmolLM2,
-and what it costs. The model's output is its int8 scores at every position,
-so the statement is weak: it does not say which token the model picks, and
-in int8 the largest score is often tied.
+Steps 2 and 4 of `docs/LANGUAGE_MODELS.md`: what the package can prove of
+SmolLM2, and what it costs.
+
+A model that ends in an argmax gives, at every position, the token it picks
+to come next. Its proof says what the picks are, and the reply is the model's
+where each of its tokens is the pick at the position before it
+(`tools/reply_smollm2.py` writes such a reply). A model that ends in its
+int8 scores proves less: not which token the model picks, and in int8 the
+largest score is often tied.
 
     DEV=CUDA python tools/prove_smollm2.py QUANTIZED_DIR TEXTS.json WORK_DIR OUT.json --first 1
 
@@ -21,7 +26,10 @@ does not read. A text must begin with it, and the model is given the rest.
 Without it the model is given the whole text.
 
 ``WORK_DIR`` keeps the chain's files, the runs and the proofs. A proof that
-is already there and accepted is not made again.
+is already there and accepted is not made again. For a model that ends in an
+argmax each run also has `statement.json`: the ids read, the picks, and where
+the prompt ends and the text ends, which with the commitment and the proof is
+all that `tools/verify_reply.py` needs.
 """
 
 from __future__ import annotations
@@ -69,6 +77,16 @@ def top_tokens(scores: np.ndarray, ids: np.ndarray, prompt: int, length: int, sk
     }
 
 
+def reply_is_picked(picks: np.ndarray, ids: np.ndarray, prompt: int, length: int, skipped: int) -> dict:
+    """Whether the reply is what the model picks. ``ids`` is the whole text
+    and ``picks`` the model's output: the token picked at each position it
+    computes, which are the text's but for its first ``skipped``. The pick at
+    position p of the text is for token p + 1."""
+    positions = range(prompt - 1, length - 1)
+    same = sum(int(picks[p - skipped] == ids[p + 1]) for p in positions)
+    return {"reply positions": len(positions), "the reply's token is the model's pick": same}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("quantized")
@@ -108,6 +126,7 @@ def main() -> None:
         "vocabulary": description.vocab,
         "widths": {str(b): sum(v == b for v in description.bits.values()) for b in sorted(set(description.bits.values()))},
         "quantization": description.spec_id,
+        "ends in an argmax among": description.choices,
     }
 
     chain = st.segment(description, max_elements=args.max_elements)
@@ -162,7 +181,19 @@ def main() -> None:
         if y.reshape(-1).tolist() != ints.reshape(-1).tolist():
             raise SystemExit(f"text {n}: the chain's output is not the model's")
         entry["run directory, bytes"] = directory_bytes(run_dir)
-        entry["scores"] = top_tokens(y.reshape(description.vocab, tokens), whole, prompt, length, skipped)
+        picked = description.choices is not None
+        if picked:
+            entry["picks"] = reply_is_picked(y.reshape(-1), whole, prompt, length, skipped)
+            statement = {
+                "ids": ids.tolist(),
+                "picks": y.reshape(-1).tolist(),
+                "prompt": prompt,
+                "length": length,
+                "first": args.first,
+            }
+            (run_dir / "statement.json").write_text(json.dumps(statement))
+        else:
+            entry["scores"] = top_tokens(y.reshape(description.vocab, tokens), whole, prompt, length, skipped)
 
         start = time.time()
         proof = st.prove_chain(model_dir, run_dir, prover=prover)
@@ -173,20 +204,29 @@ def main() -> None:
         start = time.time()
         accepted = st.verify(commitment, public_input=ids, public_output=y, proof=proof, prover=prover)
         lap("verify", start, entry)
-        # The statement with one thing changed: a score, and a token of the reply.
+        # The statement with one thing changed: a score or a pick, a token
+        # of the reply, and a token of the prompt.
         wrong_output = y.copy().reshape(-1)
-        wrong_output[0] += 1 if wrong_output[0] < 100 else -1
-        wrong_input = ids.copy()
-        at = prompt - skipped
-        wrong_input[at] = (wrong_input[at] + 1) % description.vocab
+        if picked:
+            wrong_output[prompt - 1 - skipped] = (wrong_output[prompt - 1 - skipped] + 1) % description.choices
+        else:
+            wrong_output[0] += 1 if wrong_output[0] < 100 else -1
+
+        def other_token(at: int) -> np.ndarray:
+            changed = ids.copy()
+            changed[at] = (changed[at] + 1) % description.vocab
+            return changed
+
+        def refused(public_input: np.ndarray, public_output: np.ndarray) -> bool:
+            return not st.verify(
+                commitment, public_input=public_input, public_output=public_output, proof=proof, prover=prover
+            )
+
         entry["verified"] = {
             "accepted": bool(accepted),
-            "another score refused": not st.verify(
-                commitment, public_input=ids, public_output=wrong_output, proof=proof, prover=prover
-            ),
-            "another reply token refused": not st.verify(
-                commitment, public_input=wrong_input, public_output=y, proof=proof, prover=prover
-            ),
+            ("another pick refused" if picked else "another score refused"): refused(ids, wrong_output),
+            "another reply token refused": refused(other_token(prompt - skipped), y),
+            "another prompt token refused": refused(other_token(prompt - 2 - skipped), y),
         }
         made.append((ids, y, proof))
         save()
@@ -197,6 +237,11 @@ def main() -> None:
         result["another text's proof refused"] = [
             not st.verify(commitment, public_input=ids0, public_output=y0, proof=proof1, prover=prover),
             not st.verify(commitment, public_input=ids1, public_output=y1, proof=proof0, prover=prover),
+        ]
+        # Each text with what the model gave for the other, under its own proof.
+        result["another text's output refused"] = [
+            not st.verify(commitment, public_input=ids0, public_output=y1, proof=proof0, prover=prover),
+            not st.verify(commitment, public_input=ids1, public_output=y0, proof=proof1, prover=prover),
         ]
     result["peak of a prover process, GB"] = round(peak_children_gb(), 1)
     save()
