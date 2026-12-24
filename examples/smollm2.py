@@ -1,4 +1,4 @@
-"""SmolLM2 in real numbers, written with `tinystark.real`.
+"""Proves that a small language model wrote a reply, end to end.
 
 SmolLM2-135M-Instruct (https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct,
 Apache 2.0) is a small language model of Llama's design: 30 blocks 576 wide,
@@ -7,6 +7,35 @@ with rotary positions and three key and value heads shared among nine query
 heads. Its input is token ids. At every position it has a score for every
 token of the vocabulary, and its output is the token with the largest: the
 one it would write next there (`real.argmax`, as `Tensor.argmax`).
+
+    uv run --with "tokenizers<1" examples/smollm2.py FILES "How many days are there in a week?" [--draft]
+
+``FILES`` is a folder with the model's `model.safetensors` and
+`tokenizer.json`, which you download from the page above: nothing here
+fetches anything, and nothing in either file is run. The `tokenizers`
+package turns text into token ids; its release 1.0.0 has no `encode`, so an
+earlier one is asked for. The script
+
+1. reads the weights into the model written below;
+2. has that model, in real numbers, answer 48 questions, and quantizes it on
+   those texts (`st.quantize`): once, about 40 minutes, kept in ``--work``;
+3. has the integer model write its reply to your question, a token at a time;
+4. commits to the integer model and proves one pass of it over the prompt
+   and the reply, as a chain of ten proofs;
+5. checks the proof, and that each token of the reply is what the model
+   picks at the position before it.
+
+What the proof states is: the committed model, reading these token ids, picks
+these tokens. The reply is the model's because both checks of step 5 hold.
+How text becomes ids, and ids text, is the tokenizer's and is not proved.
+
+Proving takes about 25 GB of memory and two minutes; writing the reply takes
+about 8 seconds a token. The proof parameters are the insecure test set, or
+with `--draft` the unreviewed draft. This shows that the pipeline works on a
+model other people use, not that the result is secure.
+`docs/PROVING_A_REPLY.md` goes through the same steps one at a time.
+
+The model comes first in this file, then the weights, then the five steps.
 
 Two things the package has no layer of its own for are written here with
 the layers it has:
@@ -37,21 +66,28 @@ alone. A tensor has one scale, so that value set the scale of every position
 of the stream, and of two more tensors in each block. Held as constants it
 is in no tensor at all (`docs/LANGUAGE_MODEL_ACCURACY.md`).
 
-This module is an example, not part of the package. `docs/LANGUAGE_MODELS.md`
+This file is an example, not part of the package. `docs/LANGUAGE_MODELS.md`
 is the plan it belongs to.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import struct
+import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from tinygrad import Tensor, nn
 
-from tinystark import real
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+
+import tinystark as st  # noqa: E402
+from tinystark import real  # noqa: E402
 
 #: The system turn the model's chat template puts first when none is given.
 SYSTEM = "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
@@ -322,3 +358,199 @@ def load_weights(model: SmolLM2, arrays: dict[str, np.ndarray]) -> None:
     if given:
         raise ValueError(f"arrays the model does not use: {sorted(given)[:5]}")
     model.fix_first()
+
+
+# --------------------------------------------------------------------------
+# From a question to a proof
+# --------------------------------------------------------------------------
+
+#: The questions the real model answers to make the texts it is quantized on.
+QUESTIONS = Path(__file__).resolve().parents[1] / "tools" / "smollm2_questions.txt"
+#: How many of them. The scales are chosen on these texts and no others.
+SAMPLES = 48
+#: A chain is cut so that no segment has more elements than this: about
+#: 25 GB to prove the largest.
+MAX_ELEMENTS = 10_000_000
+
+
+def write_replies(
+    pick: Callable[[np.ndarray], np.ndarray], prompts: list[list[int]], config: Config
+) -> list[list[int]]:
+    """Each prompt followed by the reply a model writes to it, a token at a
+    time. ``pick`` is the model: for (n, tokens - 1) ids, the texts without
+    their first token, the (n, tokens - 1) tokens it picks.
+
+    The model reads the text so far, filled to its length with the end token,
+    and its pick at the text's last position is the next token. No position
+    reads a later one, so the filling changes nothing before it. A reply
+    ends with the end token, or when the text is as long as the model.
+    """
+    texts = np.full((len(prompts), config.tokens), config.end, dtype=np.int32)
+    lengths = []
+    for n, prompt in enumerate(prompts):
+        if not 1 < len(prompt) < config.tokens:
+            raise ValueError(f"a prompt of {len(prompt)} tokens leaves no room in a model of {config.tokens}")
+        texts[n, : len(prompt)] = prompt
+        lengths.append(len(prompt))
+    writing = [True] * len(prompts)
+    while any(writing):
+        picks = np.asarray(pick(after_first(texts, config))).reshape(len(prompts), config.tokens - 1)
+        for n in range(len(prompts)):
+            if writing[n]:
+                # The pick at position p of the text, which is place p - 1 of
+                # what the model reads, is the token for position p + 1.
+                token = int(picks[n, lengths[n] - 2])
+                texts[n, lengths[n]] = token
+                lengths[n] += 1
+                writing[n] = token != config.end and lengths[n] < config.tokens
+    return [texts[n, : lengths[n]].tolist() for n in range(len(prompts))]
+
+
+def as_rows(texts: list[list[int]], config: Config) -> np.ndarray:
+    """Texts as (n, tokens) ids, each filled to the model's length with the
+    end token."""
+    rows = np.full((len(texts), config.tokens), config.end, dtype=np.int32)
+    for n, text in enumerate(texts):
+        rows[n, : len(text)] = text
+    return rows
+
+
+def real_replies(model: SmolLM2, prompts: list[list[int]], batch: int = 16) -> list[list[int]]:
+    """Each prompt with the reply the model in real numbers writes to it:
+    texts like those the model will read, to quantize it on."""
+
+    def real_pick(ids: np.ndarray) -> np.ndarray:
+        parts = [model(Tensor(ids[at : at + batch])).numpy() for at in range(0, len(ids), batch)]
+        return np.concatenate(parts)
+
+    return write_replies(real_pick, prompts, model.config)
+
+
+def quantize(model: SmolLM2, texts: list[list[int]]):
+    """The integer model: `st.quantize` on texts, each a prompt and a reply.
+
+    ``max_bits=16`` lets the residual stream and what writes into it be up to
+    16 bits wide, and ``weight_bits=12`` lets a layer's weights be up to 12.
+    A language model needs both: with int8 alone this one's integer model
+    picks the real model's token at 80% of a reply's positions, and with them
+    at 85% (`docs/LANGUAGE_MODEL_ACCURACY.md`).
+    """
+    samples = after_first(as_rows(texts, model.config), model.config)
+    return st.quantize(model, samples, percentile="least error", max_bits=16, weight_bits=12, batch=4)
+
+
+def prove_reply(quantized, prompt: list[int], config: Config, work: Path, parameters: str) -> dict:
+    """The integer model's reply to a prompt, proved and checked. Gives the
+    text, the model's picks and whether the proof and the reply hold; the
+    commitment, the statement and the proof are left in ``work``."""
+    description = quantized.description
+
+    def integer_pick(ids: np.ndarray) -> np.ndarray:
+        return quantized.evaluate(quantized.to_input(ids), batch=len(ids))
+
+    start = time.time()
+    (text,) = write_replies(integer_pick, [prompt], config)
+    seconds = {"write the reply": time.time() - start}
+    # What the model reads, and the proof's public input: the text without
+    # its first token, filled to the model's length.
+    ids = after_first(as_rows([text], config), config)[0]
+
+    # Once for the model: a commitment for texts of this length.
+    start = time.time()
+    chain = st.segment(description, max_elements=MAX_ELEMENTS)
+    commitment = st.setup(chain, work / "model", parameters=parameters)
+    seconds["commit to the model"] = time.time() - start
+
+    # Once for a text: every value of the pass, then the proof.
+    start = time.time()
+    run = work / "run"
+    picks = st.run_chain(chain, quantized.to_input(ids), run).numpy().reshape(-1)
+    proof = st.prove_chain(work / "model", run)
+    seconds["prove"] = time.time() - start
+
+    # Anywhere, with only the commitment, the ids, the picks and the proof.
+    start = time.time()
+    accepted = st.verify(commitment, public_input=ids, public_output=picks, proof=proof)
+    seconds["verify"] = time.time() - start
+    # The pick at position p of the text is for token p + 1.
+    reply = range(len(prompt) - 1, len(text) - 1)
+    picked = all(int(picks[p - 1]) == text[p + 1] for p in reply)
+
+    statement = {
+        "ids": ids.tolist(),
+        "picks": picks.tolist(),
+        "prompt": len(prompt),
+        "length": len(text),
+        "first": config.first,
+    }
+    (run / "statement.json").write_text(json.dumps(statement))
+    return {
+        "text": text,
+        "picks": picks,
+        "the proof is accepted": bool(accepted),
+        "each reply token is the model's pick": picked,
+        "commitment": commitment,
+        "statement": run / "statement.json",
+        "proof": proof,
+        "segments": len(chain.segments),
+        "seconds": seconds,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("files", help="the folder with model.safetensors and tokenizer.json")
+    parser.add_argument("question")
+    parser.add_argument("--work", default="smollm2-work", help="where the integer model and the proof are kept")
+    parser.add_argument("--draft", action="store_true", help="the unreviewed-draft-1 parameters, not insecure-test")
+    args = parser.parse_args()
+    try:
+        from tokenizers import Tokenizer
+    except ImportError:
+        raise SystemExit('text becomes token ids with the tokenizers package: uv run --with "tokenizers<1" ...') from None
+    files, work = Path(args.files), Path(args.work)
+    tokenizer = Tokenizer.from_file(str(files / "tokenizer.json"))
+    config = Config()
+
+    def ids_of(question: str) -> list[int]:
+        return tokenizer.encode(chat(question), add_special_tokens=False).ids
+
+    saved = work / "quantized"
+    if (saved / "quantized.json").exists():
+        print(f"the integer model is read from {saved}")
+        quantized = st.load_quantized(saved)
+    else:
+        print("reading the weights")
+        model = SmolLM2(config)
+        load_weights(model, read_safetensors(files / "model.safetensors"))
+        questions = QUESTIONS.read_text().splitlines()[:SAMPLES]
+        print(f"the real model answers {len(questions)} questions: about 17 minutes")
+        start = time.time()
+        texts = real_replies(model, [ids_of(question) for question in questions])
+        print(f"answered in {time.time() - start:.0f} s; quantizing on those texts: about 25 minutes")
+        start = time.time()
+        quantized = quantize(model, texts)
+        quantized.save(saved)
+        print(f"quantized in {time.time() - start:.0f} s, and kept in {saved}")
+
+    parameters = "unreviewed-draft-1" if args.draft else "insecure-test"
+    made = prove_reply(quantized, ids_of(args.question), config, work, parameters)
+    prompt = len(ids_of(args.question))
+    print()
+    print("the reply:", tokenizer.decode(made["text"][prompt:], skip_special_tokens=True).strip())
+    print()
+    for what, seconds in made["seconds"].items():
+        print(f"{what}: {seconds:.1f} s")
+    megabytes = made["proof"].stat().st_size / 1e6
+    print(f"{made['segments']} proofs in one file of {megabytes:.1f} MB, under the {parameters} parameters")
+    print("the proof is accepted:", made["the proof is accepted"])
+    print("each token of the reply is the model's pick:", made["each reply token is the model's pick"])
+    print()
+    print("to check it again, anywhere, from these three files alone:")
+    print(f"  python tools/verify_reply.py {made['commitment']} {made['statement']} {made['proof']}")
+    if not (made["the proof is accepted"] and made["each reply token is the model's pick"]):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

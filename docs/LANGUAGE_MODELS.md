@@ -22,7 +22,12 @@ the [argmax in the Python package](#the-argmax-in-python-built) and
 
 **[Step 4 is done](#step-4-measured-a-reply-proved)**: the integer model wrote a reply to a
 prompt, and a proof says the reply is the model's. It costs what proving the scores did: 126
-seconds, 25.2 GB and a proof of 22.4 MB, verified in 0.7 seconds. Step 5, the documents, is left.
+seconds, 25.2 GB and a proof of 22.4 MB, verified in 0.7 seconds.
+
+**[Step 5 is done](#step-5-the-documents)**, and with it the plan: the example runs the whole
+path from a question to a checked proof, [`PROVING_A_REPLY.md`](PROVING_A_REPLY.md) takes an
+outside user through it, and the README says what can be proved. A release is the owner's to
+ask for.
 
 The plan below is as it was approved; where a report differs from it, the report says so.
 
@@ -111,8 +116,8 @@ itself more. Two examples:
 
 ### Where an outside user got stuck
 
-In the order met. Item 7 is fixed, and none of the others yet. Items 1 to 10 are from step 1, 11
-to 17 from step 2, and 18 and 19 from the accuracy plan.
+In the order met. Items 1 to 10 are from step 1, 11 to 17 from step 2, and 18 and 19 from the
+accuracy plan. What became of each is in [step 5's table](#what-became-of-each-sticking-point).
 
 1. **tinygrad 0.14.0, as pip installs it, cannot import its own language model module.**
    `tinygrad.llm.model` imports `tinygrad.llm.kernels`, which the package leaves out. Here the one
@@ -684,6 +689,85 @@ would also have to be quantized again at that length.
 
 **Differences from the plan**: none in what was proved. The plan's "picks of another reply" is
 the fourth row of the table, and two rows more were added.
+
+## Step 5: the documents
+
+On 2026-12-25. No prover change and no package change. Not committed yet.
+
+**What was written**
+
+- **`examples/smollm2.py` runs.** It was the model and a reader for the weights; it is now also
+  the five steps from a question to a checked proof, in the order a reader meets them, and one
+  command does them all. It keeps the quantized model, so that only the first run pays for it.
+- **[`PROVING_A_REPLY.md`](PROVING_A_REPLY.md)**: the outside user's eleven steps, each with its
+  command, its cost and where it goes wrong; what a proof says and what it does not; and what is
+  still rough.
+- **The README**: the argmax among the layers, wide weights, a section on a language model's
+  reply, what was measured, and that the release has neither. "Decoders have not been tried" is
+  gone. "Each segment adds about 1.2 MB of proof" is now 1 to 3 MB.
+
+**Tried as written.** The README's command, with the model's files already downloaded and the
+`tokenizers` package from uv's cache:
+
+| `uv run --with "tokenizers<1" examples/smollm2.py FILES "What is the capital of France?" --draft` | |
+| --- | ---: |
+| The real model's 48 replies, and quantizing | 40 minutes |
+| The integer model writes its reply, 94 tokens | 13 minutes |
+| Committing to the model | 16 s |
+| Writing the pass's values and proving, 10 proofs | 147 s |
+| Verifying | 0.7 s |
+| The proof | 22.5 MB |
+
+The reply: "The capital of France is Paris. It is a city known for its historical landmarks,
+culture, and cultural institutions. Paris is the largest city in France and is home to many
+famous sites such as the Eiffel Tower, the Lou", cut where the commitment's 128 tokens end. The
+proof was accepted, each token of the reply was the model's pick, and `tools/verify_reply.py`
+said the same from the three files in a process of its own. A second run, with another
+question, read the saved integer model and went straight to the reply: "There are 7 days in a
+week.", written in 78 seconds, proved in 141 and accepted.
+
+Not tried as written: step 1 on a machine with nothing installed, and step 2's download, which
+was done for step 1 of the plan.
+
+**Two things the trial changed.** The first stage takes 40 minutes, not the 25 the page first
+said: the real model writes its 48 replies a token at a time, with no cache, which is 17 minutes
+before quantizing starts. And `tokenizers` 1.0.0, which is what `--with tokenizers` installs, has
+no `encode`: the commands ask for an earlier release.
+
+**Tests**: one light, of how a reply is written a token at a time; one slow, 26 seconds, of the
+example's own steps on the small model, ending in the checking tool. The README's examples and
+links are tested as before.
+
+### What became of each sticking point
+
+| # | Where an outside user got stuck | Now |
+| --- | --- | --- |
+| 1 | tinygrad's own language model cannot be imported as pip installs it | Said: write the reference out, as the test does |
+| 2 | tinygrad's `generate` fails on CUDA | Not needed: the example writes replies with the model itself |
+| 3 | No reader for the weights | Said: the example's 20 lines, to copy |
+| 4 | No RMS normalization | Said, with how the example writes it |
+| 5 | No shared key and value heads | Said, with how the example writes it |
+| 6 | Quantizing is slow to start | Said: about 25 minutes, once, and kept |
+| 7 | Quantizing ran out of memory | Fixed in the accuracy plan |
+| 8 | Nothing says the model was spoiled | Said: measure on texts not quantized with, and with what |
+| 9 | No way to see the integer model's sums | Still so. Said |
+| 10 | No helper to write a reply | In the example and in a tool, not in the package. Said that it is slow |
+| 11 | The output layer cannot be cut, and sets the memory | Still so: it is the argmax now, 21.6 GB. Said |
+| 12 | `max_elements` does not know what a vocabulary costs | Fixed for the argmax in step 4. Still so for the embedding, whose segment is the peak. Said |
+| 13 | An embedding cannot be a segment by itself | Said, with where to cut |
+| 14 | The statement is 6.3 MB of scores | Fixed: the argmax, 127 ids |
+| 15 | The largest score is tied where it matters | Fixed: the exact sums are compared, and of equals the lower id is picked |
+| 16 | A run's files are large | Still so: 2.6 GB. Said |
+| 17 | A proof is 21 MB, where the README said 1.2 MB a segment | Said, and the README corrected |
+| 18 | The first position spoils a decoder's integer model | Said, as the thing to do in any decoder |
+| 19 | `weight_bits` is needed for a language model | Said, in the page and the README |
+| 20 | `tokenizers` 1.0.0 has no `encode` | New in this step. The commands ask for an earlier release |
+| 21 | The release has no argmax and no wide weights | New in this step. Said: the repository is needed until a later release |
+
+Twelve are said plainly, five are fixed, and four are still so and said to be.
+
+**Not done**: a release. `0.1.0a3` would put the argmax and wide weights in a wheel, and the page
+could then begin with `pip install`. Running the release workflow needs the owner's go-ahead.
 
 ## The short version
 

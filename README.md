@@ -89,7 +89,7 @@ y, witness = st.run(quantized.model, x, description)
 
 `samples` are inputs like those the model will see; they decide the scales, and need no labels. `quantized.evaluate` gives the int8 outputs of a whole batch, to measure accuracy with. A proof is about the int8 model. How closely that follows the original is measured, not proved.
 
-`st.quantize(..., max_bits=16)` makes some tensors wider than int8, up to 16 bits: a residual stream, what writes into it, and a gated product, each as wide as what reads it allows. Weights stay int8. A trained text encoder needs this; a model quantized without it is as it was.
+`st.quantize(..., max_bits=16)` makes some tensors wider than int8, up to 16 bits: a residual stream, what writes into it, and a gated product, each as wide as what reads it allows. `weight_bits=12` lets a layer's weights be wider too, up to 16 bits. A trained text encoder needs the first and a language model both; a model quantized without them is as it was.
 
 ### A model too large for one proof
 
@@ -105,7 +105,17 @@ proof = st.prove_chain("work/chain", "work/chain-run")
 assert st.verify(commitment, public_input=x.numpy(), public_output=y.numpy(), proof=proof)
 ```
 
-The command line's `setup`, `prove` and `verify` take a chain's directories as they take a model's. Each segment adds about 1.2 MB of proof. A model of 28 blocks 1,024 wide, 355 million weights, proves in this way in 2 to 13 minutes, depending on its length, on a desktop processor. See [`docs/SEGMENTED_PROVING.md`](docs/SEGMENTED_PROVING.md).
+The command line's `setup`, `prove` and `verify` take a chain's directories as they take a model's. Each segment adds 1 to 3 MB of proof. A model of 28 blocks 1,024 wide, 355 million weights, proves in this way in 2 to 13 minutes, depending on its length, on a desktop processor. See [`docs/SEGMENTED_PROVING.md`](docs/SEGMENTED_PROVING.md).
+
+### A language model's reply
+
+A model may end in an argmax, written as tinygrad writes it: `real.argmax(real.conv2d(h, layer), axis=1)`. Its output is then the index of the largest score at each position, and for a language model that is the token it writes next. So a proof can say that a reply is the model's:
+
+```bash
+uv run --with "tokenizers<1" examples/smollm2.py FILES "What is the capital of France?" --draft
+```
+
+`FILES` is a folder with SmolLM2-135M-Instruct's weights and tokenizer, which you download yourself. The script quantizes the model, has the integer model write its reply, proves one pass over the prompt and the reply, and checks the proof. [`docs/PROVING_A_REPLY.md`](docs/PROVING_A_REPLY.md) goes through it a step at a time, with what it costs and what a proof does not say.
 
 ## Installing
 
@@ -116,6 +126,8 @@ pip install https://github.com/TtheBC01/tinystark/releases/download/v0.1.0a2/tin
 ```
 
 The release before it, `v0.1.0a1`, installed as `stark_tinygrad`. If you have that one, run `pip uninstall stark-tinygrad`. Its commitments and proofs are not accepted by this one, so export your models and set them up again.
+
+This release is from before weights could be wider than int8 and before the argmax: a language model's reply needs the repository, as below. A commitment or a proof made with the release is not accepted by the repository's prover, and the other way round.
 
 The wheel includes the prover, ready to run. You also need:
 
@@ -148,7 +160,7 @@ The prover is built for the processor it is built on. [`.cargo/config.toml`](.ca
 
 ## What it can prove
 
-Feed-forward int8 models with public weights, some of whose tensors may be up to 16 bits wide, built from:
+Feed-forward int8 models with public weights, some of whose tensors and weights may be up to 16 bits wide, built from:
 
 | Layer | Function |
 | --- | --- |
@@ -166,12 +178,15 @@ Feed-forward int8 models with public weights, some of whose tensors may be up to
 | Rotary position encoding | `st.rotary` |
 | Attention to the keys a mask keeps, such as a window | `st.softmax_average(..., mask=)` |
 | The rows of a table that token ids name: a model's input may be ids | `st.embedding` |
+| The index of the largest of a layer's outputs, as a model's last layer: its output is then ids | `st.argmax` |
 
 `st.quantize` takes all of these, written with the functions of `tinystark.real`. A transformer needs nothing more: [the script that trains one](examples/train_transformer_cifar10.py) is a model and a call to `st.quantize`.
 
 Not supported: private weights or inputs (the proofs are not zero-knowledge), floating point, batches, and tinygrad operations of your own between layers.
 
-Text encoders can be proved, as chains: a text is token ids, and a proof says what the committed model gives for those ids. The shape of ModernBERT-large, 28 blocks and 395 million weights with random values, proves at 128 tokens in 2 minutes and 17 GB as 8 proofs, and at 512 tokens in 12.4 minutes and 31 GB as 29, on a 16-thread desktop processor. A trained encoder does not keep its accuracy in int8, and needs some tensors at 16 bits: with them [Laya's decision model](docs/WIDER_NUMBERS.md) picks the real-number model's option on 84 to 94% of questions, where int8 alone gave 36 to 75%. One question through Laya's real weights, 8 proofs at 128 tokens, proves in 2.2 minutes and 21 GB, with the option the real model picks. With those widths ModernBERT-large's shape proves at 512 tokens in 13.5 minutes and 35 GB. A shorter text may be padded: with a padding token on the embedding, one commitment proves every length up to its own, at the cost of its own length, and at the text's positions gives exactly what the model gives for the text alone ([padding](docs/PADDING.md)). Two of Laya's questions, of 95 and 87 tokens, prove under one commitment of 128, each in 2.1 minutes and 21 GB, with the real model's option. [At 512 tokens](docs/LONG_TEXTS.md), the longest text Laya reads, two of its yes-or-no questions, of 95 and 512 tokens, prove under one commitment, each as 31 proofs in under 16 minutes and 30 GB, again with the real model's option. Questions of their own lengths, padded to 512, agree with the real model on 86 to 94%; made longer with filler to all 512 tokens, yes-or-no and choice questions keep to 93 and 94%, but score questions fall to 70%. Decoders have not been tried.
+Text encoders can be proved, as chains: a text is token ids, and a proof says what the committed model gives for those ids. The shape of ModernBERT-large, 28 blocks and 395 million weights with random values, proves at 128 tokens in 2 minutes and 17 GB as 8 proofs, and at 512 tokens in 12.4 minutes and 31 GB as 29, on a 16-thread desktop processor. A trained encoder does not keep its accuracy in int8, and needs some tensors at 16 bits: with them [Laya's decision model](docs/WIDER_NUMBERS.md) picks the real-number model's option on 84 to 94% of questions, where int8 alone gave 36 to 75%. One question through Laya's real weights, 8 proofs at 128 tokens, proves in 2.2 minutes and 21 GB, with the option the real model picks. With those widths ModernBERT-large's shape proves at 512 tokens in 13.5 minutes and 35 GB. A shorter text may be padded: with a padding token on the embedding, one commitment proves every length up to its own, at the cost of its own length, and at the text's positions gives exactly what the model gives for the text alone ([padding](docs/PADDING.md)). Two of Laya's questions, of 95 and 87 tokens, prove under one commitment of 128, each in 2.1 minutes and 21 GB, with the real model's option. [At 512 tokens](docs/LONG_TEXTS.md), the longest text Laya reads, two of its yes-or-no questions, of 95 and 512 tokens, prove under one commitment, each as 31 proofs in under 16 minutes and 30 GB, again with the real model's option. Questions of their own lengths, padded to 512, agree with the real model on 86 to 94%; made longer with filler to all 512 tokens, yes-or-no and choice questions keep to 93 and 94%, but score questions fall to 70%.
+
+A language model's reply can be proved too. [SmolLM2-135M-Instruct](examples/smollm2.py), 30 blocks and 135 million weights, published by Hugging Face, is quantized with tensors of up to 16 bits and weights of up to 12, and ends in an argmax among its 49,152 tokens. The integer model writes its own reply to a prompt, a token at a time, and one proof says which token it picks at every position of the prompt and the reply. At 128 tokens that is 10 proofs, made in 2.1 minutes and 25 GB, 22 MB in all, and checked in under a second. The integer model picks the published model's token at 85% of a reply's positions, so its replies are close to the published model's and are not the same. A proof says what the integer model does. See [`docs/PROVING_A_REPLY.md`](docs/PROVING_A_REPLY.md).
 
 Six models are in the repository, with the scripts that made them. Five were trained for this project. DeiT-Tiny was not: it is a [vision transformer](https://github.com/facebookresearch/deit) of 5.7 million weights that Facebook AI published, and reads photographs of 224 × 224 pixels.
 
@@ -211,6 +226,7 @@ Much of the suite is negative tests: each plays a dishonest prover and checks th
 | [`examples/`](examples) | Models proved end to end, and the trained weights |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | The design: what is proved, the constraints, the file formats, open questions |
 | [`docs/QUANTIZER.md`](docs/QUANTIZER.md) | How a trained model becomes an int8 one |
+| [`docs/PROVING_A_REPLY.md`](docs/PROVING_A_REPLY.md) | A language model's reply, proved, a step at a time |
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | How the package is built and released |
 | [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md) | Cost against model size, and the security arithmetic |
 | [`docs/NOTES.md`](docs/NOTES.md) | What each milestone built, checked and did not cover |

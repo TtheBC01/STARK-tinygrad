@@ -415,3 +415,86 @@ def test_a_reply_is_written_by_the_integer_model_proved_and_checked(prover_binar
     verdict = checked({**first, "prompt": 2}, proof0)
     assert verdict["the proof is accepted"] and not verdict["each is the model's pick"]
     assert not verdict["the reply is the model's"]
+
+
+# --------------------------------------------------------------------------
+# The example's own path from a question to a proof (step 5)
+# --------------------------------------------------------------------------
+
+
+def test_a_reply_is_written_a_token_at_a_time():
+    """With a model that picks, at each place, the token after the one it
+    reads there: a reply counts up from the prompt's last token."""
+    config = smollm2.Config(**SMALL)
+    seen = []
+
+    def pick(ids):
+        seen.append(ids.copy())
+        return (ids + 1) % config.vocab
+
+    written = smollm2.write_replies(pick, [[config.first, 5], [config.first, 20, 37]], config)
+    # The first runs to the model's length. The second counts 38, 39, 0, 1
+    # and then the end token, which is kept and ends it.
+    assert written == [[1, 5, 6, 7, 8, 9, 10, 11, 12, 13], [1, 20, 37, 38, 39, 0, 1, 2]]
+    # The model is given every text without its first token, filled with the
+    # end token, and all of them together until the last is done.
+    assert all(ids.shape == (2, config.tokens - 1) for ids in seen) and len(seen) == 8
+    assert seen[0].tolist() == [[5] + [2] * 8, [20, 37] + [2] * 7]
+    assert smollm2.as_rows(written, config).tolist() == [written[0], written[1] + [2, 2]]
+    # A prompt has room for a reply, and begins as every text does.
+    for prompt, message in [([1] * 10, "leaves no room"), ([1], "leaves no room"), ([3, 5], "begins with token 1")]:
+        with pytest.raises(ValueError, match=message):
+            smollm2.write_replies(pick, [prompt], config)
+
+
+@pytest.mark.slow
+@pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
+def test_the_example_proves_a_reply(prover_binary, tmp_path, monkeypatch):
+    """The example's own steps, on the small model: quantized on the real
+    model's replies, a reply written by the integer model, proved as a chain
+    and checked; and the files it leaves are what the checking tool takes."""
+    import subprocess
+    import sys
+
+    import tinystark as st
+
+    model, _ = small()
+    config = model.config
+    rng = np.random.default_rng(6)
+    prompts = [[config.first, *rng.integers(3, config.vocab, size=3).tolist()] for _ in range(8)]
+    texts = smollm2.real_replies(model, prompts)
+    assert [text[:4] for text in texts] == prompts
+    quantized = smollm2.quantize(model, texts)
+    assert quantized.description.choices == config.vocab
+    assert quantized.description.spec_id == "tinystark-quant-v2"
+
+    # Small enough that the model is cut, as the real one is.
+    monkeypatch.setattr(smollm2, "MAX_ELEMENTS", 3000)
+    monkeypatch.setenv("TINYSTARK_PROVER", str(prover_binary))
+    made = smollm2.prove_reply(quantized, prompts[0], config, tmp_path, "insecure-test")
+    assert made["segments"] > 1
+    assert made["the proof is accepted"] and made["each reply token is the model's pick"]
+    text = made["text"]
+    assert text[:4] == prompts[0] and 4 < len(text) <= config.tokens
+    # The reply is what one pass of the integer model picks.
+    ids = smollm2.after_first(smollm2.as_rows([text], config), config)
+    picks = quantized.evaluate(quantized.to_input(ids))[0].reshape(-1)
+    assert picks.tolist() == made["picks"].tolist()
+    assert picks[2 : len(text) - 2].tolist() == text[4:]
+    # And the three files are a statement the tool accepts, and refuses with
+    # a token of the reply changed.
+    tool = Path(__file__).parent.parent / "tools" / "verify_reply.py"
+    env = {**os.environ, "PYTHONPATH": str(Path(st.__file__).parent.parent)}
+
+    def checked(statement: Path) -> dict:
+        command = [sys.executable, str(tool), str(made["commitment"]), str(statement), str(made["proof"])]
+        result = subprocess.run(command, capture_output=True, text=True, env=env)
+        assert result.stdout, result.stderr
+        return json.loads(result.stdout)
+
+    assert checked(made["statement"])["the reply is the model's"]
+    statement = json.loads(made["statement"].read_text())
+    assert statement["prompt"] == 4 and statement["length"] == len(text) and statement["first"] == config.first
+    statement["ids"][4] = (statement["ids"][4] + 1) % config.vocab
+    (tmp_path / "other.json").write_text(json.dumps(statement))
+    assert not checked(tmp_path / "other.json")["the reply is the model's"]
