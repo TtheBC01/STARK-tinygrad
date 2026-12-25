@@ -4268,6 +4268,11 @@ impl<'a> ModelProver<'a> {
         validate_bus_entries(&tables, model.n_in() + model.n_out() + bits)?;
         let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
         let layout = Layout::new(model, &tables);
+        // Before the work, and before anything asks the backend to hash.
+        #[cfg(feature = "tinygrad-backend")]
+        if backend == BackendChoice::Tinygrad {
+            crate::backend::TinygradBackend::ready()?;
+        }
         let pre = Preprocessed::new(model, &tables, &layout, threads);
         let columns = pre.evaluations(threads);
         let committed = match backend {
@@ -18004,7 +18009,7 @@ mod tests {
     #[cfg(feature = "tinygrad-backend")]
     mod backends {
         use super::*;
-        use crate::backend::calls;
+        use crate::backend::{calls, TinygradBackend};
 
         /// Models that between them have every kind of table this prover
         /// has, the argmax's and a padded text model's among them.
@@ -18016,6 +18021,9 @@ mod tests {
         }
 
         fn prepared(f: &Fixture, backend: BackendChoice) -> ModelProver<'_> {
+            if backend == BackendChoice::Tinygrad {
+                TinygradBackend::use_test_kernels();
+            }
             let prover =
                 ModelProver::on_backend(&f.model, f.commitment.config, worker_threads(), backend)
                     .unwrap();
@@ -18099,6 +18107,7 @@ mod tests {
             // 10 bits are found at the same nonce either way, and tell
             // nothing.
             let config = named_parameters(PARAMETERS_UNREVIEWED_DRAFT_1).unwrap();
+            TinygradBackend::use_test_kernels();
             let mut telling = 0;
             for f in fixtures().into_iter().take(6) {
                 let made = |backend| {
@@ -18145,6 +18154,27 @@ mod tests {
                     _ => panic!("one backend made a proof where the other refused"),
                 }
             }
+        }
+
+        #[test]
+        fn the_tinygrad_backend_hashes_with_its_kernels() {
+            // The same hashes say nothing of what computed them. The pack
+            // counts the compressions its kernels do, for leaves and for
+            // layers: both rise when a model's tree is committed, and again
+            // when it is proved. Other tests hash at the same time, and
+            // only ever raise them.
+            let f = argmax::fixture(1, 9, [1, 5], 12);
+            TinygradBackend::use_test_kernels();
+            let pack = TinygradBackend::kernels().unwrap();
+            let before = pack.blake2s_compressions();
+            let prover = prepared(&f, BackendChoice::Tinygrad);
+            let committed = pack.blake2s_compressions();
+            assert!(committed.0 > before.0, "the leaves of the model's tree");
+            assert!(committed.1 > before.1, "the layers of the model's tree");
+            prover.prove(&f.io, &f.traces).unwrap();
+            let proved = pack.blake2s_compressions();
+            assert!(proved.0 > committed.0, "the leaves of a proof's trees");
+            assert!(proved.1 > committed.1, "the layers of a proof's trees");
         }
 
         #[test]

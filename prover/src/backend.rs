@@ -7,11 +7,12 @@
 //!
 //! [`TinygradBackend`], behind the `tinygrad-backend` feature, is the other:
 //! the backend of `docs/TINYGRAD_BACKEND.md`, whose operations are to be
-//! kernels that tinygrad writes. As it stands it is step 1 of that plan, a
-//! **pass-through**: it holds its columns as the SIMD backend does and hands
-//! every operation to the SIMD backend. A proof made on it is byte for byte
-//! the SIMD backend's, which a test holds it to. Operations are then
-//! replaced one at a time.
+//! kernels that tinygrad writes. It holds its columns as the SIMD backend
+//! does, and began as a **pass-through** that hands every operation to the
+//! SIMD backend. Operations are replaced one at a time. So far one is: the
+//! hashing of Merkle trees, which is done by the BLAKE2s kernels of a
+//! kernel pack ([`crate::kernels`]). A proof made on it is byte for byte the
+//! SIMD backend's, which a test holds it to.
 
 use stwo::core::fields::m31::BaseField;
 use stwo::core::vcs_lifted::blake2_merkle::Blake2sMerkleChannel;
@@ -107,11 +108,13 @@ impl BackendChoice {
 }
 
 #[cfg(feature = "tinygrad-backend")]
-pub use tinygrad::{calls, TinygradBackend};
+pub use tinygrad::{calls, TinygradBackend, KERNEL_PACK_VARIABLE};
 
 #[cfg(feature = "tinygrad-backend")]
 mod tinygrad {
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, RwLock};
 
     use serde::{Deserialize, Serialize};
     use stwo::core::channel::Blake2sChannel;
@@ -148,10 +151,121 @@ mod tinygrad {
     use stwo_constraint_framework::{FrameworkComponent, FrameworkEval};
 
     use super::ProverBackend;
+    use crate::kernels::KernelPack;
+    use crate::util::threads::worker_threads;
 
-    /// The tinygrad backend. For now every operation is the SIMD backend's.
+    /// The tinygrad backend. Its Merkle trees are hashed by the kernels it
+    /// was given; every other operation is still the SIMD backend's.
     #[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
     pub struct TinygradBackend;
+
+    // -----------------------------------------------------------------------
+    // The kernels the backend computes with
+    // -----------------------------------------------------------------------
+
+    /// The environment variable that names a kernel pack's directory, for a
+    /// process that was not given its kernels another way. The pack's
+    /// library is built into `build` inside it.
+    pub const KERNEL_PACK_VARIABLE: &str = "TINYSTARK_KERNEL_PACK";
+
+    // The proof library asks a backend for an operation by its type alone,
+    // with nothing of the caller's to carry a pack in: the kernels are the
+    // process's.
+    static KERNELS: RwLock<Option<Arc<KernelPack>>> = RwLock::new(None);
+
+    impl TinygradBackend {
+        /// Gives the backend the kernels it computes with from here on, in
+        /// place of any it had. Refuses a pack that lacks an operation the
+        /// backend does with kernels.
+        pub fn use_kernels(pack: KernelPack) -> Result<(), String> {
+            if !pack.has_blake2s() {
+                return Err(
+                    "the kernel pack has no BLAKE2s compression of a single row, which the \
+                     tinygrad backend hashes with: write the kernels again"
+                        .into(),
+                );
+            }
+            *KERNELS.write().unwrap_or_else(|held| held.into_inner()) = Some(Arc::new(pack));
+            Ok(())
+        }
+
+        /// The kernels the backend has, if it was given any.
+        pub fn kernels() -> Option<Arc<KernelPack>> {
+            KERNELS
+                .read()
+                .unwrap_or_else(|held| held.into_inner())
+                .clone()
+        }
+
+        /// Sees that the backend has its kernels before a proof needs them:
+        /// those it was given, or else the pack that
+        /// [`KERNEL_PACK_VARIABLE`] names, opened now. With neither it says
+        /// so. It does not go on with the SIMD backend's code in their
+        /// place.
+        pub fn ready() -> Result<(), String> {
+            if Self::kernels().is_some() {
+                return Ok(());
+            }
+            let named = match std::env::var(KERNEL_PACK_VARIABLE) {
+                Ok(dir) if !dir.trim().is_empty() => dir,
+                _ => {
+                    return Err(format!(
+                        "the tinygrad backend has no kernels. {KERNEL_PACK_VARIABLE} names the \
+                         directory of a kernel pack: `python -m tinystark kernels <directory>` \
+                         writes one, and so does setting a model up with backend=\"tinygrad\""
+                    ))
+                }
+            };
+            let dir = Path::new(&named);
+            let pack = KernelPack::open(dir, &dir.join("build"))
+                .map_err(|why| format!("{KERNEL_PACK_VARIABLE}: {why}"))?;
+            // Two threads may both have opened it: either's will do.
+            if Self::kernels().is_none() {
+                Self::use_kernels(pack).map_err(|why| format!("{KERNEL_PACK_VARIABLE}: {why}"))?;
+            }
+            Ok(())
+        }
+
+        /// For this crate's own tests: the pack kept in the repository,
+        /// unless the backend has kernels already.
+        #[cfg(test)]
+        pub(crate) fn use_test_kernels() {
+            if Self::kernels().is_some() {
+                return;
+            }
+            let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let pack = KernelPack::open(
+                &here.join("tests/data/kernels"),
+                &here.join("target/tmp/kernels-build"),
+            )
+            .unwrap();
+            Self::use_kernels(pack).unwrap();
+        }
+
+        /// The kernels, for an operation that is done with them.
+        fn kernels_for(operation: &str) -> Arc<KernelPack> {
+            Self::kernels().unwrap_or_else(|| {
+                panic!(
+                    "{operation} on the tinygrad backend, which has no kernels: \
+                     TinygradBackend::ready gives them before a proof is begun"
+                )
+            })
+        }
+    }
+
+    /// A column's values as the words the SIMD backend holds them in, with
+    /// nothing reduced: what the SIMD backend hashes.
+    fn words(column: &BaseColumn) -> &[u32] {
+        let values: &[BaseField] = column.as_slice();
+        const {
+            assert!(std::mem::size_of::<BaseField>() == std::mem::size_of::<u32>());
+            assert!(std::mem::align_of::<BaseField>() == std::mem::align_of::<u32>());
+        }
+        // SAFETY: a field element is one `u32` and nothing else
+        // (`repr(transparent)`), so the same memory is as many words, for
+        // the same borrow.
+        unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) }
+    }
 
     type Simd = SimdBackend;
     type Evaluation<B> = CircleEvaluation<B, BaseField, BitReversedOrder>;
@@ -650,18 +764,26 @@ mod tinygrad {
     // Merkle trees and the proof of work
     // -----------------------------------------------------------------------
 
+    /// By the pack's BLAKE2s kernels, and not by the SIMD backend: see
+    /// [`crate::kernels`]. The hashes are the SIMD backend's, which the
+    /// tests of the kernels and of whole proofs hold them to.
     impl MerkleOpsLifted<Blake2sMerkleHasher> for TinygradBackend {
         fn build_leaves(
             columns: &[&Col<Self, BaseField>],
             lifting_log_size: u32,
         ) -> Col<Self, Blake2sHash> {
             count(&calls::BUILD_LEAVES);
-            <Simd as MerkleOpsLifted<Blake2sMerkleHasher>>::build_leaves(columns, lifting_log_size)
+            let columns: Vec<&[u32]> = columns.iter().map(|column| words(column)).collect();
+            Self::kernels_for("hashing leaves")
+                .blake2s_leaves(&columns, lifting_log_size, worker_threads())
+                .unwrap_or_else(|why| panic!("hashing leaves: {why}"))
         }
 
         fn build_next_layer(prev_layer: &Col<Self, Blake2sHash>) -> Col<Self, Blake2sHash> {
             count(&calls::BUILD_NEXT_LAYER);
-            <Simd as MerkleOpsLifted<Blake2sMerkleHasher>>::build_next_layer(prev_layer)
+            Self::kernels_for("hashing a layer")
+                .blake2s_next_layer(prev_layer, worker_threads())
+                .unwrap_or_else(|why| panic!("hashing a layer: {why}"))
         }
     }
 

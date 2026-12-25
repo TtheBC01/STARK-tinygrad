@@ -7,10 +7,11 @@ Computes the commitment of the model in a directory again, from its
 published one. Exit status 0: it is that model's. 1: it is not. 2: there is
 no answer, because a file is missing or setup refuses the model.
 
-    python -m tinystark kernels <pack dir> --log-sizes 5-22 [--threads N]
+    python -m tinystark kernels <pack dir> [--log-sizes 5-22] [--threads N]
 
-Has tinygrad write the kernels of the prover's tinygrad backend for the CPU,
-at each of the sizes given, into a kernel pack. See ``tinystark.kernels``.
+Has tinygrad write the kernels of the prover's tinygrad backend for the CPU
+into a kernel pack: the hashing, and the FFT at each of the sizes given. See
+``tinystark.kernels``.
 """
 
 from __future__ import annotations
@@ -35,7 +36,8 @@ def main(arguments: list[str] | None = None) -> int:
     )
     kernels.add_argument("pack_dir", type=Path, help="the directory to write the pack into")
     kernels.add_argument(
-        "--log-sizes", required=True, help="column sizes as powers of two, such as 5-22 or 5,8,12"
+        "--log-sizes",
+        help="column sizes to write the FFT for, as powers of two, such as 5-22 or 5,8,12",
     )
     kernels.add_argument(
         "--threads", type=int, help="parts a large kernel's work may be cut into (default: tinygrad's)"
@@ -60,13 +62,14 @@ def write_kernels(args: argparse.Namespace) -> int:
     from . import kernels
 
     try:
-        sizes = kernels.parse_log_sizes(args.log_sizes)
+        sizes = kernels.parse_log_sizes(args.log_sizes) if args.log_sizes else []
     except ValueError as error:
         print(f"no pack written: {error}", file=sys.stderr)
         return 2
     pack = kernels.write_pack(args.pack_dir, sizes, args.threads)
-    count = sum(sizes)
-    print(f"wrote {count} kernels for sizes 2^{sizes[0]} to 2^{sizes[-1]} into {pack}")
+    hashing = len(kernels.BLAKE2S_LOG_ROWS)
+    fft = f", {sum(sizes)} for the FFT at 2^{sizes[0]} to 2^{sizes[-1]}" if sizes else ""
+    print(f"wrote {hashing} kernels for hashing{fft} into {pack}")
     return 0
 
 

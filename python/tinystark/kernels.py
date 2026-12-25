@@ -17,15 +17,22 @@ A pack is how the prover computes. It is not part of a commitment or of a
 proof, and a verifier never reads one. **It is code**: whoever can write a
 pack decides what the prover runs, so keep one where you keep the prover.
 
-So far there is one operation, for the CPU: a layer of the circle FFT over
-M31 that the proof library calls ``evaluate``. A kernel is for one size, so
-there is one for each layer of each size asked for.
+The operations so far, for the CPU:
 
-    python -m tinystark kernels <pack dir> --log-sizes 5-22
+- ``blake2s_compress``: BLAKE2s's compression function on many rows at once,
+  which is all of a Merkle tree's hashing. It does not depend on a model's
+  sizes: the prover hashes any number of rows a block at a time, so a pack
+  has it for a few numbers of rows and every pack has it.
+- ``evaluate_layer``: a layer of the circle FFT over M31 that the proof
+  library calls ``evaluate``. A kernel is for one size, so there is one for
+  each layer of each size asked for. No proof uses it yet.
+
+    python -m tinystark kernels <pack dir> [--log-sizes 5-22]
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import platform
@@ -35,7 +42,7 @@ from pathlib import Path
 
 from tinygrad import Tensor, dtypes
 
-FORMAT = "tinystark-kernels/1"
+FORMAT = "tinystark-kernels/2"
 SOURCE_FILE = "kernels.c"
 MANIFEST_FILE = "kernels.json"
 
@@ -48,6 +55,13 @@ MIN_LOG_SIZE = 3
 MAX_LOG_SIZE = 30
 
 EVALUATE_LAYER = "evaluate_layer"
+BLAKE2S_COMPRESS = "blake2s_compress"
+
+# The numbers of rows a pack has the compression for, as powers of two. The
+# prover takes the largest that fits what is left to hash: a block of 2^10
+# rows is 64 kB of message and as much of states, inside a core's own cache;
+# 2^3 is one step of the compiler's 8-lane loop; 2^0 is for what is left.
+BLAKE2S_LOG_ROWS = (0, 3, 10)
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +114,115 @@ def evaluate_layer(values: Tensor, twiddles: Tensor, log_size: int, layer: int) 
 
 
 # ---------------------------------------------------------------------------
+# BLAKE2s's compression function, as a tinygrad program
+# ---------------------------------------------------------------------------
+#
+# RFC 7693, section 3.2, on unsigned 32-bit words, a row to a hash. Nothing
+# here compares or divides, which is where the pinned tinygrad's simplifier
+# goes wrong on unsigned numbers: additions wrap, and every shift is of the
+# result of an exclusive or. The prover's tests hold the kernel to the proof
+# library's own hashes.
+
+_WORD = 0xFFFFFFFF
+BLAKE2S_IV = (
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+)  # fmt: skip
+BLAKE2S_SIGMA = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+    (14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3),
+    (11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4),
+    (7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8),
+    (9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13),
+    (2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9),
+    (12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11),
+    (13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10),
+    (6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5),
+    (10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0),
+)
+
+# A word here is a uint32 Tensor or, for a constant, a Python int below 2^32.
+# The constants are kept as ints for as long as they meet only one another, so
+# that tinygrad is handed a wrapped sum and never one it would have to wrap.
+
+
+def _add(*words):
+    constant = sum(word for word in words if isinstance(word, int)) & _WORD
+    tensors = [word for word in words if not isinstance(word, int)]
+    if not tensors:
+        return constant
+    total = tensors[0]
+    for tensor in tensors[1:]:
+        total = total + tensor
+    return total + constant if constant else total
+
+
+def _xor(a, b):
+    if isinstance(a, int) and isinstance(b, int):
+        return a ^ b
+    return b ^ a if isinstance(a, int) else a ^ b
+
+
+def _rotate_right(word, bits: int):
+    if isinstance(word, int):
+        return ((word >> bits) | (word << (32 - bits))) & _WORD
+    return (word >> bits) | (word << (32 - bits))
+
+
+def blake2s_compress(state, message, counter, final):
+    """BLAKE2s's compression function ``F``: the eight words of the next
+    state, from the eight of ``state`` and the sixteen of ``message``.
+
+    ``counter`` is how many bytes have been hashed, this block's included,
+    which the prover keeps below 2^32; ``final`` is all ones for a hash's
+    last block and zero for the others.
+    """
+    iv = BLAKE2S_IV
+    v = [*state, iv[0], iv[1], iv[2], iv[3], _xor(counter, iv[4]), iv[5], _xor(final, iv[6]), iv[7]]
+
+    def mix(a: int, b: int, c: int, d: int, x, y) -> None:
+        v[a] = _add(v[a], v[b], x)
+        v[d] = _rotate_right(_xor(v[d], v[a]), 16)
+        v[c] = _add(v[c], v[d])
+        v[b] = _rotate_right(_xor(v[b], v[c]), 12)
+        v[a] = _add(v[a], v[b], y)
+        v[d] = _rotate_right(_xor(v[d], v[a]), 8)
+        v[c] = _add(v[c], v[d])
+        v[b] = _rotate_right(_xor(v[b], v[c]), 7)
+
+    for order in BLAKE2S_SIGMA:
+        m = [message[index] for index in order]
+        mix(0, 4, 8, 12, m[0], m[1])
+        mix(1, 5, 9, 13, m[2], m[3])
+        mix(2, 6, 10, 14, m[4], m[5])
+        mix(3, 7, 11, 15, m[6], m[7])
+        mix(0, 5, 10, 15, m[8], m[9])
+        mix(1, 6, 11, 12, m[10], m[11])
+        mix(2, 7, 8, 13, m[12], m[13])
+        mix(3, 4, 9, 14, m[14], m[15])
+    return [_xor(_xor(state[i], v[i]), v[i + 8]) for i in range(8)]
+
+
+def blake2s_compress_rows(state: Tensor, message: list[Tensor], parameters: Tensor) -> Tensor:
+    """The compression of every row: ``rows`` states of eight words each, a
+    hash after another, from as many states and sixteen columns of message
+    words.
+
+    ``state`` is ``8 * rows`` uint32, row by row: a hash's eight words
+    together, as the proof library keeps a hash. ``message[j]`` is each
+    row's word ``j``, ``rows`` uint32: a column of a trace, as it is.
+    ``parameters`` is the counter and the final flag of
+    :func:`blake2s_compress`, the same for every row.
+    """
+    rows = message[0].shape[0]
+    assert state.shape == (8 * rows,) and len(message) == 16 and parameters.shape == (2,)
+    assert all(word.shape == (rows,) for word in message)
+    words = state.reshape(rows, 8)
+    out = blake2s_compress([words[:, i] for i in range(8)], message, parameters[0], parameters[1])
+    return Tensor.stack(*out, dim=1).reshape(8 * rows).contiguous()
+
+
+# ---------------------------------------------------------------------------
 # Rendering: a tinygrad program as a device's source, without running it
 # ---------------------------------------------------------------------------
 
@@ -120,6 +243,10 @@ class Argument:
 class Kernel:
     """One kernel of a pack.
 
+    ``log_size`` is the size the kernel is for, as a power of two: values
+    for a layer of ``evaluate``, rows for the compression. ``layer`` is
+    ``None`` for an operation that has no layers.
+
     ``launches`` is how many times the function is called to do the whole of
     its work. Where it is more than one, tinygrad cut the work into that many
     parts for as many threads, and the function takes the part's number as a
@@ -128,7 +255,7 @@ class Kernel:
 
     operation: str
     log_size: int
-    layer: int
+    layer: int | None
     function: str
     launches: int
     takes_part: bool
@@ -139,7 +266,7 @@ class Kernel:
         return {
             "operation": self.operation,
             "log_size": self.log_size,
-            "layer": self.layer,
+            **({} if self.layer is None else {"layer": self.layer}),
             "function": self.function,
             "launches": self.launches,
             "takes_part": self.takes_part,
@@ -167,15 +294,25 @@ def _c_renderer(threads: int | None):
     return PlainC(Target(device="CPU", renderer="CLANG", arch=f"{arch},native"))
 
 
-def _render(output: Tensor, inputs: list[Tensor], renderer, threads: int | None):
+def _render(
+    output: Tensor, inputs: list[Tensor], renderer, threads: int | None, unrolled: int | None = None
+):
     """The one kernel that computes ``output`` from ``inputs``, as source.
 
     These are the steps tinygrad takes to make a program of a kernel, without
     the last, which hands the source to the device's compiler: no compiler
     and no device is needed to write a pack. Returns the program's
-    description and its source.
+    description, the order its function takes the inputs in, as indices into
+    ``inputs``, and its source.
+
+    ``unrolled`` names an axis of the output to write out in full, in place
+    of tinygrad's own choice of how to loop: one statement for each place
+    along it, inside the loops over the others.
     """
+    import dataclasses
+
     from tinygrad.codegen import do_linearize, full_rewrite_to_sink
+    from tinygrad.codegen.opt import Opt, OptOps
     from tinygrad.helpers import Context
     from tinygrad.uop.ops import Ops, ProgramInfo, UOp
 
@@ -188,11 +325,20 @@ def _render(output: Tensor, inputs: list[Tensor], renderer, threads: int | None)
             raise RuntimeError(f"expected one kernel, got {len(linear.src)}")
         call = linear.src[0]
         ast, buffers = call.src[0], call.src[1:]
-        # The output's buffer first, then the inputs in the order given.
-        if len(buffers) != 1 + len(inputs) or any(
-            buffer is not tensor.uop.base for buffer, tensor in zip(buffers[1:], inputs)
+        # The output's buffer first, then every input once, in an order that
+        # is tinygrad's to choose.
+        bases = [tensor.uop.base for tensor in inputs]
+        order = [
+            next((index for index, base in enumerate(bases) if base is buffer), None)
+            for buffer in buffers[1:]
+        ]
+        if sorted(order, key=lambda index: -1 if index is None else index) != list(
+            range(len(inputs))
         ):
-            raise RuntimeError("the kernel's buffers are not the output and then the inputs")
+            raise RuntimeError("the kernel's buffers are not the output and then each input once")
+        if unrolled is not None:
+            unroll = (Opt(OptOps.UPCAST, unrolled, 0),)
+            ast = ast.replace(arg=dataclasses.replace(ast.arg, opts_to_apply=unroll))
         sink = full_rewrite_to_sink(ast, renderer, optimize=ast.tag is None)
         info = ProgramInfo.from_sink(sink, renderer.target)
         program = do_linearize(renderer, UOp(Ops.PROGRAM, src=(sink,), arg=info), sink)
@@ -200,7 +346,15 @@ def _render(output: Tensor, inputs: list[Tensor], renderer, threads: int | None)
     count = len(buffers)
     if info.globals != tuple(range(count)) or info.outs != (0,) or info.ins != tuple(range(1, count)):
         raise RuntimeError(f"unexpected buffers: {info.globals}, {info.outs}, {info.ins}")
-    return info, source
+    return info, order, source
+
+
+def _renamed(info, source: str, function: str) -> str:
+    """The source with its one function given the pack's name for it."""
+    opening = f"void {info.function_name}("
+    if source.count(opening) != 1:
+        raise RuntimeError(f"{info.function_name} is not defined once in its source")
+    return source.replace(opening, f"void {function}(").strip() + "\n"
 
 
 def render_evaluate_layer(log_size: int, layer: int, threads: int | None = None) -> Kernel:
@@ -211,7 +365,9 @@ def render_evaluate_layer(log_size: int, layer: int, threads: int | None = None)
     values = Tensor.empty(n, dtype=dtypes.int32, device="CPU")
     twiddles = Tensor.empty(n >> (layer + 1), dtype=dtypes.int32, device="CPU")
     output = evaluate_layer(values, twiddles, log_size, layer)
-    info, source = _render(output, [values, twiddles], _c_renderer(threads), threads)
+    info, order, source = _render(output, [values, twiddles], _c_renderer(threads), threads)
+    if order != [0, 1]:
+        raise RuntimeError(f"the layer's buffers are in the order {order}")
 
     parts = [variable.expr for variable in info.vars]
     if parts not in ([], ["core_id"]):
@@ -221,9 +377,6 @@ def render_evaluate_layer(log_size: int, layer: int, threads: int | None = None)
         raise RuntimeError(f"unexpected launch sizes: {info.global_size} with {parts}")
 
     function = f"tinystark_{EVALUATE_LAYER}_{log_size}_{layer}"
-    opening = f"void {info.function_name}("
-    if source.count(opening) != 1:
-        raise RuntimeError(f"{info.function_name} is not defined once in its source")
     return Kernel(
         operation=EVALUATE_LAYER,
         log_size=log_size,
@@ -236,7 +389,50 @@ def render_evaluate_layer(log_size: int, layer: int, threads: int | None = None)
             Argument("values", "int32", n),
             Argument("twiddles", "int32", n >> (layer + 1)),
         ),
-        source=source.replace(opening, f"void {function}(").strip() + "\n",
+        source=_renamed(info, source, function),
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_blake2s_compress(log_rows: int) -> Kernel:
+    """The kernel that compresses ``2^log_rows`` rows, as C for the CPU.
+
+    One loop over the rows, with a row's eight words written out in it, and
+    never cut into parts: the prover hands blocks of rows to its own
+    threads. The function takes its buffers in an order tinygrad chooses,
+    which the kernel's arguments give.
+
+    Writing one takes about a second, and every pack has the same ones: what
+    was written is kept for the rest of the process.
+    """
+    if not 0 <= log_rows <= MAX_LOG_SIZE - 3:
+        raise ValueError(f"no compression of 2^{log_rows} rows")
+    rows = 1 << log_rows
+    state = Tensor.empty(8 * rows, dtype=dtypes.uint32, device="CPU")
+    message = [Tensor.empty(rows, dtype=dtypes.uint32, device="CPU") for _ in range(16)]
+    parameters = Tensor.empty(2, dtype=dtypes.uint32, device="CPU")
+    output = blake2s_compress_rows(state, message, parameters)
+    inputs = [state, *message, parameters]
+    takes = [
+        Argument("state", "uint32", 8 * rows),
+        *[Argument(f"message_{word}", "uint32", rows) for word in range(16)],
+        Argument("parameters", "uint32", 2),
+    ]
+    # The output is rows by words. The words are the second axis of the
+    # kernel's loops, and the only one where there is a single row.
+    info, order, source = _render(output, inputs, _c_renderer(1), 1, 1 if log_rows else 0)
+    if info.vars or tuple(info.global_size) != (1, 1, 1):
+        raise RuntimeError(f"the compression was cut into parts: {info.global_size}")
+    function = f"tinystark_{BLAKE2S_COMPRESS}_{log_rows}"
+    return Kernel(
+        operation=BLAKE2S_COMPRESS,
+        log_size=log_rows,
+        layer=None,
+        function=function,
+        launches=1,
+        takes_part=False,
+        arguments=(Argument("output", "uint32", 8 * rows), *[takes[index] for index in order]),
+        source=_renamed(info, source, function),
     )
 
 
@@ -249,12 +445,14 @@ def tinygrad_version() -> str:
     return metadata.version("tinygrad")
 
 
-def render_pack(log_sizes: list[int], threads: int | None = None) -> tuple[str, str]:
-    """The two files of a pack with ``evaluate``'s layers at each size:
-    the source and the manifest, as text. The same request gives the same
-    text."""
+def render_pack(log_sizes: list[int] = (), threads: int | None = None) -> tuple[str, str]:
+    """The two files of a pack: the source and the manifest, as text. The
+    same request gives the same text.
+
+    Every pack has the BLAKE2s compression. ``log_sizes`` are the sizes to
+    add ``evaluate``'s layers for."""
     sizes = sorted(set(log_sizes))
-    kernels = [
+    kernels = [render_blake2s_compress(log_rows) for log_rows in BLAKE2S_LOG_ROWS] + [
         render_evaluate_layer(log_size, layer, threads)
         for log_size in sizes
         for layer in range(log_size)
@@ -284,7 +482,9 @@ def render_pack(log_sizes: list[int], threads: int | None = None) -> tuple[str, 
     return source, manifest
 
 
-def write_pack(directory: Path | str, log_sizes: list[int], threads: int | None = None) -> Path:
+def write_pack(
+    directory: Path | str, log_sizes: list[int] = (), threads: int | None = None
+) -> Path:
     """Writes a kernel pack for the CPU into ``directory`` and returns it.
 
     ``threads`` is into how many parts tinygrad may cut a large kernel's

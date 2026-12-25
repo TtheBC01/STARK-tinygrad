@@ -18,14 +18,21 @@
 //! The hash in the manifest is against two kernels passing for one, and
 //! against a file cut short. It is no defence against whoever wrote the pack.
 //!
-//! So far there is one operation: the layers of the proof library's
-//! `evaluate`, the circle FFT from coefficients to evaluations.
+//! The operations so far:
+//!
+//! - BLAKE2s's compression function on many rows at once, and on it the
+//!   hashing of a Merkle tree's leaves and layers, in `kernels/blake2s.rs`.
+//!   This is what the tinygrad backend hashes with.
+//! - The layers of the proof library's `evaluate`, the circle FFT from
+//!   coefficients to evaluations. No proof uses it yet.
+
+mod blake2s;
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::Deserialize;
 use stwo::core::fields::m31::{BaseField, P};
@@ -34,9 +41,10 @@ use stwo::core::poly::utils::domain_line_twiddles_from_tree;
 use stwo::core::vcs::blake2_hash::Blake2sHasher;
 
 /// The pack format this prover reads.
-pub const FORMAT: &str = "tinystark-kernels/1";
+pub const FORMAT: &str = "tinystark-kernels/2";
 const MANIFEST_FILE: &str = "kernels.json";
 const EVALUATE_LAYER: &str = "evaluate_layer";
+const BLAKE2S_COMPRESS: &str = "blake2s_compress";
 
 /// The smallest size with layers of the general shape. The proof library
 /// does the two smaller ones by hand, and they are left to it.
@@ -82,7 +90,9 @@ struct SourceJson {
 struct KernelJson {
     operation: String,
     log_size: u32,
-    layer: u32,
+    /// Absent for an operation that has no layers.
+    #[serde(default)]
+    layer: Option<u32>,
     function: String,
     launches: usize,
     takes_part: bool,
@@ -102,6 +112,14 @@ impl ArgumentJson {
         Self {
             role: role.into(),
             dtype: "int32".into(),
+            size,
+        }
+    }
+
+    fn uint32(role: &str, size: usize) -> Self {
+        Self {
+            role: role.into(),
+            dtype: "uint32".into(),
             size,
         }
     }
@@ -316,6 +334,9 @@ struct Shared<T>(T);
 // SAFETY: see the type's note; the pointers are used only inside a scope
 // that outlives the threads and holds the borrows they came from.
 unsafe impl<T> Send for Shared<T> {}
+// SAFETY: the same: threads that hold one by reference write through it to
+// places that are each one thread's.
+unsafe impl<T> Sync for Shared<T> {}
 
 impl<T> Shared<T> {
     /// Taken by a method, so that a closure holds the whole of it and not
@@ -339,6 +360,12 @@ pub enum Launch {
 pub struct KernelPack {
     /// `evaluate`'s layers by size and layer.
     evaluate_layers: BTreeMap<(u32, u32), LayerFunction>,
+    /// BLAKE2s's compression by how many rows a call does, as a power of
+    /// two.
+    compress: BTreeMap<u32, blake2s::Compress>,
+    /// How many rows this pack's compression kernels have compressed: of
+    /// columns, for leaves, and of pairs of hashes, for layers.
+    compressions: [AtomicU64; 2],
     tinygrad: String,
     source_hash: String,
     // Dropped last: the functions above are the library's.
@@ -401,15 +428,36 @@ impl KernelPack {
         }
 
         let mut wanted = BTreeMap::new();
+        let mut wanted_compress = BTreeMap::new();
         for kernel in &manifest.kernels {
             let name = &kernel.function;
+            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if name.is_empty() || !plain {
+                return Err(format!("{name:?} is not a function's name"));
+            }
+            if kernel.operation == BLAKE2S_COMPRESS {
+                let order = blake2s::order_of(kernel)?;
+                if wanted_compress
+                    .insert(kernel.log_size, (kernel, order))
+                    .is_some()
+                {
+                    return Err(format!(
+                        "two kernels for the compression of 2^{} rows",
+                        kernel.log_size
+                    ));
+                }
+                continue;
+            }
             if kernel.operation != EVALUATE_LAYER {
                 return Err(format!(
                     "this prover has no operation {:?}, which {name} is for",
                     kernel.operation
                 ));
             }
-            let (log_size, layer) = (kernel.log_size, kernel.layer);
+            let Some(layer) = kernel.layer else {
+                return Err(format!("{name}: a layer of evaluate, of no layer"));
+            };
+            let log_size = kernel.log_size;
             if !(MIN_LOG_SIZE..=MAX_LOG_SIZE).contains(&log_size) || layer >= log_size {
                 return Err(format!("{name}: no layer {layer} of size 2^{log_size}"));
             }
@@ -426,10 +474,6 @@ impl KernelPack {
             }
             if kernel.launches == 0 || (kernel.launches > 1) != kernel.takes_part {
                 return Err(format!("{name}: {} launches", kernel.launches));
-            }
-            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            if name.is_empty() || !plain {
-                return Err(format!("{name:?} is not a function's name"));
             }
             if wanted.insert((log_size, layer), kernel).is_some() {
                 return Err(format!(
@@ -457,8 +501,20 @@ impl KernelPack {
             };
             evaluate_layers.insert(key, function);
         }
+        let mut compress = BTreeMap::new();
+        for (log_rows, (kernel, order)) in wanted_compress {
+            let address = library.function(&kernel.function)?;
+            // SAFETY: as for a layer: the address is a function's, of the
+            // library this pack holds, and the manifest says it takes the
+            // states out and then the eighteen buffers `order` names.
+            let function =
+                unsafe { std::mem::transmute::<*mut c_void, blake2s::Function>(address) };
+            compress.insert(log_rows, blake2s::Compress { function, order });
+        }
         Ok(Self {
             evaluate_layers,
+            compress,
+            compressions: [AtomicU64::new(0), AtomicU64::new(0)],
             tinygrad: manifest.tinygrad,
             source_hash: hash,
             _library: library,

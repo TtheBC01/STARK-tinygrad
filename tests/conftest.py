@@ -50,8 +50,10 @@ def run_cargo(*args: str, timeout: int = 1800) -> subprocess.CompletedProcess:
     """Runs cargo in the prover crate and returns the completed process.
 
     ``TINYSTARK_CARGO_FEATURES`` names Cargo features to build with, such as
-    ``tinygrad-backend``: with ``TINYSTARK_BACKEND=tinygrad`` beside it, every
-    proof of the suite is made on that backend."""
+    ``tinygrad-backend``: with ``TINYSTARK_BACKEND=tinygrad`` beside it, and
+    ``TINYSTARK_KERNEL_PACK`` naming a kernel pack that
+    ``python -m tinystark kernels <directory>`` wrote, every proof of the
+    suite is made on that backend."""
     cargo = _cargo()
     features = os.environ.get("TINYSTARK_CARGO_FEATURES", "").strip()
     if features and args and args[0] in ("build", "run", "test"):

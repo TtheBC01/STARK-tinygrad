@@ -2695,6 +2695,58 @@ About Stwo 2.3.0:
   `kernels.rs` as Stwo makes them: each `(x, y)` of layer 1 gives `y, -y, -x, x`.
 - **Its CPU `evaluate` does 2^1 and 2^2 by hand.** The kernels start at 2^3.
 
+## The tinygrad backend, step 3
+
+On 2026-12-24, [step 3](TINYGRAD_BACKEND.md#step-3-built-merkle-hashing). About tinygrad 0.14.0
+at the pin, read and then run:
+
+- **A kernel's buffers are not in the order the program was given them.** `linear_with_vars`
+  lists the output's buffer first and then the inputs in an order of tinygrad's own. The
+  exporter finds each by identity and writes its role into the manifest.
+- **`KernelInfo.opts_to_apply` replaces tinygrad's own choice of loops.** Given
+  `(Opt(OptOps.UPCAST, axis, 0),)` it writes that axis out in full. Without it, the eight words
+  of a hash stacked along an axis came out four at a time through chains of comparisons, or with
+  the whole compression computed twice.
+- **`Tensor.full` on a device makes a buffer and a kernel of its own** when a program is
+  scheduled without a device to run on. Constants are kept as Python integers, wrapped to 32
+  bits by hand before tinygrad sees them.
+- **A symbolic size works for a program with no reshape across it**: `Variable("rows", 1, 2**24)`
+  as a shape gives one function with `const int` as its last parameter. gcc 15 does not
+  vectorize its loop at `-O2` or `-O3`, with any of the vectorizer's cost models.
+- **Unsigned 32-bit additions, shifts and exclusive ors render as C's own**, which wrap. The
+  fault of step 2's notes is in rules for comparisons and divisions and was not met.
+
+About Stwo 2.3.0:
+
+- **Lifted leaves.** A leaf is the hash of its row of every column in order of size, each value
+  four bytes; a column `2^r` times smaller than the tree gives leaf `i` its value at
+  `((i >> (r + 1)) << 1) | (i & 1)`. Lifts compose, so the SIMD backend's way of hashing a small
+  column once for each of its values, and lifting the states where the size grows, gives the
+  same hashes as hashing every leaf's whole row.
+- **`BaseColumn::to_cpu` and `as_slice` do not reduce**; `to_array` and `at` do. So the SIMD
+  backend's path for columns below 16 values, which goes through `to_cpu`, hashes held words
+  like its main path.
+- **`lifting_log_size` is `None` in every configuration here**: a tree is as large as its
+  largest column, and the final lift of the leaves is not reached by a proof of ours. The tests
+  of the kernels reach it.
+- **`stwo::prover::backend::simd::blake2s::IV` is public**, and is where the driver takes the
+  hash's starting state from.
+
+About the machine:
+
+- **gcc's vectorizer.** A loop over rows that reads sixteen separate columns and writes eight
+  words a row is vectorized at `-O2` to 8 lanes. The same compression reading its message as
+  sixteen words side by side is vectorized to 4 lanes and is twice as slow; with `-O3` or a
+  looser cost model it is eight times as slow.
+- **Memory just freed still has what was in it.** A test that makes the same hashes twice, and
+  frees the first before making the second, hands the second the first's memory: rows the second
+  never wrote read as right. An alteration run found it. The tests of the kernels keep every
+  result until all are made.
+- **Timings of whole proofs vary by seconds in one phase.** For SmolLM2's argmax segment, the
+  time between the main tree's commitment and the interaction tree's, which is this crate's own
+  building of lookup columns, was 6.5 to 9.0 seconds over four runs on the SIMD backend. The
+  process spends 25 to 41 seconds of system time on 8 to 11 million page faults.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

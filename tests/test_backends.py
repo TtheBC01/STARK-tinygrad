@@ -1,12 +1,19 @@
 """Which of the proof library's backends the prover makes a proof on.
 
-`TINYSTARK_BACKEND` chooses: the SIMD backend, which is what the prover has
-always used and uses when nothing is said, or the tinygrad backend of
+`backend=` at setup and at prove chooses, or `TINYSTARK_BACKEND` for a prover
+run by hand: the SIMD backend, which is what the prover has always used and
+uses when nothing is said, or the tinygrad backend of
 `docs/TINYGRAD_BACKEND.md`, where the prover was built with it. A backend is
 how a proof is computed. The commitment and the proof are the same bytes
 whichever makes them, and the verifier has no backend to choose.
+
+The tinygrad backend hashes with kernels that tinygrad writes at setup, into
+the model's directory, and that the prover compiles with the system's C
+compiler. The tests that need a prover built with it say so and are skipped
+where it was not: continuous integration does not build it.
 """
 
+import hashlib
 import json
 
 import numpy as np
@@ -25,19 +32,35 @@ def a_model():
     return (lambda h: st.linear(st.activation(st.linear(h, hidden), st.relu_table()), last)), x
 
 
-def has_tinygrad(prover, directory, monkeypatch) -> bool:
+def has_tinygrad(prover_binary, directory) -> bool:
     """Whether this prover was built with the tinygrad backend: it says so
-    when asked to use it."""
-    monkeypatch.setenv("TINYSTARK_BACKEND", "tinygrad")
-    result = prover.setup(directory, "insecure-test")
-    monkeypatch.delenv("TINYSTARK_BACKEND")
-    if result.returncode != 0:
-        assert "built without the tinygrad backend" in result.stderr, result.stderr
-    return result.returncode == 0
+    when asked to use it. Asked with no kernels, one that was built with it
+    says that instead."""
+    result = st.Prover(prover_binary, backend="tinygrad").setup(directory, "insecure-test")
+    assert result.returncode != 0
+    if "built without the tinygrad backend" in result.stderr:
+        return False
+    assert "the tinygrad backend has no kernels" in result.stderr, result.stderr
+    assert "TINYSTARK_KERNEL_PACK" in result.stderr
+    return True
+
+
+@pytest.fixture
+def tinygrad_prover(prover_binary, tmp_path, monkeypatch):
+    """The prover's binary, where it was built with the tinygrad backend."""
+    monkeypatch.delenv("TINYSTARK_BACKEND", raising=False)
+    monkeypatch.delenv("TINYSTARK_KERNEL_PACK", raising=False)
+    model, _ = a_model()
+    st.export(model, (9,)).write(tmp_path / "probe")
+    if not has_tinygrad(prover_binary, tmp_path / "probe"):
+        pytest.skip("the prover was built without the tinygrad backend")
+    return prover_binary
 
 
 @pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
-def test_a_backend_is_chosen_by_the_environment_and_changes_no_byte(prover_binary, tmp_path, monkeypatch):
+def test_a_backend_is_chosen_at_setup_and_changes_no_byte(prover_binary, tmp_path, monkeypatch):
+    monkeypatch.delenv("TINYSTARK_BACKEND", raising=False)
+    monkeypatch.delenv("TINYSTARK_KERNEL_PACK", raising=False)
     model, x = a_model()
     prover = st.Prover(prover_binary)
     description = st.export(model, (9,))
@@ -46,17 +69,25 @@ def test_a_backend_is_chosen_by_the_environment_and_changes_no_byte(prover_binar
     made = {}
     names = ["simd", None]
     description.write(tmp_path / "probe")
-    if has_tinygrad(prover, tmp_path / "probe", monkeypatch):
+    if has_tinygrad(prover_binary, tmp_path / "probe"):
         names.append("tinygrad")
     for name in names:
-        if name is None:
-            monkeypatch.delenv("TINYSTARK_BACKEND", raising=False)
-        else:
-            monkeypatch.setenv("TINYSTARK_BACKEND", name)
         where = tmp_path / str(name)
-        commitment = st.setup(description, where / "model", parameters="insecure-test", prover=prover)
-        proof = st.prove(description, witness, where / "model", where / "run", prover=prover)
+        commitment = st.setup(
+            description, where / "model", parameters="insecure-test", prover=prover, backend=name
+        )
+        proof = st.prove(
+            description, witness, where / "model", where / "run", prover=prover, backend=name
+        )
         made[name] = (json.loads(commitment.read_text()), proof.read_bytes(), commitment, proof)
+        # Only the tinygrad backend has kernels: written at setup by
+        # tinygrad, and compiled by the prover where it was asked to use them.
+        pack = where / "model" / "kernels"
+        assert pack.exists() == (name == "tinygrad")
+        if name == "tinygrad":
+            manifest = json.loads((pack / "kernels.json").read_text())
+            assert {k["operation"] for k in manifest["kernels"]} == {"blake2s_compress"}
+            assert len(list((pack / "build").glob("kernels-*.so"))) == 1
     # Unasked is the SIMD backend, and each other backend's commitment and
     # proof are its own, byte for byte.
     for name in names:
@@ -65,6 +96,8 @@ def test_a_backend_is_chosen_by_the_environment_and_changes_no_byte(prover_binar
     # A proof made on one is checked with no backend named, and with any.
     with np.load(tmp_path / "simd" / "run" / "io.npz") as arrays:
         output = arrays[made["simd"][0]["public_output"]["name"]]
+    # The verifier has no backend, and no kernels: one that is asked for the
+    # tinygrad backend and given none still checks a proof.
     for name in names:
         _, _, commitment, proof = made[names[-1]]
         if name is None:
@@ -72,6 +105,148 @@ def test_a_backend_is_chosen_by_the_environment_and_changes_no_byte(prover_binar
         else:
             monkeypatch.setenv("TINYSTARK_BACKEND", name)
         assert st.verify(commitment, public_input=x, public_output=output, proof=proof, prover=prover)
+
+
+def altered(pack, into):
+    """A copy of a kernel pack with one rotation of the hash a bit off in
+    every kernel, and its manifest made to match: it opens and runs."""
+    into.mkdir()
+    source = (pack / "kernels.c").read_text()
+    assert source.count(">>12u)|") > 100
+    wrong = source.replace(">>12u)|", ">>13u)|")
+    manifest = (pack / "kernels.json").read_text()
+    old, new = (hashlib.blake2s(text.encode()).hexdigest() for text in (source, wrong))
+    assert manifest.count(old) == 1
+    (into / "kernels.c").write_text(wrong)
+    (into / "kernels.json").write_text(manifest.replace(old, new))
+    return into
+
+
+@pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
+def test_the_tinygrad_backend_hashes_with_the_kernels_it_is_given(tinygrad_prover, tmp_path):
+    """The same bytes say nothing of what computed them. With kernels that
+    hash wrongly the commitment is another, and no proof made with them is
+    accepted: the hashes are the kernels'."""
+    model, x = a_model()
+    description = st.export(model, (9,))
+    _, witness = st.run(model, Tensor(x), description)
+    good = tmp_path / "good"
+    commitment = st.setup(
+        description, good, parameters="insecure-test", prover=st.Prover(tinygrad_prover), backend="tinygrad"
+    )
+    right = json.loads(commitment.read_text())
+
+    wrong_kernels = altered(good / "kernels", tmp_path / "altered")
+    wrong_prover = st.Prover(tinygrad_prover, backend="tinygrad", kernels=wrong_kernels)
+    # Set up with them, the model has another root.
+    description.write(tmp_path / "other")
+    result = wrong_prover.setup(tmp_path / "other", "insecure-test")
+    assert result.returncode == 0, result.stderr
+    wrong = json.loads((tmp_path / "other" / "commitment.json").read_text())
+    assert wrong["preprocessed_root"] != right["preprocessed_root"]
+    assert {k: v for k, v in wrong.items() if k != "preprocessed_root"} == {
+        k: v for k, v in right.items() if k != "preprocessed_root"
+    }
+    # Proving against the right commitment, the prover finds that the tree
+    # it computed is not the committed one, and stops.
+    witness.write(tmp_path / "run", description)
+    result = wrong_prover.prove(good, tmp_path / "run")
+    assert result.returncode != 0 and not (tmp_path / "run" / "proof.bin").exists(), result.stderr
+    # Told to go on, it makes a proof, which is not accepted.
+    result = wrong_prover.prove(good, tmp_path / "run", allow_commitment_mismatch=True)
+    assert result.returncode == 0, result.stderr
+    with np.load(tmp_path / "run" / "io.npz") as arrays:
+        output = arrays[right["public_output"]["name"]]
+    proof = tmp_path / "run" / "proof.bin"
+    assert not st.verify(commitment, public_input=x, public_output=output, proof=proof)
+    # With the right kernels the same run is proved and accepted.
+    proof = st.prove(description, witness, good, tmp_path / "run2", backend="tinygrad",
+                     prover=st.Prover(tinygrad_prover))  # fmt: skip
+    assert st.verify(commitment, public_input=x, public_output=output, proof=proof)
+
+
+@pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
+def test_the_tinygrad_backend_without_its_kernels_says_so(tinygrad_prover, tmp_path, monkeypatch):
+    model, x = a_model()
+    description = st.export(model, (9,))
+    _, witness = st.run(model, Tensor(x), description)
+    prover = st.Prover(tinygrad_prover)
+    # A model set up on the SIMD backend has no kernels to prove with.
+    st.setup(description, tmp_path / "model", parameters="insecure-test", prover=prover)
+    with pytest.raises(st.ProverError, match='Set the model up with backend="tinygrad"'):
+        st.prove(description, witness, tmp_path / "model", tmp_path / "run", prover=prover, backend="tinygrad")
+    with pytest.raises(st.ProverError, match="has no kernels"):
+        st.prove_chain(tmp_path / "model", tmp_path / "run", prover=prover, backend="tinygrad")
+    # Asked for by the environment alone, the prover says what it lacks and
+    # does not go on with the other backend.
+    monkeypatch.setenv("TINYSTARK_BACKEND", "tinygrad")
+    result = prover.prove(tmp_path / "model", tmp_path / "run")
+    assert result.returncode != 0 and "the tinygrad backend has no kernels" in result.stderr
+    assert not (tmp_path / "run" / "proof.bin").exists()
+    # A directory that is not a pack, and a pack of another format.
+    monkeypatch.setenv("TINYSTARK_KERNEL_PACK", str(tmp_path / "nowhere"))
+    result = prover.prove(tmp_path / "model", tmp_path / "run")
+    assert result.returncode != 0 and "TINYSTARK_KERNEL_PACK" in result.stderr
+    from tinystark import kernels
+
+    old = kernels.write_pack(tmp_path / "old")
+    manifest = (old / "kernels.json").read_text()
+    (old / "kernels.json").write_text(manifest.replace(kernels.FORMAT, "tinystark-kernels/1"))
+    monkeypatch.setenv("TINYSTARK_KERNEL_PACK", str(old))
+    result = prover.prove(tmp_path / "model", tmp_path / "run")
+    assert result.returncode != 0 and "Write the kernels again" in result.stderr, result.stderr
+    # And with the pack as it was written, the environment is enough.
+    (old / "kernels.json").write_text(manifest)
+    assert prover.prove(tmp_path / "model", tmp_path / "run").returncode == 0
+
+
+@pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
+def test_a_chain_is_proved_on_the_tinygrad_backend_with_one_pack(tinygrad_prover, tmp_path):
+    """A chain is segments, each set up and proved on its own. They share
+    the chain's kernels, and the chain's commitment and proof are the SIMD
+    backend's."""
+    from test_chain import random_stack
+
+    rng = np.random.default_rng(7)
+    model, shape = random_stack(rng)
+    description = st.export(model, shape)
+    total = sum(int(np.prod(s)) for s in description.shapes.values())
+    chain = st.segment(description, max_elements=total // 3 + 1)
+    assert len(chain.segments) >= 3
+    x = rng.integers(-128, 128, size=shape).astype(np.int8)
+    prover = st.Prover(tinygrad_prover)
+    made = {}
+    for name in ("simd", "tinygrad"):
+        model_dir, run_dir = tmp_path / name / "model", tmp_path / name / "run"
+        commitment = st.setup(chain, model_dir, parameters="insecure-test", prover=prover, backend=name)
+        y = st.run_chain(chain, Tensor(x), run_dir).numpy()
+        proof = st.prove_chain(model_dir, run_dir, prover=prover, backend=name)
+        segments = sorted(model_dir.glob("segments/*/commitment.json"))
+        assert len(segments) == len(chain.segments)
+        made[name] = (commitment.read_bytes(), proof.read_bytes(), [f.read_bytes() for f in segments])
+    assert made["tinygrad"] == made["simd"]
+    # One pack, the chain's, and none of a segment's own.
+    model_dir = tmp_path / "tinygrad" / "model"
+    assert (model_dir / "kernels" / "kernels.json").is_file()
+    assert len(list((model_dir / "kernels" / "build").glob("kernels-*.so"))) == 1
+    assert not list(model_dir.glob("segments/*/kernels"))
+    assert st.verify(model_dir / "commitment.json", public_input=x, public_output=y,
+                     proof=tmp_path / "tinygrad" / "run" / "proof.bin")  # fmt: skip
+
+
+def test_a_backend_is_named_or_left_out(prover_binary, tmp_path):
+    for name in ("cuda", "SIMD", ""):
+        with pytest.raises(ValueError, match="backend must be one of"):
+            st.Prover(prover_binary, backend=name)
+        with pytest.raises(ValueError, match="backend must be one of"):
+            st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend=name)
+    # Kernels are the tinygrad backend's alone.
+    for name in (None, "simd"):
+        with pytest.raises(ValueError, match="kernels are the tinygrad backend's"):
+            st.Prover(prover_binary, backend=name, kernels=tmp_path)
+    prover = st.Prover(prover_binary, backend="tinygrad", kernels=tmp_path)
+    assert (prover.backend, prover.kernels) == ("tinygrad", tmp_path)
+    assert st.Prover(prover_binary).backend is None
 
 
 def test_a_backend_the_prover_does_not_have_is_refused(prover_binary, tmp_path, monkeypatch):

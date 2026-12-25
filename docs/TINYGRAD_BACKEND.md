@@ -282,7 +282,7 @@ Each ends with its tests passing and a report, and none starts without the owner
 | --- | --- | --- |
 | 1 | **A pass-through backend.** The prover takes a backend as a parameter; a new backend type hands everything to SIMD. **[Built](#step-1-built-a-pass-through-backend)** | Every existing Rust and Python test passes with it, and proofs are byte for byte the SIMD backend's |
 | 2 | **The kernel runtime**, on the proof of concept's FFT. The exporter, the pack and the CPU loader. **[Built](#step-2-built-the-kernel-runtime-on-the-fft)** | The FFT runs from Rust with no Python, identical to Stwo's at 2^5 to 2^22 |
-| 3 | **Merkle hashing**: leaves and layers, BLAKE2s | Roots identical for every tree of the test models and of SmolLM2's three segments. Timed |
+| 3 | **Merkle hashing**: leaves and layers, BLAKE2s. **[Built](#step-3-built-merkle-hashing)** | Roots identical for every tree of the test models and of SmolLM2's three segments. Timed |
 | 4 | **The out-of-domain evaluation and the FFTs**, as batches | Whole proofs identical. Timed against SIMD: **the owner decides whether to go on** |
 | 5 | **Quotients and FRI's folds** | Whole proofs identical. Timed |
 | 6 | **The constraints**, generated from each table's symbols | Whole proofs identical for every table kind. Timed |
@@ -316,7 +316,7 @@ proof more than about three times slower than SIMD would say the kernels need wo
 ## Step 1, built: a pass-through backend
 
 On 2026-12-24. No kernel yet, no tinygrad, no change to what is proved, to a file or to the
-verifier. Not committed yet.
+verifier.
 
 **What there is now.**
 
@@ -405,7 +405,7 @@ added for it, and catches it.
 
 On 2026-12-24. Nothing in a proof uses a kernel yet: the FFT is run on its own and compared with
 the proof library's. No change to what is proved, to a file a proof or a commitment is made of,
-or to the verifier. Not committed yet.
+or to the verifier.
 
 **What there is now.**
 
@@ -521,6 +521,177 @@ It is Linux and macOS only.
   same C as this machine's. That is not known until a push.
 - **Only x86-64 Linux was run.** The loader is written for macOS too, and was not tried there.
 
+## Step 3, built: Merkle hashing
+
+On 2026-12-24. **The first kernel a proof uses.** On the tinygrad backend every Merkle tree of a
+commitment and of a proof is hashed by a BLAKE2s kernel that tinygrad wrote. No change to what is
+proved, to a file a proof or a commitment is made of, or to the verifier: the hashes are the
+same hashes.
+
+**What there is now.**
+
+| | |
+| --- | --- |
+| The program | `blake2s_compress` in `python/tinystark/kernels.py`: BLAKE2s's compression function from RFC 7693, on unsigned 32-bit words, for many rows at once |
+| The kernels | One operation, `blake2s_compress`, written for 1, 8 and 1,024 rows. Every pack has them: hashing does not depend on a model's sizes. 150 kB of C, written in 3 seconds and compiled by gcc in 1.3 |
+| The driver | `prover/src/kernels/blake2s.rs`: a tree's leaves and its layers, on that one kernel. It hands the kernel blocks of rows on the prover's threads, and moves values to where the kernel reads them. It does no arithmetic |
+| The backend | `TinygradBackend`'s two Merkle operations call the driver, and no longer the SIMD backend. The other 24 operations are still the SIMD backend's |
+| The choice at setup | `st.setup(..., backend="tinygrad")` has tinygrad write the pack into the model's directory, in `kernels/`, and computes the commitment with it. `st.prove` and `st.prove_chain` with the same `backend` find it there and need no tinygrad |
+| By hand | `TINYSTARK_BACKEND=tinygrad` with `TINYSTARK_KERNEL_PACK=<pack directory>`. The library is built into `build/` inside the pack |
+
+**The proofs are the SIMD backend's, byte for byte.**
+
+| What was compared | Result |
+| --- | --- |
+| The 11 test models, with every kind of table: the commitment, a proof, and a proof of a second input | The same |
+| The proof of work under the draft parameters, six models | The same |
+| SmolLM2's three segments under the draft parameters: the embedding and four blocks, a middle segment, the argmax. Proofs of 3.0, 2.1 and 1.0 MB | The same as the SIMD backend's, and as the proofs on disk from before the change |
+| Every Rust test of the prover with every proof hashed by the kernels, optimized and with debug checks | 507 pass |
+| The light Python suite with every proof hashed by the kernels | 1,755 pass |
+
+A proof that is the same bytes has the same root for every tree in it. Between them the three
+segments' proofs are 1.1 billion compressions by the kernels.
+
+**Each piece against the proof library**, in `prover/tests/kernels_blake2s.rs`, with the CPU
+backend, which hashes a leaf at a time with the `blake2` crate, and the SIMD backend:
+
+- **Leaves**: 1 to 50 columns of one size, at every size from 2 values to 8,192; trees larger
+  than their columns; columns of many sizes, in nine arranged cases and forty random ones, where
+  a size changes inside a hash's block and exactly at its end.
+- **Values as they are held**: zero held as `P`, every bit set, where every addition of the hash
+  wraps.
+- **Layers** of 2 to 32,768 hashes, and a whole tree, layer for layer, to its root.
+- **On one thread and on several, and with any of the kernels left out** but the one for a
+  single row: the same hashes.
+
+**Speed: about twice as fast as the SIMD backend, on this machine.** An 8-core Ryzen 7 3700X,
+16 threads, milliseconds, best of three:
+
+| | tinygrad's kernel | Stwo, SIMD backend | |
+| --- | ---: | ---: | --- |
+| Leaves, 64 columns of 2^20, 16 threads | 16.9 to 20.6 | 45.7 to 47.1 | 2.2 to 2.8 times faster |
+| The same on one thread | 146 | 278 | 1.9 |
+| Leaves, 300 columns of 2^16, 16 threads | 5.2 | 9.2 | 1.8 |
+| Leaves, 64 columns of 2^14, 16 threads | 1.2 | 0.8 | 1.5 times slower |
+| A layer of 2^19 hashes, 16 threads | 3.7 | 4.4 | 1.2 times faster |
+| A layer of 2^13 hashes, 16 threads | 0.36 | 0.10 | 3.7 times slower |
+
+And in whole proofs of SmolLM2's segments, in seconds, two runs each:
+
+| | The embedding and four blocks | A middle segment | The argmax |
+| --- | ---: | ---: | ---: |
+| Merkle hashing in a proof, SIMD | 5.8 | 1.9 | 7.5 |
+| The same by the kernels | 3.3 | 1.3 | 3.6 |
+| One proof, SIMD | 18.1, 17.9 | 9.0, 8.9 | 22.9, 22.7 |
+| One proof, hashing by the kernels | 16.3, 16.2 | 8.6, 8.7 | 21.9, 22.2 |
+
+- **Why it is faster, and why that is this machine's.** Stwo's SIMD code is written for vectors
+  of 16 words, which is AVX-512. This processor has AVX2, vectors of 8, so each of its operations
+  is done in two halves. gcc turns tinygrad's plain loop into AVX2 code of 8 hashes at a time:
+  35 ns a compression on one core against 66. On a processor with AVX-512 the SIMD backend
+  would be expected to win; that was not measured.
+- **Small trees are slower.** The driver starts threads for each call, and Stwo keeps a pool of
+  them. Below 2^14 rows that costs more than it saves, and the driver hashes on the calling
+  thread. Most of the 300 to 400 layers a proof asks for are that small; what they cost
+  together was not timed apart.
+- **The argmax's proof gains less than its hashing does.** Its hashing is 3.9 seconds shorter and
+  its proof about 1. The part of that proof where the prover builds its own lookup columns,
+  which no backend touches, varied from 6.5 to 9.0 seconds between runs on the SIMD backend and
+  was 8.0 to 9.9 on the runs of this one. The cause was not found. The whole process used less
+  processor time with the kernels, 179 seconds against 210, and the same memory.
+
+**Sixty-seven things made wrong, one at a time, in a copy.** Twenty-six in the hash as tinygrad
+is given it, with the pack written again each time as a user's would be; thirty-four in the
+driver; seven in the manifest's reading and the backend. Fifty-nine were caught at once.
+**Eight were not**, and they showed these weak spots:
+
+- **The threads were not tested.** A threshold was raised after the tests were written, and no
+  test had enough rows left to start a second thread. Worse, hashes are written into memory that
+  is new to the driver, and memory that a right result was just freed from still holds the right
+  hashes: a driver that left half the rows unwritten passed. The tests now have enough rows, and
+  keep every result until all are made.
+- **The count of compressions could not tell leaves from layers**, so a backend that hashed its
+  leaves with the SIMD backend's code and only its layers with the kernels passed. They are
+  counted apart, and a test of the kernels holds the counts exactly.
+- **A layer of the FFT whose record names no layer** was never tried. A case was added.
+- **A block of states written over itself gives the same hashes.** It breaks the promise made to
+  the C compiler that a kernel's buffers do not overlap. The driver now checks it at every call.
+- **Two guarded against nothing.** The exporter wraps a sum of constants to 32 bits, and no
+  kernel in a pack sums two constants; a Python test now does. And one branch of the driver could
+  not be reached, and is removed.
+- One had not been applied as written, and is caught as written again.
+
+The eight were run again and are caught; the sixty-seven were not all run a second time.
+
+**What it means for step 4's bar.** Hashing was the largest part of a proof, and on this machine
+the kernels do it faster than the SIMD backend, not slower. The FFT of step 2 is still 3 to 10
+times slower than SIMD, and is not in a proof yet.
+
+**Found on the way.**
+
+- **The pinned tinygrad's fault with unsigned numbers does not touch BLAKE2s.** The fault is in
+  rules about comparisons and divisions; the hash adds, shifts and takes exclusive ors, and every
+  shift is of an exclusive or's result. Unsigned 32-bit was right at the first run, against
+  Python's own BLAKE2s and then against Stwo's. Signed 64-bit, as the FFT has it, would have
+  halved the speed.
+- **tinygrad had to be told how to write the eight words of a hash.** Left to itself it wrote
+  them four at a time, each chosen by a chain of comparisons, or computed the whole compression
+  twice. The exporter now names the axis to write out in full; the kernel is one loop over the
+  rows with eight plain stores in it.
+- **A kernel of any number of rows was tried and dropped.** tinygrad can write one function with
+  the number of rows as an argument. gcc does not vectorize it: 117 ns a compression against 30.
+  So the pack has three fixed sizes and the driver hashes in blocks.
+- **gcc's vectorizer is easy to lose.** A kernel that read the two hashes of a pair side by side
+  was half the speed, and a fifth with `-O3`. The driver gives the one kernel its sixteen message
+  words as sixteen columns, and for a layer of a tree it first spreads each pair of hashes out
+  into them: a pass over 64 kB that is in the cache.
+- **A function's inputs are in an order of tinygrad's choosing**, not the order they were given
+  in. The manifest gives each argument's role, and the driver hands them over by role.
+- **Stwo's small-tree path hashes the same bytes.** For columns below 16 values the SIMD backend
+  goes through its CPU backend. That path copies the held words too, so "hashed as held" is one
+  rule at every size.
+
+**The pack's format is now `tinystark-kernels/2`.** A kernel's record may have no `layer`, and
+the compression's has none. Packs of format 1 are refused with a message that says to write the
+kernels again. Format 1 was never in a release.
+
+**A missing pack is said, not worked round.** With the tinygrad backend chosen and no kernels,
+`setup` and `prove` stop with a message that names `TINYSTARK_KERNEL_PACK` and the command that
+writes a pack. They do not go on with the SIMD backend's code. A model set up without the
+backend cannot be proved with it until it is set up with it.
+
+**More `unsafe`, and state for the process.**
+
+- The driver calls the kernel with nineteen pointers. The manifest is refused unless the kernel
+  takes exactly the states out, the states in, sixteen message words and two parameters, each
+  once, of the sizes for its number of rows; the slices' bounds are checked before every call.
+- Hashes are written straight into the vector the proof library is handed, before its length is
+  set. A hash is 32 bytes with no padding, and the code refuses to build on a machine that does
+  not keep a word's low byte first.
+- **The backend's kernels are the process's**: Stwo asks a backend for an operation by its type
+  alone, so there is nothing of the caller's to carry a pack in. `TinygradBackend::use_kernels`
+  gives them, and `ready` opens the environment's pack if none was given.
+
+**The tests.** Rust: 13 of the hashing, one of how the backend comes by its kernels, one more of
+the backend in a proof, and the FFT's 15, with the 472 from before. Python: 11 of the kernels,
+one slow, and 6 of the backends, of which 3 need a prover built with the feature. Format, lint
+with and without the feature, and the verifier-only build are clean.
+
+**Not done, and where it goes.**
+
+- **The machine's cache of kernels**, which the plan has for kernels that do not depend on the
+  model. `setup` writes the three hashing kernels again each time, 3 seconds. It can wait until
+  there are enough kernels for the time to matter.
+- **Spreading a pair of hashes into columns is done in Rust**, not by a kernel. On the CPU it is
+  a copy inside the cache. On a device it would be a kernel of its own, or a second layout of
+  the same compression.
+- **A pool of threads.** Stwo has one through `rayon`, which is already built into the prover
+  but is not a dependency this crate names. Using it would make the small trees as fast as
+  Stwo's. It is the owner's decision, as a dependency is.
+- **Continuous integration still does not build the feature**, so none of the Rust tests of the
+  kernels run there. The light Python tests do, and add about ten seconds.
+- **Only x86-64 Linux with gcc was run.**
+
 ## Decisions for the owner
 
 Approved as recommended on 2026-12-24; decision 3 is the owner's own.
@@ -556,7 +727,10 @@ Approved as recommended on 2026-12-24; decision 3 is the owner's own.
   figure. *Found at step 2:* it is. The FFT's kernels run at the speed of Stwo's CPU
   backend, 3 to 10 times slower than its SIMD backend, more at the larger sizes. See
   [the report](#step-2-built-the-kernel-runtime-on-the-fft).
-- **Hashing on a device may not be fast enough to matter.** Nothing has been measured.
+- **Hashing on a device may not be fast enough to matter.** Nothing has been measured on a
+  device. *Found at step 3, on the CPU:* tinygrad's BLAKE2s, compiled by gcc, hashes about twice
+  as fast as Stwo's SIMD backend on this machine, which has AVX2 and not the AVX-512 that
+  backend is written for. See [the report](#step-3-built-merkle-hashing).
 - **Transfers may eat the gain**, on an accelerator. The largest segment's trees are 15 GB to
   send, the largest of them 8. At a few gigabytes a second that is seconds, against 6.5 of
   hashing.
@@ -567,7 +741,8 @@ Approved as recommended on 2026-12-24; decision 3 is the owner's own.
   [the report](#step-1-built-a-pass-through-backend).
 - **Byte-identical has one known trap.** The SIMD backend can hold zero as `P` and hashes what it
   holds; Stwo's source flags it. A kernel that hashes canonical values would then differ. It has
-  not been seen, and the Merkle tests would show it.
+  not been seen, and the Merkle tests would show it. *At step 3:* the kernels hash what is held,
+  as the SIMD backend does, and a test has columns that hold `P`.
 - **tinygrad may miscompile something else.** Its range analysis ignores overflow at the pin. The
   tests catch a wrong kernel; they cannot catch one that is wrong only at sizes not tested, so the
   sizes tested include the largest in use.
@@ -595,4 +770,5 @@ Approved as recommended on 2026-12-24; decision 3 is the owner's own.
   `53f48f0bf` and `928d228da` of 2026-10-19 and those that follow them.
 - [Accelerating ZK proving with WebGPU](https://blog.zksecurity.xyz/posts/webgpu/), zkSecurity.
 - Nethermind's `stwo-gpu`, a CUDA backend for Stwo, and Ingonyama's announced one: not read for
-  this plan, and worth reading before step 3.
+  this plan, and not read at step 3 either, which is on the CPU and did not need them. Worth
+  reading before a device's loader is written.

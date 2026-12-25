@@ -189,6 +189,16 @@ class InsecureParametersWarning(UserWarning):
 
 PROVER_NAME = "tinystark-prover"
 
+# The proof library's backends the prover can compute a proof on. A backend
+# is how a commitment and a proof are computed: they are the same bytes
+# whichever makes them, and the verifier has none to choose.
+BACKEND_SIMD = "simd"
+BACKEND_TINYGRAD = "tinygrad"
+BACKENDS = (BACKEND_SIMD, BACKEND_TINYGRAD)
+# Where a model set up for the tinygrad backend keeps its kernel pack, in
+# its directory.
+KERNELS_DIR = "kernels"
+
 
 def default_prover_path() -> Path:
     """Where the prover is: ``TINYSTARK_PROVER`` if it is set; in a copy
@@ -232,14 +242,50 @@ def _installed_prover(package: Path) -> Path:
 
 class Prover:
     """The three entry points of the prover binary. Each method returns the
-    completed process; nothing here interprets a proof."""
+    completed process; nothing here interprets a proof.
 
-    def __init__(self, binary: Path | None = None) -> None:
+    ``backend`` names the backend of the proof library that ``setup`` and
+    ``prove`` compute on: ``"simd"``, or ``"tinygrad"`` for a prover built
+    with it (``docs/TINYGRAD_BACKEND.md``). Left out, it is the prover's own
+    choice: what ``TINYSTARK_BACKEND`` says, and the SIMD backend when that
+    says nothing. ``kernels`` is the directory of the kernel pack the
+    tinygrad backend computes with, which :mod:`tinystark.kernels` writes;
+    :func:`setup` with ``backend="tinygrad"`` writes one and names it.
+    """
+
+    def __init__(
+        self,
+        binary: Path | None = None,
+        *,
+        backend: str | None = None,
+        kernels: Path | None = None,
+    ) -> None:
+        if backend is not None and backend not in BACKENDS:
+            raise ValueError(f"backend must be one of {BACKENDS}, not {backend!r}")
+        if kernels is not None and backend != BACKEND_TINYGRAD:
+            raise ValueError("kernels are the tinygrad backend's: backend must be 'tinygrad'")
         self.binary = Path(binary) if binary is not None else default_prover_path()
+        self.backend = backend
+        self.kernels = Path(kernels) if kernels is not None else None
+
+    def _environment(self) -> dict[str, str] | None:
+        """The environment the prover runs in: this process's, with the
+        backend and its kernels named where this object names them."""
+        if self.backend is None:
+            return None
+        environment = dict(os.environ)
+        environment["TINYSTARK_BACKEND"] = self.backend
+        if self.kernels is not None:
+            environment["TINYSTARK_KERNEL_PACK"] = str(self.kernels)
+        return environment
 
     def _run(self, *args: str) -> subprocess.CompletedProcess:
         result = subprocess.run(
-            [str(self.binary), *args], capture_output=True, text=True, timeout=3600
+            [str(self.binary), *args],
+            capture_output=True,
+            text=True,
+            timeout=3600,
+            env=self._environment(),
         )
         if result.returncode == -signal.SIGILL:
             # Not an answer about a proof: the program cannot run here.
@@ -295,6 +341,38 @@ class Prover:
 # --------------------------------------------------------------------------
 
 
+def _prover_on(
+    backend: str | None, prover: Prover | None, model_dir: Path, *, write_kernels: bool
+) -> Prover:
+    """The prover that computes on ``backend`` for the model in ``model_dir``:
+    ``prover`` itself where no backend is named, and otherwise its binary on
+    that backend.
+
+    The tinygrad backend computes with the kernel pack in the model's
+    directory. ``write_kernels`` says whether to write it now, which is where
+    tinygrad's code generator runs, or to ask that it is there.
+    """
+    if backend is None:
+        return prover or Prover()
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}, not {backend!r}")
+    binary = prover.binary if prover is not None else None
+    if backend != BACKEND_TINYGRAD:
+        return Prover(binary, backend=backend)
+    # Read only where it is needed: it reaches into tinygrad's code generator.
+    from . import kernels
+
+    pack = Path(model_dir) / KERNELS_DIR
+    if write_kernels:
+        kernels.write_pack(pack)
+    elif not (pack / kernels.MANIFEST_FILE).is_file():
+        raise ProverError(
+            f"{model_dir} has no kernels for the tinygrad backend. Set the model up with "
+            'backend="tinygrad", which writes them'
+        )
+    return Prover(binary, backend=backend, kernels=pack)
+
+
 def setup(
     description: ModelDescription | Chain,
     model_dir: Path,
@@ -302,6 +380,7 @@ def setup(
     parameters: str | None = None,
     matmul: str = MATMUL_CHECK,
     prover: Prover | None = None,
+    backend: str | None = None,
 ) -> Path:
     """Writes the description to ``model_dir``, computes the model commitment
     and returns the path of ``commitment.json``.
@@ -318,6 +397,14 @@ def setup(
     Given a :class:`~tinystark.Chain`, it writes each segment's files
     under ``model_dir/segments/``, sets each up, and writes the chain's
     commitment: a list of the segments' commitments.
+
+    ``backend`` names the backend of the proof library to compute on, as
+    :class:`Prover` has it. With ``"tinygrad"``, tinygrad writes the
+    backend's kernels into ``model_dir/kernels`` first, a few seconds' work,
+    and the commitment is computed with them; :func:`prove` and
+    :func:`prove_chain` with the same ``backend`` then find them there and
+    need no tinygrad. The commitment is the same file whichever backend
+    computes it.
     """
     if matmul not in MATMUL_CHOICES:
         raise ValueError(f"matmul must be one of {MATMUL_CHOICES}, not {matmul!r}")
@@ -332,13 +419,16 @@ def setup(
         )
     model_dir = Path(model_dir)
     description.write(model_dir)
-    result = (prover or Prover()).setup(model_dir, parameters, matmul=matmul)
+    prover = _prover_on(backend, prover, model_dir, write_kernels=True)
+    result = prover.setup(model_dir, parameters, matmul=matmul)
     if result.returncode != 0:
         raise ProverError(f"setup failed: {result.stderr.strip()}")
     return model_dir / "commitment.json"
 
 
-def prove_chain(model_dir: Path, run_dir: Path, *, prover: Prover | None = None) -> Path:
+def prove_chain(
+    model_dir: Path, run_dir: Path, *, prover: Prover | None = None, backend: str | None = None
+) -> Path:
     """Proves a chain on the run that :func:`~tinystark.run_chain` wrote
     to ``run_dir``, against the chain set up in ``model_dir``, and returns
     the path of the chain's ``proof.bin``.
@@ -348,8 +438,12 @@ def prove_chain(model_dir: Path, run_dir: Path, *, prover: Prover | None = None)
     goes on where it stopped. To prove several runs of one chain, which sets
     each segment up once for all of them, give them all to
     ``Prover().prove(model_dir, *run_dirs)``.
+
+    ``backend`` is as :func:`setup` has it. The proofs are the same bytes
+    on any.
     """
-    result = (prover or Prover()).prove(Path(model_dir), Path(run_dir))
+    prover = _prover_on(backend, prover, Path(model_dir), write_kernels=False)
+    result = prover.prove(Path(model_dir), Path(run_dir))
     if result.returncode != 0:
         raise ProverError(f"prove failed: {result.stderr.strip()}")
     return Path(run_dir) / "proof.bin"
@@ -362,12 +456,18 @@ def prove(
     run_dir: Path,
     *,
     prover: Prover | None = None,
+    backend: str | None = None,
 ) -> Path:
     """Writes the witness to ``run_dir``, proves it against the model in
-    ``model_dir`` and returns the path of ``proof.bin``."""
+    ``model_dir`` and returns the path of ``proof.bin``.
+
+    ``backend`` is as :func:`setup` has it: with ``"tinygrad"``, the model
+    was set up with it, and its kernels are in ``model_dir``. The proof is
+    the same bytes on any."""
     run_dir = Path(run_dir)
     witness.write(run_dir, description)
-    result = (prover or Prover()).prove(model_dir, run_dir)
+    prover = _prover_on(backend, prover, Path(model_dir), write_kernels=False)
+    result = prover.prove(model_dir, run_dir)
     if result.returncode != 0:
         raise ProverError(f"prove failed: {result.stderr.strip()}")
     return run_dir / "proof.bin"
