@@ -3,7 +3,7 @@
 `tinystark.kernels` has tinygrad write each kernel as C for the CPU, into a
 kernel pack that the Rust prover compiles and runs with no Python. That the
 kernels compute what the proof library computes is tested where they run, in
-the prover (`prover/tests/kernels.rs`), against a small pack kept in the
+the prover (`prover/tests/kernels*.rs`), against the pack kept in the
 repository. Here: that the pack in the repository is what the exporter writes
 today, and that the programs are right as tinygrad programs, on whatever
 device the tests run on.
@@ -11,12 +11,13 @@ device the tests run on.
 When the exporter or the pinned tinygrad changes what is written, the pack is
 written again, and the prover's tests say whether it is still right:
 
-    python -m tinystark kernels prover/tests/data/kernels --log-sizes 3,5,10,18 --threads 4
+    python -m tinystark kernels prover/tests/data/kernels
 """
 
 import hashlib
 import json
 import os
+import re
 
 import numpy as np
 import pytest
@@ -28,147 +29,315 @@ from tinystark.__main__ import main
 from conftest import PROVER_DIR, run_cargo
 
 PACK = PROVER_DIR / "tests" / "data" / "kernels"
-# What prover/tests/kernels.rs expects of it.
-SIZES, THREADS = [3, 5, 10, 18], 4
 P = kernels.P
+FFT_SIZES = list(kernels.FFT_LOG_SIZES)
+SUM_SIZES = list(kernels.INNER_PRODUCT_LOG_ROWS)
+
+# Every kernel of a pack, a few at a time: writing them all takes tinygrad
+# some ten seconds, and a test here is to take a few.
+GROUPS = {
+    "hashing": [(kernels.render_blake2s_compress, (rows,)) for rows in kernels.BLAKE2S_LOG_ROWS],
+    "inner product": [(kernels.render_inner_product, (rows,)) for rows in SUM_SIZES],
+    "scale": [(kernels.render_scale, (size,)) for size in FFT_SIZES],
+    **{
+        f"{name} at 2^{low} to 2^{high}": [
+            (render, (size, layer)) for size in range(low, high + 1) for layer in range(size)
+        ]
+        for name, render in (
+            ("evaluate", kernels.render_evaluate_layer),
+            ("interpolate", kernels.render_interpolate_layer),
+        )
+        for low, high in ((5, 8), (9, 11), (12, 13), (14, 14))
+    },
+}
 
 
-def test_the_pack_in_the_repository_is_what_the_exporter_writes():
-    source, manifest = kernels.render_pack(SIZES, THREADS)
-    assert (PACK / "kernels.c").read_text() == source, "write the pack again: see this file's top"
-    assert (PACK / "kernels.json").read_text() == manifest
+def pack_in_the_repository():
+    """The manifest, and each function's source by its name."""
+    manifest = json.loads((PACK / "kernels.json").read_text())
+    source = (PACK / manifest["source"]["file"]).read_text()
+    comment, *functions = re.split(r"^(?=void )", source, flags=re.M)
+    by_name = {re.match(r"void (\w+)\(", function).group(1): function for function in functions}
+    assert len(by_name) == len(functions)
+    return manifest, comment, functions, by_name
+
+
+@pytest.mark.parametrize("group", GROUPS)
+def test_the_pack_in_the_repository_is_what_the_exporter_writes(group):
+    manifest, _, _, by_name = pack_in_the_repository()
+    records = {record["function"]: record for record in manifest["kernels"]}
+    for render, sizes in GROUPS[group]:
+        kernel = render(*sizes)
+        again = "write the pack again: see this file's top"
+        assert by_name[kernel.function].rstrip("\n") == kernel.source.rstrip("\n"), again
+        assert records[kernel.function] == kernel.as_json(), again
+
+
+def test_the_pack_in_the_repository_has_every_kernel_once_and_in_order():
+    """With the test above, the whole of the pack: its kernels are the
+    exporter's, in the exporter's order, and it has nothing else."""
+    manifest, comment, functions, by_name = pack_in_the_repository()
+    every = manifest["kernels"]
+    assert [record["function"] for record in every] == list(by_name)
+    wanted = [(render, sizes) for group in GROUPS.values() for render, sizes in group]
+    assert len(every) == len(wanted) == 212
+    operations = [record["operation"] for record in every]
+    assert operations == (
+        ["blake2s_compress"] * 3
+        + ["inner_product"] * len(SUM_SIZES)
+        + ["evaluate_layer"] * sum(FFT_SIZES)
+        + ["interpolate_layer"] * sum(FFT_SIZES)
+        + ["scale"] * len(FFT_SIZES)
+    )
+    listed = [(r["operation"], r["log_size"], r.get("layer")) for r in every]
+    assert listed == sorted(set(listed), key=listed.index), "a kernel twice"
+    for operation in ("evaluate_layer", "interpolate_layer"):
+        layers = [(size, layer) for name, size, layer in listed if name == operation]
+        assert layers == [(size, layer) for size in FFT_SIZES for layer in range(size)]
+    assert comment.startswith("/* Written by tinygrad for tinystark's prover")
+    assert all(function.endswith("}\n") or function.endswith("}\n\n") for function in functions)
+    assert all(
+        record["function"]
+        == f"tinystark_{record['operation']}_{record['log_size']}"
+        + (f"_{record['layer']}" if "layer" in record else "")
+        for record in every
+    )
 
 
 def test_a_manifest_says_what_the_prover_needs():
-    manifest = json.loads((PACK / "kernels.json").read_text())
-    assert manifest["format"] == kernels.FORMAT == "tinystark-kernels/2"
+    manifest, _, _, by_name = pack_in_the_repository()
+    assert manifest["format"] == kernels.FORMAT == "tinystark-kernels/3"
     assert (manifest["device"], manifest["language"]) == ("CPU", "C")
     assert manifest["tinygrad"] == kernels.tinygrad_version() == "0.14.0"
     source = (PACK / manifest["source"]["file"]).read_bytes()
     assert manifest["source"]["blake2s"] == hashlib.blake2s(source).hexdigest()
-    every = manifest["kernels"]
-    assert len({k["function"] for k in every}) == len(every)
     text = source.decode()
     # Plain C: none of clang's vector types, which gcc does not take.
     assert "ext_vector_type" not in text and "typedef" not in text
+    # A kernel is called once to do the whole of its work: none takes the
+    # number of a part.
+    assert "core_id" not in text
 
-    # The compression, first, for each number of rows the prover hashes in.
-    hashing = [k for k in every if k["operation"] == "blake2s_compress"]
-    assert hashing == every[: len(hashing)]
-    assert [k["log_size"] for k in hashing] == list(kernels.BLAKE2S_LOG_ROWS) == [0, 3, 10]
-    for kernel in hashing:
-        rows = 1 << kernel["log_size"]
-        assert "layer" not in kernel
-        assert (kernel["launches"], kernel["takes_part"]) == (1, False)
-        # The states out, then every input once, in tinygrad's order.
-        assert kernel["arguments"][0] == {"role": "output", "dtype": "uint32", "size": 8 * rows}
-        takes = {a["role"]: (a["dtype"], a["size"]) for a in kernel["arguments"][1:]}
-        assert len(takes) == len(kernel["arguments"]) - 1 == 18
-        assert takes == {
-            "state": ("uint32", 8 * rows),
-            **{f"message_{word}": ("uint32", rows) for word in range(16)},
-            "parameters": ("uint32", 2),
-        }
-        declaration = text[text.index(f"void {kernel['function']}(") :].split(")")[0]
-        assert declaration.count("unsigned int* restrict") == 19 and declaration.count(",") == 18
-        # One loop over the rows, and a row's eight words written out in it:
-        # no word chosen by a comparison.
-        body = text[text.index(f"void {kernel['function']}(") :].split("\n}\n")[0]
-        assert body.count("for (") == (1 if rows > 1 else 0)
-        assert "?" not in body and body.count("*(data0_") == 8
+    def uint32(role, size):
+        return {"role": role, "dtype": "uint32", "size": size}
 
-    # Then every layer of every size, once, each a function of its own.
-    listed = every[len(hashing) :]
-    assert [(k["log_size"], k["layer"]) for k in listed] == [(s, i) for s in SIZES for i in range(s)]
-    assert len(listed) == sum(SIZES)
-    for kernel in listed:
-        n, layer = 1 << kernel["log_size"], kernel["layer"]
-        assert kernel["operation"] == "evaluate_layer"
-        assert kernel["arguments"] == [
-            {"role": "output", "dtype": "int32", "size": n},
-            {"role": "values", "dtype": "int32", "size": n},
-            {"role": "twiddles", "dtype": "int32", "size": n >> (layer + 1)},
-        ]
-        assert text.count(f"void {kernel['function']}(") == 1
-        # A kernel cut into parts takes the part as a last argument, and only then.
-        assert kernel["takes_part"] == (kernel["launches"] > 1)
-        declaration = text[text.index(f"void {kernel['function']}(") :].split(")")[0]
-        assert declaration.count(",") == 2 + kernel["takes_part"]
-    # The pack has kernels of both kinds, so the prover's tests run both.
-    assert {k["launches"] for k in listed if k["log_size"] == 18} == {2}
-    assert {k["launches"] for k in listed if k["log_size"] < 18} == {1}
-
-
-def test_the_same_request_gives_the_same_pack_and_another_gives_another():
-    first = kernels.render_pack([3, 4])
-    assert kernels.render_pack([4, 3, 3]) == first
-    other = kernels.render_pack([3, 5])
-    assert other[0] != first[0]
-    assert json.loads(other[1])["source"]["blake2s"] != json.loads(first[1])["source"]["blake2s"]
-
-
-def test_the_command_writes_a_pack(tmp_path, capsys):
-    assert main(["kernels", str(tmp_path / "pack"), "--log-sizes", "3-4,6", "--threads", "2"]) == 0
-    said = capsys.readouterr().out
-    assert "wrote 3 kernels for hashing, 13 for the FFT at 2^3 to 2^6" in said
-    manifest = json.loads((tmp_path / "pack" / "kernels.json").read_text())
-    layers = [k for k in manifest["kernels"] if k["operation"] == "evaluate_layer"]
-    assert sorted({k["log_size"] for k in layers}) == [3, 4, 6]
-    assert (tmp_path / "pack" / "kernels.c").read_text() == kernels.render_pack([3, 4, 6], 2)[0]
-    # With no sizes, the hashing alone: what a proof uses today.
-    assert main(["kernels", str(tmp_path / "hashing")]) == 0
-    assert capsys.readouterr().out.startswith("wrote 3 kernels for hashing into")
-    manifest = json.loads((tmp_path / "hashing" / "kernels.json").read_text())
-    assert {k["operation"] for k in manifest["kernels"]} == {"blake2s_compress"}
-    assert (tmp_path / "hashing" / "kernels.c").read_text() == kernels.render_pack()[0]
-    # Sizes that there is no kernel for write nothing.
-    for sizes in ("2", "3-31", "9-4", "x"):
-        assert main(["kernels", str(tmp_path / "none"), "--log-sizes", sizes]) == 2
-        assert "no pack written" in capsys.readouterr().err
-    assert not (tmp_path / "none").exists()
+    for kernel in manifest["kernels"]:
+        assert set(kernel) <= {"operation", "log_size", "layer", "function", "arguments"}
+        operation, size = kernel["operation"], 1 << kernel["log_size"]
+        body = by_name[kernel["function"]]
+        declaration = body.split(")")[0]
+        takes = kernel["arguments"]
+        # Every buffer is unsigned 32-bit, and none is another: the C says
+        # so to the compiler.
+        assert declaration.count("unsigned int* restrict") == len(takes)
+        assert declaration.count(",") == len(takes) - 1
+        if operation == "blake2s_compress":
+            assert "layer" not in kernel
+            # The states out, then every input once, in tinygrad's order.
+            assert takes[0] == uint32("output", 8 * size)
+            rest = {a["role"]: (a["dtype"], a["size"]) for a in takes[1:]}
+            assert len(rest) == len(takes) - 1 == 18
+            assert rest == {
+                "state": ("uint32", 8 * size),
+                **{f"message_{word}": ("uint32", size) for word in range(16)},
+                "parameters": ("uint32", 2),
+            }
+            # One loop over the rows, and a row's eight words written out in
+            # it: no word chosen by a comparison.
+            assert body.count("for (") == (1 if size > 1 else 0)
+            assert "?" not in body and body.count("*(data0_") == 8
+        elif operation == "inner_product":
+            assert "layer" not in kernel
+            assert takes == [
+                uint32("output", 4),
+                uint32("values", size),
+                uint32("weights", 4 * size),
+                uint32("carry", 4),
+            ]
+        elif operation == "scale":
+            assert "layer" not in kernel
+            assert takes == [uint32("output", size), uint32("values", size), uint32("factor", 1)]
+        else:
+            assert operation in ("evaluate_layer", "interpolate_layer")
+            layer = kernel["layer"]
+            # Layer 0 is given layer 1's twiddles.
+            twiddles = size >> (max(layer, 1) + 1)
+            assert takes == [
+                uint32("output", size),
+                uint32("values", size),
+                uint32("twiddles", twiddles),
+            ]
+            # The one product is of two unsigned 32-bit values in 64 bits,
+            # which is what a compiler can do eight at a time.
+            assert "((unsigned long)(" in body and "(long)" not in body
+            if layer == 0:
+                # One loop over groups of eight values, with the eight
+                # written out in it.
+                assert body.count("for (") == 1 and body.count("*(data0_") == 8
 
 
-def test_sizes_are_read_as_written():
-    assert kernels.parse_log_sizes("5-8,12") == [5, 6, 7, 8, 12]
-    assert kernels.parse_log_sizes("12,5,5") == [5, 12]
-    for bad in ("2", "31", "8-5", "", "a-b"):
+def test_a_kernel_is_written_the_same_each_time_and_is_for_one_size():
+    first = kernels.render_scale.__wrapped__(5)
+    assert kernels.render_scale.__wrapped__(5) == first
+    other = kernels.render_scale.__wrapped__(6)
+    assert other.source != first.source and other.function != first.function
+    layer = kernels.render_interpolate_layer.__wrapped__(5, 2)
+    assert kernels.render_interpolate_layer.__wrapped__(5, 2) == layer
+    assert kernels.render_evaluate_layer.__wrapped__(5, 2).source != layer.source
+    # Sizes the prover has no use for are not written.
+    for render, sizes in (
+        (kernels.render_evaluate_layer, (4, 0)),
+        (kernels.render_evaluate_layer, (15, 0)),
+        (kernels.render_evaluate_layer, (5, 5)),
+        (kernels.render_interpolate_layer, (5, -1)),
+        (kernels.render_scale, (4,)),
+        (kernels.render_scale, (15,)),
+        (kernels.render_inner_product, (3,)),
+        (kernels.render_inner_product, (13,)),
+        (kernels.render_blake2s_compress, (-1,)),
+        (kernels.render_blake2s_compress, (28,)),
+    ):
         with pytest.raises(ValueError):
-            kernels.parse_log_sizes(bad)
-    with pytest.raises(ValueError):
-        kernels.render_evaluate_layer(5, 5)
-    with pytest.raises(ValueError):
-        kernels.render_evaluate_layer(2, 0)
+            render(*sizes)
 
 
-def reference_layer(values, twiddles, layer):
-    """A layer in Python's own integers: for each block, (v0 + v1 t, v0 - v1 t)."""
-    out, half = list(values), 1 << layer
-    for block, t in enumerate(twiddles):
+def test_the_command_writes_a_pack(tmp_path, capsys, monkeypatch):
+    # With the exporter's pack stood in for: writing the real one is the
+    # slow test below.
+    stood_in = ("/* a source */\n", json.dumps({"kernels": [{}, {}, {}]}))
+    monkeypatch.setattr(kernels, "render_pack", lambda: stood_in)
+    assert main(["kernels", str(tmp_path / "new" / "pack")]) == 0
+    assert capsys.readouterr().out == f"wrote 3 kernels into {tmp_path / 'new' / 'pack'}\n"
+    assert (tmp_path / "new" / "pack" / "kernels.c").read_text() == stood_in[0]
+    assert (tmp_path / "new" / "pack" / "kernels.json").read_text() == stood_in[1]
+    # The sizes are the exporter's to choose now, and not the caller's.
+    with pytest.raises(SystemExit):
+        main(["kernels", str(tmp_path / "pack"), "--log-sizes", "5-22"])
+
+
+@pytest.mark.slow
+def test_the_command_writes_the_pack_in_the_repository(tmp_path, capsys):
+    assert main(["kernels", str(tmp_path / "pack")]) == 0
+    assert capsys.readouterr().out.startswith("wrote 212 kernels into")
+    for file in ("kernels.c", "kernels.json"):
+        assert (tmp_path / "pack" / file).read_bytes() == (PACK / file).read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# The programs, on the device the tests run on
+# ---------------------------------------------------------------------------
+#
+# Which need not be the CPU: a program is tinygrad's, and the C is one
+# rendering of it. Values are in [0, P], where P stands for zero, and what
+# comes out must be P exactly where the proof library's arithmetic gives P:
+# the references below are that arithmetic in Python's own integers.
+
+
+def held_sum(a, b):
+    """The proof library's addition of values it holds in [0, P]."""
+    total = a + b
+    return total - P if total >= P else total
+
+
+def held_difference(a, b):
+    """Its subtraction: P only for P less zero."""
+    return a - b if a >= b else a - b + P
+
+
+def reference_butterfly(v0, v1, t):
+    m = v1 * t % P
+    return held_sum(v0, m), held_difference(v0, m)
+
+
+def reference_ibutterfly(v0, v1, t):
+    return held_sum(v0, v1), held_difference(v0, v1) * t % P
+
+
+def reference_layer(values, doubled, layer, op):
+    """A layer in Python's own integers, from the doubled twiddles the
+    kernel is given: layer 1's, for layer 0."""
+    out = [int(value) for value in values]
+    plain = [int(twiddle) >> 1 for twiddle in doubled]
+    if layer == 0:
+        # Each pair (x, y) of layer 1's gives y, -y, -x, x.
+        plain = [t for x, y in zip(plain[0::2], plain[1::2]) for t in (y, P - y, P - x, x)]
+    half = 1 << layer
+    for block, t in enumerate(plain):
         for index in range(half):
             low = (block << (layer + 1)) + index
-            v0, v1 = int(values[low]), int(values[low + half])
-            out[low], out[low + half] = (v0 + v1 * int(t)) % P, (v0 - v1 * int(t)) % P
+            out[low], out[low + half] = op(int(values[low]), int(values[low + half]), t)
     return out
 
 
+EDGES = np.array([0, 1, P - 1, P - 2, P], dtype=np.uint32)
+
+
 @pytest.mark.parametrize("log_size", [3, 6])
-def test_a_layer_as_a_tinygrad_program_is_the_butterfly(log_size):
-    """On the device the tests run on, which need not be the CPU: the
-    program is tinygrad's, and the C is one rendering of it."""
+@pytest.mark.parametrize("direction", ["evaluate", "interpolate"])
+def test_a_layer_as_a_tinygrad_program_is_the_proof_librarys_butterfly(log_size, direction):
+    program, op = {
+        "evaluate": (kernels.evaluate_layer, reference_butterfly),
+        "interpolate": (kernels.interpolate_layer, reference_ibutterfly),
+    }[direction]
     rng = np.random.default_rng(log_size)
     n = 1 << log_size
-    edges = np.array([0, 1, P - 1, P - 2], dtype=np.int32)
+    some_p = 0
     for layer in range(log_size):
-        blocks = n >> (layer + 1)
+        count = n >> (max(layer, 1) + 1)
         for values, twiddles in (
-            (rng.integers(0, P, n), rng.integers(0, P, blocks)),
-            (np.full(n, P - 1), np.full(blocks, P - 1)),
-            (rng.choice(edges, n), rng.choice(edges, blocks)),
+            (rng.integers(0, P, n), rng.integers(0, P, count)),
+            (np.full(n, P - 1), np.full(count, P - 1)),
+            (np.full(n, P), np.full(count, P)),
+            (rng.choice(EDGES, n), rng.choice(EDGES, count)),
+            (rng.choice(EDGES, n), rng.integers(0, P, count)),
         ):
-            values, twiddles = values.astype(np.int32), twiddles.astype(np.int32)
-            got = kernels.evaluate_layer(Tensor(values), Tensor(twiddles), log_size, layer).numpy()
-            assert got.dtype == np.int32
-            assert got.tolist() == reference_layer(values, twiddles, layer), (log_size, layer)
+            values = values.astype(np.uint32)
+            # Doubled, as the proof library's SIMD backend keeps a twiddle.
+            doubled = (twiddles.astype(np.uint64) * 2).astype(np.uint32)
+            got = program(Tensor(values), Tensor(doubled), log_size, layer).numpy()
+            assert got.dtype == np.uint32
+            want = reference_layer(values, doubled, layer, op)
+            assert got.tolist() == want, (log_size, layer)
+            some_p += P in want
+    # The cases reach the results that are zero held as P.
+    assert some_p >= 3
+
+
+def test_scale_as_a_tinygrad_program_is_a_product_below_p():
+    rng = np.random.default_rng(11)
+    values = np.concatenate([EDGES, rng.integers(0, P, 59)]).astype(np.uint32)
+    for factor in (0, 1, 2, P - 1, P, int(rng.integers(0, P))):
+        got = kernels.scale(Tensor(values), Tensor(np.array([factor], dtype=np.uint32))).numpy()
+        assert got.dtype == np.uint32
+        assert got.tolist() == [int(value) * factor % P for value in values], factor
+
+
+def test_the_inner_product_as_a_tinygrad_program_is_the_sum_of_the_products():
+    """Against Python's own integers: a row's value times each of its
+    weight's four coordinates, summed over the rows with what is carried
+    in, and the weights read as the proof library keeps them: for each 16
+    rows, their first coordinates, then their second, third and fourth."""
+    rng = np.random.default_rng(12)
+    for rows in (16, 64, 4096):
+        for values, weights, carry in (
+            (rng.integers(0, P, rows), rng.integers(0, P, (rows, 4)), rng.integers(0, P, 4)),
+            # As large as everything gets.
+            (np.full(rows, P), np.full((rows, 4), P), np.full(4, P)),
+            (np.full(rows, P - 1), np.full((rows, 4), P - 1), np.full(4, P - 1)),
+            (rng.choice(EDGES, rows), rng.choice(EDGES, (rows, 4)), np.zeros(4)),
+        ):
+            kept = weights.reshape(rows // 16, 16, 4).transpose(0, 2, 1).reshape(-1)
+            got = kernels.inner_product(
+                Tensor(values.astype(np.uint32)),
+                Tensor(kept.astype(np.uint32)),
+                Tensor(carry.astype(np.uint32)),
+            ).numpy()
+            assert got.dtype == np.uint32
+            want = [
+                (int(carry[c]) + sum(int(v) * int(w[c]) for v, w in zip(values, weights))) % P
+                for c in range(4)
+            ]
+            assert got.tolist() == want, rows
 
 
 def blake2s_by_the_program(message: bytes, rows: int = 3) -> list[bytes]:
@@ -254,27 +423,24 @@ def test_rows_are_hashed_each_on_its_own():
         ).numpy()
         assert together.reshape(rows, 8)[row].tolist() == alone.tolist(), row
     assert len({tuple(r) for r in together.reshape(rows, 8).tolist()}) == rows
-    with pytest.raises(ValueError):
-        kernels.render_blake2s_compress(-1)
-    with pytest.raises(ValueError):
-        kernels.render_blake2s_compress(28)
 
 
 @pytest.mark.slow
-def test_evaluate_is_the_proof_librarys_from_2_5_to_2_22(tmp_path, monkeypatch):
-    """Step 2 of docs/TINYGRAD_BACKEND.md: the FFT runs from Rust with no
-    Python, identical to the proof library's at every size. The pack is
-    written here and the prover's own test is run on it, with its timings."""
-    pack = kernels.write_pack(tmp_path / "pack", list(range(5, 23)))
-    monkeypatch.setenv("TINYSTARK_KERNEL_PACK", str(pack))
-    result = run_cargo(
-        "test", "--release", "--features", "tinygrad-backend", "--test", "kernels",
-        "--", "--ignored", "--nocapture",
-    )  # fmt: skip
-    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
-    assert "test result: ok. 1 passed" in result.stdout
-    sizes = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"log_size"')]
-    assert [row["log_size"] for row in sizes] == list(range(5, 23))
-    assert all(row["identical"] for row in sizes)
+def test_the_fft_and_the_sum_are_the_proof_librarys_and_are_timed():
+    """Step 4 of docs/TINYGRAD_BACKEND.md: the prover's own timing tests of
+    the kernels against the proof library's SIMD backend, which also hold
+    each result to that backend's. With TINYSTARK_KERNEL_TIMES the rows are
+    printed."""
+    rows = []
+    for test in ("kernels_fft", "kernels_sum"):
+        result = run_cargo(
+            "test", "--release", "--features", "tinygrad-backend", "--test", test,
+            "--", "--ignored", "--nocapture",
+        )  # fmt: skip
+        assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+        assert "test result: ok. 1 passed" in result.stdout
+        rows += [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert {row["operation"] for row in rows} == {"interpolate", "evaluate", "inner_product"}
+    assert all(row["identical"] for row in rows)
     if os.environ.get("TINYSTARK_KERNEL_TIMES"):
-        print("\n".join(json.dumps(row) for row in sizes))
+        print("\n".join(json.dumps(row) for row in rows))

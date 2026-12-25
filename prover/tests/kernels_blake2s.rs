@@ -421,10 +421,12 @@ fn a_compression_that_is_not_this_provers_is_refused() {
             "it has no layer",
         ),
         (
+            // A record of the format before this one, which said how many
+            // times a kernel is launched: every kernel is launched once.
             "b-launches",
-            "compress_0\", \"launches\": 1, \"takes_part\": false",
-            "compress_0\", \"launches\": 2, \"takes_part\": true",
-            "launched once",
+            "compress_0\", \"arguments\"",
+            "compress_0\", \"launches\": 2, \"takes_part\": true, \"arguments\"",
+            "unknown field",
         ),
         (
             "b-output",

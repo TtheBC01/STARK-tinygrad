@@ -54,6 +54,43 @@ fn the_backend_has_the_kernels_it_is_given_or_the_environments_and_says_when_it_
     assert!(refused.contains("single row"), "{refused}");
     assert!(TinygradBackend::kernels().is_none());
 
+    // Nor is one that lacks a layer of the FFT, or an inner product.
+    for (name, function, says) in [
+        (
+            "backend-layerless",
+            "\"tinystark_interpolate_layer_9_4\"",
+            "not every layer of the FFT",
+        ),
+        (
+            "backend-scaleless",
+            "\"tinystark_scale_13\"",
+            "not every layer of the FFT",
+        ),
+        (
+            "backend-sumless",
+            "\"tinystark_inner_product_4\"",
+            "not every inner product",
+        ),
+    ] {
+        let lacking = changed_pack(
+            name,
+            |text| {
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|line| !line.contains(function))
+                    .collect();
+                assert_eq!(kept.len() + 1, text.lines().count());
+                kept.join("\n")
+            },
+            same,
+            false,
+        );
+        let opened = KernelPack::open(&lacking, &build_dir()).unwrap();
+        let refused = TinygradBackend::use_kernels(opened).unwrap_err();
+        assert!(refused.contains(says), "{name}: {refused}");
+        assert!(TinygradBackend::kernels().is_none());
+    }
+
     // The pack the environment names is opened, its library built inside it.
     let copy = changed_pack("backend-named", same, same, false);
     std::env::set_var(KERNEL_PACK_VARIABLE, &copy);

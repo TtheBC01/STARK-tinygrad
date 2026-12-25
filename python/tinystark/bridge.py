@@ -400,8 +400,9 @@ def setup(
 
     ``backend`` names the backend of the proof library to compute on, as
     :class:`Prover` has it. With ``"tinygrad"``, tinygrad writes the
-    backend's kernels into ``model_dir/kernels`` first, a few seconds' work,
-    and the commitment is computed with them; :func:`prove` and
+    backend's kernels into ``model_dir/kernels`` first, some ten seconds'
+    work, and the prover compiles them with the system's C compiler, a few
+    seconds more; the commitment is computed with them. :func:`prove` and
     :func:`prove_chain` with the same ``backend`` then find them there and
     need no tinygrad. The commitment is the same file whichever backend
     computes it.

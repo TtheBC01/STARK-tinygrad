@@ -2747,6 +2747,63 @@ About the machine:
   building of lookup columns, was 6.5 to 9.0 seconds over four runs on the SIMD backend. The
   process spends 25 to 41 seconds of system time on 8 to 11 million page faults.
 
+## The tinygrad backend, step 4
+
+On 2026-12-25, [step 4](TINYGRAD_BACKEND.md#step-4-built-the-fft-and-the-out-of-domain-evaluation).
+About Stwo 2.3.0's SIMD backend, read and then held to by tests:
+
+- **Where a held value can be `P`.** `PackedM31`'s product is `lo + hi` brought below `P`. The
+  high part of a product of two values up to `P` is at most `P - 1`, so the two parts together
+  are below `2P` and a product is never `P`. Its sum is `min(c, c - P)`, which is `P` only for
+  `P + P`. Its difference is `min(c, c + P)`, which is `P` only for `P - 0`. The CPU backend's
+  `M31` gives the same three results.
+- **So `interpolate` returns coefficients below `P` always**: it ends by multiplying by the
+  inverse of the size. And `evaluate` returns `P` only from coefficients that hold `P`: a
+  butterfly's sum is of a value and a product, which is below `P`, and its difference is `P`
+  only where the value was. The source's two notes that the FFTs "return a redundant
+  representation" are true of what the functions can return and not of what a commitment's
+  columns hold.
+- **Coefficients above 2^16 terms are kept transposed**: `ifft` ends, and `rfft` begins, with
+  the vectors of 16 in the order `transpose_vecs` leaves them in, the high and the low half of
+  a vector's index exchanged. `split_at_mid`, `eval_at_point` and `extend` read that order.
+- **`evaluate_into` on a domain larger than the polynomial** is one FFT of the polynomial's own
+  size for each part of the domain, each with a slice of the larger domain's twiddles of the
+  same layer. The CPU backend instead fills the coefficients out with zeros and does one FFT of
+  the domain's size: the same values, and the same words from coefficients below `P`.
+- **Below 2^5 values the SIMD backend uses the CPU backend's code** for both directions.
+- **Layer 0's twiddles are made from layer 1's**: each pair `(x, y)` gives `y, -y, -x, x`, with
+  a negation that is `2P - 2t` on the doubled twiddle. The twiddle tree holds every twiddle
+  doubled, as an unsigned word up to `2P`.
+- **The composition polynomial is interpolated on part of a domain**, with a twiddle tree whose
+  `twiddles` are empty and whose `itwiddles` are taken out of the larger tree's.
+  `domain_line_twiddles_from_tree` gives the right slices for it as for any domain.
+- **`barycentric_eval_at_point` sums whole vectors of 16**: for a column of fewer than 16
+  values, what its one vector is filled out with is in the sum. The weights for such a column
+  come from the CPU backend through `from_iter`.
+- **Out-of-domain values are asked for a column at a time**, from `prove_values`' own parallel
+  loop, and the weights once for each size and point, into a map.
+
+About tinygrad 0.14.0 at the pin:
+
+- **The simplifier's fault reaches signed 32-bit.** `((low - P) + high < 0)` was rewritten as
+  `low + high < P` with the sum in `int`, which overflows. And in unsigned 64-bit
+  `(x + P - m >= P)` was cancelled to a comparison that is always true. Both rendered, compiled
+  and gave wrong values.
+- **A product of two unsigned 32-bit values cast to unsigned 64-bit renders as that**, and gcc
+  compiles it as one widening multiply. From `int` cast to `long` gcc builds the 64-bit product
+  from three.
+- **A reduction over two axes with a small one inside is written out in full**: the inner
+  product's sixteen rows of a vector and four coordinates come as 64 products in one loop.
+- **`str(dtypes.uint32)` is `dtypes.uint`.**
+
+About gcc 15.2 at `-O2 -march=native` on this machine: the cost model, `-O3` and
+`-fvect-cost-model` made no difference to the layers' speed. A select on 32-bit values is
+vectorized eight to a vector. One on 64-bit values that are then narrowed has both the values
+and the mask narrowed, with a dozen shuffles for eight values.
+
+About this machine: sixteen threads that each first write a different 128 bytes of the same
+pages of new memory are several times slower than sixteen that each write their own pages.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

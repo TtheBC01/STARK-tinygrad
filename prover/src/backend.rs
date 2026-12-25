@@ -9,10 +9,11 @@
 //! the backend of `docs/TINYGRAD_BACKEND.md`, whose operations are to be
 //! kernels that tinygrad writes. It holds its columns as the SIMD backend
 //! does, and began as a **pass-through** that hands every operation to the
-//! SIMD backend. Operations are replaced one at a time. So far one is: the
-//! hashing of Merkle trees, which is done by the BLAKE2s kernels of a
-//! kernel pack ([`crate::kernels`]). A proof made on it is byte for byte the
-//! SIMD backend's, which a test holds it to.
+//! SIMD backend. Operations are replaced one at a time, by the kernels of a
+//! kernel pack ([`crate::kernels`]). So far: the hashing of Merkle trees,
+//! the FFT in both directions, and the evaluation of a column at a point
+//! outside its domain. A proof made on it is byte for byte the SIMD
+//! backend's, which a test holds it to.
 
 use stwo::core::fields::m31::BaseField;
 use stwo::core::vcs_lifted::blake2_merkle::Blake2sMerkleChannel;
@@ -123,14 +124,16 @@ mod tinygrad {
     use stwo::core::fields::qm31::{SecureField, SECURE_EXTENSION_DEGREE};
     use stwo::core::pcs::quotients::ColumnSampleBatch;
     use stwo::core::poly::circle::{CanonicCoset, CircleDomain};
+    use stwo::core::poly::utils::domain_line_twiddles_from_tree;
     use stwo::core::proof_of_work::GrindOps;
     use stwo::core::vcs::blake2_hash::Blake2sHash;
     use stwo::core::vcs_lifted::blake2_merkle::{Blake2sMerkleChannel, Blake2sMerkleHasher};
     use stwo::core::vcs_lifted::verifier::PACKED_LEAF_SIZE;
     use stwo::core::ColumnVec;
     use stwo::prover::backend::simd::column::{BaseColumn, SecureColumn};
+    use stwo::prover::backend::simd::qm31::PackedSecureField;
     use stwo::prover::backend::simd::SimdBackend;
-    use stwo::prover::backend::{Backend, BackendForChannel, Col, ColumnOps};
+    use stwo::prover::backend::{Backend, BackendForChannel, Col, Column, ColumnOps};
     use stwo::prover::fri::FriOps;
     use stwo::prover::line::LineEvaluation;
     use stwo::prover::lookups::gkr_prover::{GkrMultivariatePolyOracle, GkrOps, Layer};
@@ -151,11 +154,14 @@ mod tinygrad {
     use stwo_constraint_framework::{FrameworkComponent, FrameworkEval};
 
     use super::ProverBackend;
-    use crate::kernels::KernelPack;
+    use crate::kernels::{Evaluation as KernelEvaluation, Interpolation, KernelPack};
+    use crate::kernels::{MIN_FFT_LOG_SIZE, MIN_INNER_PRODUCT_LOG_ROWS};
     use crate::util::threads::worker_threads;
 
-    /// The tinygrad backend. Its Merkle trees are hashed by the kernels it
-    /// was given; every other operation is still the SIMD backend's.
+    /// The tinygrad backend. By the kernels it was given: its Merkle trees
+    /// are hashed, its columns are interpolated and evaluated, and a column
+    /// is evaluated at a point outside its domain. Every other operation is
+    /// still the SIMD backend's.
     #[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
     pub struct TinygradBackend;
 
@@ -178,14 +184,43 @@ mod tinygrad {
         /// place of any it had. Refuses a pack that lacks an operation the
         /// backend does with kernels.
         pub fn use_kernels(pack: KernelPack) -> Result<(), String> {
-            if !pack.has_blake2s() {
-                return Err(
-                    "the kernel pack has no BLAKE2s compression of a single row, which the \
-                     tinygrad backend hashes with: write the kernels again"
-                        .into(),
-                );
-            }
+            Self::fit(&pack)?;
             *KERNELS.write().unwrap_or_else(|held| held.into_inner()) = Some(Arc::new(pack));
+            Ok(())
+        }
+
+        /// Gives the backend `pack` unless it has kernels already. Of two
+        /// threads that both opened a pack, the first's is the backend's
+        /// from then on, for both: one's kernels never take the place of
+        /// the other's in the middle of its work.
+        fn use_kernels_if_none(pack: KernelPack) -> Result<(), String> {
+            Self::fit(&pack)?;
+            KERNELS
+                .write()
+                .unwrap_or_else(|held| held.into_inner())
+                .get_or_insert_with(|| Arc::new(pack));
+            Ok(())
+        }
+
+        /// Whether a pack has every operation the backend does with
+        /// kernels.
+        fn fit(pack: &KernelPack) -> Result<(), String> {
+            let lacks = if !pack.has_blake2s() {
+                "no BLAKE2s compression of a single row, which the tinygrad backend hashes with"
+            } else if !pack.has_fft() {
+                "not every layer of the FFT, which the tinygrad backend interpolates and \
+                 evaluates with"
+            } else if !pack.has_inner_product() {
+                "not every inner product, which the tinygrad backend evaluates a column at a \
+                 point with"
+            } else {
+                ""
+            };
+            if !lacks.is_empty() {
+                return Err(format!(
+                    "the kernel pack has {lacks}: write the kernels again"
+                ));
+            }
             Ok(())
         }
 
@@ -219,11 +254,8 @@ mod tinygrad {
             let dir = Path::new(&named);
             let pack = KernelPack::open(dir, &dir.join("build"))
                 .map_err(|why| format!("{KERNEL_PACK_VARIABLE}: {why}"))?;
-            // Two threads may both have opened it: either's will do.
-            if Self::kernels().is_none() {
-                Self::use_kernels(pack).map_err(|why| format!("{KERNEL_PACK_VARIABLE}: {why}"))?;
-            }
-            Ok(())
+            // Two threads may both have opened it: the first's is kept.
+            Self::use_kernels_if_none(pack).map_err(|why| format!("{KERNEL_PACK_VARIABLE}: {why}"))
         }
 
         /// For this crate's own tests: the pack kept in the repository,
@@ -239,7 +271,7 @@ mod tinygrad {
                 &here.join("target/tmp/kernels-build"),
             )
             .unwrap();
-            Self::use_kernels(pack).unwrap();
+            Self::use_kernels_if_none(pack).unwrap();
         }
 
         /// The kernels, for an operation that is done with them.
@@ -265,6 +297,50 @@ mod tinygrad {
         // (`repr(transparent)`), so the same memory is as many words, for
         // the same borrow.
         unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) }
+    }
+
+    /// The same for a column that is written.
+    fn words_mut(column: &mut BaseColumn) -> &mut [u32] {
+        let values: &mut [BaseField] = column.as_mut_slice();
+        // SAFETY: as in `words`, for a unique borrow. Every `u32` is a
+        // value the column's type can hold: the SIMD backend's own
+        // arithmetic leaves any value up to P in one, and the kernels write
+        // none above P.
+        unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u32>(), values.len()) }
+    }
+
+    /// A column of the extension field as the words the SIMD backend holds
+    /// it in: for each 16 rows, their first coordinates, then their second,
+    /// their third and their fourth.
+    fn secure_words(column: &SecureColumn) -> &[u32] {
+        const WORDS: usize = SECURE_EXTENSION_DEGREE << MIN_INNER_PRODUCT_LOG_ROWS;
+        const {
+            assert!(std::mem::size_of::<PackedSecureField>() == WORDS * std::mem::size_of::<u32>());
+            assert!(std::mem::align_of::<PackedSecureField>() >= std::mem::align_of::<u32>());
+        }
+        // SAFETY: a packed value of the extension field is four vectors of
+        // 16 `u32`, one for each coordinate, and nothing else: the size is
+        // checked above, and a test of the kernels holds the order of the
+        // coordinates to the SIMD backend's own sum.
+        unsafe {
+            std::slice::from_raw_parts(
+                column.data.as_ptr().cast::<u32>(),
+                column.data.len() * WORDS,
+            )
+        }
+    }
+
+    /// A new column of `len` values for the kernels to fill, as the SIMD
+    /// backend makes one for its own FFT to fill: not written to here, so
+    /// that the threads that fill it are the first to touch its memory.
+    ///
+    /// # Safety
+    ///
+    /// Every value must be written before any is read. The FFT's driver
+    /// writes every place of what it is given, which its tests hold it to
+    /// with buffers that are full of other values beforehand.
+    unsafe fn unwritten(len: usize) -> BaseColumn {
+        <BaseColumn as Column<BaseField>>::uninitialized(len)
     }
 
     type Simd = SimdBackend;
@@ -513,6 +589,10 @@ mod tinygrad {
     // Polynomials
     // -----------------------------------------------------------------------
 
+    /// The FFT in both directions and the evaluation at a point from a
+    /// column's values are by the pack's kernels: see [`crate::kernels`].
+    /// A column of fewer than 2^5 values the SIMD backend does a value at a
+    /// time, with no FFT of its own, and those are left to it.
     impl PolyOps for TinygradBackend {
         type Twiddles = Vec<u32>;
 
@@ -521,10 +601,9 @@ mod tinygrad {
             itwiddles: &TwiddleTree<Self>,
         ) -> CircleCoefficients<Self> {
             count(&calls::INTERPOLATE);
-            coefficients_from_simd(Simd::interpolate(
-                evaluation_to_simd(eval),
-                as_simd(itwiddles),
-            ))
+            interpolate_with_kernels(vec![eval], itwiddles)
+                .pop()
+                .expect("one column in, one out")
         }
 
         fn interpolate_columns(
@@ -532,11 +611,7 @@ mod tinygrad {
             twiddles: &TwiddleTree<Self>,
         ) -> Vec<CircleCoefficients<Self>> {
             count(&calls::INTERPOLATE_COLUMNS);
-            let columns = columns.into_iter().map(evaluation_to_simd).collect();
-            Simd::interpolate_columns(columns, as_simd(twiddles))
-                .into_iter()
-                .map(coefficients_from_simd)
-                .collect()
+            interpolate_with_kernels(columns, twiddles)
         }
 
         fn eval_at_point(
@@ -555,12 +630,46 @@ mod tinygrad {
             Simd::barycentric_weights(coset, p)
         }
 
+        /// The sum of the column's values times the weights, as the SIMD
+        /// backend has it: over whole vectors of 16, a column of fewer
+        /// values with what its vector is filled out with.
         fn barycentric_eval_at_point(
             evals: &Evaluation<Self>,
             weights: &Col<Self, SecureField>,
         ) -> SecureField {
             count(&calls::BARYCENTRIC_EVAL_AT_POINT);
-            Simd::barycentric_eval_at_point(as_simd(evals), weights)
+            let vectors = evals
+                .domain
+                .size()
+                .div_ceil(1 << MIN_INNER_PRODUCT_LOG_ROWS);
+            assert!(
+                vectors <= evals.values.data.len() && vectors <= weights.data.len(),
+                "evaluating at a point: fewer values or weights than the domain has points"
+            );
+            let values: &[u32] = {
+                let held = &evals.values.data[..vectors];
+                const {
+                    assert!(
+                        std::mem::size_of::<stwo::prover::backend::simd::m31::PackedBaseField>()
+                            == std::mem::size_of::<u32>() << MIN_INNER_PRODUCT_LOG_ROWS
+                    );
+                }
+                // SAFETY: a packed value is one vector of 16 `u32` and
+                // nothing else, so as many of them are 16 times as many
+                // words, for the same borrow.
+                unsafe {
+                    std::slice::from_raw_parts(
+                        held.as_ptr().cast::<u32>(),
+                        vectors << MIN_INNER_PRODUCT_LOG_ROWS,
+                    )
+                }
+            };
+            let weights = &secure_words(weights)[..values.len() * SECURE_EXTENSION_DEGREE];
+            let sum = Self::kernels_for("evaluating at a point")
+                .inner_product(values, weights)
+                .unwrap_or_else(|why| panic!("evaluating at a point: {why}"));
+            // The kernel's four values are below P: a field element each.
+            SecureField::from_m31_array(sum.map(BaseField::from_u32_unchecked))
         }
 
         fn eval_at_point_by_folding(
@@ -583,7 +692,12 @@ mod tinygrad {
             twiddles: &TwiddleTree<Self>,
         ) -> Evaluation<Self> {
             count(&calls::EVALUATE);
-            evaluation_from_simd(Simd::evaluate(as_simd(poly), domain, as_simd(twiddles)))
+            // SAFETY: the kernels write all of the buffer, and so does the
+            // SIMD backend for a polynomial it is left.
+            let buffer = unsafe { unwritten(domain.size()) };
+            evaluate_with_kernels(vec![(poly, domain, buffer)], twiddles)
+                .pop()
+                .expect("one polynomial in, one evaluation out")
         }
 
         fn evaluate_into(
@@ -593,14 +707,14 @@ mod tinygrad {
             buffer: Col<Self, BaseField>,
         ) -> Evaluation<Self> {
             count(&calls::EVALUATE_INTO);
-            evaluation_from_simd(Simd::evaluate_into(
-                as_simd(poly),
-                domain,
-                as_simd(twiddles),
-                buffer,
-            ))
+            evaluate_with_kernels(vec![(poly, domain, buffer)], twiddles)
+                .pop()
+                .expect("one polynomial in, one evaluation out")
         }
 
+        /// Every polynomial on its domain, `2^log_blowup_factor` times its
+        /// size, as one batch for the kernels. The buffers are taken from
+        /// the pool, as the proof library's own version takes them.
         fn evaluate_polynomials(
             polynomials: ColumnVec<CircleCoefficients<Self>>,
             log_blowup_factor: u32,
@@ -612,22 +726,22 @@ mod tinygrad {
             Self: Backend,
         {
             count(&calls::EVALUATE_POLYNOMIALS);
-            let polynomials = polynomials.into_iter().map(coefficients_to_simd).collect();
-            Simd::evaluate_polynomials(
-                polynomials,
-                log_blowup_factor,
-                as_simd(twiddles),
-                store_polynomials_coefficients,
-                as_simd(pool),
-            )
-            .into_iter()
-            .map(|poly| {
-                Poly::new(
-                    poly.coeffs.map(coefficients_from_simd),
-                    evaluation_from_simd(poly.evals),
-                )
-            })
-            .collect()
+            let asked = polynomials
+                .iter()
+                .map(|poly| {
+                    let log_size = poly.log_size() + log_blowup_factor;
+                    let domain = CanonicCoset::new(log_size).circle_domain();
+                    (poly, domain, pool.take_or_alloc(log_size))
+                })
+                .collect();
+            let evaluations = evaluate_with_kernels(asked, twiddles);
+            polynomials
+                .into_iter()
+                .zip(evaluations)
+                .map(|(poly, evals)| {
+                    Poly::new(store_polynomials_coefficients.then_some(poly), evals)
+                })
+                .collect()
         }
 
         fn precompute_twiddles(coset: Coset) -> TwiddleTree<Self> {
@@ -647,6 +761,102 @@ mod tinygrad {
             let (left, right) = Simd::split_at_mid(coefficients_to_simd(poly));
             (coefficients_from_simd(left), coefficients_from_simd(right))
         }
+    }
+
+    /// Each column interpolated: the proof library's `interpolate`, for many
+    /// at once. One of fewer than 2^5 values is the SIMD backend's to do.
+    fn interpolate_with_kernels(
+        columns: Vec<Evaluation<TinygradBackend>>,
+        twiddles: &TwiddleTree<TinygradBackend>,
+    ) -> Vec<CircleCoefficients<TinygradBackend>> {
+        // Each column with where its coefficients go: the SIMD
+        // backend's result at once for a small one, and a new column
+        // for the kernels to fill for the others.
+        let mut columns: Vec<(Evaluation<TinygradBackend>, Option<BaseColumn>)> = columns
+            .into_iter()
+            .map(|eval| {
+                // SAFETY: the kernels write all of it below, or stop the
+                // process with what went wrong.
+                let made = (eval.domain.log_size() >= MIN_FFT_LOG_SIZE)
+                    .then(|| unsafe { unwritten(eval.values.len()) });
+                (eval, made)
+            })
+            .collect();
+        let mut asked: Vec<Interpolation<'_>> = Vec::new();
+        for (eval, made) in &mut columns {
+            let Some(made) = made else {
+                continue;
+            };
+            let domain = eval.domain;
+            asked.push(Interpolation {
+                values: words_mut(&mut eval.values),
+                coefficients: words_mut(made),
+                line: domain_line_twiddles_from_tree(domain, &twiddles.itwiddles),
+                inverse_size: BaseField::from(domain.size()).inverse().0,
+            });
+        }
+        TinygradBackend::kernels_for("interpolating")
+            .interpolate_columns(&mut asked, worker_threads())
+            .unwrap_or_else(|why| panic!("interpolating: {why}"));
+        drop(asked);
+        columns
+            .into_iter()
+            .map(|(eval, made)| match made {
+                Some(made) => CircleCoefficients::new(made),
+                None => coefficients_from_simd(Simd::interpolate(
+                    evaluation_to_simd(eval),
+                    as_simd(twiddles),
+                )),
+            })
+            .collect()
+    }
+
+    /// Each polynomial evaluated on its domain into its buffer: the proof
+    /// library's `evaluate_into`, for many at once. One of fewer than 2^5
+    /// coefficients is the SIMD backend's to do.
+    fn evaluate_with_kernels(
+        mut asked: Vec<(
+            &CircleCoefficients<TinygradBackend>,
+            CircleDomain,
+            BaseColumn,
+        )>,
+        twiddles: &TwiddleTree<TinygradBackend>,
+    ) -> Vec<Evaluation<TinygradBackend>> {
+        let mut columns: Vec<KernelEvaluation<'_>> = Vec::new();
+        for (poly, domain, buffer) in &mut asked {
+            // What the SIMD backend asks of them.
+            assert!(
+                domain.log_size() >= poly.log_size(),
+                "Can only evaluate on larger domains"
+            );
+            assert_eq!(buffer.len(), domain.size());
+            if poly.log_size() >= MIN_FFT_LOG_SIZE {
+                columns.push(KernelEvaluation {
+                    coefficients: words(&poly.coeffs),
+                    evaluations: words_mut(buffer),
+                    line: domain_line_twiddles_from_tree(*domain, &twiddles.twiddles),
+                });
+            }
+        }
+        TinygradBackend::kernels_for("evaluating")
+            .evaluate_columns(&mut columns, worker_threads())
+            .unwrap_or_else(|why| panic!("evaluating: {why}"));
+        drop(columns);
+        asked
+            .into_iter()
+            .map(|(poly, domain, buffer)| {
+                if poly.log_size() >= MIN_FFT_LOG_SIZE {
+                    CircleEvaluation::new(domain, buffer)
+                } else {
+                    evaluation_from_simd(Simd::evaluate_into(
+                        as_simd(poly),
+                        domain,
+                        as_simd(twiddles),
+                        buffer,
+                    ))
+                }
+            })
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -882,6 +1092,31 @@ mod tinygrad {
             component: &FrameworkComponent<E>,
         ) -> &dyn ComponentProver<Self> {
             component
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kernels_given_if_none_never_take_the_place_of_those_held() {
+            // Two threads that each find the backend without kernels each
+            // open a pack. The second to give its pack must leave the
+            // first's where it is: the first may be in the middle of a
+            // proof, counting what its kernels do.
+            TinygradBackend::use_test_kernels();
+            let held = TinygradBackend::kernels().unwrap();
+            let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let again = KernelPack::open(
+                &here.join("tests/data/kernels"),
+                &here.join("target/tmp/kernels-build"),
+            )
+            .unwrap();
+            TinygradBackend::use_kernels_if_none(again).unwrap();
+            assert!(Arc::ptr_eq(&held, &TinygradBackend::kernels().unwrap()));
+            TinygradBackend::use_test_kernels();
+            assert!(Arc::ptr_eq(&held, &TinygradBackend::kernels().unwrap()));
         }
     }
 }

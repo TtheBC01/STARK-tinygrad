@@ -18178,6 +18178,32 @@ mod tests {
         }
 
         #[test]
+        fn the_tinygrad_backend_transforms_and_sums_with_its_kernels() {
+            // As for the hashing: the pack counts the values its kernels
+            // take through the FFT in each direction, and the rows they
+            // sum for a column's value at a point. A model's tree is
+            // interpolated and evaluated when it is committed, and nothing
+            // is summed until a proof is made.
+            let f = argmax::fixture(1, 9, [1, 5], 12);
+            TinygradBackend::use_test_kernels();
+            let pack = TinygradBackend::kernels().unwrap();
+            let before = pack.transformed();
+            let prover = prepared(&f, BackendChoice::Tinygrad);
+            let committed = pack.transformed();
+            assert!(committed.0 > before.0, "the model's columns, evaluated");
+            assert!(committed.1 > before.1, "the model's columns, interpolated");
+            let summed = pack.inner_product_rows();
+            prover.prove(&f.io, &f.traces).unwrap();
+            let proved = pack.transformed();
+            assert!(proved.0 > committed.0, "a proof's columns, evaluated");
+            assert!(proved.1 > committed.1, "a proof's columns, interpolated");
+            assert!(
+                pack.inner_product_rows() > summed,
+                "a proof's columns at a point"
+            );
+        }
+
+        #[test]
         fn the_tinygrad_backend_is_reached_for_every_part_of_a_proof() {
             // Two backends that give the same proof say nothing if one of
             // them never ran. Counts only rise, and other tests may raise

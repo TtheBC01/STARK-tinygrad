@@ -18,43 +18,43 @@
 //! The hash in the manifest is against two kernels passing for one, and
 //! against a file cut short. It is no defence against whoever wrote the pack.
 //!
-//! The operations so far:
+//! The operations, each a driver over a few kernels. A driver moves values
+//! to where a kernel reads them and hands pieces of the work to threads. It
+//! does no arithmetic: every sum, product and hash is a kernel's.
 //!
-//! - BLAKE2s's compression function on many rows at once, and on it the
-//!   hashing of a Merkle tree's leaves and layers, in `kernels/blake2s.rs`.
-//!   This is what the tinygrad backend hashes with.
-//! - The layers of the proof library's `evaluate`, the circle FFT from
-//!   coefficients to evaluations. No proof uses it yet.
+//! - `kernels/blake2s.rs`: BLAKE2s's compression function on many rows at
+//!   once, and on it the hashing of a Merkle tree's leaves and layers.
+//! - `kernels/fft.rs`: the layers of the circle FFT in both directions, and
+//!   on them the proof library's `interpolate` and `evaluate` for columns
+//!   of any size.
+//! - `kernels/sum.rs`: the inner product of a column with weights in the
+//!   extension field, which is the proof library's evaluation of a column
+//!   at a point outside its domain.
 
 mod blake2s;
+mod fft;
+mod sum;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::Deserialize;
-use stwo::core::fields::m31::{BaseField, P};
-use stwo::core::poly::circle::CircleDomain;
-use stwo::core::poly::utils::domain_line_twiddles_from_tree;
 use stwo::core::vcs::blake2_hash::Blake2sHasher;
 
+pub use fft::{Direction, Evaluation, Interpolation, BLOCK_LOG_SIZE, MIN_FFT_LOG_SIZE};
+pub use sum::{MAX_INNER_PRODUCT_LOG_ROWS, MIN_INNER_PRODUCT_LOG_ROWS};
+
 /// The pack format this prover reads.
-pub const FORMAT: &str = "tinystark-kernels/2";
+pub const FORMAT: &str = "tinystark-kernels/3";
 const MANIFEST_FILE: &str = "kernels.json";
 const EVALUATE_LAYER: &str = "evaluate_layer";
+const INTERPOLATE_LAYER: &str = "interpolate_layer";
+const SCALE: &str = "scale";
+const INNER_PRODUCT: &str = "inner_product";
 const BLAKE2S_COMPRESS: &str = "blake2s_compress";
-
-/// The smallest size with layers of the general shape. The proof library
-/// does the two smaller ones by hand, and they are left to it.
-pub const MIN_LOG_SIZE: u32 = 3;
-const MAX_LOG_SIZE: u32 = 30;
-
-/// The largest block the low layers of a column are done in: 2^14 values,
-/// which with the buffer they are written to is 128 kB, inside the cache
-/// each core has to itself on the machines this was tried on.
-pub const BLOCK_LOG_SIZE: u32 = 14;
 
 /// The environment variable that names the C compiler. Unset, it is `cc`.
 pub const COMPILER_VARIABLE: &str = "CC";
@@ -94,8 +94,6 @@ struct KernelJson {
     #[serde(default)]
     layer: Option<u32>,
     function: String,
-    launches: usize,
-    takes_part: bool,
     arguments: Vec<ArgumentJson>,
 }
 
@@ -108,14 +106,6 @@ struct ArgumentJson {
 }
 
 impl ArgumentJson {
-    fn int32(role: &str, size: usize) -> Self {
-        Self {
-            role: role.into(),
-            dtype: "int32".into(),
-            size,
-        }
-    }
-
     fn uint32(role: &str, size: usize) -> Self {
         Self {
             role: role.into(),
@@ -315,20 +305,8 @@ fn library_of(
 // A pack
 // ---------------------------------------------------------------------------
 
-/// A layer's function as tinygrad wrote it whole: the output, the values
-/// going in, and the layer's twiddles.
-type Whole = unsafe extern "C" fn(*mut i32, *const i32, *const i32);
-/// The same cut into parts for threads: the last argument is the part.
-type Part = unsafe extern "C" fn(*mut i32, *const i32, *const i32, c_int);
-
-#[derive(Clone, Copy)]
-enum LayerFunction {
-    Whole(Whole),
-    Parts(Part, usize),
-}
-
-/// A raw pointer that may cross to another thread: the parts of a kernel
-/// write to places of the output that no other part touches.
+/// A raw pointer that may cross to another thread: the threads of a driver
+/// write to places that no other thread touches.
 #[derive(Clone, Copy)]
 struct Shared<T>(T);
 // SAFETY: see the type's note; the pointers are used only inside a scope
@@ -346,26 +324,33 @@ impl<T> Shared<T> {
     }
 }
 
-/// How a kernel that tinygrad cut into parts is run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Launch {
-    /// Each part on a thread of its own, as tinygrad meant.
-    Threads,
-    /// One part after another on the calling thread: for a caller that is
-    /// already one of many threads.
-    Inline,
+/// What a kernel of a manifest is, once its record has been checked.
+enum Wanted {
+    Compress(u32, [u8; blake2s::INPUTS]),
+    Layer(Direction, u32, u32),
+    Scale(u32),
+    InnerProduct(u32),
 }
 
 /// An open kernel pack.
 pub struct KernelPack {
-    /// `evaluate`'s layers by size and layer.
-    evaluate_layers: BTreeMap<(u32, u32), LayerFunction>,
     /// BLAKE2s's compression by how many rows a call does, as a power of
     /// two.
     compress: BTreeMap<u32, blake2s::Compress>,
     /// How many rows this pack's compression kernels have compressed: of
     /// columns, for leaves, and of pairs of hashes, for layers.
     compressions: [AtomicU64; 2],
+    /// The FFT's layers by direction, size and layer.
+    layers: BTreeMap<(Direction, u32, u32), fft::Layer>,
+    /// `scale` by size.
+    scales: BTreeMap<u32, fft::Layer>,
+    /// How many values this pack's kernels have taken through a whole
+    /// `evaluate` and through a whole `interpolate`.
+    transformed: [AtomicU64; 2],
+    /// The inner product by how many rows a call sums, as a power of two.
+    inner_products: BTreeMap<u32, sum::InnerProduct>,
+    /// How many rows this pack's inner products have summed.
+    summed: AtomicU64,
     tinygrad: String,
     source_hash: String,
     // Dropped last: the functions above are the library's.
@@ -427,98 +412,82 @@ impl KernelPack {
             ));
         }
 
-        let mut wanted = BTreeMap::new();
-        let mut wanted_compress = BTreeMap::new();
+        let mut wanted = Vec::new();
+        let mut seen = BTreeSet::new();
         for kernel in &manifest.kernels {
             let name = &kernel.function;
             let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
             if name.is_empty() || !plain {
                 return Err(format!("{name:?} is not a function's name"));
             }
-            if kernel.operation == BLAKE2S_COMPRESS {
-                let order = blake2s::order_of(kernel)?;
-                if wanted_compress
-                    .insert(kernel.log_size, (kernel, order))
-                    .is_some()
-                {
+            let (what, described) = match kernel.operation.as_str() {
+                BLAKE2S_COMPRESS => (
+                    Wanted::Compress(kernel.log_size, blake2s::order_of(kernel)?),
+                    format!("the compression of 2^{} rows", kernel.log_size),
+                ),
+                EVALUATE_LAYER => fft::layer_of(kernel, Direction::Evaluate)?,
+                INTERPOLATE_LAYER => fft::layer_of(kernel, Direction::Interpolate)?,
+                SCALE => fft::scale_of(kernel)?,
+                INNER_PRODUCT => sum::inner_product_of(kernel)?,
+                other => {
                     return Err(format!(
-                        "two kernels for the compression of 2^{} rows",
-                        kernel.log_size
-                    ));
+                        "this prover has no operation {other:?}, which {name} is for"
+                    ))
                 }
-                continue;
-            }
-            if kernel.operation != EVALUATE_LAYER {
-                return Err(format!(
-                    "this prover has no operation {:?}, which {name} is for",
-                    kernel.operation
-                ));
-            }
-            let Some(layer) = kernel.layer else {
-                return Err(format!("{name}: a layer of evaluate, of no layer"));
             };
-            let log_size = kernel.log_size;
-            if !(MIN_LOG_SIZE..=MAX_LOG_SIZE).contains(&log_size) || layer >= log_size {
-                return Err(format!("{name}: no layer {layer} of size 2^{log_size}"));
+            if !seen.insert(described.clone()) {
+                return Err(format!("two kernels for {described}"));
             }
-            let n = 1usize << log_size;
-            let takes = [
-                ArgumentJson::int32("output", n),
-                ArgumentJson::int32("values", n),
-                ArgumentJson::int32("twiddles", n >> (layer + 1)),
-            ];
-            if kernel.arguments != takes {
-                return Err(format!(
-                    "{name} does not take what layer {layer} of size 2^{log_size} takes"
-                ));
-            }
-            if kernel.launches == 0 || (kernel.launches > 1) != kernel.takes_part {
-                return Err(format!("{name}: {} launches", kernel.launches));
-            }
-            if wanted.insert((log_size, layer), kernel).is_some() {
-                return Err(format!(
-                    "two kernels for layer {layer} of size 2^{log_size}"
-                ));
-            }
+            wanted.push((what, name));
         }
 
         let library_path = library_of(&source_path, &hash, build_dir, compiler)?;
         let library = Library::open(&library_path)?;
-        let mut evaluate_layers = BTreeMap::new();
-        for (key, kernel) in wanted {
-            let address = library.function(&kernel.function)?;
-            // SAFETY: the address is a function's, of the library held by
-            // the pack that will hold this. That it has this signature is
-            // what the manifest says of it, and what tinygrad wrote: buffers
-            // in the manifest's order, and the part where it takes one.
-            let function = unsafe {
-                if kernel.takes_part {
-                    let part = std::mem::transmute::<*mut c_void, Part>(address);
-                    LayerFunction::Parts(part, kernel.launches)
-                } else {
-                    LayerFunction::Whole(std::mem::transmute::<*mut c_void, Whole>(address))
-                }
-            };
-            evaluate_layers.insert(key, function);
-        }
-        let mut compress = BTreeMap::new();
-        for (log_rows, (kernel, order)) in wanted_compress {
-            let address = library.function(&kernel.function)?;
-            // SAFETY: as for a layer: the address is a function's, of the
-            // library this pack holds, and the manifest says it takes the
-            // states out and then the eighteen buffers `order` names.
-            let function =
-                unsafe { std::mem::transmute::<*mut c_void, blake2s::Function>(address) };
-            compress.insert(log_rows, blake2s::Compress { function, order });
-        }
-        Ok(Self {
-            evaluate_layers,
-            compress,
+        let mut pack = Self {
+            compress: BTreeMap::new(),
             compressions: [AtomicU64::new(0), AtomicU64::new(0)],
+            layers: BTreeMap::new(),
+            scales: BTreeMap::new(),
+            transformed: [AtomicU64::new(0), AtomicU64::new(0)],
+            inner_products: BTreeMap::new(),
+            summed: AtomicU64::new(0),
             tinygrad: manifest.tinygrad,
             source_hash: hash,
             _library: library,
-        })
+        };
+        for (what, name) in wanted {
+            let address = pack._library.function(name)?;
+            // SAFETY, for each: the address is a function's, of the library
+            // this pack holds for as long as it holds the function. That it
+            // has the signature is what the manifest says of it, which was
+            // checked above against what the operation takes, and what
+            // tinygrad wrote: the output and then the buffers in the
+            // manifest's order.
+            match what {
+                Wanted::Compress(log_rows, order) => {
+                    let function =
+                        unsafe { std::mem::transmute::<*mut c_void, blake2s::Function>(address) };
+                    pack.compress
+                        .insert(log_rows, blake2s::Compress { function, order });
+                }
+                Wanted::Layer(direction, log_size, layer) => {
+                    let function =
+                        unsafe { std::mem::transmute::<*mut c_void, fft::Layer>(address) };
+                    pack.layers.insert((direction, log_size, layer), function);
+                }
+                Wanted::Scale(log_size) => {
+                    let function =
+                        unsafe { std::mem::transmute::<*mut c_void, fft::Layer>(address) };
+                    pack.scales.insert(log_size, function);
+                }
+                Wanted::InnerProduct(log_rows) => {
+                    let function =
+                        unsafe { std::mem::transmute::<*mut c_void, sum::InnerProduct>(address) };
+                    pack.inner_products.insert(log_rows, function);
+                }
+            }
+        }
+        Ok(pack)
     }
 
     /// The tinygrad version that wrote the pack, as its manifest says.
@@ -529,264 +498,5 @@ impl KernelPack {
     /// The hash of the pack's source, in hexadecimal.
     pub fn source_hash(&self) -> &str {
         &self.source_hash
-    }
-
-    /// The sizes the pack has every layer of `evaluate` for.
-    pub fn evaluate_log_sizes(&self) -> Vec<u32> {
-        (MIN_LOG_SIZE..=MAX_LOG_SIZE)
-            .filter(|&log_size| self.has_evaluate(log_size))
-            .collect()
-    }
-
-    fn has_evaluate(&self, log_size: u32) -> bool {
-        log_size >= MIN_LOG_SIZE
-            && (0..log_size).all(|layer| self.evaluate_layers.contains_key(&(log_size, layer)))
-    }
-
-    /// One layer: `output` from `values` and the layer's `twiddles`.
-    fn evaluate_layer(
-        &self,
-        log_size: u32,
-        layer: u32,
-        output: &mut [u32],
-        values: &[u32],
-        twiddles: &[u32],
-        launch: Launch,
-    ) {
-        let n = 1usize << log_size;
-        // What the kernel reads and writes, as its manifest said and `open`
-        // checked. The kernel is trusted to stay inside them.
-        assert_eq!(output.len(), n);
-        assert_eq!(values.len(), n);
-        assert_eq!(twiddles.len(), n >> (layer + 1));
-        let (out, values, twiddles) = (
-            output.as_mut_ptr().cast::<i32>(),
-            values.as_ptr().cast::<i32>(),
-            twiddles.as_ptr().cast::<i32>(),
-        );
-        // SAFETY: the three buffers are of the sizes the kernel was written
-        // for and do not overlap: `output` is borrowed uniquely, for the
-        // whole of every call. `u32` and `i32` are the same four bytes. The
-        // parts of a kernel write to different places of the output.
-        match self.evaluate_layers[&(log_size, layer)] {
-            LayerFunction::Whole(function) => unsafe { function(out, values, twiddles) },
-            LayerFunction::Parts(function, parts) if launch == Launch::Inline => {
-                for part in 0..parts {
-                    unsafe { function(out, values, twiddles, part as c_int) }
-                }
-            }
-            LayerFunction::Parts(function, parts) => {
-                let shared = Shared((out, values, twiddles));
-                std::thread::scope(|scope| {
-                    for part in 0..parts {
-                        scope.spawn(move || {
-                            let (out, values, twiddles) = shared.get();
-                            unsafe { function(out, values, twiddles, part as c_int) }
-                        });
-                    }
-                });
-            }
-        }
-    }
-
-    /// The proof library's `evaluate`: the values of the polynomial with
-    /// these `coefficients` on `domain`, in bit-reversed order.
-    ///
-    /// `twiddle_tree` is the twiddles of a tree the domain's half coset is a
-    /// doubling of, as the proof library's CPU backend holds them: plain
-    /// values below P. `coefficients` may be fewer than the domain's points,
-    /// a power of two of them; the rest are zero. Every value must be below
-    /// P, and so is every value returned.
-    ///
-    /// Each layer is one kernel, reading one buffer and writing another. The
-    /// low layers of a large column are done a block at a time, as
-    /// [`KernelPack::evaluate_in_blocks`] says, where the pack has a size
-    /// for it.
-    pub fn evaluate(
-        &self,
-        coefficients: &[u32],
-        domain: CircleDomain,
-        twiddle_tree: &[u32],
-        launch: Launch,
-    ) -> Result<Vec<u32>, String> {
-        // A column that is itself no larger than a block is done whole.
-        let block = (MIN_LOG_SIZE..=BLOCK_LOG_SIZE)
-            .rev()
-            .filter(|_| domain.log_size() > BLOCK_LOG_SIZE)
-            .find(|&log_size| self.has_evaluate(log_size));
-        self.evaluate_in_blocks(coefficients, domain, twiddle_tree, launch, block)
-    }
-
-    /// [`KernelPack::evaluate`] with the block chosen by the caller.
-    ///
-    /// Layer `i` combines values `2^i` apart, inside blocks of `2^(i + 1)`:
-    /// below layer `b`, a column is `2^(log_size - b)` blocks of `2^b`
-    /// values that have nothing to do with one another, and the layers left
-    /// are those of an `evaluate` of size `2^b` on each, with its share of
-    /// each layer's twiddles. With `block_log_size` of `Some(b)`, the layers
-    /// from the top down to `b` are each one kernel over the whole column,
-    /// and then each block is taken through the rest by the kernels of size
-    /// `2^b`. The values are the same; a block that fits the processor's
-    /// cache is read from memory once and not once a layer. With `None`,
-    /// every layer is one kernel over the whole column.
-    pub fn evaluate_in_blocks(
-        &self,
-        coefficients: &[u32],
-        domain: CircleDomain,
-        twiddle_tree: &[u32],
-        launch: Launch,
-        block_log_size: Option<u32>,
-    ) -> Result<Vec<u32>, String> {
-        let log_size = domain.log_size();
-        if let Some(block) = block_log_size {
-            if block >= log_size || !self.has_evaluate(block) {
-                return Err(format!(
-                    "no blocks of 2^{block} for columns of 2^{log_size}: the block is smaller                      than the column and of a size the kernel pack has"
-                ));
-            }
-        }
-        if !self.has_evaluate(log_size) {
-            return Err(format!(
-                "the kernel pack has no evaluate for columns of 2^{log_size}: write the kernels \
-                 again with that size"
-            ));
-        }
-        let n = 1usize << log_size;
-        if coefficients.len() > n || !coefficients.len().is_power_of_two() {
-            return Err(format!(
-                "{} coefficients for a domain of {n} points",
-                coefficients.len()
-            ));
-        }
-        // The proof library's own slices of the tree: `line[j]` is layer
-        // `j + 1`'s twiddles. Layer 0's are made from layer 1's: each pair
-        // `(x, y)` there gives `y, -y, -x, x`.
-        let line = domain_line_twiddles_from_tree(domain, twiddle_tree);
-        let negative = |value: u32| (-BaseField::from_u32_unchecked(value)).0;
-        let circle: Vec<u32> = line[0]
-            .chunks_exact(2)
-            .flat_map(|pair| [pair[1], negative(pair[1]), negative(pair[0]), pair[0]])
-            .collect();
-        debug_assert!(twiddle_tree.iter().all(|&twiddle| twiddle < P));
-
-        // Two buffers, written in turn, so that the last layer writes the
-        // one that is returned.
-        let mut ours = vec![0u32; n];
-        let mut other = vec![0u32; n];
-        let layers = log_size as usize;
-        // Whether the first layer writes `ours`.
-        let mut into_ours = layers % 2 == 1;
-        let padded = coefficients.len() < n;
-        if padded {
-            let first = if into_ours { &mut other } else { &mut ours };
-            first[..coefficients.len()].copy_from_slice(coefficients);
-        }
-        let layer_twiddles = |layer: u32| -> &[u32] {
-            if layer == 0 {
-                &circle[..]
-            } else {
-                line[layer as usize - 1]
-            }
-        };
-        let whole_down_to = block_log_size.unwrap_or(0);
-        for (step, layer) in (whole_down_to..log_size).rev().enumerate() {
-            let twiddles = layer_twiddles(layer);
-            let (output, values) = if into_ours {
-                (&mut ours, &other)
-            } else {
-                (&mut other, &ours)
-            };
-            let values = if step == 0 && !padded {
-                coefficients
-            } else {
-                &values[..]
-            };
-            self.evaluate_layer(log_size, layer, output, values, twiddles, launch);
-            into_ours = !into_ours;
-        }
-
-        if let Some(block_log) = block_log_size {
-            // At least one layer ran over the whole column, so the values
-            // are in one of the two buffers. Each block of the two is a pair
-            // that is written in turn, as the whole buffers were.
-            let block = 1usize << block_log;
-            let (output, values) = if into_ours {
-                (&mut ours, &mut other)
-            } else {
-                (&mut other, &mut ours)
-            };
-            let mut pairs: Vec<(&mut [u32], &mut [u32])> = output
-                .chunks_mut(block)
-                .zip(values.chunks_mut(block))
-                .collect();
-            let through = |index: usize, pair: &mut (&mut [u32], &mut [u32])| {
-                let (mut output, mut values) = (&mut *pair.0, &mut *pair.1);
-                for layer in (0..block_log).rev() {
-                    // The block's share of the layer's twiddles.
-                    let width = block >> (layer + 1);
-                    let twiddles = &layer_twiddles(layer)[index * width..][..width];
-                    self.evaluate_layer(block_log, layer, output, values, twiddles, Launch::Inline);
-                    std::mem::swap(&mut output, &mut values);
-                }
-            };
-            let threads = match launch {
-                Launch::Inline => 1,
-                Launch::Threads => std::thread::available_parallelism().map_or(1, |n| n.get()),
-            };
-            let each = pairs.len().div_ceil(threads).max(1);
-            if threads == 1 || pairs.len() == 1 {
-                for (index, pair) in pairs.iter_mut().enumerate() {
-                    through(index, pair);
-                }
-            } else {
-                std::thread::scope(|scope| {
-                    for (group, mine) in pairs.chunks_mut(each).enumerate() {
-                        let through = &through;
-                        scope.spawn(move || {
-                            for (offset, pair) in mine.iter_mut().enumerate() {
-                                through(group * each + offset, pair);
-                            }
-                        });
-                    }
-                });
-            }
-        }
-        Ok(ours)
-    }
-
-    /// [`KernelPack::evaluate`] for many polynomials on one domain, a
-    /// polynomial to a thread at a time.
-    pub fn evaluate_columns(
-        &self,
-        columns: &[&[u32]],
-        domain: CircleDomain,
-        twiddle_tree: &[u32],
-        threads: usize,
-    ) -> Result<Vec<Vec<u32>>, String> {
-        let next = AtomicUsize::new(0);
-        let workers = threads.clamp(1, columns.len().max(1));
-        let mut done: Vec<(usize, Result<Vec<u32>, String>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut mine = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(column) = columns.get(index) else {
-                                return mine;
-                            };
-                            let made = self.evaluate(column, domain, twiddle_tree, Launch::Inline);
-                            mine.push((index, made));
-                        }
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().expect("a kernel's thread panicked"))
-                .collect()
-        });
-        done.sort_by_key(|(index, _)| *index);
-        done.into_iter().map(|(_, made)| made).collect()
     }
 }

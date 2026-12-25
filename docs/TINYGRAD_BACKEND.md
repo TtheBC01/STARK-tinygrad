@@ -283,7 +283,7 @@ Each ends with its tests passing and a report, and none starts without the owner
 | 1 | **A pass-through backend.** The prover takes a backend as a parameter; a new backend type hands everything to SIMD. **[Built](#step-1-built-a-pass-through-backend)** | Every existing Rust and Python test passes with it, and proofs are byte for byte the SIMD backend's |
 | 2 | **The kernel runtime**, on the proof of concept's FFT. The exporter, the pack and the CPU loader. **[Built](#step-2-built-the-kernel-runtime-on-the-fft)** | The FFT runs from Rust with no Python, identical to Stwo's at 2^5 to 2^22 |
 | 3 | **Merkle hashing**: leaves and layers, BLAKE2s. **[Built](#step-3-built-merkle-hashing)** | Roots identical for every tree of the test models and of SmolLM2's three segments. Timed |
-| 4 | **The out-of-domain evaluation and the FFTs**, as batches | Whole proofs identical. Timed against SIMD: **the owner decides whether to go on** |
+| 4 | **The out-of-domain evaluation and the FFTs**, as batches. **[Built](#step-4-built-the-fft-and-the-out-of-domain-evaluation)** | Whole proofs identical. Timed against SIMD: **the owner decides whether to go on** |
 | 5 | **Quotients and FRI's folds** | Whole proofs identical. Timed |
 | 6 | **The constraints**, generated from each table's symbols | Whole proofs identical for every table kind. Timed |
 | 7 | **The lookup columns** | Whole proofs identical. Timed |
@@ -417,6 +417,9 @@ or to the verifier.
 | The loader | `prover/src/kernels.rs`, behind the Cargo feature. It reads the manifest, holds the source to its hash, compiles it once with the system's C compiler, opens the library and launches the functions. No Python |
 | The FFT | `KernelPack::evaluate`: a layer a kernel, two buffers written in turn, the twiddles taken from the proof library's own tree |
 | A small pack in the repository | `prover/tests/data/kernels`: 36 kernels, sizes 2^3, 2^5, 2^10 and 2^18, 67 kB. A Python test holds it to what the exporter writes today |
+
+*Step 4 wrote this again: the kernels, the pack's format and the driver here were replaced, and
+what follows is as step 2 left it.*
 
 **It is the proof library's FFT, value for value.**
 
@@ -692,6 +695,267 @@ with and without the feature, and the verifier-only build are clean.
   kernels run there. The light Python tests do, and add about ten seconds.
 - **Only x86-64 Linux with gcc was run.**
 
+## Step 4, built: the FFT and the out-of-domain evaluation
+
+On 2026-12-25. On the tinygrad backend a proof's columns are now interpolated, evaluated on
+their larger domains and evaluated at a point outside them by kernels that tinygrad wrote, as
+well as hashed. No change to what is proved, to a file a proof or a commitment is made of, or to
+the verifier: the columns, the hashes and the proofs are the same bytes.
+
+**This step ends with the owner's decision**: whether to build steps 5 to 7 before an
+accelerator has been measured. What the plan asked to be looked at is first.
+
+**Whole proofs are within a tenth of the SIMD backend's, one way or the other.** SmolLM2's three
+segments under the draft parameters, 16 threads, seconds, two runs of each backend in turn:
+
+| | The embedding and four blocks | A middle segment | The argmax |
+| --- | ---: | ---: | ---: |
+| **One proof, SIMD** | **17.7, 17.7** | **8.9, 8.7** | **22.2, 22.6** |
+| **One proof, the tinygrad backend** | **17.7, 17.7** | **9.3, 9.2** | **20.5, 20.7** |
+| Merkle hashing, SIMD and then the kernels | 7.6, 4.3 | 2.4, 1.6 | 9.8, 4.7 |
+| Evaluating columns on the larger domain | 2.9, 3.9 | 2.1, 2.5 | 2.0, 2.6 |
+| Interpolating columns | 0.4, 0.9 | 0.3, 0.7 | 0.3, 0.5 |
+| Evaluating columns out of domain | 4.5, 5.1 | 1.9, 2.2 | 5.5, 5.4 |
+
+The plan's mark was a proof three times slower than SIMD. The slowest of the three is 1.05 times
+slower, and the argmax's is 1.09 times faster.
+
+- **The two FFTs are slower than SIMD's**: evaluating by 1.2 to 1.4 times, interpolating by 1.7
+  to 2.4 times. Together they cost 0.8 to 1.6 seconds of a proof.
+- **Hashing is faster by more than that**, as [step 3](#step-3-built-merkle-hashing) found: 0.8
+  to 5.2 seconds of a proof.
+- **The out-of-domain evaluation is level or a little slower**: 0.99 to 1.14 times the SIMD
+  backend's.
+- **This is one machine**, whose processor has AVX2 and not the AVX-512 the SIMD backend is
+  written for. On AVX-512 the SIMD backend would be expected to be ahead on all three; that was
+  not measured.
+
+**The proofs are the SIMD backend's, byte for byte.**
+
+| What was compared | Result |
+| --- | --- |
+| The 11 test models, with every kind of table: the commitment, a proof, and a proof of a second input | The same |
+| The proof of work under the draft parameters, six models | The same |
+| SmolLM2's three segments under the draft parameters. Proofs of 3.0, 2.1 and 1.0 MB | The same as the SIMD backend's, and as the proofs on disk from before the tinygrad backend was begun |
+| Every Rust test of the prover with every proof made on the backend, optimized and with debug checks | 520 pass |
+| The light Python suite with every proof made on the backend | 1,775 pass. The one that did not is the fault in this step's own tests described below, and passes with it mended |
+
+**What there is now.**
+
+| | |
+| --- | --- |
+| The programs | In `python/tinystark/kernels.py`: the proof library's two butterflies, a layer of the FFT in each direction, `scale`, which multiplies a column by one value, and `inner_product`, the sum of a column's values each times a weight in the extension field |
+| The kernels | 212, the same for every model: 3 of the hash, 95 layers of the FFT in each direction for columns of 2^5 to 2^14, 10 of `scale`, and 9 of the inner product for 2^4 to 2^12 rows. 630 kB of C, written in 12 seconds and compiled by gcc in 4.5 |
+| The FFT's driver | `prover/src/kernels/fft.rs`: `interpolate` and `evaluate` for a column of any size, and for many columns at once. It moves values to where a kernel reads them and hands pieces to threads. It does no arithmetic |
+| The sum's driver | `prover/src/kernels/sum.rs`: a column a block at a time, each sum carried into the next |
+| The backend | Eight of `TinygradBackend`'s 26 operations are done with kernels: the two of Merkle trees, `interpolate`, `interpolate_columns`, `evaluate`, `evaluate_into`, `evaluate_polynomials`, and the evaluation of a column at a point from its values. The other 18 are still the SIMD backend's |
+
+**A column of any size, with kernels of at most 2^14 values.** Step 2 had a kernel for every
+layer of every size, each a pass over the whole column: eight passes over memory for the top
+layers of a column of 2^22. Now:
+
+- The lowest 14 layers only combine values inside a block of 2^14, so each block is taken
+  through all of them by the kernels of that size, inside a core's own cache.
+- The layers above combine values far apart, and their twiddles do not depend on a value's low
+  bits. Up to ten are done together: the rows they combine are gathered side by side into a
+  buffer of 2^14 values, the same kernels are run on it, and the values are put back.
+- So a column of 2^22 is read and written twice, and not 22 times; and no kernel depends on a
+  model's sizes. `--log-sizes` and `--threads` are gone from `python -m tinystark kernels`: every
+  pack is the same pack.
+
+**Word for word, and not only value for value.** The SIMD backend holds values in `[0, P]`,
+where `P` stands for zero, and hashes what it holds. A kernel that gave zero where that backend
+has `P` would give another Merkle root. Reading its arithmetic settled where `P` can be:
+
+- **A product is always below `P`.** A sum is `P` only where both values were `P`. A difference
+  is `P` only for `P` less zero.
+- **So interpolation always gives coefficients below `P`**, whatever was held, because it ends
+  with a product. And evaluation from coefficients below `P` gives values below `P`. A
+  commitment's columns, which are interpolated and then evaluated, never hold `P`.
+- **The kernels are the same functions all the same.** Each butterfly returns `P` exactly where
+  the SIMD backend's does, and the tests give them columns that hold `P`: evaluated directly,
+  such coefficients come out with `P` in some places and zero in others, and the kernels agree
+  in every word.
+- **Coefficients are kept in the SIMD backend's order.** Above 2^16 terms that backend keeps a
+  polynomial's coefficients with its vectors of 16 transposed. The driver writes and reads them
+  that way, so a polynomial is the same bytes on both backends, and the operations still handed
+  to the SIMD backend read it as their own.
+
+**Each piece against the proof library's SIMD backend**, in `prover/tests/kernels_fft.rs`,
+`kernels_sum.rs` and `backend_polys.rs`:
+
+- **Both directions at every size from 2^5 to 2^19**, ten columns each: the largest element
+  everywhere, zero, zero held as `P`, the two in turn, mostly zeros of both kinds, random. On one
+  thread and on five.
+- **Evaluation on a domain two and four times the polynomial's size**, which is how a
+  commitment evaluates; a twiddle tree larger than the domain; a column of 2^25, which takes
+  three passes.
+- **Interpolation on part of a larger domain** with that part's share of the twiddles, which is
+  how the proof library interpolates the composition polynomial.
+- **Sixteen columns of twelve sizes as one batch**, on 1, 3, 16 and 64 threads.
+- **The inner product from 16 rows to 2^16**: with every product and the sum as large as they
+  get, with weights of one coordinate at a time, and with the proof library's own weights for a
+  point, against its value from the coefficients too.
+- **The backend's own operations** on columns of 2 values to 2^17, into buffers that hold other
+  values and buffers from a pool, with the count of values the kernels took held exactly: a
+  backend that handed a column to the SIMD backend's code would give the same words.
+
+**The kernels alone: about three times slower than the SIMD backend's arithmetic, and near
+level where memory is the limit.** Milliseconds, best of three; evaluation is on a domain four
+times the polynomial's size, as a commitment's is:
+
+| | tinygrad's kernels | Stwo, SIMD backend | |
+| --- | ---: | ---: | --- |
+| Interpolate one column of 2^22, one thread | 40.3 | 13.3 | 3.0 times slower |
+| Evaluate one polynomial of 2^22, one thread | 175 | 60 | 2.9 |
+| Interpolate 256 columns of 2^16, 16 threads | 13.6 | 4.9 | 2.8 |
+| Evaluate 256 polynomials of 2^16, 16 threads | 55 | 34 | 1.6 |
+| Interpolate 16 columns of 2^20, 16 threads | 27 | 15 | 1.8 |
+| Evaluate 16 polynomials of 2^20, 16 threads | 89 | 71 | 1.2 |
+| Interpolate 16 columns of 2^22, 16 threads | 100 | 80 | 1.2 |
+| Evaluate 16 polynomials of 2^22, 16 threads | 377 | 327 | 1.2 |
+| 256 columns of 2^16 at a point, 16 threads | 9.6 | 13.9 | 1.4 times faster |
+| 64 columns of 2^20 at a point, 16 threads | 35.6 | 30.4 | 1.2 times slower |
+| 32 columns of 2^22 at a point, 16 threads | 74 | 83 | 1.1 times faster |
+
+All 46 rows are in `docs/measurements/tinygrad_backend.jsonl`.
+
+- **On one thread it is the arithmetic that is compared**, and the kernels' is three times
+  slower: 0.56 ns a butterfly in their best layers against the SIMD backend's 0.27 over all of
+  them. gcc makes eight butterflies of two multiplies and the shuffles to put their halves back
+  together; the SIMD backend's are written by hand.
+- **On sixteen threads with many large columns it is memory**, which both now read and write
+  about as often, and the kernels are 1.2 times slower. That is what a proof of a large model
+  is, and why whole proofs are closer than the first row.
+- **One column alone on all the threads is poor**: 5.3 ms against 1.0 for a polynomial of 2^18.
+  The driver starts its threads for each pass. A proof asks for columns in batches, and for
+  four single ones.
+
+**Decision 4 was departed from, and the owner may want it back.** The decision was signed 64-bit
+arithmetic, because the pinned tinygrad's simplifier is wrong about arithmetic that wraps. The
+FFT's kernels are unsigned 32-bit with one product in 64 bits:
+
+- **It is 1.9 times faster**: 0.57 ns a butterfly against 1.05. In signed 64-bit gcc builds each
+  product from three multiplies, because it cannot see that the factors are 32-bit; from
+  unsigned 32-bit factors it is one. And the sums and differences are eight to a vector, not
+  four.
+- **The fault is real and was met twice on the way.** A signed 32-bit form had
+  `(low - P) + high < 0` rewritten as `low + high < P`, where the sum overflows. An unsigned
+  form had `x + P - m >= P` cancelled to a comparison that is always true. Both gave wrong
+  values, and both were seen at the first comparison with the proof library.
+- **What is used gives the simplifier nothing to move**: no sum reaches 2^32, a comparison is of
+  a sum with a constant or of two values, and a difference that would be negative is only ever
+  the branch not taken. The C that comes out is the arithmetic as written.
+- **It rests on the tests**, as the plan's arithmetic section said every kernel does. Going back
+  is one function of the exporter, at about half the FFT's speed.
+
+**Sixteen threads on one column were slower than one thread each on sixteen.** Two things found
+by timing whole proofs, which the timings of single operations had not shown:
+
+- **Neighbouring pieces went to different threads**, so all sixteen wrote the same pages of new
+  memory at once. The argmax segment, whose large columns are 2^25 values, evaluated in 7.2
+  seconds against the SIMD backend's 1.9. Each thread now takes a run of pieces that lie
+  together, and as many columns are done at once as there are threads, with the threads left
+  over shared inside each: 2.6 seconds.
+- **New columns were filled with zeros first, on one thread.** Interpolation was four times
+  slower than SIMD, and is now about twice. The columns are left unwritten, as the SIMD backend
+  leaves its own, for the threads that fill them to touch first.
+
+**Found on the way.**
+
+- **The weights of an out-of-domain point are still the SIMD backend's.** They are made once for
+  each size and point, 16 times in a middle segment's proof, and one for 2^22 rows took 0.2
+  seconds. They are part of the out-of-domain time above, and are not a kernel yet.
+- **The out-of-domain evaluation is not gathered into batches.** The proof library asks for it a
+  column at a time, from a loop of its own that already runs on every thread. On the CPU a
+  launch is a function call and nothing is lost. On a device it would be thousands of launches,
+  and gathering them means a change above the backend: it belongs with a device's loader.
+- **Columns of fewer than 2^5 values are left to the SIMD backend**, which does not use its own
+  FFT for them either.
+- **The four smallest layers are the slowest**: 0.7 to 1.7 ns a butterfly against 0.56 for the
+  others, because gcc does not vectorize a loop whose pairs are one to eight values apart as
+  well. They are four of a block's fourteen layers and over two fifths of its time.
+- **Two tests that each gave the backend a pack could take one another's away.** The backend's
+  kernels are the process's. Two of this step's tests each found it without any and each gave it
+  the pack, and the second replaced the first's in the middle of its work, so the first read
+  counts from a pack that was no longer computing. It showed as one failure in a run of the
+  Python suite and in the first alteration run. The tests now give the pack once, and where the
+  backend takes a pack only if it has none, it now looks and takes in one step.
+- **A layer's kernel gives the same values when it is written over its own input.** That is
+  what decision 8 wanted of tinygrad's `custom_kernel`, to save a buffer on a device. tinygrad's
+  C tells the compiler that a kernel's buffers do not overlap, so it is not relied on here.
+- **The inner product needed one reduction fewer than was written.** Thinking through what each
+  alteration should break showed the second fold could not change a result. It is removed. So
+  is a branch of the driver that could not be reached.
+
+**The pack's format is now `tinystark-kernels/3`.** A kernel is called once to do the whole of
+its work, so a record no longer says how many times it is launched. A layer's twiddles are
+unsigned and doubled, as the SIMD backend's tree holds them, and layer 0 is given layer 1's and
+makes its own. Packs of format 2 are refused with a message that says to write the kernels
+again. Neither format was in a release.
+
+**More `unsafe`.**
+
+- The FFT's driver hands kernels pointers into columns and into its own buffers, and its threads
+  write through one pointer to places that are each one thread's. Every size is checked before
+  a kernel is launched, and the tests fill what is to be written with other values first.
+- The backend makes columns of unwritten memory for the kernels to fill, as the SIMD backend
+  does for its own FFT.
+- A column of the extension field is read as four vectors of 16 words for each 16 rows. The
+  size is checked when the prover is built, and the order of the coordinates by the tests.
+
+**A hundred and twelve things made wrong, one at a time, in copies.** Forty in the programs as
+tinygrad is given them, with the pack written again each time as a user's would be; 45 in the
+FFT's driver; 10 in the inner product's; 2 in the reading of a pack; 15 in the backend. A
+hundred and four were caught at once. **Eight were not**:
+
+- **A kernel could be given one buffer to read and to write.** With the driver's two working
+  buffers made one, every value came out the same: a layer happens to be right when it is
+  written over its own input. It breaks the promise the C makes to the compiler that a kernel's
+  buffers do not overlap, as a like thing did at step 3. The driver now checks it at every
+  launch, and the alteration is caught.
+- **Kernels given second could replace the first's**: the fault in the tests' own setup
+  described above, which the alteration run met before it had altered anything. An alteration
+  was added for it, and is caught.
+- **One only made the work slower.** With one thread fewer started for a batch, every column is
+  still done. It guards no result.
+- **One stopped the tests by corrupting memory**, and not by failing one. With the check that
+  there are as many places for coefficients as values removed, the driver wrote past a buffer
+  in the very test of what it refuses. The check is all that stands between a wrong call and
+  that.
+- **Four had not been applied as written**, one of which did not compile. As written again, all
+  four are caught.
+
+The seven that needed it were run again after the changes; the hundred and twelve were not all
+run a second time. One alteration wrote no pack at all: tinygrad itself refused a butterfly that
+did not read its twiddle.
+
+**The tests.** Rust, with the feature: 12 of the FFT and 2 of its driver's own reckoning of places,
+4 of the inner product, 2 of the backend's operations, 6 of opening a pack, 13 of the hashing,
+2 of how the backend comes by its kernels, and 7 of the backend in a proof, with the 467 and 5
+from before. Python: 24 light ones of the
+kernels and 2 slow, and 10 of the backends, of which 7 need a prover built with the feature.
+Format, lint with and without the feature, and the verifier-only build are clean.
+
+**Not done, and where it goes.**
+
+- **The machine's cache of kernels.** `setup` with the backend now has tinygrad write all 212
+  kernels, 12 seconds, and the prover compile them, 4.5 more, for every model. The plan has a
+  cache for kernels that do not depend on the model, which is now all of them. It is the next
+  thing a user would notice.
+- **The weights, and the four smallest layers**, as above.
+- **A pool of threads.** As at step 3: the drivers start threads for each call.
+- **Continuous integration still does not build the feature**, so none of the Rust tests of the
+  kernels run there. The light Python tests do: they hold the pack in the repository to what
+  tinygrad writes, and run each program on tinygrad's own device.
+- **Only x86-64 Linux with gcc was run.**
+
+**What is left of the plan, for the decision.** FRI's quotients (step 5) were 0.2 to 0.6
+seconds of these proofs; its folds were not timed apart. The constraints (step 6) were 1.1 to
+3.2 seconds, the largest part still on the SIMD backend's code, and the one whose kernels depend
+on a model. The lookup columns (step 7) are part of the 3 to 8.5 seconds a proof spends on its
+interaction trace, in this crate's own code.
+
 ## Decisions for the owner
 
 Approved as recommended on 2026-12-24; decision 3 is the owner's own.
@@ -707,6 +971,9 @@ Approved as recommended on 2026-12-24; decision 3 is the owner's own.
 4. **Keep the tinygrad pin**, and work in signed 64-bit. *Recommended for now.* Moving the pin
    past October's fixes would allow unsigned 32-bit arithmetic, which matters most on WebGPU; it
    also means re-running everything the package's tests pin down, and is its own decision.
+   *Departed from at steps 3 and 4, at the pin:* the hash and then the FFT are unsigned 32-bit,
+   in forms that the simplifier's fault does not reach and that the tests hold to Stwo's bytes.
+   See [step 4's report](#step-4-built-the-fft-and-the-out-of-domain-evaluation).
 5. **No new Rust crates.** *Recommended.* The CUDA driver and the compiled C are opened at run
    time through the system's own loader, with the handful of calls declared by hand.
 6. **The decision at step 4**: the owner's, on the timings, as above. No speed-up is asked of
@@ -726,7 +993,9 @@ Approved as recommended on 2026-12-24; decision 3 is the owner's own.
   vectorize, and the field's 64-bit products vectorize poorly under AVX2. Step 2 gives the first
   figure. *Found at step 2:* it is. The FFT's kernels run at the speed of Stwo's CPU
   backend, 3 to 10 times slower than its SIMD backend, more at the larger sizes. See
-  [the report](#step-2-built-the-kernel-runtime-on-the-fft).
+  [the report](#step-2-built-the-kernel-runtime-on-the-fft). *At step 4:* written again, they
+  are 1.2 to 2.4 times slower than the SIMD backend's in a proof, and whole proofs are within a
+  tenth of it. See [the report](#step-4-built-the-fft-and-the-out-of-domain-evaluation).
 - **Hashing on a device may not be fast enough to matter.** Nothing has been measured on a
   device. *Found at step 3, on the CPU:* tinygrad's BLAKE2s, compiled by gcc, hashes about twice
   as fast as Stwo's SIMD backend on this machine, which has AVX2 and not the AVX-512 that
@@ -745,7 +1014,9 @@ Approved as recommended on 2026-12-24; decision 3 is the owner's own.
   as the SIMD backend does, and a test has columns that hold `P`.
 - **tinygrad may miscompile something else.** Its range analysis ignores overflow at the pin. The
   tests catch a wrong kernel; they cannot catch one that is wrong only at sizes not tested, so the
-  sizes tested include the largest in use.
+  sizes tested include the largest in use. *At step 4:* it did, twice, in forms of the FFT's
+  arithmetic that were tried and dropped; both showed at the first comparison with Stwo. And a
+  kernel is now for at most 2^14 values, so every size of kernel there is has its test.
 - **Compile times** of large kernels on real device compilers are unknown.
 - **Stwo moves.** Its unreleased 2.4.0 is incompatible with 2.3.0, and a backend touches far more
   of its surface than the prover does today.

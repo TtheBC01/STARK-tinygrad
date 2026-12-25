@@ -82,7 +82,7 @@ pub(super) type Function = unsafe extern "C" fn(
 
 /// The buffers the compression reads: the states, the sixteen columns of
 /// message words, and the two parameters.
-const INPUTS: usize = 1 + BLOCK_WORDS + 1;
+pub(super) const INPUTS: usize = 1 + BLOCK_WORDS + 1;
 const STATE: usize = 0;
 const PARAMETERS: usize = 1 + BLOCK_WORDS;
 
@@ -104,9 +104,6 @@ pub(super) fn order_of(kernel: &KernelJson) -> Result<[u8; INPUTS], String> {
             "{name}: no compression of 2^{log_rows} rows; the most is 2^{MAX_LOG_ROWS}, and it \
              has no layer"
         ));
-    }
-    if kernel.launches != 1 || kernel.takes_part {
-        return Err(format!("{name}: a compression is launched once, whole"));
     }
     let rows = 1usize << log_rows;
     let mut takes = vec![ArgumentJson::uint32("state", STATE_WORDS * rows)];

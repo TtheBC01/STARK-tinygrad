@@ -7,14 +7,16 @@ uses when nothing is said, or the tinygrad backend of
 how a proof is computed. The commitment and the proof are the same bytes
 whichever makes them, and the verifier has no backend to choose.
 
-The tinygrad backend hashes with kernels that tinygrad writes at setup, into
+The tinygrad backend computes with kernels that tinygrad writes at setup, into
 the model's directory, and that the prover compiles with the system's C
-compiler. The tests that need a prover built with it say so and are skipped
+compiler: so far its hashing, its FFT and its evaluation of a column at a
+point. The tests that need a prover built with it say so and are skipped
 where it was not: continuous integration does not build it.
 """
 
 import hashlib
 import json
+import re
 
 import numpy as np
 import pytest
@@ -86,7 +88,13 @@ def test_a_backend_is_chosen_at_setup_and_changes_no_byte(prover_binary, tmp_pat
         assert pack.exists() == (name == "tinygrad")
         if name == "tinygrad":
             manifest = json.loads((pack / "kernels.json").read_text())
-            assert {k["operation"] for k in manifest["kernels"]} == {"blake2s_compress"}
+            assert {k["operation"] for k in manifest["kernels"]} == {
+                "blake2s_compress",
+                "inner_product",
+                "evaluate_layer",
+                "interpolate_layer",
+                "scale",
+            }
             assert len(list((pack / "build").glob("kernels-*.so"))) == 1
     # Unasked is the SIMD backend, and each other backend's commitment and
     # proof are its own, byte for byte.
@@ -107,26 +115,45 @@ def test_a_backend_is_chosen_at_setup_and_changes_no_byte(prover_binary, tmp_pat
         assert st.verify(commitment, public_input=x, public_output=output, proof=proof, prover=prover)
 
 
-def altered(pack, into):
-    """A copy of a kernel pack with one rotation of the hash a bit off in
-    every kernel, and its manifest made to match: it opens and runs."""
+def altered(pack, into, what):
+    """A copy of a kernel pack with the kernels of one operation made
+    wrong, and its manifest made to match: it opens and runs.
+
+    For the hash, one rotation is a bit off. For the others, the high part
+    of a product is taken a bit too low."""
     into.mkdir()
     source = (pack / "kernels.c").read_text()
-    assert source.count(">>12u)|") > 100
-    wrong = source.replace(">>12u)|", ">>13u)|")
+    if what == "blake2s_compress":
+        assert source.count(">>12u)|") > 100
+        wrong = source.replace(">>12u)|", ">>13u)|")
+    else:
+        comment, *functions = re.split(r"^(?=void )", source, flags=re.M)
+        mine = [f for f in functions if f.startswith(f"void tinystark_{what}_")]
+        assert mine and all(">>31ul)" in function for function in mine)
+        wrong = comment + "".join(
+            function.replace(">>31ul)", ">>30ul)") if function in mine else function
+            for function in functions
+        )
     manifest = (pack / "kernels.json").read_text()
     old, new = (hashlib.blake2s(text.encode()).hexdigest() for text in (source, wrong))
-    assert manifest.count(old) == 1
+    assert manifest.count(old) == 1 and old != new
     (into / "kernels.c").write_text(wrong)
     (into / "kernels.json").write_text(manifest.replace(old, new))
     return into
 
 
 @pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
-def test_the_tinygrad_backend_hashes_with_the_kernels_it_is_given(tinygrad_prover, tmp_path):
-    """The same bytes say nothing of what computed them. With kernels that
-    hash wrongly the commitment is another, and no proof made with them is
-    accepted: the hashes are the kernels'."""
+@pytest.mark.parametrize(
+    "what", ["blake2s_compress", "interpolate_layer", "evaluate_layer", "scale", "inner_product"]
+)
+def test_the_tinygrad_backend_computes_with_the_kernels_it_is_given(tinygrad_prover, tmp_path, what):
+    """The same bytes say nothing of what computed them. With the kernels of
+    one operation made wrong, nothing the prover makes is accepted: what it
+    hashes, transforms and sums is the kernels'.
+
+    A model's tree is interpolated, evaluated and hashed when it is set up,
+    so those give another commitment. A column's value at a point is first
+    summed in a proof."""
     model, x = a_model()
     description = st.export(model, (9,))
     _, witness = st.run(model, Tensor(x), description)
@@ -136,29 +163,37 @@ def test_the_tinygrad_backend_hashes_with_the_kernels_it_is_given(tinygrad_prove
     )
     right = json.loads(commitment.read_text())
 
-    wrong_kernels = altered(good / "kernels", tmp_path / "altered")
+    wrong_kernels = altered(good / "kernels", tmp_path / "altered", what)
     wrong_prover = st.Prover(tinygrad_prover, backend="tinygrad", kernels=wrong_kernels)
-    # Set up with them, the model has another root.
     description.write(tmp_path / "other")
     result = wrong_prover.setup(tmp_path / "other", "insecure-test")
     assert result.returncode == 0, result.stderr
     wrong = json.loads((tmp_path / "other" / "commitment.json").read_text())
-    assert wrong["preprocessed_root"] != right["preprocessed_root"]
     assert {k: v for k, v in wrong.items() if k != "preprocessed_root"} == {
         k: v for k, v in right.items() if k != "preprocessed_root"
     }
-    # Proving against the right commitment, the prover finds that the tree
-    # it computed is not the committed one, and stops.
     witness.write(tmp_path / "run", description)
-    result = wrong_prover.prove(good, tmp_path / "run")
-    assert result.returncode != 0 and not (tmp_path / "run" / "proof.bin").exists(), result.stderr
-    # Told to go on, it makes a proof, which is not accepted.
-    result = wrong_prover.prove(good, tmp_path / "run", allow_commitment_mismatch=True)
-    assert result.returncode == 0, result.stderr
     with np.load(tmp_path / "run" / "io.npz") as arrays:
         output = arrays[right["public_output"]["name"]]
     proof = tmp_path / "run" / "proof.bin"
-    assert not st.verify(commitment, public_input=x, public_output=output, proof=proof)
+    if what == "inner_product":
+        # Nothing is summed at setup: the model has the same root.
+        assert wrong["preprocessed_root"] == right["preprocessed_root"]
+        result = wrong_prover.prove(good, tmp_path / "run")
+    else:
+        # Set up with them, the model has another root.
+        assert wrong["preprocessed_root"] != right["preprocessed_root"]
+        # Proving against the right commitment, the prover finds that the
+        # tree it computed is not the committed one, and stops.
+        result = wrong_prover.prove(good, tmp_path / "run")
+        assert result.returncode != 0 and not proof.exists(), result.stderr
+        # It is told to go on.
+        result = wrong_prover.prove(good, tmp_path / "run", allow_commitment_mismatch=True)
+    # It makes a proof that is not accepted, or finds that it cannot make one.
+    if result.returncode == 0:
+        assert not st.verify(commitment, public_input=x, public_output=output, proof=proof)
+    else:
+        assert not proof.exists(), result.stderr
     # With the right kernels the same run is proved and accepted.
     proof = st.prove(description, witness, good, tmp_path / "run2", backend="tinygrad",
                      prover=st.Prover(tinygrad_prover))  # fmt: skip
