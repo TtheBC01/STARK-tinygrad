@@ -281,7 +281,7 @@ Each ends with its tests passing and a report, and none starts without the owner
 | # | Step | Done when |
 | --- | --- | --- |
 | 1 | **A pass-through backend.** The prover takes a backend as a parameter; a new backend type hands everything to SIMD. **[Built](#step-1-built-a-pass-through-backend)** | Every existing Rust and Python test passes with it, and proofs are byte for byte the SIMD backend's |
-| 2 | **The kernel runtime**, on the proof of concept's FFT. The exporter, the pack and the CPU loader | The FFT runs from Rust with no Python, identical to Stwo's at 2^5 to 2^22 |
+| 2 | **The kernel runtime**, on the proof of concept's FFT. The exporter, the pack and the CPU loader. **[Built](#step-2-built-the-kernel-runtime-on-the-fft)** | The FFT runs from Rust with no Python, identical to Stwo's at 2^5 to 2^22 |
 | 3 | **Merkle hashing**: leaves and layers, BLAKE2s | Roots identical for every tree of the test models and of SmolLM2's three segments. Timed |
 | 4 | **The out-of-domain evaluation and the FFTs**, as batches | Whole proofs identical. Timed against SIMD: **the owner decides whether to go on** |
 | 5 | **Quotients and FRI's folds** | Whole proofs identical. Timed |
@@ -401,6 +401,126 @@ added for it, and catches it.
   measurement program themselves, which the first version of this left without the feature; now
   every build the tests make takes it. They were run again alone, not the whole suite.
 
+## Step 2, built: the kernel runtime, on the FFT
+
+On 2026-12-24. Nothing in a proof uses a kernel yet: the FFT is run on its own and compared with
+the proof library's. No change to what is proved, to a file a proof or a commitment is made of,
+or to the verifier. Not committed yet.
+
+**What there is now.**
+
+| | |
+| --- | --- |
+| The programs | `python/tinystark/kernels.py`: the field product, the butterfly and one layer of `evaluate`, as tinygrad programs over whole columns |
+| The exporter | The same module. tinygrad renders each layer of each size as a C function. `python -m tinystark kernels <dir> --log-sizes 5-22` |
+| A kernel pack | Two files. `kernels.c`, every kernel as tinygrad wrote it; `kernels.json`, for each its operation, size, function, how many times it is launched and its arguments, with the device, the tinygrad version and a hash of the source |
+| The loader | `prover/src/kernels.rs`, behind the Cargo feature. It reads the manifest, holds the source to its hash, compiles it once with the system's C compiler, opens the library and launches the functions. No Python |
+| The FFT | `KernelPack::evaluate`: a layer a kernel, two buffers written in turn, the twiddles taken from the proof library's own tree |
+| A small pack in the repository | `prover/tests/data/kernels`: 36 kernels, sizes 2^3, 2^5, 2^10 and 2^18, 67 kB. A Python test holds it to what the exporter writes today |
+
+**It is the proof library's FFT, value for value.**
+
+| What was compared with Stwo's CPU backend | Result |
+| --- | --- |
+| Every size from 2^5 to 2^22, from a pack written for them: 18 sizes, two columns each, on threads and on one | The same |
+| The four sizes of the small pack, six columns each: the largest element everywhere, zero everywhere, patterns, random | The same |
+| A polynomial of fewer coefficients than the domain has points, and a twiddle tree larger than the domain, as the prover has them | The same |
+| A sum of exactly P and a difference of exactly 0, made on purpose in the first layer and in the last | The same |
+| The low layers done a block at a time, for every block size | The same |
+
+- **Rust**: 15 tests of the kernels, with the 472 and 5 from before. Format, lint with and without
+  the feature, and the verifier-only build are clean.
+- **Python**: 8 tests, one slow. The light ones were also run on tinygrad's CPU device with
+  continuous integration's time limit: the slowest is 1.5 seconds.
+- **Forty things made wrong, one at a time, in a copy.** Thirteen in the exporter's arithmetic,
+  with the pack written again each time as a user's would be; twenty-seven in the loader and the
+  FFT's driver. Thirty-six were caught at once. **Four were not**: two survived, and two had not
+  been applied as written, one of which then survived too. They showed three weak spots. A value
+  of P left unreduced is put right by the layers after it, so only the last layer shows it. A
+  pack with one layer missing was never tried. And one test depended on which test ran first.
+  Two tests were added and one mended. All forty are caught now, in one run.
+
+**Writing a pack needs no compiler and no device.** The exporter calls the steps tinygrad takes to
+turn a kernel into source and stops before the one that compiles. 243 kernels, for 2^5 to 2^22,
+take 9 seconds to write and are 312 kB of C. The prover compiles them once, in 2.6 seconds with
+gcc, and keeps the library.
+
+**The first speed figure: as fast as Stwo's CPU backend, and 3 to 10 times slower than its SIMD
+backend.** This machine, an 8-core Ryzen 7 3700X with AVX2, in milliseconds, best of three:
+
+| Column | tinygrad's kernels | Stwo, CPU backend | Stwo, SIMD backend | Kernels against SIMD |
+| --- | ---: | ---: | ---: | ---: |
+| 2^10 | 0.006 | 0.007 | 0.002 | 3.0 times slower |
+| 2^14 | 0.12 | 0.12 | 0.031 | 3.9 |
+| 2^16 | 0.38 | 0.67 | 0.14 | 2.7 |
+| 2^18 | 1.4 | 2.9 | 0.24 | 5.7 |
+| 2^20 | 4.2 | 12.4 | 0.86 | 4.9 |
+| 2^22 | 30.7 | 69.2 | 3.1 | 9.9 |
+| 16 columns of 2^20 | 97 | | 11.6 | 8.3 |
+| 16 columns of 2^22 | 423 | | 44.7 | 9.5 |
+
+All 18 sizes are in `docs/measurements/tinygrad_backend.jsonl`. No speed-up was asked of the CPU
+stage, and this says nothing about an accelerator, where the proof of concept was 3.7 times
+faster than SIMD. But it is far from the SIMD backend:
+
+- **Why.** gcc does vectorize the loops. The arithmetic is in 64-bit, so a vector holds four
+  butterflies where Stwo's 32-bit code holds eight. Each of the top layers is a pass over the
+  whole column, eight of them at 2^22, where Stwo does three layers a pass. And every column gets
+  two new buffers.
+- **What it means for step 4's bar.** The FFTs are 10 to 20% of a proof. Ten times slower there
+  alone would make a proof two to three times slower, before the other kernels. So these kernels
+  need work before that bar is met, or the bar is the wrong one for a CPU stage.
+- **One thing was done about it, in the launcher and not in the kernels.** Below layer 14 a column
+  is blocks of 2^14 values that have nothing to do with one another, so each block is taken
+  through the low layers by the kernels of size 2^14 and stays in the processor's cache. No new
+  kernel, the same values, and 1.5 times faster at 2^22: 47 ms became 31, and 807 became 423 for
+  sixteen columns.
+- **Not tried:** fusing the top layers three to a kernel, which tinygrad can do; 32-bit
+  arithmetic, which needs a way round the unsigned fault or a newer pin; reusing buffers.
+
+**Found on the way.**
+
+- **tinygrad's C for the CPU is clang's dialect**: it writes clang's vector types, which gcc does
+  not take, and this machine has no clang. With one switch on the renderer it writes plain loops,
+  and the compiler vectorizes them. The pack is plain C.
+- **tinygrad cuts a large kernel into parts for threads itself**, from 2^18 here, and the number
+  of parts is fixed when the kernel is written. The pack says how many, and the prover runs them
+  on threads or one after another.
+- **One reduction after a product is enough.** The proof of concept had two. For factors up to P
+  the sum of the two halves is below 2P; the bound is in the code, and a test has the largest
+  element everywhere.
+- **The SIMD backend's twiddle tree holds every twiddle doubled.** The kernels take plain ones, as
+  the CPU backend holds them. At step 4 the backend needs plain twiddles of its own.
+- **The exporter leans on tinygrad's insides**: four functions of its code generator that are not
+  a public interface. A move of the pin may break them; the Python test that writes the small
+  pack again would say so.
+- **A copy's file times can hide a change from cargo.** The second alteration run began on a stale
+  build and was stopped by its own first check, which runs the unaltered copy.
+
+**What a pack is.** Code. Opening one compiles and runs what is in it with the prover's own
+rights, and the hash in the manifest is against accidents, not against whoever wrote the pack. A
+pack and the directory its library is built into belong where the prover's binary does. The
+library is built with `-march=native`, so a build directory is one machine's.
+
+**More `unsafe`.** The loader declares four functions of the system's loader by hand, as decision
+5 has it, turns an address into a function, and calls it with pointers into the columns. What
+holds it: the manifest is refused unless every kernel's arguments are exactly what its operation
+takes, the buffers' sizes are checked at every launch, and the values are compared with Stwo's.
+It is Linux and macOS only.
+
+**Not done, and where it goes.**
+
+- **No choice at `st.setup`, and no pack made by it.** Step 1's report put that here. Nothing in a
+  proof uses a kernel yet, so there is nothing for `setup` to choose. It comes with the first
+  kernel a proof runs, at step 3.
+- **Decision 8, the in-place FFT layer with tinygrad's alpha `custom_kernel`, is not used.** Two
+  buffers written in turn cost a column's worth of memory, which the CPU has. It matters on a
+  device, and waits for one.
+- **Continuous integration does not run the Rust tests of the kernels**: it does not build the
+  feature. It does run the light Python tests, which will say whether its tinygrad writes the
+  same C as this machine's. That is not known until a push.
+- **Only x86-64 Linux was run.** The loader is written for macOS too, and was not tried there.
+
 ## Decisions for the owner
 
 Approved as recommended on 2026-12-24; decision 3 is the owner's own.
@@ -433,7 +553,9 @@ Approved as recommended on 2026-12-24; decision 3 is the owner's own.
   had.
 - **tinygrad's C may be much slower than hand-written SIMD.** Its CPU kernels rely on clang to
   vectorize, and the field's 64-bit products vectorize poorly under AVX2. Step 2 gives the first
-  figure.
+  figure. *Found at step 2:* it is. The FFT's kernels run at the speed of Stwo's CPU
+  backend, 3 to 10 times slower than its SIMD backend, more at the larger sizes. See
+  [the report](#step-2-built-the-kernel-runtime-on-the-fft).
 - **Hashing on a device may not be fast enough to matter.** Nothing has been measured.
 - **Transfers may eat the gain**, on an accelerator. The largest segment's trees are 15 GB to
   send, the largest of them 8. At a few gigabytes a second that is seconds, against 6.5 of

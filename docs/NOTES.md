@@ -2667,6 +2667,34 @@ On 2026-12-24, [step 1](TINYGRAD_BACKEND.md#step-1-built-a-pass-through-backend)
   must use parameters that can tell.
 - **An `unimplemented!` GKR operation was never reached** by any test of either suite.
 
+## The tinygrad backend, step 2
+
+On 2026-12-24, [step 2](TINYGRAD_BACKEND.md#step-2-built-the-kernel-runtime-on-the-fft). About
+tinygrad 0.14.0 at the pin, read and then run:
+
+- **A kernel is rendered with no compiler by four calls**: `Tensor.linear_with_vars` gives the
+  kernels of a program and their buffers, the output's first; `full_rewrite_to_sink` and
+  `ProgramInfo.from_sink` lower one; `do_linearize` and the renderer's `render` write it. The
+  next step in tinygrad, `do_compile`, is the one that needs clang. `ClangRenderer` builds its
+  compiler object from the target's architecture and runs nothing.
+- **`Tensor.empty` on the device `CPU` opens no device**, so none of this needs tinygrad's CPU
+  device to work on the machine.
+- **`supports_float4 = False` on a renderer turns clang's vector types off.** The default writes
+  `ext_vector_type`, which is clang's alone.
+- **A CPU kernel's parameters are its buffers in order, then `core_id`** where tinygrad cut it
+  into parts: `global_size[0]` is the number of parts, and `NUM_CPU_THREADS` sets it.
+- **A function's name is made of its loop sizes** (`E_128_1024_16_2`) and is not unique across
+  programs. The exporter gives each its own.
+- **`long` is its 64-bit integer in C**, which is 64 bits on Linux and macOS and not on Windows.
+
+About Stwo 2.3.0:
+
+- **The SIMD backend's `TwiddleTree` holds twiddles doubled**, as `u32`; the CPU backend's holds
+  them plain, as field elements. `domain_line_twiddles_from_tree` is public and slices either.
+- **`circle_twiddles_from_line_twiddles` is private.** Layer 0's twiddles are made in
+  `kernels.rs` as Stwo makes them: each `(x, y)` of layer 1 gives `y, -y, -x, x`.
+- **Its CPU `evaluate` does 2^1 and 2^2 by hand.** The kernels start at 2^3.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

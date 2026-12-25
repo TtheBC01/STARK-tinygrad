@@ -12,6 +12,8 @@
 //! - `prove` is setup and proving (with the `prover` feature).
 //! - `backend` is which of the proof library's backends a proof is made on
 //!   (with the `prover` feature).
+//! - `kernels` reads, compiles, loads and launches the tinygrad backend's
+//!   kernels (with the `tinygrad-backend` feature).
 //! - [`orientation`] holds the milestone 0 probes of the Stwo library.
 
 pub mod air;
@@ -19,6 +21,8 @@ pub mod air;
 pub mod backend;
 pub mod chain;
 pub mod commitment;
+#[cfg(feature = "tinygrad-backend")]
+pub mod kernels;
 pub mod model;
 pub mod npy;
 pub mod orientation;
