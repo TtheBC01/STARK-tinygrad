@@ -2632,7 +2632,7 @@ What is worth knowing beyond the report:
 
 ## A reply, proved
 
-On 2026-12-25, [step 4](LANGUAGE_MODELS.md#step-4-measured-a-reply-proved). Beyond the report:
+On 2026-12-24, [step 4](LANGUAGE_MODELS.md#step-4-measured-a-reply-proved). Beyond the report:
 
 - **The statement needs the picks, not only the text.** At the reply's positions a pick is the
   next token, and could be read off the text. At the prompt's positions and after the reply's end
@@ -2648,6 +2648,24 @@ On 2026-12-25, [step 4](LANGUAGE_MODELS.md#step-4-measured-a-reply-proved). Beyo
   and this is the same lesson from the other end of the model.
 - **A tool in a process of its own does not find the package** unless it is told where: a test
   that runs one passes `PYTHONPATH` and `TINYSTARK_PROVER` on.
+
+## The tinygrad backend, step 1
+
+On 2026-12-24, [step 1](TINYGRAD_BACKEND.md#step-1-built-a-pass-through-backend). Read from Stwo
+2.3.0's source and then compiled and run against it:
+
+- **`FrameworkComponent<E>` proves on two backends only**, the SIMD and the CPU one. A third
+  backend needs its own `ComponentProver` implementation for it, which Rust allows because the
+  backend type is ours. Ours hands the call to the SIMD implementation.
+- **`accumulate_numerators` only adds to the end of the list it is given**, in the SIMD backend.
+  The pass-through relies on it: it hands over an empty list and moves the entries across.
+- **Nothing is public for converting a borrowed value between backends**, and `LineEvaluation`,
+  `CircleCoefficients`, `BaseColumnPool` and `DomainEvaluationAccumulator` have private fields.
+  Hence the views in `backend.rs`.
+- **The SIMD backend's search for the proof of work is not in plain order.** At 10 bits both orders
+  find the same nonce; at the draft parameters' 22 they need not. A test that compares backends
+  must use parameters that can tell.
+- **An `unimplemented!` GKR operation was never reached** by any test of either suite.
 
 ## Discrepancies with DESIGN.md
 

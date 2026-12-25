@@ -62,7 +62,7 @@ The remaining sections of this document are the design reference for those steps
 
 - **The source is the authority, not this document.** Library and tinygrad facts here were read from source at the commits listed under [Sources read](#sources-read), but nothing was built or run. Read the pinned source before coding against any API. Where they disagree, follow the source and record the discrepancy in `docs/NOTES.md`.
 - **Do not modify tinygrad.** If something cannot be done from outside, stop and report the specific obstacle.
-- **Do not implement cryptography.** Fields, FRI, Merkle trees, hashes and the lookup argument come from the prover library. If a needed feature is missing, stop and report; do not write a substitute.
+- **Do not implement cryptography.** Fields, FRI, Merkle trees, hashes and the lookup argument come from the prover library. If a needed feature is missing, stop and report; do not write a substitute. **One exception, since 2026-12-24**: the tinygrad backend of [`TINYGRAD_BACKEND.md`](TINYGRAD_BACKEND.md) writes those again as kernels, for the prover alone. The verifier never loads one, the proof library's SIMD backend stays the default, and every kernel has a test that holds it to the library's own result bit for bit.
 - **Every constraint gets a negative test in the same change.**
 - **Never weaken, skip or delete a negative test to make a build pass.** A tampered input that still verifies is a soundness bug, and it is the most important kind of finding in this project.
 - **A range claim is always a lookup.** Never express "this value is below a bound" as an algebraic identity between witness columns. The nearest prior project did, and the identity was a tautology.

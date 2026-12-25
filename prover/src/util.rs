@@ -308,10 +308,24 @@ pub mod trace {
     /// Twiddles large enough for tables of up to `2^max_log_size` rows with
     /// constraints of degree up to 3, at the given blowup.
     pub fn twiddles(max_log_size: u32, log_blowup_factor: u32) -> TwiddleTree<SimdBackend> {
-        SimdBackend::precompute_twiddles(
+        twiddles_on(max_log_size, log_blowup_factor)
+    }
+
+    /// [`twiddles`] as the backend `B` holds them.
+    pub fn twiddles_on<B: PolyOps>(max_log_size: u32, log_blowup_factor: u32) -> TwiddleTree<B> {
+        B::precompute_twiddles(
             CanonicCoset::new(max_log_size + log_blowup_factor + 1)
                 .circle_domain()
                 .half_coset,
         )
+    }
+
+    /// An evaluation as the backend `B` holds it. Every backend this prover
+    /// takes holds a column as the SIMD backend does, so the column is moved
+    /// and nothing is copied.
+    pub fn on<B: crate::backend::ProverBackend>(
+        eval: Evaluation,
+    ) -> CircleEvaluation<B, BaseField, BitReversedOrder> {
+        CircleEvaluation::new(eval.domain, eval.values)
     }
 }

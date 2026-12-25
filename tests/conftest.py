@@ -47,8 +47,15 @@ def _cargo() -> str:
 
 
 def run_cargo(*args: str, timeout: int = 1800) -> subprocess.CompletedProcess:
-    """Runs cargo in the prover crate and returns the completed process."""
+    """Runs cargo in the prover crate and returns the completed process.
+
+    ``TINYSTARK_CARGO_FEATURES`` names Cargo features to build with, such as
+    ``tinygrad-backend``: with ``TINYSTARK_BACKEND=tinygrad`` beside it, every
+    proof of the suite is made on that backend."""
     cargo = _cargo()
+    features = os.environ.get("TINYSTARK_CARGO_FEATURES", "").strip()
+    if features and args and args[0] in ("build", "run", "test"):
+        args = (args[0], "--features", features, *args[1:])
     env = dict(os.environ)
     # rustup's proxies must be able to find each other.
     env["PATH"] = str(Path(cargo).parent) + os.pathsep + env.get("PATH", "")

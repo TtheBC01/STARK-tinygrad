@@ -19,6 +19,10 @@ default = ["prover", "parallel"]
 # Everything that generates traces and proofs. Verification builds without it.
 prover = ["stwo/prover", "stwo-constraint-framework/prover"]
 parallel = ["stwo/parallel", "stwo-constraint-framework/parallel"]
+# The tinygrad backend of docs/TINYGRAD_BACKEND.md, beside the proof library's
+# SIMD backend. Not built unless asked for, and not chosen unless
+# TINYSTARK_BACKEND says so. The verifier never uses it.
+tinygrad-backend = ["prover"]
 
 [dependencies]
 # Exact pins. Do not loosen: Stwo's unpublished 2.4.0 is incompatible with 2.3.0.

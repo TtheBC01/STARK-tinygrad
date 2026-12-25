@@ -608,7 +608,7 @@ written again under the new name, with a model that ends in an argmax added.
 
 ## Step 4, measured: a reply, proved
 
-On 2026-12-25, with the prover and package of [step 3](#the-argmax-in-the-prover-built). No
+On 2026-12-24, with the prover and package of [step 3](#the-argmax-in-the-prover-built). No
 prover change, and nothing downloaded. Not committed yet.
 
 **What was proved.** Two prompts, and for each the reply the integer SmolLM2 writes to it, always
@@ -692,7 +692,7 @@ the fourth row of the table, and two rows more were added.
 
 ## Step 5: the documents
 
-On 2026-12-25. No prover change and no package change. Not committed yet.
+On 2026-12-24. No prover change and no package change. Not committed yet.
 
 **What was written**
 

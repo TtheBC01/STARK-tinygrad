@@ -17,7 +17,6 @@ use stwo::prover::backend::simd::m31::{PackedM31, LOG_N_LANES};
 use stwo::prover::backend::simd::qm31::PackedQM31;
 use stwo::prover::backend::simd::SimdBackend;
 use stwo::prover::mempool::BaseColumnPool;
-use stwo::prover::poly::circle::PolyOps;
 use stwo::prover::poly::twiddles::TwiddleTree;
 use stwo::prover::{
     prove as stwo_prove, CommitmentSchemeProver, CommitmentTreeProver, ProvingError,
@@ -31,6 +30,7 @@ use crate::air::{
     LOG_BYTE_TABLE, ROOT_CARRY_OFFSET, ROOT_CARRY_PLAN, ROOT_DISTANCE_PLAN, ROOT_PLAN,
     ROOT_SQUARES_PLAN, ROOT_SUM_OFFSET, ROOT_SUM_PLAN,
 };
+use crate::backend::{BackendChoice, ProverBackend};
 use crate::commitment::{
     named_parameters, op_places, validate_bus_entries, Commitment, OpInfo, OpPlace, PublicTensor,
     HASH, MIN_LOG_TABLE_SIZE, STATEMENT,
@@ -41,7 +41,7 @@ use crate::model::{
     SoftmaxOp, ARITHMETIZER, FIELD, INT8_BITS, MAX_LOG_TABLE_SIZE, SCHEMA_VERSION, SOFTMAX_WEIGHTS,
 };
 use crate::util::threads::{in_order, worker_threads};
-use crate::util::trace::{column, evaluation, extension_columns, twiddles, Evaluation};
+use crate::util::trace::{column, evaluation, extension_columns, on, twiddles_on, Evaluation};
 use crate::util::{felt, m31};
 use crate::verify::{mix_statement, output_tensor_id, Proof};
 
@@ -4190,12 +4190,44 @@ pub struct ModelProver<'a> {
     tables: Vec<TableSpec>,
     layout: Layout,
     pre: Preprocessed,
-    twiddles: TwiddleTree<SimdBackend>,
-    tree: CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>,
+    committed: Committed,
     /// Threads for this crate's own column building.
     threads: usize,
     /// How long preparing took.
     pub prepared_in: Duration,
+}
+
+/// The preprocessed tree as one backend holds it, with the twiddles every
+/// tree of a proof is made with.
+struct Tree<B: ProverBackend> {
+    twiddles: TwiddleTree<B>,
+    tree: CommitmentTreeProver<B, Blake2sMerkleChannel>,
+}
+
+impl<B: ProverBackend> Tree<B> {
+    /// Commits the preprocessed columns: the same steps, with the same
+    /// settings, as the library takes when it is handed columns to commit.
+    fn new(columns: Vec<Evaluation>, max_log: u32, config: PcsConfig) -> Self {
+        let twiddles = twiddles_on::<B>(max_log, config.fri_config.log_blowup_factor);
+        let columns = columns.into_iter().map(on::<B>).collect();
+        let polynomials = B::interpolate_columns(columns, &twiddles);
+        let tree = CommitmentTreeProver::new(
+            polynomials,
+            config.fri_config.log_blowup_factor,
+            &twiddles,
+            false,
+            config.lifting_log_size,
+            &BaseColumnPool::new(),
+        );
+        Self { twiddles, tree }
+    }
+}
+
+/// A model's preprocessed tree, on the backend the model was prepared for.
+enum Committed {
+    Simd(Tree<SimdBackend>),
+    #[cfg(feature = "tinygrad-backend")]
+    Tinygrad(Tree<crate::backend::TinygradBackend>),
 }
 
 impl<'a> ModelProver<'a> {
@@ -4212,6 +4244,19 @@ impl<'a> ModelProver<'a> {
         config: PcsConfig,
         threads: usize,
     ) -> Result<Self, String> {
+        Self::on_backend(model, config, threads, BackendChoice::from_environment()?)
+    }
+
+    /// [`ModelProver::with_threads`] on a given backend of the proof
+    /// library. The commitment and the proofs do not depend on it: a backend
+    /// is how they are computed, and a test holds each backend's proofs to
+    /// the SIMD backend's, byte for byte.
+    pub fn on_backend(
+        model: &'a Model,
+        config: PcsConfig,
+        threads: usize,
+        backend: BackendChoice,
+    ) -> Result<Self, String> {
         let start = Instant::now();
         check_provable(model)?;
         let tables = table_specs(model);
@@ -4222,36 +4267,42 @@ impl<'a> ModelProver<'a> {
         };
         validate_bus_entries(&tables, model.n_in() + model.n_out() + bits)?;
         let max_log = tables.iter().map(TableSpec::log_size).max().unwrap();
-        let twiddles = twiddles(max_log, config.fri_config.log_blowup_factor);
         let layout = Layout::new(model, &tables);
         let pre = Preprocessed::new(model, &tables, &layout, threads);
-        // The same steps, with the same settings, as the library takes when
-        // it is handed columns to commit.
-        let polynomials = SimdBackend::interpolate_columns(pre.evaluations(threads), &twiddles);
-        let tree = CommitmentTreeProver::new(
-            polynomials,
-            config.fri_config.log_blowup_factor,
-            &twiddles,
-            false,
-            config.lifting_log_size,
-            &BaseColumnPool::new(),
-        );
+        let columns = pre.evaluations(threads);
+        let committed = match backend {
+            BackendChoice::Simd => Committed::Simd(Tree::new(columns, max_log, config)),
+            #[cfg(feature = "tinygrad-backend")]
+            BackendChoice::Tinygrad => Committed::Tinygrad(Tree::new(columns, max_log, config)),
+        };
         Ok(Self {
             model,
             config,
             tables,
             layout,
             pre,
-            twiddles,
-            tree,
+            committed,
             threads,
             prepared_in: start.elapsed(),
         })
     }
 
+    /// The backend the model was prepared for, and is proved on.
+    pub fn backend(&self) -> BackendChoice {
+        match self.committed {
+            Committed::Simd(_) => BackendChoice::Simd,
+            #[cfg(feature = "tinygrad-backend")]
+            Committed::Tinygrad(_) => BackendChoice::Tinygrad,
+        }
+    }
+
     /// The root of the preprocessed tree: the model commitment's root.
     pub fn root(&self) -> Blake2sHash {
-        self.tree.commitment.root()
+        match &self.committed {
+            Committed::Simd(held) => held.tree.commitment.root(),
+            #[cfg(feature = "tinygrad-backend")]
+            Committed::Tinygrad(held) => held.tree.commitment.root(),
+        }
     }
 
     /// The model's tables, in the order they are committed.
@@ -4369,6 +4420,24 @@ impl<'a> ModelProver<'a> {
         alter_check: &mut dyn FnMut(usize, &CheckInputs, &mut CheckTrace),
         timings: &mut ProveTimings,
     ) -> Result<Proof, ProvingError> {
+        match &self.committed {
+            Committed::Simd(held) => self.prove_on(held, io, traces, alter_check, timings),
+            #[cfg(feature = "tinygrad-backend")]
+            Committed::Tinygrad(held) => self.prove_on(held, io, traces, alter_check, timings),
+        }
+    }
+
+    /// [`ModelProver::prove_with`] on the backend the preprocessed tree is
+    /// held by. This crate's own columns are built as they always were, in
+    /// host memory, and handed to the backend to commit.
+    fn prove_on<B: ProverBackend>(
+        &self,
+        held: &Tree<B>,
+        io: &PublicIo,
+        traces: &Traces,
+        alter_check: &mut dyn FnMut(usize, &CheckInputs, &mut CheckTrace),
+        timings: &mut ProveTimings,
+    ) -> Result<Proof, ProvingError> {
         let mut clock = Instant::now();
         // The time since the last call, which becomes the next part's start.
         let mut lap = move || {
@@ -4385,14 +4454,11 @@ impl<'a> ModelProver<'a> {
         let channel = &mut Blake2sChannel::default();
         self.config.mix_into(channel);
         let mut commitment_scheme =
-            CommitmentSchemeProver::<SimdBackend, Blake2sMerkleChannel>::new(
-                self.config,
-                &self.twiddles,
-            );
+            CommitmentSchemeProver::<B, Blake2sMerkleChannel>::new(self.config, &held.twiddles);
 
         // Tree 0: preprocessed columns, committed when the model was
         // prepared. Its root goes into the transcript here.
-        commitment_scheme.commit_tree(MaybeOwned::Borrowed(&self.tree), channel);
+        commitment_scheme.commit_tree(MaybeOwned::Borrowed(&held.tree), channel);
         timings.preprocessed = lap();
 
         mix_statement(
@@ -4421,7 +4487,7 @@ impl<'a> ModelProver<'a> {
             flat.len(),
             threads,
             |i| flat[i].len() as u64,
-            |i| evaluation(column(flat[i])),
+            |i| on::<B>(evaluation(column(flat[i]))),
         );
         let mut tree_builder = commitment_scheme.tree_builder();
         tree_builder.extend_evals(committed);
@@ -4540,12 +4606,12 @@ impl<'a> ModelProver<'a> {
         debug_assert_eq!(bus::tensor(n_ops as u32), output_tensor_id(n_ops as u32));
         channel.mix_felts(&claimed_sums);
         let mut tree_builder = commitment_scheme.tree_builder();
-        tree_builder.extend_evals(interaction);
+        tree_builder.extend_evals(interaction.into_iter().map(on::<B>).collect());
         tree_builder.commit(channel);
         timings.interaction = lap();
 
         let built = components(tables, &challenges, &claimed_sums);
-        let provers: Vec<_> = built.iter().map(|c| c.as_prover()).collect();
+        let provers: Vec<_> = built.iter().map(|c| c.as_prover::<B>()).collect();
         let stark_proof = stwo_prove(&provers, channel, commitment_scheme)?;
         timings.stark = lap();
         Ok(Proof {
@@ -17212,7 +17278,12 @@ mod tests {
         /// not all pick the same output and one of which has a tie for the
         /// largest. With two outputs the two are alike: every position is a
         /// tie, and picks output 0.
-        fn fixture(seed: u64, choices: usize, shape: [usize; 2], weight_bits: u32) -> Fixture {
+        pub(super) fn fixture(
+            seed: u64,
+            choices: usize,
+            shape: [usize; 2],
+            weight_bits: u32,
+        ) -> Fixture {
             (seed..seed + 200)
                 .map(|seed| {
                     let model = model(seed, choices, shape, weight_bits);
@@ -17893,6 +17964,226 @@ mod tests {
                 refused.contains("pick.acc has 44 elements, expected 45"),
                 "{refused}"
             );
+        }
+    }
+
+    // ---- the backends a proof is made on ----------------------------------------
+
+    #[test]
+    fn a_backend_is_chosen_by_name() {
+        assert_eq!(BackendChoice::named("simd"), Ok(BackendChoice::Simd));
+        assert_eq!(BackendChoice::Simd.name(), "simd");
+        for unknown in ["", "SIMD", "cpu", "cuda", "tinygrad "] {
+            let refused = BackendChoice::named(unknown).unwrap_err();
+            assert!(refused.contains("unknown backend"), "{refused}");
+        }
+        #[cfg(not(feature = "tinygrad-backend"))]
+        {
+            let refused = BackendChoice::named("tinygrad").unwrap_err();
+            assert!(
+                refused.contains("built without the tinygrad backend"),
+                "{refused}"
+            );
+        }
+        // A model is prepared for the backend asked for, and says which.
+        let f = standard();
+        let prepared =
+            ModelProver::on_backend(&f.model, f.commitment.config, 2, BackendChoice::Simd).unwrap();
+        assert_eq!(prepared.backend(), BackendChoice::Simd);
+        // Unasked, it is the one the environment names: the SIMD backend
+        // where it names none. This suite is also run with it naming the
+        // other, and every proof in it is then made there.
+        let named = BackendChoice::from_environment().unwrap();
+        if std::env::var(crate::backend::BACKEND_VARIABLE).is_err() {
+            assert_eq!(named, BackendChoice::Simd);
+        }
+        let prepared = ModelProver::new(&f.model, f.commitment.config).unwrap();
+        assert_eq!(prepared.backend(), named);
+    }
+
+    #[cfg(feature = "tinygrad-backend")]
+    mod backends {
+        use super::*;
+        use crate::backend::calls;
+
+        /// Models that between them have every kind of table this prover
+        /// has, the argmax's and a padded text model's among them.
+        fn fixtures() -> Vec<Fixture> {
+            let mut all = fixtures_of_every_kind();
+            all.push(argmax::fixture(1, 9, [1, 5], 12));
+            all.push(padded_attention(5, None));
+            all
+        }
+
+        fn prepared(f: &Fixture, backend: BackendChoice) -> ModelProver<'_> {
+            let prover =
+                ModelProver::on_backend(&f.model, f.commitment.config, worker_threads(), backend)
+                    .unwrap();
+            assert_eq!(prover.backend(), backend);
+            prover
+        }
+
+        #[test]
+        fn the_tinygrad_backend_is_chosen_by_name() {
+            assert_eq!(
+                BackendChoice::named("tinygrad"),
+                Ok(BackendChoice::Tinygrad)
+            );
+            assert_eq!(BackendChoice::Tinygrad.name(), "tinygrad");
+        }
+
+        #[test]
+        fn each_backend_gives_the_same_commitment_and_the_same_proof() {
+            let mut kinds = std::collections::BTreeSet::new();
+            for f in fixtures() {
+                let simd = prepared(&f, BackendChoice::Simd);
+                let tinygrad = prepared(&f, BackendChoice::Tinygrad);
+                // The commitment is the model's, whatever computes it.
+                assert_eq!(tinygrad.root(), simd.root());
+                let parameters = &f.commitment.parameters;
+                assert_eq!(
+                    tinygrad.commitment(parameters).unwrap(),
+                    simd.commitment(parameters).unwrap()
+                );
+                assert_eq!(tinygrad.commitment(parameters).unwrap(), f.commitment);
+                // And so is the proof, byte for byte.
+                let ours = tinygrad.prove(&f.io, &f.traces).unwrap().to_bytes();
+                let theirs = simd.prove(&f.io, &f.traces).unwrap().to_bytes();
+                assert!(ours == theirs, "the two backends' proofs differ");
+                let proof = Proof::from_bytes(&ours).unwrap();
+                verify(&f.commitment, &f.io, proof).unwrap();
+                // Another input, under the same prepared model.
+                if f.model.vocab().is_none() {
+                    let (io, traces) = another_input(&f, 77);
+                    let ours = tinygrad.prove(&io, &traces).unwrap().to_bytes();
+                    assert!(ours == simd.prove(&io, &traces).unwrap().to_bytes());
+                }
+                kinds.extend(f.commitment.tables.iter().map(|table| {
+                    let text = serde_json::to_value(table).unwrap();
+                    text["kind"].as_str().unwrap().to_string()
+                }));
+            }
+            // Every kind of table but those of operations these models lack.
+            for kind in [
+                "input",
+                "mac",
+                "matmul_check",
+                "rescale",
+                "argmax",
+                "add",
+                "softmax",
+                "division",
+                "dot_check",
+                "embedding",
+                "entries",
+                "activation",
+                "exponential",
+                "length",
+                "range",
+            ] {
+                assert!(
+                    kinds.contains(kind),
+                    "no model here has a {kind} table: {kinds:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn each_backend_finds_the_same_proof_of_work() {
+            // The draft parameters ask for 22 bits of work, and the SIMD
+            // backend does not search 0, 1, 2 and on: it tries the first
+            // 2^20 nonces under each value of the upper half in turn. A
+            // nonce of 2^32 or more is one that a search in plain order
+            // would not have come to first, so a backend that searched in
+            // plain order would give another proof. The test parameters'
+            // 10 bits are found at the same nonce either way, and tell
+            // nothing.
+            let config = named_parameters(PARAMETERS_UNREVIEWED_DRAFT_1).unwrap();
+            let mut telling = 0;
+            for f in fixtures().into_iter().take(6) {
+                let made = |backend| {
+                    ModelProver::on_backend(&f.model, config, worker_threads(), backend)
+                        .unwrap()
+                        .prove(&f.io, &f.traces)
+                        .unwrap()
+                };
+                let (simd, tinygrad) = (made(BackendChoice::Simd), made(BackendChoice::Tinygrad));
+                assert!(tinygrad.to_bytes() == simd.to_bytes());
+                telling += (tinygrad.stark_proof.proof_of_work >= 1 << 32) as usize;
+            }
+            assert!(
+                telling > 0,
+                "no nonce here tells one order of search from another"
+            );
+        }
+
+        #[test]
+        fn a_false_claim_is_refused_on_the_tinygrad_backend_as_on_the_other() {
+            // The same wrong columns, on each backend: the same outcome, and
+            // where a proof comes out, the same bytes.
+            let f = standard_both().into_iter().next_back().unwrap();
+            let mut traces = f.traces.clone();
+            traces.layers[0].rescale.acc[0] += m31(1);
+            let mut io = f.io.clone();
+            io.output[0] ^= 1;
+            for (io, traces) in [(&f.io, &traces), (&io, &f.traces)] {
+                let made: Vec<_> = [BackendChoice::Simd, BackendChoice::Tinygrad]
+                    .map(|backend| {
+                        prepared(&f, backend)
+                            .prove(io, traces)
+                            .map(|p| p.to_bytes())
+                    })
+                    .into_iter()
+                    .collect();
+                match (&made[0], &made[1]) {
+                    (Ok(simd), Ok(tinygrad)) => {
+                        assert!(simd == tinygrad);
+                        let proof = Proof::from_bytes(tinygrad).unwrap();
+                        assert!(verify(&f.commitment, io, proof).is_err());
+                    }
+                    (Err(_), Err(_)) => {}
+                    _ => panic!("one backend made a proof where the other refused"),
+                }
+            }
+        }
+
+        #[test]
+        fn the_tinygrad_backend_is_reached_for_every_part_of_a_proof() {
+            // Two backends that give the same proof say nothing if one of
+            // them never ran. Counts only rise, and other tests may raise
+            // them too, so each is held to having risen.
+            let f = argmax::fixture(1, 9, [1, 5], 12);
+            let before = calls::snapshot();
+            let prover = prepared(&f, BackendChoice::Tinygrad);
+            prover.prove(&f.io, &f.traces).unwrap();
+            let after = calls::snapshot();
+            let risen = |name: &str| {
+                let at =
+                    |all: &[(&str, u64)]| all.iter().find(|(known, _)| *known == name).unwrap().1;
+                at(&after) > at(&before)
+            };
+            for name in [
+                "PRECOMPUTE_TWIDDLES",
+                "INTERPOLATE_COLUMNS",
+                "EVALUATE_POLYNOMIALS",
+                "BUILD_LEAVES",
+                "BUILD_NEXT_LAYER",
+                "CONSTRAINTS",
+                "GENERATE_SECURE_POWERS",
+                "LIFT_AND_ACCUMULATE",
+                "INTERPOLATE",
+                "SPLIT_AT_MID",
+                "BARYCENTRIC_WEIGHTS",
+                "BARYCENTRIC_EVAL_AT_POINT",
+                "ACCUMULATE_NUMERATORS",
+                "COMPUTE_QUOTIENTS_AND_COMBINE",
+                "FOLD_CIRCLE_INTO_LINE",
+                "FOLD_LINE",
+                "GRIND",
+            ] {
+                assert!(risen(name), "{name} was not asked of the tinygrad backend");
+                assert!(calls::of(name) > 0);
+            }
         }
     }
 }

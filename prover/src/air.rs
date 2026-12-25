@@ -3607,34 +3607,36 @@ impl TableComponent {
         }
     }
 
+    /// The component as something the backend `B` can evaluate the
+    /// constraints of.
     #[cfg(feature = "prover")]
-    pub fn as_prover(
+    pub fn as_prover<B: crate::backend::ProverBackend>(
         &self,
-    ) -> &dyn stwo::prover::ComponentProver<stwo::prover::backend::simd::SimdBackend> {
+    ) -> &dyn stwo::prover::ComponentProver<B> {
         match self {
-            TableComponent::Input(c) => c,
-            TableComponent::Length(c) => c,
-            TableComponent::Mac(c) => c,
-            TableComponent::MatmulCheck(c) => c,
-            TableComponent::DotCheck(c) => c,
-            TableComponent::Softmax(c) => c,
-            TableComponent::Division(c) => c,
-            TableComponent::LayerNorm(c) => c,
-            TableComponent::Root(c) => c,
-            TableComponent::Exponential(c) => c,
-            TableComponent::Rescale(c) => c,
-            TableComponent::Argmax(c) => c,
-            TableComponent::Add(c) => c,
-            TableComponent::ScaledAdd(c) => c,
-            TableComponent::Product(c) => c,
-            TableComponent::Rotary(c) => c,
-            TableComponent::Embedding(c) => c,
-            TableComponent::Entries(c) => c,
-            TableComponent::MaxPool(c) => c,
-            TableComponent::Copy(c) => c,
-            TableComponent::Constant(c) => c,
-            TableComponent::Activation(c) => c,
-            TableComponent::Range(c) => c,
+            TableComponent::Input(c) => B::component_prover(c),
+            TableComponent::Length(c) => B::component_prover(c),
+            TableComponent::Mac(c) => B::component_prover(c),
+            TableComponent::MatmulCheck(c) => B::component_prover(c),
+            TableComponent::DotCheck(c) => B::component_prover(c),
+            TableComponent::Softmax(c) => B::component_prover(c),
+            TableComponent::Division(c) => B::component_prover(c),
+            TableComponent::LayerNorm(c) => B::component_prover(c),
+            TableComponent::Root(c) => B::component_prover(c),
+            TableComponent::Exponential(c) => B::component_prover(c),
+            TableComponent::Rescale(c) => B::component_prover(c),
+            TableComponent::Argmax(c) => B::component_prover(c),
+            TableComponent::Add(c) => B::component_prover(c),
+            TableComponent::ScaledAdd(c) => B::component_prover(c),
+            TableComponent::Product(c) => B::component_prover(c),
+            TableComponent::Rotary(c) => B::component_prover(c),
+            TableComponent::Embedding(c) => B::component_prover(c),
+            TableComponent::Entries(c) => B::component_prover(c),
+            TableComponent::MaxPool(c) => B::component_prover(c),
+            TableComponent::Copy(c) => B::component_prover(c),
+            TableComponent::Constant(c) => B::component_prover(c),
+            TableComponent::Activation(c) => B::component_prover(c),
+            TableComponent::Range(c) => B::component_prover(c),
         }
     }
 }

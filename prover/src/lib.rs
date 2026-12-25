@@ -10,9 +10,13 @@
 //! - [`verify`] is verification.
 //! - [`chain`] is a model proved as a chain of segments, and its verification.
 //! - `prove` is setup and proving (with the `prover` feature).
+//! - `backend` is which of the proof library's backends a proof is made on
+//!   (with the `prover` feature).
 //! - [`orientation`] holds the milestone 0 probes of the Stwo library.
 
 pub mod air;
+#[cfg(feature = "prover")]
+pub mod backend;
 pub mod chain;
 pub mod commitment;
 pub mod model;
