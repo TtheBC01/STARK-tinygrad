@@ -342,7 +342,12 @@ class Prover:
 
 
 def _prover_on(
-    backend: str | None, prover: Prover | None, model_dir: Path, *, write_kernels: bool
+    backend: str | None,
+    prover: Prover | None,
+    model_dir: Path,
+    *,
+    write_kernels: bool,
+    matmul: str | None = None,
 ) -> Prover:
     """The prover that computes on ``backend`` for the model in ``model_dir``:
     ``prover`` itself where no backend is named, and otherwise its binary on
@@ -350,7 +355,9 @@ def _prover_on(
 
     The tinygrad backend computes with the kernel pack in the model's
     directory. ``write_kernels`` says whether to write it now, which is where
-    tinygrad's code generator runs, or to ask that it is there.
+    tinygrad's code generator runs, or to ask that it is there. A pack is
+    written for the model: the prover says what its constraints are, under
+    ``matmul``, and the pack has a kernel for each.
     """
     if backend is None:
         return prover or Prover()
@@ -364,7 +371,11 @@ def _prover_on(
 
     pack = Path(model_dir) / KERNELS_DIR
     if write_kernels:
-        kernels.write_pack(pack)
+        choice = [] if matmul is None else ["--matmul", matmul]
+        result = Prover(binary)._run("symbols", str(model_dir), *choice)
+        if result.returncode != 0:
+            raise ProverError(f"reading the model's constraints failed: {result.stderr.strip()}")
+        kernels.write_pack(pack, kernels.parse_structures(result.stdout))
     elif not (pack / kernels.MANIFEST_FILE).is_file():
         raise ProverError(
             f"{model_dir} has no kernels for the tinygrad backend. Set the model up with "
@@ -400,9 +411,11 @@ def setup(
 
     ``backend`` names the backend of the proof library to compute on, as
     :class:`Prover` has it. With ``"tinygrad"``, tinygrad writes the
-    backend's kernels into ``model_dir/kernels`` first, some ten seconds'
-    work, and the prover compiles them with the system's C compiler, a few
-    seconds more; the commitment is computed with them. :func:`prove` and
+    backend's kernels into ``model_dir/kernels`` first, among them one for
+    each kind of constraint the model's tables have: some fifteen seconds'
+    work and a third of a second for each of those, and as long again for
+    the system's C compiler, which the prover runs; the commitment is
+    computed with them. :func:`prove` and
     :func:`prove_chain` with the same ``backend`` then find them there and
     need no tinygrad. The commitment is the same file whichever backend
     computes it.
@@ -420,7 +433,7 @@ def setup(
         )
     model_dir = Path(model_dir)
     description.write(model_dir)
-    prover = _prover_on(backend, prover, model_dir, write_kernels=True)
+    prover = _prover_on(backend, prover, model_dir, write_kernels=True, matmul=matmul)
     result = prover.setup(model_dir, parameters, matmul=matmul)
     if result.returncode != 0:
         raise ProverError(f"setup failed: {result.stderr.strip()}")

@@ -168,6 +168,14 @@ use crate::util::{felt, m31, pp_id};
 // its way between two tables uses all six.
 relation!(Bus, 6);
 
+impl Bus {
+    /// The relation's elements: the powers that an entry's values are
+    /// combined with, and `z`, which is taken from the sum.
+    pub fn elements(&self) -> ([SecureField; 6], SecureField) {
+        (self.0.alpha_powers, self.0.z)
+    }
+}
+
 /// Everything drawn from the transcript after the main trace is committed.
 /// There is one draw: the lookup challenges and the matmul check's challenge
 /// come from the same point.
@@ -3607,38 +3615,186 @@ impl TableComponent {
         }
     }
 
-    /// The component as something the backend `B` can evaluate the
-    /// constraints of.
+    /// The table's constraints as symbols, each on its own, with
+    /// `claimed_sum` as the table's claimed sum: what the constraint kernels
+    /// are written from, and what gives a kernel its parameters.
+    #[cfg(feature = "tinygrad-backend")]
+    pub fn recorded(&self, claimed_sum: SecureField) -> Vec<crate::symbols::Recorded> {
+        match self {
+            TableComponent::Input(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Length(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Mac(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::MatmulCheck(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::DotCheck(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Softmax(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Division(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::LayerNorm(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Root(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Exponential(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Rescale(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Argmax(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Add(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::ScaledAdd(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Product(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Rotary(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Embedding(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Entries(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::MaxPool(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Copy(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Constant(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Activation(c) => crate::symbols::record(&**c, claimed_sum),
+            TableComponent::Range(c) => crate::symbols::record(&**c, claimed_sum),
+        }
+    }
+
+    /// Holds the table's recorded constraints to the framework's own
+    /// evaluation of them at a point, and returns how many there are.
+    #[cfg(all(test, feature = "tinygrad-backend"))]
+    pub fn held_to_the_framework(&self, claimed_sum: SecureField, seed: u32) -> usize {
+        use crate::symbols::tests::held_to_the_framework;
+        match self {
+            TableComponent::Input(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Length(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Mac(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::MatmulCheck(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::DotCheck(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Softmax(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Division(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::LayerNorm(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Root(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Exponential(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Rescale(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Argmax(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Add(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::ScaledAdd(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Product(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Rotary(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Embedding(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Entries(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::MaxPool(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Copy(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Constant(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Activation(c) => held_to_the_framework(&**c, claimed_sum, seed),
+            TableComponent::Range(c) => held_to_the_framework(&**c, claimed_sum, seed),
+        }
+    }
+
+    /// The component, with the table's claimed sum, as something the
+    /// backend `B` can evaluate the constraints of.
     #[cfg(feature = "prover")]
     pub fn as_prover<B: crate::backend::ProverBackend>(
         &self,
-    ) -> &dyn stwo::prover::ComponentProver<B> {
+        claimed_sum: SecureField,
+    ) -> Box<dyn stwo::prover::ComponentProver<B> + '_> {
+        use crate::backend::Table;
         match self {
-            TableComponent::Input(c) => B::component_prover(c),
-            TableComponent::Length(c) => B::component_prover(c),
-            TableComponent::Mac(c) => B::component_prover(c),
-            TableComponent::MatmulCheck(c) => B::component_prover(c),
-            TableComponent::DotCheck(c) => B::component_prover(c),
-            TableComponent::Softmax(c) => B::component_prover(c),
-            TableComponent::Division(c) => B::component_prover(c),
-            TableComponent::LayerNorm(c) => B::component_prover(c),
-            TableComponent::Root(c) => B::component_prover(c),
-            TableComponent::Exponential(c) => B::component_prover(c),
-            TableComponent::Rescale(c) => B::component_prover(c),
-            TableComponent::Argmax(c) => B::component_prover(c),
-            TableComponent::Add(c) => B::component_prover(c),
-            TableComponent::ScaledAdd(c) => B::component_prover(c),
-            TableComponent::Product(c) => B::component_prover(c),
-            TableComponent::Rotary(c) => B::component_prover(c),
-            TableComponent::Embedding(c) => B::component_prover(c),
-            TableComponent::Entries(c) => B::component_prover(c),
-            TableComponent::MaxPool(c) => B::component_prover(c),
-            TableComponent::Copy(c) => B::component_prover(c),
-            TableComponent::Constant(c) => B::component_prover(c),
-            TableComponent::Activation(c) => B::component_prover(c),
-            TableComponent::Range(c) => B::component_prover(c),
+            TableComponent::Input(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Length(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Mac(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::MatmulCheck(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::DotCheck(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Softmax(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Division(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::LayerNorm(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Root(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Exponential(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Rescale(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Argmax(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Add(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::ScaledAdd(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Product(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Rotary(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Embedding(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Entries(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::MaxPool(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Copy(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Constant(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Activation(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
+            TableComponent::Range(c) => B::component_prover(Table {
+                component: c,
+                claimed_sum,
+            }),
         }
     }
+}
+
+/// The constraints of every table as symbols, as they are before any proof:
+/// with challenges and claimed sums that stand in for a proof's. A table's
+/// structure does not depend on them, and a constraint kernel is written
+/// from a structure.
+#[cfg(feature = "tinygrad-backend")]
+pub fn model_symbols(tables: &[TableSpec]) -> Vec<crate::symbols::Recorded> {
+    let sums = vec![SecureField::zero(); tables.len()];
+    components(tables, &Challenges::dummy(), &sums)
+        .iter()
+        .flat_map(|component| component.recorded(SecureField::zero()))
+        .collect()
 }
 
 /// Builds one component per table. The order of `tables` fixes the order of

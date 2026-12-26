@@ -21,6 +21,9 @@ fn the_pack_in_the_repository_opens_and_has_every_operation() {
     assert_eq!(pack.tinygrad(), "0.14.0");
     assert_eq!(pack.source_hash().len(), 64);
     assert!(pack.has_blake2s() && pack.has_fft() && pack.has_inner_product());
+    assert!(pack.has_secure() && pack.has_lookup());
+    // And a kernel for each constraint of the fixtures' tables.
+    assert!(pack.constraint_kernels() >= 60);
     // Opened again, it is the library built the first time.
     let again = KernelPack::open(&repository_pack(), &build_dir()).unwrap();
     assert_eq!(again.source_hash(), pack.source_hash());
@@ -31,11 +34,11 @@ fn the_pack_in_the_repository_opens_and_has_every_operation() {
 #[test]
 fn a_manifest_that_is_not_this_provers_is_refused() {
     let first = "\"function\": \"tinystark_evaluate_layer_5_0\"";
-    let cases: [(&str, &'static str, &'static str, &str); 17] = [
+    let cases: [(&str, &'static str, &'static str, &str); 28] = [
         (
             "format",
+            "tinystark-kernels/4",
             "tinystark-kernels/3",
-            "tinystark-kernels/2",
             "format",
         ),
         (
@@ -120,6 +123,76 @@ fn a_manifest_that_is_not_this_provers_is_refused() {
             "does not take what an inner product of 2^4 rows takes",
         ),
         (
+            "fold-rows",
+            "\"operation\": \"fold_line\", \"log_size\": 4",
+            "\"operation\": \"fold_line\", \"log_size\": 5",
+            "no fold of 2^5 rows",
+        ),
+        (
+            // The first fold of the pack is of a line into 16 rows.
+            "fold-alpha",
+            "{\"role\": \"alpha\", \"dtype\": \"uint32\", \"size\": 4}",
+            "{\"role\": \"alpha\", \"dtype\": \"uint32\", \"size\": 5}",
+            "does not take what a fold into 16 rows takes",
+        ),
+        (
+            // A circle's fold takes half as many twiddles as a line's.
+            "fold-kind",
+            "\"operation\": \"fold_circle_into_line\", \"log_size\": 4",
+            "\"operation\": \"fold_line\", \"log_size\": 4",
+            "does not take what a fold into 16 rows takes",
+        ),
+        (
+            // One column named twice, and one not at all.
+            "numerators-column",
+            "{\"role\": \"column_3\", \"dtype\": \"uint32\", \"size\": 16}",
+            "{\"role\": \"column_2\", \"dtype\": \"uint32\", \"size\": 16}",
+            "does not take what a sum of 16 columns' numerators takes",
+        ),
+        (
+            "quotient-constants",
+            "{\"role\": \"constants\", \"dtype\": \"uint32\", \"size\": 10}",
+            "{\"role\": \"constants\", \"dtype\": \"uint32\", \"size\": 9}",
+            "does not take what a quotient of 16 rows takes",
+        ),
+        (
+            "quotient-output",
+            "\"tinystark_combine_quotients_4\", \"arguments\": [{\"role\": \"output\", \"dtype\": \"uint32\", \"size\": 64}",
+            "\"tinystark_combine_quotients_4\", \"arguments\": [{\"role\": \"output\", \"dtype\": \"uint32\", \"size\": 32}",
+            "does not take what a quotient of 16 rows takes",
+        ),
+        (
+            "quotient-layer",
+            "\"log_size\": 4, \"function\": \"tinystark_combine_quotients_4\"",
+            "\"log_size\": 4, \"layer\": 0, \"function\": \"tinystark_combine_quotients_4\"",
+            "no quotient of 2^4 rows",
+        ),
+        (
+            "fractions-rows",
+            "\"operation\": \"lookup_fractions\", \"log_size\": 4",
+            "\"operation\": \"lookup_fractions\", \"log_size\": 5",
+            "no column of fractions of 2^5 rows",
+        ),
+        (
+            // The first kernel of fractions is of two entries.
+            "fractions-signs",
+            "{\"role\": \"signs\", \"dtype\": \"uint32\", \"size\": 2}",
+            "{\"role\": \"signs\", \"dtype\": \"uint32\", \"size\": 3}",
+            "no column of 3 entries' fractions",
+        ),
+        (
+            "sum-of-rows",
+            "\"tinystark_sum_rows_4\", \"arguments\": [{\"role\": \"output\", \"dtype\": \"uint32\", \"size\": 4}",
+            "\"tinystark_sum_rows_4\", \"arguments\": [{\"role\": \"output\", \"dtype\": \"uint32\", \"size\": 8}",
+            "does not take what a sum of 16 rows takes",
+        ),
+        (
+            "running-sum-rows",
+            "\"operation\": \"prefix_sum\", \"log_size\": 5",
+            "\"operation\": \"prefix_sum\", \"log_size\": 8",
+            "no running sum of 2^8 rows",
+        ),
+        (
             "name",
             first,
             "\"function\": \"system(\\\"true\\\")\"",
@@ -160,6 +233,112 @@ fn a_manifest_that_is_not_this_provers_is_refused() {
         false,
     );
     assert!(refusal(&dir).contains("two kernels for layer 0 of evaluate at size 2^5"));
+    // A sum of numerators for a number of columns the prover has no use
+    // for: the kernel of one column given a second.
+    let dir = changed_pack(
+        "numerators-two",
+        |text| {
+            let old = "\"tinystark_accumulate_numerators_4_1\", \"arguments\": [";
+            assert!(text.contains(old));
+            let more = "{\"role\": \"column_1\", \"dtype\": \"uint32\", \"size\": 16}, ";
+            text.replacen(old, &format!("{old}{more}"), 1)
+        },
+        same,
+        false,
+    );
+    assert!(refusal(&dir).contains("no sum of 2 columns' numerators"));
+    // A constraint's kernel, the first of the pack's, with its record
+    // changed.
+    fn first_constraint(change: impl Fn(&str) -> String) -> impl FnOnce(String) -> String {
+        move |text| {
+            let line = text
+                .lines()
+                .find(|line| line.contains("\"operation\": \"constraint\""))
+                .expect("a constraint's kernel");
+            let changed = change(line);
+            assert_ne!(changed, line);
+            text.replacen(line, &changed, 1)
+        }
+    }
+    /// A record's value for a key that is a string or a number, as text.
+    fn value_of<'a>(line: &'a str, key: &str) -> &'a str {
+        let from = line.find(key).expect("the key") + key.len();
+        let to = line[from..].find([',', '}', '"']).unwrap();
+        &line[from..from + to]
+    }
+    let takes = "does not take what a constraint's kernel takes";
+    type Change = Box<dyn Fn(&str) -> String>;
+    let cases: [(&str, Change, &str); 6] = [
+        (
+            "constraint-nameless",
+            Box::new(|line| {
+                let name = value_of(line, "\"structure\": \"");
+                line.replacen(&format!("\"structure\": \"{name}\", "), "", 1)
+            }),
+            "does not name the structure it is of",
+        ),
+        (
+            "constraint-misnamed",
+            Box::new(|line| {
+                let name = value_of(line, "\"structure\": \"");
+                line.replacen(name, &format!("{}g", &name[1..]), 1)
+            }),
+            "does not name the structure it is of",
+        ),
+        (
+            "constraint-rows",
+            Box::new(|line| line.replacen("\"log_size\": 5", "\"log_size\": 6", 1)),
+            "a constraint's kernel is of 2^5 rows",
+        ),
+        (
+            "constraint-carry",
+            Box::new(|line| {
+                let carry = "{\"role\": \"carry\", \"dtype\": \"uint32\", \"size\": 128}";
+                line.replacen(carry, &carry.replace("128", "64"), 1)
+            }),
+            takes,
+        ),
+        (
+            // Values that are not whole blocks of 32 rows.
+            "constraint-values",
+            Box::new(|line| {
+                let key = "\"role\": \"values\", \"dtype\": \"uint32\", \"size\": ";
+                let size = value_of(line, key);
+                let more = size.parse::<usize>().unwrap() + 1;
+                line.replacen(&format!("{key}{size}"), &format!("{key}{more}"), 1)
+            }),
+            takes,
+        ),
+        (
+            // The carry named as the values are: two of one, none of the
+            // other.
+            "constraint-twice",
+            Box::new(|line| line.replacen("\"role\": \"carry\"", "\"role\": \"values\"", 1)),
+            takes,
+        ),
+    ];
+    for (name, change, says) in cases {
+        let dir = changed_pack(name, first_constraint(change), same, false);
+        let refused = refusal(&dir);
+        assert!(refused.contains(says), "{name}: {refused}");
+    }
+    // Two kernels for one structure: the second constraint's record given
+    // the first's name.
+    let dir = changed_pack(
+        "constraint-two",
+        |text| {
+            let mut lines = text
+                .lines()
+                .filter(|line| line.contains("\"operation\": \"constraint\""));
+            let (first, second) = (lines.next().unwrap(), lines.next().unwrap());
+            let key = "\"structure\": \"";
+            let renamed = second.replacen(value_of(second, key), value_of(first, key), 1);
+            text.replacen(second, &renamed, 1)
+        },
+        same,
+        false,
+    );
+    assert!(refusal(&dir).contains("two kernels for the constraint"));
     // A source outside the pack's directory, by any spelling.
     for (name, file) in [
         ("up", "../kernels.c"),

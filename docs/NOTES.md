@@ -2804,6 +2804,141 @@ and the mask narrowed, with a dozen shuffles for eight values.
 About this machine: sixteen threads that each first write a different 128 bytes of the same
 pages of new memory are several times slower than sixteen that each write their own pages.
 
+## The tinygrad backend, step 5
+
+On 2026-12-25, [step 5](TINYGRAD_BACKEND.md#step-5-built-fris-quotients-and-folds). About Stwo
+2.3.0's SIMD backend, read and then held to by tests:
+
+- **The results of FRI's quotients and folds are always below `P`.** Each ends in a sum or a
+  difference of products of the extension field. A product's coordinates are sums and
+  differences of products of the base field, which are below `P`; a difference is `P` only for
+  `P` less zero and a sum only for `P` and `P`, and neither can be had from values below `P`. A
+  fold's first half, `v0 + v1`, is held as `P` where both are, and adding a value below `P` to
+  it gives that value. So for these operations there is one right answer, where step 4's had
+  to copy where a zero is held as `P`.
+- **`fold_line` with a step of `s`** is `s` folds of a pair each, the challenge squared from one
+  to the next, with the line's twiddles of layer 0, then 1, and so on. It is done by vectors
+  only where `2^4` values or more are left; shorter lines go to the CPU backend's code.
+- **`fold_circle_into_line` takes the first of the circle domain's line twiddles** and makes
+  each pair's from them as the FFT's layer 0 does: a pair `(x, y)` gives `y, -y, -x, x`. It runs
+  on one thread, where the line's fold runs on all.
+- **`accumulate_numerators` reads a column's first `2^(log_size - log_blowup)` values**: in
+  bit-reversed order the first coset is a domain's first rows. For a sample point it gives the
+  sum over its columns of `c v - b`, with `(a, b, c)` from `quotient_constants`, and the sum of
+  the `a` beside it.
+- **`compute_quotients_and_combine`** adds, at each row of the lifting domain's first coset,
+  each point's `(numerators - first y) / denominator`, with the denominator
+  `(prx - x) piy - (pry - y) pix` for the point `(prx + pix u, pry + piy u)` and the row's point
+  `(x, y)`. It then interpolates each coordinate there and evaluates it on the whole domain.
+- **Numerators shorter than the quotient are lifted as a Merkle tree's short columns are**: row
+  `r` reads `((r >> (ratio + 1)) << 1) | (r & 1)`. The SIMD backend does it by shuffles of a
+  vector, `to_lifted_simd`; the tests hold the two to each other down to numerators of two rows.
+- **A line of `2^n` values is on `Coset::half_odds(n)`**, whose twiddles are in the tree of a
+  circle domain of `2^(n + 1)`. `LineDomain` has no `==`; its cosets have.
+
+About tinygrad 0.14.0, writing these kernels as C:
+
+- **An output of four coordinates by rows, with the coordinates written out**, is one loop over
+  the rows with four stores, each to its own quarter of the buffer.
+- **It gathers the constants of `2P - x` terms into one, and negates the terms**, in unsigned 64
+  bits. A partial sum may then wrap, and the whole is still right modulo `2^64`, which is all
+  the fold that follows needs. No comparison is of such a sum.
+- **A circle's fold keeps a loop of four inside its loop**, and chooses a pair's twiddle by
+  comparing the inner index. gcc does not make vectors of it.
+
+## The tinygrad backend, step 6
+
+On 2026-12-25, [step 6](TINYGRAD_BACKEND.md#step-6-built-the-constraints). About Stwo 2.3.0's
+constraint framework, read and then held to by tests:
+
+- **A table's constraints are whatever its code does to a row type.** `EvalAtRow` asks for two
+  types, `F` and `EF`, with a list of operators, and for five methods. A type that records the
+  operators is as good a row as a packed field element. The framework has such a type of its
+  own, `ExprEvaluator`, which names a relation's elements as formal parameters; the prover's
+  own is used here, so that every constant a table puts in is a parameter and a proof's values
+  are read off by the same code that recorded the structure.
+- **The lookup argument's constraints are made by a macro that is private to the framework**,
+  `logup_proxy!`: the entries' fractions are added up batch by batch, each batch but the last
+  is a column of running sums across the row, and the last is the running sum down the rows,
+  read at the row and at the row before, shifted by the claimed sum over the number of rows.
+  It is written again in the recorder, and held to the framework's point evaluator.
+- **`add_to_relation` has a default body that is right for any row type**: the entry's
+  multiplicity over `relation.combine(values)`. A row type that replaces it cannot read the
+  entry, whose fields are private.
+- **A component's claimed sum and its table's code are not to be had from a component.** The
+  table's code is, through `Deref`. The sum has no way out, so the prover passes it beside.
+- **The framework's SIMD code falls back to its CPU code below 2^5 rows of a table**, and gives
+  the same values. The kernels take a table of any size whose constraints are evaluated on 32
+  rows or more.
+- **The inverse of a table's vanishing polynomial is one value on each coset of the table's
+  domain**, in bit-reversed order of the cosets, and a row's coset is its index over the
+  table's size.
+- **`accum.random_coeff_powers` is reversed before it is used**: the first constraint has the
+  highest power.
+- **The proof library asks for the tables' constraints one after another on the thread that
+  makes the proof**, which is what lets a test count its own proof's tables.
+
+About tinygrad 0.14.0:
+
+- **A constant column is a kernel.** `Tensor.full` in the middle of a program made the
+  scheduler cut it into as many kernels as there were constants. Numbers kept out of tensors
+  until they meet a column are folded as they should be.
+- **It writes a kernel of 500 operations in the extension field in 5 seconds**, and gcc takes
+  as long over it at `-O2`: a function of 3,500 lines. Without vectors gcc is no faster.
+- **The simplifier's fault of step 4 is met by a negative that is then added.** `P - x` plus
+  `y`, compared with `P` to bring the sum below it, is rewritten as `y - x` compared with zero,
+  which is always true of unsigned numbers. A difference made with `where`, as the kernels'
+  subtraction is, is not rewritten that way. The constraint program keeps a negative as what it
+  is the negative of and never writes `P - x` into a sum.
+
+## The tinygrad backend, step 7
+
+On 2026-12-25, [step 7](TINYGRAD_BACKEND.md#step-7-built-the-lookup-columns). About Stwo
+2.3.0's constraint framework, read and then held to by tests:
+
+- **`LogupTraceGenerator` makes a column from a numerator and a denominator at each row**: it
+  inverts the denominators together, multiplies, and adds the column before. The last column is
+  summed over its rows for the claimed sum, each row has the claimed sum over the number of
+  rows taken from it, and the column is replaced by its inclusive prefix sum.
+- **The prefix sum is in the table's own order**, the canonic coset's, and the column is stored
+  in the bit-reversed order of a circle domain: row `r` is at
+  `bit_reverse(coset_index_to_circle_domain_index(r))`. The SIMD backend does it by sweeps up
+  and down the column in place; the plain version beside it says what the result is.
+- **What the generator writes is below `P`**, and a table's lookup columns are interpolated
+  before anything is hashed, so a kernel need only be right modulo `P`.
+- **It makes no column for a table of fewer than 2^4 rows, and none for a table with no
+  entry**: both stop the process. The prover has neither.
+- **A relation's elements are a field of a struct that the `relation!` macro makes private**
+  to the module that calls it. The prover's `Bus` now has a method that gives them.
+- **The inverse of a value of the extension field** is the framework's own in two steps:
+  `(a + bu)(a - bu) = a^2 - (2 + i) b^2`, a value `x + yi`, whose inverse is its conjugate over
+  `x^2 + y^2`.
+
+About tinygrad 0.14.0:
+
+- **`cumsum` over 32 rows is one loop**, each row a sum of the rows up to it picked out by
+  comparisons of the two indices. Over many rows it would be a row's work for every row.
+
+## The tinygrad backend, a reading on the card
+
+On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),
+taken by a probe outside the repository. About tinygrad 0.14.0's CUDA device, as it was found:
+
+- **It compiles with NVRTC, to PTX**, and loads with `cuModuleLoadData`. `nvcc` is not run.
+- **A kernel's launch sizes are part of what tinygrad decides**: a grid and a block, in the
+  program's description, beside its source. A loader has to be given them; the CPU's kernels
+  have none.
+- **A copy to the card through tinygrad goes by way of pinned memory it allocates for the
+  copy**, a second copy in host memory. The probe calls the driver's copy itself, from the
+  memory the values are in.
+- **Allocating pinned memory is slow**, 0.67 seconds for a gigabyte; pinning memory already
+  held is 29 ms for the same.
+- **The pack's inner product is two kernels on the card** for a column of 2^16 rows, and one
+  for 2^12: tinygrad sums in two stages there. The pack's exporter refuses a program that is
+  not one kernel, so a device's pack would need the sum written in two.
+- **Unsigned 32-bit arithmetic that wraps is rendered as it is on the CPU**: `x - P` as
+  `x + 2147483649u`. The card's results are the CPU's.
+
 ## Discrepancies with DESIGN.md
 
 - **`proof.bin` is not "the library's serialized proof".** Stwo provides serde derives and no format. A serde format crate is needed. `serde_json` is used for the round-trip test and will be needed for `model.json` and `commitment.json` anyway. See DECISIONS.md; the choice for `proof.bin` is open.

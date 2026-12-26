@@ -54,7 +54,8 @@ fn the_backend_has_the_kernels_it_is_given_or_the_environments_and_says_when_it_
     assert!(refused.contains("single row"), "{refused}");
     assert!(TinygradBackend::kernels().is_none());
 
-    // Nor is one that lacks a layer of the FFT, or an inner product.
+    // Nor is one that lacks a layer of the FFT, an inner product, or a kernel
+    // of FRI's quotients and folds.
     for (name, function, says) in [
         (
             "backend-layerless",
@@ -70,6 +71,41 @@ fn the_backend_has_the_kernels_it_is_given_or_the_environments_and_says_when_it_
             "backend-sumless",
             "\"tinystark_inner_product_4\"",
             "not every inner product",
+        ),
+        (
+            "backend-numeratorless",
+            "\"tinystark_accumulate_numerators_12_4\"",
+            "not every kernel of FRI's quotients and folds",
+        ),
+        (
+            "backend-quotientless",
+            "\"tinystark_combine_quotients_8\"",
+            "not every kernel of FRI's quotients and folds",
+        ),
+        (
+            "backend-foldless",
+            "\"tinystark_fold_line_4\"",
+            "not every kernel of FRI's quotients and folds",
+        ),
+        (
+            "backend-circleless",
+            "\"tinystark_fold_circle_into_line_8\"",
+            "not every kernel of FRI's quotients and folds",
+        ),
+        (
+            "backend-fractionless",
+            "\"tinystark_lookup_fractions_8_1\"",
+            "not every kernel of the lookup argument's columns",
+        ),
+        (
+            "backend-sumless-rows",
+            "\"tinystark_sum_rows_12\"",
+            "not every kernel of the lookup argument's columns",
+        ),
+        (
+            "backend-runningless",
+            "\"tinystark_prefix_sum_4\"",
+            "not every kernel of the lookup argument's columns",
         ),
     ] {
         let lacking = changed_pack(

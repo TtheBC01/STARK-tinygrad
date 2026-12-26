@@ -3237,15 +3237,17 @@ fn extension_evaluations(values: &[SecureField]) -> Vec<Evaluation> {
 // LogUp trace generation
 // ---------------------------------------------------------------------------
 
-/// A bus entry's multiplicity.
-enum Num {
+/// A bus entry's multiplicity: one at every row, a stored column's value,
+/// or its negative.
+pub enum Num {
     One,
     Col(BaseColumn),
     NegCol(BaseColumn),
 }
 
-/// One element of a bus tuple.
-enum Val {
+/// One element of a bus tuple: the same at every row, or a stored column's
+/// value.
+pub enum Val {
     Const(M31),
     Col(BaseColumn),
 }
@@ -3265,9 +3267,9 @@ const MAX_TUPLE: usize = 6;
 
 /// One bus entry of a table: what the constraints declare with
 /// `add_to_relation`, over stored columns. The first value is the id.
-struct Entry {
-    num: Num,
-    values: Vec<Val>,
+pub struct Entry {
+    pub num: Num,
+    pub values: Vec<Val>,
 }
 
 impl Entry {
@@ -3329,7 +3331,7 @@ fn emit(multiplicity: &[M31]) -> Num {
 /// The interaction columns for a table's entries, batched two to a column in
 /// declaration order. This is the trace-side twin of `finalize_logup_in_pairs`
 /// (and of `finalize_logup` when there is a single entry).
-fn logup_in_pairs(
+pub(crate) fn logup_in_pairs(
     log_size: u32,
     entries: &[Entry],
     relation: &Bus,
@@ -4553,6 +4555,10 @@ impl<'a> ModelProver<'a> {
         // first and the LogUp columns after, which is the order the
         // constraints ask for them. Each table's columns are computed on
         // their own and committed in table order.
+        // The tables are shared out between the threads, and a backend that
+        // has threads of its own for one table is told how many are left
+        // over for each.
+        let within_a_table = (threads / tables.len().max(1)).max(1);
         let per_table: Vec<(Vec<Evaluation>, SecureField)> = in_order(
             tables.len(),
             threads,
@@ -4597,7 +4603,8 @@ impl<'a> ModelProver<'a> {
                     columns.extend(extension_evaluations(sum));
                 }
                 let entries = bus_entries(spec, &pre.tables[i], &main[i], running_sum.as_deref());
-                let (logup, sum) = logup_in_pairs(spec.log_size(), &entries, relation);
+                let (logup, sum) =
+                    B::lookup_columns(spec.log_size(), &entries, relation, within_a_table);
                 columns.extend(logup);
                 (columns, sum)
             },
@@ -4616,7 +4623,13 @@ impl<'a> ModelProver<'a> {
         timings.interaction = lap();
 
         let built = components(tables, &challenges, &claimed_sums);
-        let provers: Vec<_> = built.iter().map(|c| c.as_prover::<B>()).collect();
+        let provers: Vec<_> = built
+            .iter()
+            .zip(&claimed_sums)
+            .map(|(component, &sum)| component.as_prover::<B>(sum))
+            .collect();
+        let provers: Vec<&dyn stwo::prover::ComponentProver<B>> =
+            provers.iter().map(|prover| &**prover).collect();
         let stark_proof = stwo_prove(&provers, channel, commitment_scheme)?;
         timings.stark = lap();
         Ok(Proof {
@@ -18009,6 +18022,7 @@ mod tests {
     #[cfg(feature = "tinygrad-backend")]
     mod backends {
         use super::*;
+        use crate::air::model_symbols;
         use crate::backend::{calls, TinygradBackend};
 
         /// Models that between them have every kind of table this prover
@@ -18038,6 +18052,156 @@ mod tests {
                 Ok(BackendChoice::Tinygrad)
             );
             assert_eq!(BackendChoice::Tinygrad.name(), "tinygrad");
+        }
+
+        /// The constraints of every table of the fixtures, as the file of
+        /// structures a pack's constraint kernels are written from.
+        fn fixtures_structures() -> String {
+            let mut recorded = Vec::new();
+            for f in fixtures() {
+                let prover = prepared(&f, BackendChoice::Simd);
+                recorded.extend(model_symbols(prover.tables()));
+            }
+            // And of a table that no model has, whose constraints use every
+            // operation: the models' own leave some out.
+            recorded.extend(crate::symbols::tests::every_operation());
+            crate::symbols::structures_file(&recorded)
+        }
+
+        #[test]
+        fn the_tinygrad_backend_makes_lookup_columns_with_its_kernels() {
+            // And for the lookup argument: the pack counts the rows of
+            // entries' fractions its kernels make, the rows they sum, and
+            // the rows of a running sum. A table's lookup columns are made
+            // when a proof is, one sum and one running sum for a table.
+            let f = argmax::fixture(1, 9, [1, 5], 12);
+            TinygradBackend::use_test_kernels();
+            let pack = TinygradBackend::kernels().unwrap();
+            let prover = prepared(&f, BackendChoice::Tinygrad);
+            let before = pack.lookup_rows();
+            prover.prove(&f.io, &f.traces).unwrap();
+            let proved = pack.lookup_rows();
+            let rows: u64 = prover
+                .tables()
+                .iter()
+                .map(|table| 1u64 << table.log_size())
+                .sum();
+            assert!(proved.0 >= before.0 + rows, "the entries' fractions");
+            assert!(proved.1 >= before.1 + rows, "each table's sum");
+            assert!(proved.2 >= before.2 + rows, "each table's running sum");
+        }
+
+        #[test]
+        fn the_tinygrad_backend_evaluates_constraints_with_its_kernels() {
+            // The same proof says nothing of what evaluated the
+            // constraints. The backend counts the tables it evaluated with
+            // kernels and those it left to the SIMD backend, on the thread
+            // that makes the proof, and the pack counts the rows. The
+            // repository's pack has a kernel for every constraint of these
+            // models, and every table of theirs has rows enough: none is
+            // left.
+            TinygradBackend::use_test_kernels();
+            let pack = TinygradBackend::kernels().unwrap();
+            let mut tables = 0;
+            for f in fixtures() {
+                let prover = prepared(&f, BackendChoice::Tinygrad);
+                let rows = pack.constraint_rows();
+                let before = TinygradBackend::constraint_tables();
+                prover.prove(&f.io, &f.traces).unwrap();
+                let after = TinygradBackend::constraint_tables();
+                let asked = prover.tables().len() as u64;
+                assert_eq!((after.0 - before.0, after.1 - before.1), (asked, 0));
+                // A table's every constraint, on 32 rows at the least.
+                let least: usize = model_symbols(prover.tables()).len() * 32;
+                assert!(pack.constraint_rows() >= rows + least as u64);
+                tables += asked;
+            }
+            assert!(tables > 100, "{tables} tables");
+        }
+
+        #[test]
+        fn a_constraints_structure_is_the_same_whatever_the_challenges_and_the_sums() {
+            // A kernel is written at setup, from constraints recorded with
+            // challenges and claimed sums that stand in for a proof's. It
+            // serves a proof only if the structure recorded then is the
+            // same: the same operations on the same columns, with as many
+            // constants, whose values alone differ.
+            let channel = &mut Blake2sChannel::default();
+            channel.mix_u32s(&[1, 2, 3]);
+            for f in fixtures() {
+                let prover = prepared(&f, BackendChoice::Simd);
+                let tables = prover.tables();
+                let zeros = vec![SecureField::zero(); tables.len()];
+                let drawn = Challenges::draw(channel);
+                let sums = channel.draw_secure_felts(tables.len());
+                let before = components(tables, &Challenges::dummy(), &zeros);
+                let proving = components(tables, &drawn, &sums);
+                let mut differ = 0;
+                for ((before, proving), &sum) in before.iter().zip(&proving).zip(&sums) {
+                    let was = before.recorded(SecureField::zero());
+                    let now = proving.recorded(sum);
+                    assert_eq!(now.len(), proving.as_component().n_constraints());
+                    assert_eq!(was.len(), now.len());
+                    for (was, now) in was.iter().zip(&now) {
+                        assert_eq!(was.hash, now.hash);
+                        assert!(was.structure == now.structure);
+                        assert_eq!(was.values, now.values);
+                        assert_eq!(was.base.len(), now.base.len());
+                        assert_eq!(was.secure.len(), now.secure.len());
+                        differ += usize::from(was.secure != now.secure);
+                    }
+                }
+                // The lookup challenges are among every table's constants.
+                assert!(differ >= tables.len(), "{differ} of {}", tables.len());
+            }
+        }
+
+        #[test]
+        fn every_tables_recorded_constraints_are_the_frameworks_at_a_point() {
+            // The kernels are written from what the recorder gives. Here
+            // that is held to the constraint framework itself, with no
+            // kernel between: each table's structures, worked through with
+            // the proof library's field types on values at a point, against
+            // the framework's own evaluation of the table on those values.
+            let channel = &mut Blake2sChannel::default();
+            channel.mix_u32s(&[4, 5, 6]);
+            let (mut tables, mut constraints) = (0u32, 0);
+            for f in fixtures() {
+                let prover = prepared(&f, BackendChoice::Simd);
+                let specs = prover.tables();
+                let challenges = Challenges::draw(channel);
+                let sums = channel.draw_secure_felts(specs.len());
+                for (component, &sum) in components(specs, &challenges, &sums).iter().zip(&sums) {
+                    constraints += component.held_to_the_framework(sum, tables);
+                    tables += 1;
+                }
+            }
+            assert!(tables > 100 && constraints > 400, "{tables}, {constraints}");
+        }
+
+        #[test]
+        fn the_repositorys_pack_is_written_for_the_fixtures_constraints() {
+            // The pack in the repository has a constraint kernel for every
+            // table of these models, and for a table of every operation,
+            // written from this file. A change to a
+            // table's constraints changes its structure: then
+            // `TINYSTARK_WRITE_CONSTRAINTS=1 cargo test --features
+            // tinygrad-backend --lib fixtures_constraints` writes the file
+            // again, and `python -m tinystark kernels prover/tests/data/kernels
+            // --constraints prover/tests/data/kernels/constraints.json` the
+            // pack.
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/kernels/constraints.json");
+            let now = fixtures_structures();
+            if std::env::var_os("TINYSTARK_WRITE_CONSTRAINTS").is_some() {
+                std::fs::write(&path, &now).unwrap();
+            }
+            let kept = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                kept == now,
+                "the fixtures' constraints are not the ones in {}",
+                path.display()
+            );
         }
 
         #[test]
@@ -18201,6 +18365,24 @@ mod tests {
                 pack.inner_product_rows() > summed,
                 "a proof's columns at a point"
             );
+        }
+
+        #[test]
+        fn the_tinygrad_backend_makes_quotients_and_folds_with_its_kernels() {
+            // The same for FRI: the pack counts the rows its folds write,
+            // the rows of columns it sums into numerators, and the rows of
+            // sample points' terms it adds into a quotient. None is done
+            // until a proof is made.
+            let f = argmax::fixture(1, 9, [1, 5], 12);
+            TinygradBackend::use_test_kernels();
+            let pack = TinygradBackend::kernels().unwrap();
+            let prover = prepared(&f, BackendChoice::Tinygrad);
+            let before = pack.secure_rows();
+            prover.prove(&f.io, &f.traces).unwrap();
+            let proved = pack.secure_rows();
+            assert!(proved.0 > before.0, "a proof's layers of FRI, folded");
+            assert!(proved.1 > before.1, "a proof's numerators, summed");
+            assert!(proved.2 > before.2, "a proof's quotient, combined");
         }
 
         #[test]

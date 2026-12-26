@@ -30,9 +30,21 @@
 //! - `kernels/sum.rs`: the inner product of a column with weights in the
 //!   extension field, which is the proof library's evaluation of a column
 //!   at a point outside its domain.
+//! - `kernels/secure.rs`: FRI's quotients and folds, on columns of the
+//!   extension field: the numerators of a sample point, the quotient at
+//!   every row, and the fold of a line and of a circle.
+//! - `kernels/lookup.rs`: the lookup argument's columns: the fractions of a
+//!   table's entries, their sum over the rows, and the last column's
+//!   running sum.
+//! - `kernels/constraints.rs`: a table's constraints, each by the kernel of
+//!   its structure. These are a model's own: a pack has them for the model
+//!   it was written for.
 
 mod blake2s;
+mod constraints;
 mod fft;
+mod lookup;
+mod secure;
 mod sum;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,16 +56,27 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use serde::Deserialize;
 use stwo::core::vcs::blake2_hash::Blake2sHasher;
 
+pub use constraints::{Constraint, ConstraintValue, CONSTRAINT_LOG_ROWS};
 pub use fft::{Direction, Evaluation, Interpolation, BLOCK_LOG_SIZE, MIN_FFT_LOG_SIZE};
+pub use lookup::{LookupEntry, LookupValue, Multiplicity, LOOKUP_ELEMENTS, LOOKUP_TUPLE};
+pub use secure::{Fold, QuotientTerm, MIN_SECURE_LOG_ROWS, QUOTIENT_CONSTANTS};
 pub use sum::{MAX_INNER_PRODUCT_LOG_ROWS, MIN_INNER_PRODUCT_LOG_ROWS};
 
 /// The pack format this prover reads.
-pub const FORMAT: &str = "tinystark-kernels/3";
+pub const FORMAT: &str = "tinystark-kernels/4";
 const MANIFEST_FILE: &str = "kernels.json";
 const EVALUATE_LAYER: &str = "evaluate_layer";
 const INTERPOLATE_LAYER: &str = "interpolate_layer";
 const SCALE: &str = "scale";
 const INNER_PRODUCT: &str = "inner_product";
+const ACCUMULATE_NUMERATORS: &str = "accumulate_numerators";
+const COMBINE_QUOTIENTS: &str = "combine_quotients";
+const FOLD_LINE: &str = "fold_line";
+const FOLD_CIRCLE_INTO_LINE: &str = "fold_circle_into_line";
+const CONSTRAINT: &str = "constraint";
+const LOOKUP_FRACTIONS: &str = "lookup_fractions";
+const SUM_ROWS: &str = "sum_rows";
+const PREFIX_SUM: &str = "prefix_sum";
 const BLAKE2S_COMPRESS: &str = "blake2s_compress";
 
 /// The environment variable that names the C compiler. Unset, it is `cc`.
@@ -93,6 +116,9 @@ struct KernelJson {
     /// Absent for an operation that has no layers.
     #[serde(default)]
     layer: Option<u32>,
+    /// For a constraint's kernel, the name of the structure it is of.
+    #[serde(default)]
+    structure: Option<String>,
     function: String,
     arguments: Vec<ArgumentJson>,
 }
@@ -330,6 +356,19 @@ enum Wanted {
     Layer(Direction, u32, u32),
     Scale(u32),
     InnerProduct(u32),
+    Fold(Fold, u32, Vec<u8>),
+    Numerators(u32, usize, Vec<u8>),
+    Quotient(u32, Vec<u8>),
+    Fractions(u32, usize, Vec<u8>),
+    SumRows(u32, Vec<u8>),
+    PrefixSum(u32, Vec<u8>),
+    Constraint {
+        structure: String,
+        values: usize,
+        base: usize,
+        secure: usize,
+        order: Vec<u8>,
+    },
 }
 
 /// An open kernel pack.
@@ -351,6 +390,29 @@ pub struct KernelPack {
     inner_products: BTreeMap<u32, sum::InnerProduct>,
     /// How many rows this pack's inner products have summed.
     summed: AtomicU64,
+    /// FRI's folds by which and by the rows a call writes, as a power of
+    /// two.
+    folds: BTreeMap<(Fold, u32), secure::Ordered>,
+    /// The sums of numerators by a call's rows, as a power of two, and
+    /// columns.
+    numerators: BTreeMap<(u32, usize), secure::Ordered>,
+    /// The quotient by a call's rows, as a power of two.
+    quotients: BTreeMap<u32, secure::Ordered>,
+    /// How much these have done: see [`KernelPack::secure_rows`].
+    secure_rows: [AtomicU64; 3],
+    /// The lookup argument's fractions by a call's rows, as a power of
+    /// two, and entries.
+    fractions: BTreeMap<(u32, usize), secure::Ordered>,
+    /// The sum over rows by a call's rows, as a power of two.
+    sums_of_rows: BTreeMap<u32, secure::Ordered>,
+    /// The running sum by a call's rows, as a power of two.
+    prefix_sums: BTreeMap<u32, secure::Ordered>,
+    /// How much these have done: see [`KernelPack::lookup_rows`].
+    lookup_rows: [AtomicU64; 3],
+    /// The constraints' kernels, by their structures' names.
+    constraints: BTreeMap<String, constraints::ConstraintKernel>,
+    /// How many rows of constraints these have evaluated.
+    constraint_rows: AtomicU64,
     tinygrad: String,
     source_hash: String,
     // Dropped last: the functions above are the library's.
@@ -429,6 +491,14 @@ impl KernelPack {
                 INTERPOLATE_LAYER => fft::layer_of(kernel, Direction::Interpolate)?,
                 SCALE => fft::scale_of(kernel)?,
                 INNER_PRODUCT => sum::inner_product_of(kernel)?,
+                ACCUMULATE_NUMERATORS => secure::numerators_of(kernel)?,
+                COMBINE_QUOTIENTS => secure::quotient_of(kernel)?,
+                FOLD_LINE => secure::fold_of(kernel, Fold::Line)?,
+                FOLD_CIRCLE_INTO_LINE => secure::fold_of(kernel, Fold::CircleIntoLine)?,
+                CONSTRAINT => constraints::constraint_of(kernel)?,
+                LOOKUP_FRACTIONS => lookup::fractions_of(kernel)?,
+                SUM_ROWS => lookup::sum_of(kernel)?,
+                PREFIX_SUM => lookup::prefix_of(kernel)?,
                 other => {
                     return Err(format!(
                         "this prover has no operation {other:?}, which {name} is for"
@@ -451,6 +521,16 @@ impl KernelPack {
             transformed: [AtomicU64::new(0), AtomicU64::new(0)],
             inner_products: BTreeMap::new(),
             summed: AtomicU64::new(0),
+            folds: BTreeMap::new(),
+            numerators: BTreeMap::new(),
+            quotients: BTreeMap::new(),
+            secure_rows: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            fractions: BTreeMap::new(),
+            sums_of_rows: BTreeMap::new(),
+            prefix_sums: BTreeMap::new(),
+            lookup_rows: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            constraints: BTreeMap::new(),
+            constraint_rows: AtomicU64::new(0),
             tinygrad: manifest.tinygrad,
             source_hash: hash,
             _library: library,
@@ -484,6 +564,43 @@ impl KernelPack {
                     let function =
                         unsafe { std::mem::transmute::<*mut c_void, sum::InnerProduct>(address) };
                     pack.inner_products.insert(log_rows, function);
+                }
+                // These three keep the address, and choose the function's
+                // type by how many buffers the manifest said it reads.
+                Wanted::Fold(kind, log_rows, order) => {
+                    pack.folds
+                        .insert((kind, log_rows), secure::Ordered::new(address, order));
+                }
+                Wanted::Numerators(log_rows, columns, order) => {
+                    pack.numerators
+                        .insert((log_rows, columns), secure::Ordered::new(address, order));
+                }
+                Wanted::Quotient(log_rows, order) => {
+                    pack.quotients
+                        .insert(log_rows, secure::Ordered::new(address, order));
+                }
+                Wanted::Fractions(log_rows, entries, order) => {
+                    pack.fractions
+                        .insert((log_rows, entries), secure::Ordered::new(address, order));
+                }
+                Wanted::SumRows(log_rows, order) => {
+                    pack.sums_of_rows
+                        .insert(log_rows, secure::Ordered::new(address, order));
+                }
+                Wanted::PrefixSum(log_rows, order) => {
+                    pack.prefix_sums
+                        .insert(log_rows, secure::Ordered::new(address, order));
+                }
+                Wanted::Constraint {
+                    structure,
+                    values,
+                    base,
+                    secure,
+                    order,
+                } => {
+                    let kernel =
+                        constraints::ConstraintKernel::new(address, values, base, secure, order);
+                    pack.constraints.insert(structure, kernel);
                 }
             }
         }

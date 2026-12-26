@@ -28,13 +28,25 @@ The operations so far, for the CPU:
 - ``inner_product``: the sum of a column's values each times a weight in the
   extension field, which is how the proof library evaluates a column at a
   point outside its domain.
+- ``accumulate_numerators`` and ``combine_quotients``: FRI's quotients. The
+  first is the sum of a few columns each times a value of the extension
+  field; the second is one sample point's term of the quotient, with the
+  inverse of its denominator, at every row.
+- ``fold_line`` and ``fold_circle_into_line``: FRI's folds, each pair of
+  values of the extension field to one.
+- ``lookup_fractions``, ``sum_rows`` and ``prefix_sum``: the lookup
+  argument's columns, which are running sums of fractions.
+- ``constraint``: one constraint of a table, at each row, times its
+  coefficient.
 
-None depends on a model's sizes. A kernel is for one size, and the prover
-does a column of any size with the kernels of a few: it hashes rows a block
-at a time, and takes a large column through the FFT 2^14 values at a time.
-So every pack has the same kernels.
+None but the last depends on a model. A kernel is for one size, and the
+prover does a column of any size with the kernels of a few: it hashes rows a
+block at a time, takes a large column through the FFT 2^14 values at a time,
+and folds and sums 2^12 rows at a time. So every pack has those kernels the
+same. A constraint's kernel is for the shape of a constraint, which the
+prover names: a pack has one for each shape its model's tables have.
 
-    python -m tinystark kernels <pack dir>
+    python -m tinystark kernels <pack dir> [--constraints <file>]
 """
 
 from __future__ import annotations
@@ -49,7 +61,7 @@ from pathlib import Path
 
 from tinygrad import Tensor, dtypes
 
-FORMAT = "tinystark-kernels/3"
+FORMAT = "tinystark-kernels/4"
 SOURCE_FILE = "kernels.c"
 MANIFEST_FILE = "kernels.json"
 
@@ -60,7 +72,19 @@ EVALUATE_LAYER = "evaluate_layer"
 INTERPOLATE_LAYER = "interpolate_layer"
 SCALE = "scale"
 INNER_PRODUCT = "inner_product"
+ACCUMULATE_NUMERATORS = "accumulate_numerators"
+COMBINE_QUOTIENTS = "combine_quotients"
+FOLD_LINE = "fold_line"
+FOLD_CIRCLE_INTO_LINE = "fold_circle_into_line"
+CONSTRAINT = "constraint"
+LOOKUP_FRACTIONS = "lookup_fractions"
+SUM_ROWS = "sum_rows"
+PREFIX_SUM = "prefix_sum"
 BLAKE2S_COMPRESS = "blake2s_compress"
+
+# The format of a file of constraints' structures, which the prover writes
+# for a model: ``tinystark-prover symbols``.
+STRUCTURES_FORMAT = "tinystark-constraints/1"
 
 # The sizes a pack has the FFT's layers for, as powers of two. 2^5 is the
 # smallest column the proof library's SIMD backend uses its FFT for; the
@@ -75,6 +99,38 @@ FFT_LOG_SIZES = tuple(range(5, 15))
 # of more than 2^12 rows is summed 2^12 at a time, each sum carried into the
 # next.
 INNER_PRODUCT_LOG_ROWS = tuple(range(4, 13))
+
+# The numbers of rows a pack has the quotients' and the folds' kernels for,
+# as powers of two: for a fold, the rows it writes. The proof library's SIMD
+# backend does these only from 2^4 rows up, and the prover leaves the
+# smaller ones to it. A column is done in blocks of the largest of these
+# that fits it: 2^12 rows of the extension field are 64 kB.
+SECURE_LOG_ROWS = (4, 8, 12)
+
+# How many columns a kernel of ``accumulate_numerators`` adds in at once.
+# The prover takes a sample point's columns sixteen at a time, then four,
+# then one.
+NUMERATOR_COLUMNS = (16, 4, 1)
+
+# How many entries of the lookup argument a kernel of ``lookup_fractions``
+# adds up in a column: the prover batches a table's entries two to a
+# column, and a table with an odd number has one left over.
+LOOKUP_ENTRIES = (2, 1)
+
+# The most values an entry of the lookup argument has, which is the most the
+# prover's relation combines.
+LOOKUP_TUPLE = 6
+
+# The rows a pack has ``prefix_sum`` for, as powers of two. A row's sum is of
+# every row before it in the block, so a block is small: 32 rows, and 16 for
+# the smallest table.
+PREFIX_SUM_LOG_ROWS = (4, 5)
+
+# The rows a constraint's kernel does in a call, as a power of two: 32,
+# which is what the proof library's SIMD backend evaluates a table's
+# constraints on at a time. The prover gathers a block's values into one
+# buffer for it, so the kernel is the same for a table of any size.
+CONSTRAINT_LOG_ROWS = 5
 
 # The numbers of rows a pack has the compression for, as powers of two. The
 # prover takes the largest that fits what is left to hash: a block of 2^10
@@ -220,6 +276,530 @@ def inner_product(values: Tensor, weights: Tensor, carry: Tensor) -> Tensor:
 
 
 # ---------------------------------------------------------------------------
+# The extension field, for FRI's quotients and folds
+# ---------------------------------------------------------------------------
+#
+# A value of the extension field is four of the base field: ``(a + bi) +
+# (c + di)u``, where ``i`` squared is -1 and ``u`` squared is ``2 + i``. A
+# column of them is four columns, a coordinate each, and a kernel here
+# writes its four one after another in one buffer.
+#
+# What these kernels write is always below P. The proof library's own
+# results are too, for these operations: each ends in a sum or a difference
+# of products, and a product is never P. So there is one right answer, and
+# the order of the arithmetic is free. It is done with sums in 64 bits:
+#
+# - a product is folded once, to a value below 2^32 that is the product
+#   modulo P;
+# - a term to take away is added as ``2P`` less it, which is above zero;
+# - a sum of them, far below 2^62, is folded and brought below P at the end.
+
+
+def _folded(a: Tensor, b: Tensor) -> Tensor:
+    """``a * b`` modulo P as uint64 below 2^32, for uint32 ``a`` and ``b``
+    in [0, P]."""
+    product = a.cast(dtypes.uint64) * b.cast(dtypes.uint64)
+    return (product & P) + (product >> 31)
+
+
+def _taken(term: Tensor) -> Tensor:
+    """What to add in place of taking ``term`` away: ``2P - term``, for a
+    folded product, which is below ``2P``."""
+    return 2 * P - term
+
+
+def _reduced(total: Tensor) -> Tensor:
+    """A uint64 sum below 2^62 - 1 as its value modulo P, uint32 below P."""
+    return _wrapped((total & P) + (total >> 31)).cast(dtypes.uint32)
+
+
+def _secure_product(a: list, b: list, folded=None, taken=None) -> list:
+    """``a * b`` in the extension field, each given as its four coordinates:
+    four uint64 sums, each the coordinate modulo P and below 2^36.
+
+    ``(a0 + a1 u)(b0 + b1 u) = (a0 b0 + (2 + i) a1 b1) + (a0 b1 + a1 b0) u``,
+    with each of those a product of two values ``x + yi``.
+
+    ``folded`` and ``taken`` stand in for :func:`_folded` and
+    :func:`_taken` where a coordinate may be a number and not a column.
+    """
+    _folded, _taken = folded or globals()["_folded"], taken or globals()["_taken"]
+    f = [[_folded(a[i], b[j]) for j in range(4)] for i in range(4)]
+    return [
+        f[0][0] + _taken(f[1][1]) + f[2][2] + f[2][2] + _taken(f[3][3]) + _taken(f[3][3])
+        + _taken(f[2][3]) + _taken(f[3][2]),
+        f[0][1] + f[1][0] + f[2][2] + _taken(f[3][3]) + f[2][3] + f[2][3] + f[3][2] + f[3][2],
+        f[0][2] + _taken(f[1][3]) + f[2][0] + _taken(f[3][1]),
+        f[0][3] + f[1][2] + f[2][1] + f[3][0],
+    ]  # fmt: skip
+
+
+def _coordinates(out: list[Tensor]) -> Tensor:
+    """Four columns of ``rows`` as one of ``4 * rows``: the first
+    coordinate of every row, then the second, the third and the fourth."""
+    return Tensor.stack(*out, dim=0).reshape(4 * out[0].shape[0]).contiguous()
+
+
+def _fold(values: list[Tensor], twiddle: Tensor, alpha: Tensor) -> Tensor:
+    """Each pair of values folded into one: ``(v0 + v1) + alpha (v0 - v1) t``
+    for the pair's twiddle ``t``, which is the proof library's inverse
+    butterfly on each coordinate and then ``alpha`` times the second half
+    added to the first.
+
+    ``values`` are the four coordinates, ``2 * rows`` uint32 each, a pair's
+    two values together. ``twiddle`` is ``rows`` uint32 in [0, P], a pair's
+    own. ``alpha`` is four uint32 below P.
+    """
+    rows = twiddle.shape[0]
+    assert len(values) == 4 and all(v.shape == (2 * rows,) for v in values) and alpha.shape == (4,)
+    pairs = [v.reshape(rows, 2) for v in values]
+    v0, v1 = [pair[:, 0] for pair in pairs], [pair[:, 1] for pair in pairs]
+    second = [mulmod(_difference(v0[c], v1[c]), twiddle) for c in range(4)]
+    product = _secure_product([alpha[i].reshape(1).expand(rows) for i in range(4)], second)
+    wide = dtypes.uint64
+    return _coordinates(
+        [_reduced(product[c] + v0[c].cast(wide) + v1[c].cast(wide)) for c in range(4)]
+    )
+
+
+def fold_line(values: list[Tensor], twiddles: Tensor, alpha: Tensor) -> Tensor:
+    """One fold of a line of FRI: the proof library's ``fold_line`` for a
+    step of one. ``twiddles`` are the line's, ``rows`` uint32 **doubled**
+    as the SIMD backend keeps them. See :func:`_fold`."""
+    return _fold(values, twiddles >> 1, alpha)
+
+
+def fold_circle_into_line(values: list[Tensor], twiddles: Tensor, alpha: Tensor) -> Tensor:
+    """The fold of FRI's first layer, a circle's evaluations into a line's:
+    the proof library's ``fold_circle_into_line``.
+
+    ``twiddles`` are ``rows / 2`` uint32 doubled: the first of the circle
+    domain's line twiddles, which are layer 1's of its FFT. The circle's own
+    are made from them here as the FFT's layer 0 makes them: each pair
+    ``(x, y)`` gives ``y, -y, -x, x`` for four pairs of values. See
+    :func:`_fold`.
+    """
+    fours = twiddles.shape[0] // 2
+    assert twiddles.shape == (2 * fours,)
+    pairs = (twiddles >> 1).reshape(fours, 2)
+    tx, ty = pairs[:, 0], pairs[:, 1]
+    own = Tensor.stack(ty, P - ty, P - tx, tx, dim=1).reshape(4 * fours)
+    return _fold(values, own, alpha)
+
+
+def accumulate_numerators(carry: Tensor, coefficients: Tensor, columns: list[Tensor]) -> Tensor:
+    """``carry`` plus each column times its coefficient, a value of the
+    extension field: the sum the proof library's ``accumulate_numerators``
+    makes of a sample point's columns, a few of them at a time.
+
+    ``carry`` is ``4 * rows`` uint32 in [0, P], the four coordinates one
+    after another. ``columns`` are ``rows`` uint32 each. ``coefficients``
+    are four uint32 below P for each column, a column's four together.
+    """
+    rows, count = columns[0].shape[0], len(columns)
+    assert all(column.shape == (rows,) for column in columns)
+    assert carry.shape == (4 * rows,) and coefficients.shape == (4 * count,)
+    sums = carry.reshape(4, rows)
+    weights = coefficients.reshape(count, 4)
+    out = []
+    for c in range(4):
+        total = sums[c].cast(dtypes.uint64)
+        for k, column in enumerate(columns):
+            total = total + _folded(weights[k, c].reshape(1).expand(rows), column)
+        out.append(_reduced(total))
+    return _coordinates(out)
+
+
+def _inverse(x: Tensor) -> Tensor:
+    """``1 / x`` modulo P, which is ``x`` to the power ``P - 2``, by 30
+    squarings and 7 products."""
+
+    def squared(value: Tensor, times: int) -> Tensor:
+        for _ in range(times):
+            value = mulmod(value, value)
+        return value
+
+    x5 = mulmod(squared(x, 2), x)
+    x15 = mulmod(squared(x5, 1), x5)
+    x125 = mulmod(squared(x15, 3), x5)
+    x255 = mulmod(squared(x125, 1), x5)
+    x65535 = mulmod(squared(x255, 8), x255)
+    x16777215 = mulmod(squared(x65535, 8), x255)
+    return mulmod(squared(x16777215, 7), x125)
+
+
+def combine_quotients(
+    carry: Tensor, numerators: list[Tensor], x: Tensor, y: Tensor, constants: Tensor
+) -> Tensor:
+    """``carry`` plus one sample point's term of FRI's quotient at each row:
+    ``(numerator - first y) / denominator``, as the proof library's
+    ``compute_quotients_and_combine`` adds them up.
+
+    ``carry`` is ``4 * rows`` uint32 in [0, P], the four coordinates one
+    after another. ``numerators`` are the four coordinates of the point's
+    accumulated numerators at each row, ``rows`` uint32 each. ``x`` and
+    ``y`` are the row's point of the domain, ``rows`` uint32 each.
+
+    ``constants`` are ten uint32 below P, of the sample point ``(px, py)``
+    with ``px = prx + pix u`` and ``py = pry + piy u``: the four of the
+    numerators' first linear term; the two of ``pix``; the two of ``piy``;
+    and the two of ``prx piy - pry pix``. The denominator is then
+    ``y pix - x piy`` plus the last, a value ``a + bi``, and its inverse is
+    ``(a - bi) / (a^2 + b^2)``.
+    """
+    rows = x.shape[0]
+    assert len(numerators) == 4 and all(n.shape == (rows,) for n in numerators)
+    assert carry.shape == (4 * rows,) and y.shape == (rows,) and constants.shape == (10,)
+    wide = dtypes.uint64
+    k = [constants[i].reshape(1).expand(rows) for i in range(10)]
+    first, pix, piy, rest = k[0:4], k[4:6], k[6:8], k[8:10]
+    denominator = [
+        _reduced(_folded(y, pix[c]) + _taken(_folded(x, piy[c])) + rest[c].cast(wide))
+        for c in range(2)
+    ]
+    norm = _reduced(
+        _folded(denominator[0], denominator[0]) + _folded(denominator[1], denominator[1])
+    )
+    inverse = _inverse(norm)
+    e0, e1 = mulmod(denominator[0], inverse), mulmod(P - denominator[1], inverse)
+    m = [_reduced(numerators[c].cast(wide) + _taken(_folded(first[c], y))) for c in range(4)]
+    sums = carry.reshape(4, rows)
+    out = []
+    for half in (0, 2):
+        real = _folded(m[half], e0) + _taken(_folded(m[half + 1], e1))
+        imaginary = _folded(m[half], e1) + _folded(m[half + 1], e0)
+        out.append(_reduced(sums[half].cast(wide) + real))
+        out.append(_reduced(sums[half + 1].cast(wide) + imaginary))
+    return _coordinates(out)
+
+
+# ---------------------------------------------------------------------------
+# A constraint, from its structure
+# ---------------------------------------------------------------------------
+#
+# The prover records each constraint of each table as symbols
+# (``prover/src/symbols.rs``): a list of operations on values of the table's
+# columns and on constants, with the constants' values left out. That list
+# is a structure, and here it is written as a tinygrad program. The
+# constants, among them the lookup and matmul challenges and a table's
+# claimed sum, are the kernel's parameters, so a kernel serves every proof
+# and every constraint of the same shape, in whichever table.
+#
+# As for FRI's quotients, what the proof library's SIMD backend adds to its
+# accumulator is always below P, so the order of the arithmetic is free.
+
+
+def structure_name(text: str) -> str:
+    """The name of a structure: the BLAKE2s hash of its text, as the prover
+    names it."""
+    return hashlib.blake2s(text.encode()).hexdigest()
+
+
+def constraint(
+    structure: dict,
+    carry: Tensor,
+    values: Tensor,
+    secure: Tensor | None = None,
+    base: Tensor | None = None,
+) -> Tensor:
+    """``carry`` plus a constraint at each row times the row's coefficient:
+    what the constraint framework adds to a proof's accumulator for it.
+
+    ``carry`` is ``4 * rows`` uint32 in [0, P], the four coordinates one
+    after another. ``values`` are ``rows`` uint32 for each value the
+    structure reads, a value's rows together: a column of the table at the
+    row, or at a row before or after it. After them are the four
+    coordinates of each row's coefficient, ``rows`` uint32 each: the
+    constraint's power of the proof's random coefficient, times the inverse
+    of the table's vanishing polynomial at the row. ``base`` is the
+    structure's constants of the base field, one uint32 each, and
+    ``secure`` its constants of the extension field, four uint32 each;
+    either is left out where the structure has none.
+    """
+    rows = carry.shape[0] // 4
+    wide = dtypes.uint64
+    assert values.shape == ((structure["values"] + 4) * rows,)
+    assert (secure is None) == (structure["secure"] == 0)
+    assert secure is None or secure.shape == (4 * structure["secure"],)
+    assert (base is None) == (structure["base"] == 0)
+    assert base is None or base.shape == (structure["base"],)
+    columns = values.reshape(structure["values"] + 4, rows)
+
+    def each(scalar: Tensor) -> Tensor:
+        return scalar.reshape(1).expand(rows)
+
+    def secure_constant(index: int) -> list[Tensor]:
+        return [each(secure[4 * index + c]) for c in range(4)]
+
+    # A value of the base field is a column, uint32 in [0, P], or a number
+    # below P where the structure has a literal zero or one: a number is
+    # worked out here and never becomes a column of its own. A value of the
+    # extension field is four of either.
+    #
+    # The negative of a column is kept as what it is the negative of, and
+    # never made: ``P - x`` added to another column and compared with P is
+    # where the pinned tinygrad's simplifier goes wrong, moving P across the
+    # comparison. A sum with a negative is a difference, a product with one
+    # is the negative of a product, and what is left at the end is taken
+    # away in the 64-bit sums, where nothing is compared.
+
+    class Negative:
+        def __init__(self, of):
+            self.of = of
+
+    def number(x) -> bool:
+        return isinstance(x, int)
+
+    def negative(x) -> bool:
+        return isinstance(x, Negative)
+
+    def neg(a):
+        if number(a):
+            return -a % P
+        return a.of if negative(a) else Negative(a)
+
+    def add(a, b):
+        if negative(a) and negative(b):
+            return Negative(add(a.of, b.of))
+        if negative(a):
+            return sub(b, a.of)
+        if negative(b):
+            return sub(a, b.of)
+        if number(a) and number(b):
+            return (a + b) % P
+        if number(a):
+            a, b = b, a
+        return a if number(b) and b == 0 else _wrapped(a + b)
+
+    def sub(a, b):
+        if negative(b):
+            return add(a, b.of)
+        if negative(a):
+            return Negative(add(a.of, b))
+        if number(a) and number(b):
+            return (a - b) % P
+        if number(b):
+            return a if b == 0 else (a < b).where(a + (P - b), a - b)
+        if number(a):
+            return Negative(b) if a == 0 else (b > a).where((P - b) + a, a - b)
+        return _difference(a, b)
+
+    def taken(term):
+        return -term % P if number(term) else _taken(term)
+
+    def folded(a, b):
+        """``a * b`` modulo P: a number, or uint64 below 2^32."""
+        if negative(a) or negative(b):
+            product = folded(neg(a) if negative(a) else a, neg(b) if negative(b) else b)
+            return product if negative(a) and negative(b) else taken(product)
+        if number(a) and number(b):
+            return a * b % P
+        if number(a):
+            a, b = b, a
+        if number(b):
+            if b == 0:
+                return 0
+            product = a.cast(wide) * b
+            return (product & P) + (product >> 31)
+        return _folded(a, b)
+
+    def reduced(total):
+        return total % P if number(total) else _reduced(total)
+
+    def mul(a, b):
+        if negative(a) or negative(b):
+            product = mul(neg(a) if negative(a) else a, neg(b) if negative(b) else b)
+            return product if negative(a) and negative(b) else neg(product)
+        if number(a) and a == 1:
+            return b
+        if number(b) and b == 1:
+            return a
+        return reduced(folded(a, b))
+
+    made: list = []
+    for operation, *of in structure["nodes"]:
+        a = made[of[0]] if of and operation not in ("value", "base", "secure") else None
+        b = made[of[1]] if len(of) > 1 else None
+        if operation == "zero":
+            node = 0
+        elif operation == "one":
+            node = 1
+        elif operation == "value":
+            node = columns[of[0]]
+        elif operation == "base":
+            node = each(base[of[0]])
+        elif operation == "add":
+            node = add(a, b)
+        elif operation == "sub":
+            node = sub(a, b)
+        elif operation == "mul":
+            node = mul(a, b)
+        elif operation == "neg":
+            node = neg(a)
+        elif operation == "secure_zero":
+            node = [0, 0, 0, 0]
+        elif operation == "secure_one":
+            node = [1, 0, 0, 0]
+        elif operation == "secure":
+            node = secure_constant(of[0])
+        elif operation == "lifted":
+            node = [a, 0, 0, 0]
+        elif operation == "combined":
+            node = [made[index] for index in of]
+        elif operation == "secure_add":
+            node = [add(a[c], b[c]) for c in range(4)]
+        elif operation == "secure_sub":
+            node = [sub(a[c], b[c]) for c in range(4)]
+        elif operation == "secure_neg":
+            node = [neg(a[c]) for c in range(4)]
+        elif operation == "secure_mul":
+            node = [reduced(total) for total in _secure_product(a, b, folded, taken)]
+        elif operation == "scaled":
+            node = [mul(a[c], b) for c in range(4)]
+        else:
+            raise ValueError(f"a structure with the operation {operation!r}")
+        made.append(node)
+
+    coefficient = [columns[structure["values"] + c] for c in range(4)]
+    product = _secure_product(coefficient, made[structure["constraint"]], folded, taken)
+    sums = carry.reshape(4, rows)
+    return _coordinates([_reduced(sums[c].cast(wide) + product[c]) for c in range(4)])
+
+
+# ---------------------------------------------------------------------------
+# The lookup argument's columns
+# ---------------------------------------------------------------------------
+#
+# A table's interaction columns are running sums of fractions: for each of
+# its entries, a multiplicity over the entry's values combined with the
+# proof's lookup elements. The proof library's SIMD backend makes them a
+# column at a time: the fractions of a column's entries added up at each
+# row, over a common denominator, plus the column before; and for the last
+# column, less a shift, the sum of every row so far. As for FRI's quotients,
+# what it writes is below P, so the order of the arithmetic is free.
+
+
+def _complex_product(a: list[Tensor], b: list[Tensor]) -> list[Tensor]:
+    """``(a0 + a1 i)(b0 + b1 i)`` as two uint64 sums, each the part modulo P
+    and below 2^34."""
+    return [
+        _folded(a[0], b[0]) + _taken(_folded(a[1], b[1])),
+        _folded(a[0], b[1]) + _folded(a[1], b[0]),
+    ]
+
+
+def _secure_inverse(d: list[Tensor]) -> list[Tensor]:
+    """``1 / d`` in the extension field, for ``d`` as four uint32 in [0, P]:
+    four uint32 in [0, P], to be multiplied by and not added to.
+
+    With ``d = a + bu``: ``(a + bu)(a - bu) = a^2 - (2 + i) b^2``, a value
+    ``w = x + yi`` whose inverse is ``(x - yi) / (x^2 + y^2)``. So ``1 / d``
+    is ``a / w - (b / w) u``.
+    """
+    wide = dtypes.uint64
+    a, b = d[0:2], d[2:4]
+    a2 = [_reduced(part).cast(wide) for part in _complex_product(a, a)]
+    b2 = [_reduced(part).cast(wide) for part in _complex_product(b, b)]
+    # (2 + i)(x + yi) = (2x - y) + (x + 2y)i, taken from a^2.
+    w = [
+        _reduced(a2[0] + (P - b2[0]) + (P - b2[0]) + b2[1]),
+        _reduced(a2[1] + (P - b2[0]) + (P - b2[1]) + (P - b2[1])),
+    ]
+    norm = _reduced(_folded(w[0], w[0]) + _folded(w[1], w[1]))
+    inverse = _inverse(norm)
+    of_w = [mulmod(w[0], inverse), mulmod(P - w[1], inverse)]
+    first = [_reduced(part) for part in _complex_product(a, of_w)]
+    second = [_reduced(part) for part in _complex_product([P - b[0], P - b[1]], of_w)]
+    return first + second
+
+
+def lookup_fractions(
+    previous: Tensor, values: Tensor, elements: Tensor, signs: Tensor, entries: int
+) -> Tensor:
+    """``previous`` plus the fractions of one or two entries of the lookup
+    argument at each row: a column of the running sum across a row, as the
+    proof library's ``LogupTraceGenerator`` makes it.
+
+    An entry's fraction is its multiplicity over its denominator:
+    ``sum of power_i value_i - z``, for the entry's values and the lookup
+    elements. Two fractions are added over the product of their
+    denominators.
+
+    ``previous`` is ``4 * rows`` uint32 in [0, P], the four coordinates one
+    after another. ``values`` are, for each entry, its six values and then
+    its multiplicity, ``rows`` uint32 each: a value the entry does not have
+    is zero. ``elements`` are the six powers and then ``z``, four uint32
+    each, below P. ``signs`` is one uint32 for each entry, 1 or ``P - 1``:
+    what its multiplicity is multiplied by.
+    """
+    rows = previous.shape[0] // 4
+    width = LOOKUP_TUPLE + 1
+    assert entries in LOOKUP_ENTRIES and values.shape == (width * entries * rows,)
+    assert elements.shape == (4 * width,) and signs.shape == (entries,)
+    wide = dtypes.uint64
+    columns = values.reshape(width * entries, rows)
+    element = elements.reshape(width, 4)
+
+    def each(scalar: Tensor) -> Tensor:
+        return scalar.reshape(1).expand(rows)
+
+    numerators, denominators = [], []
+    for entry in range(entries):
+        mine = columns[width * entry : width * (entry + 1)]
+        denominator = []
+        for c in range(4):
+            total = (P - each(element[LOOKUP_TUPLE, c])).cast(wide)
+            for i in range(LOOKUP_TUPLE):
+                total = total + _folded(each(element[i, c]), mine[i])
+            denominator.append(_reduced(total))
+        denominators.append(denominator)
+        numerators.append(mulmod(mine[LOOKUP_TUPLE], each(signs[entry])))
+
+    if entries == 2:
+        # n0 / d0 + n1 / d1 = (n0 d1 + n1 d0) / (d0 d1)
+        numerator = [
+            _reduced(
+                _folded(numerators[0], denominators[1][c])
+                + _folded(numerators[1], denominators[0][c])
+            )
+            for c in range(4)
+        ]
+        denominator = [_reduced(total) for total in _secure_product(*denominators)]
+        fraction = _secure_product(numerator, _secure_inverse(denominator))
+    else:
+        inverse = _secure_inverse(denominators[0])
+        fraction = [_folded(numerators[0], inverse[c]) for c in range(4)]
+    sums = previous.reshape(4, rows)
+    return _coordinates([_reduced(sums[c].cast(wide) + fraction[c]) for c in range(4)])
+
+
+def sum_rows(carry: Tensor, values: Tensor) -> Tensor:
+    """``carry`` plus the sum of a column of the extension field over its
+    rows: four uint32 below P. ``values`` is ``4 * rows`` uint32 in [0, P],
+    the four coordinates one after another; ``carry`` is four."""
+    rows = values.shape[0] // 4
+    assert carry.shape == (4,) and rows <= 1 << 20
+    total = values.reshape(4, rows).cast(dtypes.uint64).sum(axis=1) + carry.cast(dtypes.uint64)
+    return _reduced(total).contiguous()
+
+
+def prefix_sum(carry: Tensor, values: Tensor, shift: Tensor) -> Tensor:
+    """At each row, ``carry`` plus the sum of every value up to and with the
+    row's own, each less ``shift``: the last column of the lookup argument,
+    a block of rows at a time, with what the block before ended on carried
+    in. ``values`` is ``4 * rows`` uint32 in [0, P], the four coordinates
+    one after another, the rows in the table's own order; ``carry`` and
+    ``shift`` are four uint32 in [0, P] and below P."""
+    rows = values.shape[0] // 4
+    assert carry.shape == (4,) and shift.shape == (4,) and rows <= 1 << 10
+    wide = dtypes.uint64
+    less = (P - shift).cast(wide).reshape(4, 1).expand(4, rows)
+    running = (values.reshape(4, rows).cast(wide) + less).cumsum(axis=1)
+    total = running + carry.cast(wide).reshape(4, 1).expand(4, rows)
+    return _reduced(total).reshape(4 * rows).contiguous()
+
+
+# ---------------------------------------------------------------------------
 # BLAKE2s's compression function, as a tinygrad program
 # ---------------------------------------------------------------------------
 #
@@ -351,9 +931,9 @@ class Kernel:
     whole of its work.
 
     ``log_size`` is the size the kernel is for, as a power of two: values
-    for a layer of the FFT or for ``scale``, rows for the compression and
-    the inner product. ``layer`` is ``None`` for an operation that has no
-    layers.
+    for a layer of the FFT or for ``scale``, rows for the compression, the
+    inner product and the quotients, rows written for a fold. ``layer`` is
+    ``None`` for an operation that has no layers.
     """
 
     operation: str
@@ -362,12 +942,15 @@ class Kernel:
     function: str
     arguments: tuple[Argument, ...]
     source: str
+    # For a constraint's kernel, the name of the structure it was written from.
+    structure: str | None = None
 
     def as_json(self) -> dict:
         return {
             "operation": self.operation,
             "log_size": self.log_size,
             **({} if self.layer is None else {"layer": self.layer}),
+            **({} if self.structure is None else {"structure": self.structure}),
             "function": self.function,
             "arguments": [argument.as_json() for argument in self.arguments],
         }
@@ -467,6 +1050,7 @@ def _kernel(
     *,
     in_order: bool,
     unrolled: int | None = None,
+    suffix: str = "",
 ) -> Kernel:
     """``output`` as a kernel of the pack, as C for the CPU.
 
@@ -480,6 +1064,7 @@ def _kernel(
     if in_order and order != list(range(len(takes))):
         raise RuntimeError(f"{operation}'s buffers are in the order {order}")
     function = f"tinystark_{operation}_{log_size}" + ("" if layer is None else f"_{layer}")
+    function += suffix
     if output.dtype != dtypes.uint32:
         raise RuntimeError(f"{operation} writes {output.dtype}, and a column is uint32")
     result = Argument("output", "uint32", output.shape[0])
@@ -579,6 +1164,187 @@ def render_blake2s_compress(log_rows: int) -> Kernel:
     )
 
 
+def _secure_rows(log_rows: int, what: str) -> int:
+    if log_rows not in SECURE_LOG_ROWS:
+        raise ValueError(f"no {what} of 2^{log_rows} rows")
+    return 1 << log_rows
+
+
+def _render_fold(operation: str, program, log_rows: int, twiddles: int) -> Kernel:
+    rows = _secure_rows(log_rows, "fold")
+    values = [_empty(f"values_{c}", 2 * rows) for c in range(4)]
+    line, alpha = _empty("twiddles", twiddles), _empty("alpha", 4)
+    output = program([value for value, _ in values], line[0], alpha[0])
+    # The output is coordinates by rows: one loop over the rows, with a
+    # row's four coordinates written out in it.
+    return _kernel(
+        operation, log_rows, None, output, [*values, line, alpha], in_order=False, unrolled=0
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_fold_line(log_rows: int) -> Kernel:
+    """The kernel that folds ``2 * 2^log_rows`` values of a line into
+    ``2^log_rows``. It takes its buffers in an order tinygrad chooses, as
+    the kernels below do: the prover hands them over by role."""
+    return _render_fold(FOLD_LINE, fold_line, log_rows, 1 << log_rows)
+
+
+@functools.lru_cache(maxsize=None)
+def render_fold_circle_into_line(log_rows: int) -> Kernel:
+    """The kernel that folds ``2 * 2^log_rows`` values of a circle domain
+    into ``2^log_rows`` of a line."""
+    return _render_fold(FOLD_CIRCLE_INTO_LINE, fold_circle_into_line, log_rows, 1 << log_rows >> 1)
+
+
+@functools.lru_cache(maxsize=None)
+def render_accumulate_numerators(log_rows: int, columns: int) -> Kernel:
+    """The kernel that adds ``columns`` columns of ``2^log_rows`` rows,
+    each times its coefficient, to a sum."""
+    rows = _secure_rows(log_rows, "sum of numerators")
+    if columns not in NUMERATOR_COLUMNS:
+        raise ValueError(f"no sum of {columns} columns' numerators")
+    carry, coefficients = _empty("carry", 4 * rows), _empty("coefficients", 4 * columns)
+    takes = [_empty(f"column_{k}", rows) for k in range(columns)]
+    output = accumulate_numerators(carry[0], coefficients[0], [column for column, _ in takes])
+    return _kernel(
+        ACCUMULATE_NUMERATORS,
+        log_rows,
+        None,
+        output,
+        [carry, coefficients, *takes],
+        in_order=False,
+        unrolled=0,
+        suffix=f"_{columns}",
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_combine_quotients(log_rows: int) -> Kernel:
+    """The kernel that adds one sample point's term of the quotient at
+    ``2^log_rows`` rows."""
+    rows = _secure_rows(log_rows, "quotient")
+    carry = _empty("carry", 4 * rows)
+    numerators = [_empty(f"numerator_{c}", rows) for c in range(4)]
+    x, y, constants = _empty("x", rows), _empty("y", rows), _empty("constants", 10)
+    output = combine_quotients(
+        carry[0], [numerator for numerator, _ in numerators], x[0], y[0], constants[0]
+    )
+    return _kernel(
+        COMBINE_QUOTIENTS,
+        log_rows,
+        None,
+        output,
+        [carry, *numerators, x, y, constants],
+        in_order=False,
+        unrolled=0,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_lookup_fractions(log_rows: int, entries: int) -> Kernel:
+    """The kernel for a column of the lookup argument's fractions over
+    ``2^log_rows`` rows, of one entry or of two."""
+    rows = _secure_rows(log_rows, "column of fractions")
+    if entries not in LOOKUP_ENTRIES:
+        raise ValueError(f"no column of {entries} entries' fractions")
+    width = LOOKUP_TUPLE + 1
+    previous = _empty("previous", 4 * rows)
+    values = _empty("values", width * entries * rows)
+    elements, signs = _empty("elements", 4 * width), _empty("signs", entries)
+    output = lookup_fractions(previous[0], values[0], elements[0], signs[0], entries)
+    return _kernel(
+        LOOKUP_FRACTIONS,
+        log_rows,
+        None,
+        output,
+        [previous, values, elements, signs],
+        in_order=False,
+        unrolled=0,
+        suffix=f"_{entries}",
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_sum_rows(log_rows: int) -> Kernel:
+    """The kernel that sums ``2^log_rows`` rows of a column of the extension
+    field."""
+    rows = _secure_rows(log_rows, "sum of rows")
+    carry, values = _empty("carry", 4), _empty("values", 4 * rows)
+    return _kernel(
+        SUM_ROWS, log_rows, None, sum_rows(carry[0], values[0]), [carry, values], in_order=False
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_prefix_sum(log_rows: int) -> Kernel:
+    """The kernel for the running sum down ``2^log_rows`` rows."""
+    if log_rows not in PREFIX_SUM_LOG_ROWS:
+        raise ValueError(f"no running sum of 2^{log_rows} rows")
+    rows = 1 << log_rows
+    carry, values, shift = _empty("carry", 4), _empty("values", 4 * rows), _empty("shift", 4)
+    output = prefix_sum(carry[0], values[0], shift[0])
+    return _kernel(PREFIX_SUM, log_rows, None, output, [carry, values, shift], in_order=False)
+
+
+@functools.lru_cache(maxsize=None)
+def render_constraint(text: str) -> Kernel:
+    """The kernel for the constraint whose structure has this text, as the
+    prover wrote it: 32 rows a call."""
+    import dataclasses
+
+    structure = json.loads(text)
+    rows, name = 1 << CONSTRAINT_LOG_ROWS, structure_name(text)
+    carry = _empty("carry", 4 * rows)
+    values = _empty("values", (structure["values"] + 4) * rows)
+    takes = [carry, values]
+    secure = base = None
+    if structure["secure"]:
+        secure = _empty("secure", 4 * structure["secure"])
+        takes.append(secure)
+    if structure["base"]:
+        base = _empty("base", structure["base"])
+        takes.append(base)
+    output = constraint(
+        structure,
+        carry[0],
+        values[0],
+        None if secure is None else secure[0],
+        None if base is None else base[0],
+    )
+    kernel = _kernel(
+        CONSTRAINT,
+        CONSTRAINT_LOG_ROWS,
+        None,
+        output,
+        takes,
+        in_order=False,
+        unrolled=0,
+        suffix=f"_{name[:16]}",
+    )
+    return dataclasses.replace(kernel, structure=name)
+
+
+def parse_structures(text: str) -> tuple[str, ...]:
+    """The texts of the structures in what ``tinystark-prover symbols``
+    printed for a model."""
+    data = json.loads(text)
+    if not isinstance(data, dict) or data.get("format") != STRUCTURES_FORMAT:
+        raise ValueError(f"not constraints' structures of the format {STRUCTURES_FORMAT}")
+    texts = tuple(data["structures"])
+    if not all(isinstance(text, str) for text in texts):
+        raise ValueError("a structure is its text")
+    return texts
+
+
+def read_structures(path: Path | str) -> tuple[str, ...]:
+    """The texts of the structures in a file the prover wrote."""
+    try:
+        return parse_structures(Path(path).read_text())
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from None
+
+
 # ---------------------------------------------------------------------------
 # A pack
 # ---------------------------------------------------------------------------
@@ -589,9 +1355,14 @@ def tinygrad_version() -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def render_pack() -> tuple[str, str]:
-    """The two files of a pack: the source and the manifest, as text. Every
-    pack is the same pack: no kernel depends on a model."""
+def render_pack(structures: tuple[str, ...] = ()) -> tuple[str, str]:
+    """The two files of a pack: the source and the manifest, as text.
+
+    Without ``structures`` every pack is the same pack: none of those
+    kernels depends on a model. ``structures`` are the texts of the
+    structures of a model's constraints, and each adds its kernel, in the
+    order of their names."""
+    by_name = sorted(set(structures), key=structure_name)
     kernels = (
         [render_blake2s_compress(log_rows) for log_rows in BLAKE2S_LOG_ROWS]
         + [render_inner_product(log_rows) for log_rows in INNER_PRODUCT_LOG_ROWS]
@@ -602,6 +1373,24 @@ def render_pack() -> tuple[str, str]:
             for layer in range(log_size)
         ]
         + [render_scale(log_size) for log_size in FFT_LOG_SIZES]
+        + [
+            render_accumulate_numerators(log_rows, columns)
+            for log_rows in SECURE_LOG_ROWS
+            for columns in NUMERATOR_COLUMNS
+        ]
+        + [
+            render(log_rows)
+            for render in (render_combine_quotients, render_fold_line, render_fold_circle_into_line)
+            for log_rows in SECURE_LOG_ROWS
+        ]
+        + [
+            render_lookup_fractions(log_rows, entries)
+            for log_rows in SECURE_LOG_ROWS
+            for entries in LOOKUP_ENTRIES
+        ]
+        + [render_sum_rows(log_rows) for log_rows in SECURE_LOG_ROWS]
+        + [render_prefix_sum(log_rows) for log_rows in PREFIX_SUM_LOG_ROWS]
+        + [render_constraint(text) for text in by_name]
     )
     names = [kernel.function for kernel in kernels]
     assert len(set(names)) == len(names), "two kernels of one name"
@@ -628,10 +1417,11 @@ def render_pack() -> tuple[str, str]:
     return source, manifest
 
 
-def write_pack(directory: Path | str) -> Path:
-    """Writes the kernel pack for the CPU into ``directory`` and returns it."""
+def write_pack(directory: Path | str, structures: tuple[str, ...] = ()) -> Path:
+    """Writes the kernel pack for the CPU into ``directory`` and returns it,
+    with a constraint kernel for each of ``structures``."""
     directory = Path(directory)
-    source, manifest = render_pack()
+    source, manifest = render_pack(tuple(structures))
     directory.mkdir(parents=True, exist_ok=True)
     (directory / SOURCE_FILE).write_text(source)
     (directory / MANIFEST_FILE).write_text(manifest)

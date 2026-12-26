@@ -136,7 +136,7 @@ pub(super) fn order_of(kernel: &KernelJson) -> Result<[u8; INPUTS], String> {
 /// column itself: the proof library's lifting. The values are in
 /// bit-reversed order, where the smaller domain's points are the larger's
 /// taken in runs, a pair to a run.
-fn lifted(index: usize, log_ratio: u32) -> usize {
+pub(super) fn lifted(index: usize, log_ratio: u32) -> usize {
     ((index >> (log_ratio + 1)) << 1) | (index & 1)
 }
 

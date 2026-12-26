@@ -35,6 +35,12 @@ def main(arguments: list[str] | None = None) -> int:
         "kernels", help="write the kernels of the prover's tinygrad backend, for the CPU"
     )
     kernels.add_argument("pack_dir", type=Path, help="the directory to write the pack into")
+    kernels.add_argument(
+        "--constraints",
+        type=Path,
+        help="a file of a model's constraints, as `tinystark-prover symbols` writes it: "
+        "the pack then has a kernel for each of them",
+    )
     args = parser.parse_args(arguments)
     if args.command == "kernels":
         return write_kernels(args)
@@ -54,7 +60,8 @@ def write_kernels(args: argparse.Namespace) -> int:
     # tinygrad is read only by the command that needs it.
     from . import kernels
 
-    pack = kernels.write_pack(args.pack_dir)
+    structures = () if args.constraints is None else kernels.read_structures(args.constraints)
+    pack = kernels.write_pack(args.pack_dir, structures)
     manifest = json.loads((pack / kernels.MANIFEST_FILE).read_text())
     print(f"wrote {len(manifest['kernels'])} kernels into {pack}")
     return 0

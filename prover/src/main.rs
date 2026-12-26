@@ -45,6 +45,7 @@ usage:
   tinystark-prover setup   <model dir> --params <name> [--matmul rows|check]
   tinystark-prover prove   <model dir> <run dir>... [--allow-commitment-mismatch]
   tinystark-prover verify  <commitment.json> <io.npz> <proof.bin>
+  tinystark-prover symbols <model dir> [--matmul rows|check]
 
 proof parameters:
   insecure-test        for tests only; provides no meaningful security
@@ -53,6 +54,10 @@ proof parameters:
 
 prove writes proof.bin into each run directory, in the order given, and
 stops at the first run it cannot prove. The model is prepared once for all.
+
+symbols prints the structures of the model's constraints, which the tinygrad
+backend's constraint kernels are written from. It is there in a prover built
+with that backend.
 
 a model directory holding segments/000, segments/001, ... in place of a
 model.json is a chain, each segment a model directory of its own. setup
@@ -603,6 +608,55 @@ fn cmd_verify(args: &Args) -> ExitCode {
     }
 }
 
+/// Prints the structures of the constraints of the model in a directory, or
+/// of every segment of the chain in it: the file a kernel pack's constraint
+/// kernels are written from. A model's tables, and so its constraints,
+/// depend on how its layers' products are proved.
+#[cfg(feature = "tinygrad-backend")]
+fn cmd_symbols(args: &Args) -> ExitCode {
+    use tinystark_prover::air::model_symbols;
+    use tinystark_prover::model::{Matmul, Model};
+    use tinystark_prover::prove::table_specs;
+    use tinystark_prover::symbols::structures_file;
+
+    let ([model_dir], None, true) = (
+        args.positional.as_slice(),
+        &args.params,
+        args.flags.is_empty(),
+    ) else {
+        return usage();
+    };
+    let matmul = match args.matmul.as_deref().map(Matmul::from_name) {
+        None => Matmul::DEFAULT,
+        Some(Some(matmul)) => matmul,
+        Some(None) => return usage(),
+    };
+    let model_dir = Path::new(model_dir);
+    let dirs = match segment_dirs(model_dir) {
+        Ok(Some(dirs)) => dirs,
+        Ok(None) => vec![model_dir.to_path_buf()],
+        Err(e) => return fail(e),
+    };
+    let mut recorded = Vec::new();
+    for dir in &dirs {
+        let model = match Model::load(dir) {
+            Ok(model) => model.with_matmul(matmul),
+            Err(e) => return fail(format!("{}: {e}", dir.display())),
+        };
+        recorded.extend(model_symbols(&table_specs(&model)));
+    }
+    print!("{}", structures_file(&recorded));
+    ExitCode::from(EXIT_OK)
+}
+
+#[cfg(not(feature = "tinygrad-backend"))]
+fn cmd_symbols(_: &Args) -> ExitCode {
+    fail(
+        "this prover was built without the tinygrad backend (the Cargo feature \
+         tinygrad-backend), whose constraint kernels the symbols are for",
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((subcommand, rest)) = args.split_first() else {
@@ -615,6 +669,7 @@ fn main() -> ExitCode {
         "setup" => cmd_setup(&parsed),
         "prove" => cmd_prove(&parsed),
         "verify" => cmd_verify(&parsed),
+        "symbols" => cmd_symbols(&parsed),
         _ => usage(),
     }
 }

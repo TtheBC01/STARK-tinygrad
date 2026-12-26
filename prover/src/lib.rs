@@ -28,5 +28,7 @@ pub mod npy;
 pub mod orientation;
 #[cfg(feature = "prover")]
 pub mod prove;
+#[cfg(feature = "tinygrad-backend")]
+pub mod symbols;
 pub mod util;
 pub mod verify;

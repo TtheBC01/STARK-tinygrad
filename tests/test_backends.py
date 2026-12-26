@@ -94,6 +94,14 @@ def test_a_backend_is_chosen_at_setup_and_changes_no_byte(prover_binary, tmp_pat
                 "evaluate_layer",
                 "interpolate_layer",
                 "scale",
+                "accumulate_numerators",
+                "combine_quotients",
+                "fold_line",
+                "fold_circle_into_line",
+                "lookup_fractions",
+                "sum_rows",
+                "prefix_sum",
+                "constraint",
             }
             assert len(list((pack / "build").glob("kernels-*.so"))) == 1
     # Unasked is the SIMD backend, and each other backend's commitment and
@@ -142,9 +150,38 @@ def altered(pack, into, what):
     return into
 
 
+# The operations no model's setup does.
+AT_A_PROOF = {
+    "inner_product",
+    "accumulate_numerators",
+    "combine_quotients",
+    "fold_line",
+    "fold_circle_into_line",
+    "lookup_fractions",
+    "sum_rows",
+    "prefix_sum",
+    "constraint",
+}
+
+
 @pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
 @pytest.mark.parametrize(
-    "what", ["blake2s_compress", "interpolate_layer", "evaluate_layer", "scale", "inner_product"]
+    "what",
+    [
+        "blake2s_compress",
+        "interpolate_layer",
+        "evaluate_layer",
+        "scale",
+        "inner_product",
+        "accumulate_numerators",
+        "combine_quotients",
+        "fold_line",
+        "fold_circle_into_line",
+        "lookup_fractions",
+        "sum_rows",
+        "prefix_sum",
+        "constraint",
+    ],
 )
 def test_the_tinygrad_backend_computes_with_the_kernels_it_is_given(tinygrad_prover, tmp_path, what):
     """The same bytes say nothing of what computed them. With the kernels of
@@ -153,7 +190,7 @@ def test_the_tinygrad_backend_computes_with_the_kernels_it_is_given(tinygrad_pro
 
     A model's tree is interpolated, evaluated and hashed when it is set up,
     so those give another commitment. A column's value at a point is first
-    summed in a proof."""
+    summed in a proof, and FRI's quotients and folds are a proof's alone."""
     model, x = a_model()
     description = st.export(model, (9,))
     _, witness = st.run(model, Tensor(x), description)
@@ -176,8 +213,8 @@ def test_the_tinygrad_backend_computes_with_the_kernels_it_is_given(tinygrad_pro
     with np.load(tmp_path / "run" / "io.npz") as arrays:
         output = arrays[right["public_output"]["name"]]
     proof = tmp_path / "run" / "proof.bin"
-    if what == "inner_product":
-        # Nothing is summed at setup: the model has the same root.
+    if what in AT_A_PROOF:
+        # Nothing of it is done at setup: the model has the same root.
         assert wrong["preprocessed_root"] == right["preprocessed_root"]
         result = wrong_prover.prove(good, tmp_path / "run")
     else:
@@ -198,6 +235,38 @@ def test_the_tinygrad_backend_computes_with_the_kernels_it_is_given(tinygrad_pro
     proof = st.prove(description, witness, good, tmp_path / "run2", backend="tinygrad",
                      prover=st.Prover(tinygrad_prover))  # fmt: skip
     assert st.verify(commitment, public_input=x, public_output=output, proof=proof)
+
+
+@pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
+def test_a_pack_without_a_models_constraints_gives_the_same_proof(tinygrad_prover, tmp_path):
+    """A pack is written for a model, with a kernel for each kind of
+    constraint its tables have. Given a pack that has none of them, the
+    backend leaves the constraints to the SIMD backend's code and does not
+    stop: the proof is the same bytes."""
+    from tinystark import kernels
+
+    model, x = a_model()
+    description = st.export(model, (9,))
+    _, witness = st.run(model, Tensor(x), description)
+    prover = st.Prover(tinygrad_prover)
+    good = tmp_path / "good"
+    st.setup(description, good, parameters="insecure-test", prover=prover, backend="tinygrad")
+    proof = st.prove(description, witness, good, tmp_path / "run", backend="tinygrad", prover=prover)
+
+    def operations(pack):
+        manifest = json.loads((pack / "kernels.json").read_text())
+        return [kernel["operation"] for kernel in manifest["kernels"]]
+
+    # The model's own pack has its constraints' kernels, each for a
+    # structure the prover named.
+    assert operations(good / "kernels").count("constraint") > 10
+    plain = kernels.write_pack(tmp_path / "plain")
+    assert "constraint" not in operations(plain)
+    witness.write(tmp_path / "other", description)
+    other = st.Prover(tinygrad_prover, backend="tinygrad", kernels=plain)
+    result = other.prove(good, tmp_path / "other")
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "other" / "proof.bin").read_bytes() == proof.read_bytes()
 
 
 @pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
